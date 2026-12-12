@@ -306,7 +306,9 @@ cargo build --locked --release -p arco-cli --features claude,codex,acp,antigravi
 
 </details>
 
-[架构说明](docs/ARCHITECTURE.md)　·　[桌面构建与打包](docs/desktop.md)　·　[验收清单](docs/ACCEPTANCE.md)　·　[贡献指南](CONTRIBUTING.md)　·　[安全报告](SECURITY.md)
+[架构说明](docs/ARCHITECTURE.md) · [桌面构建与打包](docs/desktop.md) · [验收清单](docs/ACCEPTANCE.md)
+
+[贡献指南](CONTRIBUTING.md) · [安全报告](SECURITY.md)
 
 遇到问题时，请在 [Issues](https://github.com/PPBOND/arco/issues) 写明 Arco 版本、Windows 版本、所用编程工具和最短复现步骤。附上截图或日志前，请遮住密钥、账户和私有代码。
 
