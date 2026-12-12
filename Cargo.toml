@@ -1,0 +1,31 @@
+[workspace]
+resolver = "2"
+members = ["crates/*", "apps/desktop/src-tauri"]
+exclude = ["apps/windows-cpui", ".orchestra/cpui-sdk/crates/*"]
+
+[workspace.package]
+version = "0.5.50"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/PPBOND/verre"
+rust-version = "1.88"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 4
+strip = true
+panic = "abort"
+
+[profile.release.package.arco-windows-cpui]
+opt-level = 2
+
+[profile.release.package.cpui]
+opt-level = 2
+
+[profile.release.package.cpui-render]
+opt-level = 2

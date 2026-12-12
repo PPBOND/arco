@@ -1,0 +1,1000 @@
+import { AlertTriangleIcon, ArrowUpIcon, FileIcon, GaugeIcon, PaperclipIcon, PencilIcon, PlusIcon, SlashIcon, SlidersHorizontalIcon, SparklesIcon, XIcon } from "~/components/icons";
+import { Fragment, type ReactNode, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { client } from "~/api/client";
+import { RpcFailure } from "~/api/protocol";
+import type { AgentInfo, ConfigOption, ContentBlock, MentionKind, MentionTarget, QueuedMessage, SlashCommand, ThreadSendMode, ThreadUsage } from "~/api/types";
+import { htmlLangTag, useLang, useT } from "~/i18n";
+import { basename, formatTokens } from "~/lib/format";
+import { getDesktopChrome, listenFileDrops, pageVisible, pickSystemFiles } from "~/lib/desktopChrome";
+import { outputRate, outputSpeedHint } from "~/lib/outputSpeed";
+import { quoteBlock } from "~/lib/quote";
+import { cn } from "~/lib/utils";
+import { usePrefs } from "~/state/prefs";
+import { type DraftAttachment, actions, emptyDraft, nextAttachmentId, useStore } from "~/state/store";
+import { Button } from "../ui/button";
+import { errorMessage, toast } from "~/state/toast";
+import { Menu, MenuItem, MenuItemHint, MenuPopup, MenuTrigger, Popover, PopoverPopup, PopoverTrigger, Tip } from "../ui/overlay";
+import { Spinner } from "../ui/primitives";
+import { OptionPicker, composerControlClass, isDangerChoice } from "./OptionPicker";
+import { RateLimitBadge, type UsageTone, rateLimitSource, usageChipClass, usageValueClass } from "./RateLimits";
+import { VoiceButton } from "./VoiceButton";
+import { ComposerReplies } from "./ComposerReplies";
+import { ComposerSendButton } from "./ComposerSendButton";
+
+/** `@` offers files and agent targets. A leading `/` offers commands and skills. */
+type Trigger = { kind: "mention" | "command"; query: string; start: number; end: number };
+
+function findTrigger(text: string, caret: number): Trigger | null {
+  const before = text.slice(0, caret);
+  const command = /^\/(\S*)$/.exec(before);
+  if (command) return { kind: "command", query: command[1]!, start: 0, end: caret };
+  const mention = /(^|\s)@([^\s@]*)$/.exec(before);
+  if (mention) return { kind: "mention", query: mention[2]!, start: caret - mention[2]!.length - 1, end: caret };
+  return null;
+}
+
+/** Whether a path still matches the query, so results of an earlier query never offer a wrong row. */
+function stillMatches(path: string, query: string) {
+  const lower = path.toLowerCase().replaceAll("\\", "/");
+  let position = 0;
+  for (const char of query.toLowerCase().replaceAll("\\", "/")) {
+    position = lower.indexOf(char, position);
+    if (position < 0) return false;
+    position += char.length;
+  }
+  return true;
+}
+
+type Suggestion = { key: string; kind: "command" | "file" | MentionKind; label: string; detail: string; insert: string; path?: string };
+
+const targetCache = new Map<string, { at: number; targets: Promise<MentionTarget[]> }>();
+let nextCodexWarmAt = 0;
+
+function warmCodexDraft(input: HTMLTextAreaElement) {
+  if (performance.now() < nextCodexWarmAt || !pageVisible() ||
+      typeof window.requestIdleCallback !== "function") return;
+  const { app, connection, route } = useStore.getState();
+  if (connection !== "open" || !app || app.remoteClient) return;
+  nextCodexWarmAt = Infinity;
+  const warm = () => {
+    const current = useStore.getState();
+    if (!input.isConnected || !input.hasAttribute("data-codex-draft") || !input.value ||
+        !pageVisible() || current.route !== route || current.app !== app || current.connection !== "open") {
+      nextCodexWarmAt = 0;
+      return;
+    }
+    void client().request("agents.warmCodex", {}).catch(() => undefined).finally(() => {
+      nextCodexWarmAt = performance.now() + 30_000;
+    });
+  };
+  window.requestIdleCallback(warm);
+}
+
+function mentionTargets(agentId: string, cwd: string): Promise<MentionTarget[]> {
+  const key = `${agentId}\n${cwd}`;
+  for (const [entry, value] of targetCache) if (Date.now() - value.at >= 30_000) targetCache.delete(entry);
+  const cached = targetCache.get(key);
+  if (cached) return cached.targets;
+  const targets: Promise<MentionTarget[]> = client()
+    .request("agents.mentions", { agentId, cwd })
+    .then((result) => result.targets)
+    .catch((error: unknown) => {
+      if (targetCache.get(key)?.targets === targets) targetCache.delete(key);
+      throw error;
+    });
+  targetCache.set(key, { at: Date.now(), targets });
+  return targets;
+}
+
+function rankTargets(targets: MentionTarget[], query: string, limit: number) {
+  return targets
+    .map((target) => {
+      const name = target.name.toLowerCase();
+      const at = name.indexOf(query);
+      return { target, rank: at < 0 ? -1 : at === 0 || name.includes(`:${query}`) ? 0 : 1 + at };
+    })
+    .filter((hit) => hit.rank >= 0)
+    .sort((a, b) => a.rank - b.rank || a.target.name.localeCompare(b.target.name))
+    .slice(0, limit)
+    .map((hit) => hit.target);
+}
+
+const IMAGE_NAME = /\.(png|jpe?g|gif|webp)$/i;
+
+function isImageFile(file: File) {
+  return file.type.startsWith("image/") || (file.type === "" && IMAGE_NAME.test(file.name));
+}
+
+function readImage(file: File): Promise<Omit<DraftAttachment, "id">> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(reader.error);
+    reader.onload = () => {
+      const result = String(reader.result);
+      const inferred = /^data:(image\/[\w.+-]+)/.exec(result)?.[1];
+      resolve({ mimeType: file.type || inferred || "image/png", data: result.slice(result.indexOf(",") + 1), url: result });
+    };
+    reader.readAsDataURL(file);
+  });
+}
+
+/** Orders composer options into fixed canonical slots across every agent:
+ * model -> thinking level -> primary mode -> approval policy -> active danger. Remaining options go to overflow. */
+export function partitionOptions(options: ConfigOption[]) {
+  const primary: ConfigOption[] = [];
+  const seen = new Set<string>();
+  const push = (option: ConfigOption | undefined) => {
+    if (!option || seen.has(option.id)) return;
+    seen.add(option.id);
+    primary.push(option);
+  };
+  const modes = options.filter((option) => option.category === "mode");
+  const primaryMode = modes.find((option) => /permission|sandbox/i.test(option.id)) ?? modes[0];
+  const approvalMode = modes.find((option) => option.id === "approvalPolicy" && option.id !== primaryMode?.id);
+
+  push(options.find((option) => option.category === "model"));
+  push(options.find((option) => option.category === "thought_level"));
+  push(primaryMode);
+  push(approvalMode);
+  for (const option of options) {
+    if (option.choices.some((choice) => choice.value === option.currentValue && isDangerChoice(option, choice))) {
+      push(option);
+    }
+  }
+
+  const remaining = options.filter((option) => !seen.has(option.id));
+  return {
+    primary,
+    extra: [
+      ...remaining.filter((option) => option.category === "mode"),
+      ...remaining.filter((option) => option.category !== "mode"),
+    ],
+  };
+}
+
+export interface ComposerProps {
+  draftKey: string;
+  agentName: string;
+  cwd: string | null;
+  options: ConfigOption[];
+  defaultOptions?: Record<string, string>;
+  commands: SlashCommand[];
+  onOptionChange: (optionId: string, value: string) => void;
+  onSubmit: (content: ContentBlock[], mode: ThreadSendMode) => Promise<void>;
+  onStop?: () => void;
+  queue?: QueuedMessage[];
+  onCancelQueued?: (queueId: string) => void;
+  onEditQueued?: (entry: QueuedMessage) => Promise<boolean>;
+  onSteerQueued?: (queueId: string) => Promise<void>;
+  running?: boolean;
+  midTurnInput?: boolean;
+  imageInput: boolean;
+  readOnly?: boolean;
+  sendBlocked?: string | null;
+  placeholder: string;
+  leading?: ReactNode;
+  below?: ReactNode;
+  usage?: ThreadUsage | null;
+  /** Supplies the stored rate-limit snapshot and routing provider when the thread has no live data. */
+  agent?: AgentInfo | null;
+  autoFocus?: boolean;
+}
+
+export function Composer(props: ComposerProps) {
+  const t = useT();
+  const { text: draft, attachments, mentioned, reviews, replies } = useStore((s) => s.drafts[props.draftKey] ?? emptyDraft);
+  const [trigger, setTrigger] = useState<Trigger | null>(null);
+  const [highlightKey, setHighlightKey] = useState<string | null>(null);
+  const [files, setFiles] = useState<{ cwd: string; paths: string[] }>({ cwd: "", paths: [] });
+  const fileRequest = useRef(0);
+  const [targets, setTargets] = useState<{ key: string; list: MentionTarget[]; error?: unknown }>({ key: "", list: [] });
+  const [sending, setSending] = useState(false);
+  const [steeringQueued, setSteeringQueued] = useState<string | null>(null);
+  const [editingQueued, setEditingQueued] = useState<string | null>(null);
+  const [dragging, setDragging] = useState(false);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const voiceCaretRef = useRef<{ draftKey: string; start: number; end: number } | null>(null);
+
+  const setDraft = (text: string) => actions.updateDraft(props.draftKey, (current) => ({ ...current, text }));
+  const appendAttachments = (images: Omit<DraftAttachment, "id">[]) => {
+    if (!images.length) return;
+    const added = images.map((image) => ({ ...image, id: nextAttachmentId() }));
+    actions.updateDraft(props.draftKey, (current) => ({ ...current, attachments: [...current.attachments, ...added] }));
+  };
+
+  useEffect(() => {
+    voiceCaretRef.current = null;
+  }, [props.draftKey]);
+
+  const insertTranscript = (spoken: string) => {
+    const area = textareaRef.current;
+    const current = useStore.getState().drafts[props.draftKey]?.text ?? "";
+    const focused = area && document.activeElement === area;
+    const remembered = voiceCaretRef.current?.draftKey === props.draftKey ? voiceCaretRef.current : null;
+    const start = focused ? area.selectionStart : Math.min(current.length, remembered?.start ?? current.length);
+    const end = focused ? area.selectionEnd : Math.min(current.length, remembered?.end ?? start);
+    const before = current.slice(0, start);
+    const after = current.slice(end);
+    const needLeadSpace = before.length > 0 && /[A-Za-z0-9.,!?;:]$/.test(before) && /^[A-Za-z0-9]/.test(spoken);
+    const needTrailSpace = after.length > 0 && /[A-Za-z0-9]$/.test(spoken) && /^[A-Za-z0-9]/.test(after);
+    const inserted = `${needLeadSpace ? " " : ""}${spoken}${needTrailSpace ? " " : ""}`;
+    const next = before + inserted + after;
+    setDraft(next);
+    const caret = start + inserted.length;
+    voiceCaretRef.current = { draftKey: props.draftKey, start: caret, end: caret };
+    requestAnimationFrame(() => {
+      if (textareaRef.current && document.activeElement === textareaRef.current) {
+        textareaRef.current.setSelectionRange(caret, caret);
+      }
+    });
+  };
+
+  useLayoutEffect(() => {
+    const area = textareaRef.current;
+    if (!area) return;
+    const parent = area.parentElement;
+    const prevMin = parent?.style.minHeight ?? "";
+    if (parent && parent.offsetHeight > 0) parent.style.minHeight = `${parent.offsetHeight}px`;
+    area.style.height = "0px";
+    area.style.height = `${area.scrollHeight}px`;
+    if (parent) parent.style.minHeight = prevMin;
+  }, [draft]);
+
+  useEffect(() => {
+    const idle = !document.activeElement || document.activeElement === document.body;
+    if (props.autoFocus && idle && matchMedia("(pointer: fine)").matches) textareaRef.current?.focus();
+  }, [props.autoFocus, props.draftKey]);
+
+  useEffect(() => {
+    if (trigger?.kind !== "mention" || !props.cwd) return;
+    const cwd = props.cwd;
+    const handle = setTimeout(() => {
+      const request = ++fileRequest.current;
+      client()
+        .request("fs.find", { cwd, query: trigger.query, limit: 30 })
+        .then((result) => result.paths)
+        .catch((): string[] => [])
+        .then((paths) => {
+          if (fileRequest.current === request) setFiles({ cwd, paths });
+        });
+    }, 80);
+    return () => clearTimeout(handle);
+  }, [trigger?.kind, trigger?.query, props.cwd]);
+
+  const agentId = props.agent?.id ?? null;
+  const codexDraft = agentId === "codex" && props.agent?.installed === true;
+  const canTarget = !!agentId && !!props.agent?.capabilities.mentionTargets && !!props.cwd && !props.readOnly;
+  const targetKey = canTarget ? `${agentId}\n${props.cwd}` : "";
+  const targetsOpen = canTarget && trigger !== null;
+  const targetError = targetsOpen && targets.key === targetKey ? targets.error : undefined;
+  useEffect(() => {
+    if (!targetsOpen || !agentId || !props.cwd) return;
+    let current = true;
+    const key = `${agentId}\n${props.cwd}`;
+    void mentionTargets(agentId, props.cwd).then(
+      (list) => { if (current) setTargets({ key, list }); },
+      (error: unknown) => { if (current) setTargets({ key, list: [], error }); },
+    );
+    return () => {
+      current = false;
+    };
+  }, [targetsOpen, agentId, props.cwd]);
+
+  const suggestions = useMemo((): Suggestion[] => {
+    if (!trigger) return [];
+    const query = trigger.query.toLowerCase();
+    const available = targets.key === targetKey ? targets.list : [];
+    const candidates = trigger.kind === "command" ? available.filter((target) => target.kind === "skill") : available;
+    const agentSuggestions = rankTargets(candidates, query, query ? 30 : 6).map(
+      (target): Suggestion => ({
+        key: `${target.kind}:${target.insert}`,
+        kind: target.kind,
+        label: target.name,
+        detail: target.description ?? "",
+        insert: `${target.insert} `,
+      }),
+    );
+    if (trigger.kind === "command") {
+      const commands = props.commands
+        .filter((command) => command.name.toLowerCase().includes(query))
+        .map((command): Suggestion => ({
+          key: `command:${command.name}`,
+          kind: "command",
+          label: `/${command.name}`,
+          detail: command.description ?? command.inputHint ?? "",
+          insert: `/${command.name} `,
+        }));
+      return [...commands, ...agentSuggestions];
+    }
+    return [
+      ...agentSuggestions,
+      ...(files.cwd === props.cwd ? files.paths.filter((path) => stillMatches(path, trigger.query)) : []).map(
+        (path): Suggestion => ({ key: `file:${path}`, kind: "file", label: basename(path), detail: path, insert: `@${path} `, path }),
+      ),
+    ];
+  }, [trigger, props.commands, files, props.cwd, targets, targetKey]);
+  const highlight = Math.max(0, suggestions.findIndex((suggestion) => suggestion.key === highlightKey));
+
+  const listRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    listRef.current?.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: "nearest" });
+  }, [highlight, suggestions]);
+
+  const updateTrigger = (text: string, caret: number) => {
+    const next = findTrigger(text, caret);
+    setTrigger(next);
+    if (next?.kind !== trigger?.kind || next?.query !== trigger?.query) setHighlightKey(null);
+  };
+
+  const accept = (index: number) => {
+    const choice = suggestions[index];
+    if (!trigger || !choice) return;
+    const next = draft.slice(0, trigger.start) + choice.insert + draft.slice(trigger.end);
+    const path = choice.path;
+    actions.updateDraft(props.draftKey, (current) => ({
+      ...current,
+      text: next,
+      mentioned: path && !current.mentioned.includes(path) ? [...current.mentioned, path] : current.mentioned,
+    }));
+    setTrigger(null);
+    const caret = trigger.start + choice.insert.length;
+    requestAnimationFrame(() => {
+      textareaRef.current?.focus();
+      textareaRef.current?.setSelectionRange(caret, caret);
+    });
+  };
+
+  const openTrigger = (next: string, caret: number) => {
+    setDraft(next);
+    setTrigger(findTrigger(next, caret));
+    setHighlightKey(null);
+    requestAnimationFrame(() => {
+      textareaRef.current?.focus();
+      textareaRef.current?.setSelectionRange(caret, caret);
+    });
+  };
+
+  const startMention = () => {
+    const area = textareaRef.current;
+    const start = area ? area.selectionStart : draft.length;
+    const end = area ? area.selectionEnd : draft.length;
+    const before = draft.slice(0, start);
+    const insert = before.length > 0 && !/\s$/.test(before) ? " @" : "@";
+    openTrigger(before + insert + draft.slice(end), start + insert.length);
+  };
+
+  const startCommand = () => {
+    const existing = /^\/\S*/.exec(draft)?.[0];
+    if (existing) openTrigger(draft, existing.length);
+    else openTrigger(`/${draft}`, 1);
+  };
+
+  const mentionPaths = (paths: string[]) => {
+    if (paths.length === 0) return;
+    actions.updateDraft(props.draftKey, (current) => {
+      const separator = current.text === "" || /\s$/.test(current.text) ? "" : " ";
+      return {
+        ...current,
+        text: `${current.text}${separator}${paths.map((path) => `@${path}`).join(" ")} `,
+        mentioned: [...new Set([...current.mentioned, ...paths])],
+      };
+    });
+    requestAnimationFrame(() => textareaRef.current?.focus());
+  };
+
+  const addPaths = async (paths: string[]) => {
+    const images = props.imageInput ? paths.filter((path) => IMAGE_NAME.test(path)) : [];
+    const read = await Promise.all(
+      images.map((path) =>
+        client()
+          .request("workspace.readFile", { cwd: "", path })
+          .then((result) => (result.content.kind === "image" ? { path, content: result.content } : null))
+          .catch(() => null),
+      ),
+    );
+    const inline = read.flatMap((entry) => (entry ? [entry] : []));
+    appendAttachments(inline.map(({ content }) => ({
+      mimeType: content.mimeType,
+      data: content.base64,
+      url: `data:${content.mimeType};base64,${content.base64}`,
+    })));
+    const inlined = new Set(inline.map((entry) => entry.path));
+    mentionPaths(paths.filter((path) => !inlined.has(path)));
+  };
+
+  const attach = () => {
+    if (getDesktopChrome().chrome === "web") {
+      fileInputRef.current?.click();
+      return;
+    }
+    void pickSystemFiles().then((paths) => addPaths(paths));
+  };
+
+  const addPathsRef = useRef(addPaths);
+  addPathsRef.current = addPaths;
+  useEffect(() => {
+    if (props.readOnly) return;
+    return (
+      listenFileDrops((event) => {
+        if (event.kind === "drop") {
+          setDragging(false);
+          void addPathsRef.current(event.paths);
+        } else {
+          setDragging(event.kind === "over");
+        }
+      }) ?? undefined
+    );
+  }, [props.readOnly]);
+
+  const addFiles = async (list: FileList | File[]) => {
+    const all = [...list];
+    const images = all.filter(isImageFile);
+    if (images.length < all.length) toast.info(t("composer.filesNeedDesktop"));
+    if (images.length === 0) return;
+    if (!props.imageInput) {
+      toast.info(t("composer.noImages", { agent: props.agentName }));
+      return;
+    }
+    try {
+      appendAttachments(await Promise.all(images.map(readImage)));
+    } catch {
+      toast.error(t("composer.attachFailed"));
+    }
+  };
+
+  const hasContent = draft.trim().length > 0 || attachments.length > 0 || reviews.length > 0 || replies.length > 0;
+  const canSend = hasContent && !props.readOnly && !props.sendBlocked && !sending && editingQueued === null;
+  const unconfirmed = useStore((s) => !!s.unconfirmedDrafts[props.draftKey]);
+  const runningSendMode = usePrefs((s) => s.runningSendMode);
+  const canSteer = !!props.running && !!props.midTurnInput;
+  const defaultSendMode = canSteer ? runningSendMode : "queue";
+  const alternateSendMode = canSteer ? (defaultSendMode === "queue" ? "steer" : "queue") : null;
+
+  const reviewLabel = (note: (typeof reviews)[number], path = note.path) => {
+    const end = note.startLine === note.endLine ? "" : `–${note.endLine}`;
+    const side = note.side === "source" ? "" : ` · ${t(note.side === "old" ? "review.old" : "review.new")}`;
+    const commit = note.commit ? ` @ ${note.commit.slice(0, 7)}` : "";
+    return `${path}:${note.startLine}${end}${side}${commit}`;
+  };
+  const submit = async (mode: ThreadSendMode = defaultSendMode) => {
+    if (!canSend) return;
+    const text = draft;
+    const content: ContentBlock[] = [];
+    const message = [
+      ...replies.map((reply) => `${quoteBlock(reply.quote)}\n\n${reply.text}`),
+      text,
+      ...reviews.map((note) => `${reviewLabel(note, note.agentPath)}\n${note.text}`),
+    ].filter((part) => part.trim()).join("\n\n");
+    if (message) content.push({ type: "text", text: message });
+    for (const image of attachments) content.push({ type: "image", mimeType: image.mimeType, data: image.data, uri: null });
+    for (const path of mentioned) if (text.includes(`@${path}`)) content.push({ type: "file", path, name: basename(path) });
+    setSending(true);
+    try {
+      await props.onSubmit(content, mode);
+      actions.updateDraft(props.draftKey, (current) => {
+        const keptAttachments = current.attachments.filter((attachment) => !attachments.includes(attachment));
+        const keptReviews = current.reviews.filter((note) => !reviews.includes(note));
+        const keptReplies = current.replies.filter((reply) => !replies.includes(reply));
+        if (current.text === text) {
+          if (voiceCaretRef.current?.draftKey === props.draftKey) {
+            voiceCaretRef.current = { draftKey: props.draftKey, start: 0, end: 0 };
+          }
+          return { text: "", attachments: keptAttachments, mentioned: [], reviews: keptReviews, replies: keptReplies };
+        }
+        if (text && current.text.startsWith(text)) {
+          const remainder = current.text.slice(text.length).replace(/^\s+/, "");
+          const removed = current.text.length - remainder.length;
+          if (voiceCaretRef.current?.draftKey === props.draftKey) {
+            const start = Math.max(0, voiceCaretRef.current.start - removed);
+            const end = Math.max(start, voiceCaretRef.current.end - removed);
+            voiceCaretRef.current = { draftKey: props.draftKey, start, end };
+          }
+          return { text: remainder, attachments: keptAttachments, mentioned: [], reviews: keptReviews, replies: keptReplies };
+        }
+        return { ...current, attachments: keptAttachments, reviews: keptReviews, replies: keptReplies };
+      });
+    } catch (error) {
+      toast.error(errorMessage(error));
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const steerQueued = async (queueId: string) => {
+    if (!props.onSteerQueued || steeringQueued || editingQueued) return;
+    setSteeringQueued(queueId);
+    try {
+      await props.onSteerQueued(queueId);
+    } finally {
+      setSteeringQueued(null);
+    }
+  };
+
+  const editQueued = async (entry: QueuedMessage) => {
+    if (!props.onEditQueued || props.readOnly || steeringQueued || editingQueued || sending) return;
+    setEditingQueued(entry.id);
+    try {
+      if (!await props.onEditQueued(entry)) return;
+      setTrigger(null);
+      requestAnimationFrame(() => {
+        const area = textareaRef.current;
+        if (area?.dataset.composer !== props.draftKey) return;
+        area.focus();
+        area.setSelectionRange(area.value.length, area.value.length);
+      });
+    } finally {
+      setEditingQueued(null);
+    }
+  };
+
+  const { primary, extra } = useMemo(() => partitionOptions(props.options), [props.options]);
+  const showStop = !!props.running && !!props.onStop;
+  const contextUsed = props.usage?.lastTurn?.contextUsed ?? props.usage?.lastTurn?.input ?? null;
+  const contextWindow = props.usage?.lastTurn?.contextWindow ?? props.usage?.total?.contextWindow ?? null;
+  const showContext = usePrefs((s) => s.composerShowContext);
+  const showLimits = usePrefs((s) => s.composerShowLimits);
+  const limits = useMemo(() => rateLimitSource(props.usage, props.agent), [props.usage, props.agent]);
+  const contextVisible = showContext && !!contextUsed && contextUsed > 0 && !!contextWindow && contextWindow > 0;
+  const limitsVisible = showLimits && limits.limits.length > 0;
+  const speed = props.usage?.outputSpeed && outputRate(props.usage.outputSpeed) !== null ? props.usage.outputSpeed : undefined;
+  const canMention = Boolean(props.cwd) && !props.readOnly;
+  const canCommand = !props.readOnly && (props.commands.length > 0 || canTarget);
+
+  const queuedPreview = (content: ContentBlock[]) => {
+    const text = content
+      .map((block) => (block.type === "text" ? block.text : block.type === "image" ? `[${t("item.image")}]` : `@${block.name ?? block.path}`))
+      .join(" ")
+      .replace(/\s+/g, " ")
+      .trim();
+    return text || "…";
+  };
+
+  return (
+    <div className="mx-auto w-full max-w-(--chat-content-max-width)">
+      {unconfirmed && hasContent && !props.readOnly ? (
+        <div
+          role="alert"
+          className="mb-1.5 flex flex-wrap items-center gap-2 rounded-lg border border-warning/40 bg-warning-surface/70 px-2.5 py-1.5 text-xs text-foreground"
+        >
+          <AlertTriangleIcon className="size-3.5 shrink-0 text-warning-foreground" />
+          <span className="min-w-0 flex-1">{t("composer.deliveryUnknown")}</span>
+          <button
+            type="button"
+            disabled={sending || !!props.sendBlocked}
+            onClick={() => {
+              actions.confirmVerbatimResend(props.draftKey);
+              void submit();
+            }}
+            className="shrink-0 cursor-pointer rounded-md border border-border/80 bg-background/80 px-2 py-0.5 font-medium text-foreground transition-colors hover:bg-accent disabled:pointer-events-none disabled:opacity-50"
+          >
+            {t("composer.resendAnyway")}
+          </button>
+          <button
+            type="button"
+            aria-label={t("common.close")}
+            onClick={() => actions.dismissUnconfirmedDraft(props.draftKey)}
+            className="inline-flex size-4 shrink-0 cursor-pointer items-center justify-center rounded-sm text-muted-foreground hover:bg-accent hover:text-foreground"
+          >
+            <XIcon className="size-3" />
+          </button>
+        </div>
+      ) : null}
+      {props.queue && props.queue.length > 0 ? (
+        <div className="mb-1.5 flex flex-col gap-1 px-1">
+          {props.queue.map((entry) => (
+            <div
+              key={entry.id}
+              className="flex items-center gap-2 rounded-lg border border-border/70 bg-card/75 px-2.5 py-1 text-xs text-muted-foreground"
+            >
+              <span className="shrink-0 font-medium text-foreground/80">{t("composer.queued")}</span>
+              <span className="min-w-0 flex-1 truncate">{queuedPreview(entry.content)}</span>
+              {props.running && props.midTurnInput && props.onSteerQueued ? (
+                <Tip label={t("composer.steer")}>
+                  <Button
+                    size="icon-xs"
+                    variant="ghost"
+                    aria-label={t("composer.steer")}
+                    disabled={steeringQueued !== null || editingQueued !== null}
+                    onClick={() => void steerQueued(entry.id)}
+                  >
+                    {steeringQueued === entry.id ? <Spinner className="size-3.5" /> : <ArrowUpIcon />}
+                  </Button>
+                </Tip>
+              ) : null}
+              {props.onEditQueued ? (
+                <Tip label={t("composer.editQueued")}>
+                  <Button
+                    size="icon-xs"
+                    variant="ghost"
+                    aria-label={t("composer.editQueued")}
+                    disabled={props.readOnly || sending || steeringQueued !== null || editingQueued !== null}
+                    onClick={() => void editQueued(entry)}
+                  >
+                    {editingQueued === entry.id ? <Spinner className="size-3.5" /> : <PencilIcon />}
+                  </Button>
+                </Tip>
+              ) : null}
+              {props.onCancelQueued ? (
+                <Tip label={t("composer.cancelQueued")}>
+                  <Button
+                    size="icon-xs"
+                    variant="ghost"
+                    aria-label={t("composer.cancelQueued")}
+                    disabled={steeringQueued === entry.id || editingQueued === entry.id}
+                    onClick={() => props.onCancelQueued?.(entry.id)}
+                  >
+                    <XIcon />
+                  </Button>
+                </Tip>
+              ) : null}
+            </div>
+          ))}
+        </div>
+      ) : null}
+      <div
+        className={cn(
+          "@container relative isolate w-full rounded-2xl border border-(--composer-outline) bg-card/90 shadow-composer backdrop-blur-[var(--glass-blur)] transition-colors dark:bg-surface-raised/90 dark:shadow-[inset_0_1px_var(--composer-highlight),0_14px_32px_-18px_rgb(0_0_0/75%)]",
+          dragging && "border-primary/60 ring-2 ring-primary/20",
+        )}
+        onDragOver={(event) => {
+          if ([...event.dataTransfer.items].some((item) => item.kind === "file")) {
+            event.preventDefault();
+            setDragging(true);
+          }
+        }}
+        onDragLeave={() => setDragging(false)}
+        onDrop={(event) => {
+          event.preventDefault();
+          setDragging(false);
+          void addFiles(event.dataTransfer.files);
+        }}
+      >
+        {trigger && (suggestions.length > 0 || trigger.kind === "mention" || targetError) ? (
+          <div className="dropdown-glass absolute inset-x-0 bottom-full z-20 mb-2 overflow-hidden rounded-xl shadow-[0_16px_40px_-18px_rgb(0_0_0/55%)]">
+            {targetError ? <p role="status" className="px-3 py-2 text-xs text-warning-foreground">
+              {targetError instanceof RpcFailure && targetError.code === "not_resumable"
+                ? t("composer.skillsUnsupported")
+                : t("composer.skillsLoadFailed", { detail: errorMessage(targetError) })}
+            </p> : null}
+            <div ref={listRef} className="max-h-64 overflow-y-auto p-1" role="listbox">
+              {suggestions.length === 0 ? (
+                trigger.kind === "mention" ? <>
+                  <div className="px-2 pt-1 pb-1 text-xs font-medium text-muted-foreground">{t("composer.files")}</div>
+                  <div className="px-2 py-1.5 text-sm text-muted-foreground">{t("composer.noFiles")}</div>
+                </> : null
+              ) : (
+                suggestions.map((suggestion, index) => (
+                  <Fragment key={suggestion.key}>
+                    {index === 0 || suggestions[index - 1]!.kind !== suggestion.kind ? (
+                      <div role="presentation" className={cn("px-2 pb-1 text-xs font-medium text-muted-foreground", index === 0 ? "pt-1" : "pt-2")}>
+                        {suggestion.kind === "command" ? t("composer.commands") : suggestion.kind === "skill" ? t("composer.skills") : t("composer.files")}
+                      </div>
+                    ) : null}
+                    <button
+                      type="button"
+                      role="option"
+                      aria-selected={index === highlight}
+                      onMouseDown={(event) => event.preventDefault()}
+                      onMouseEnter={() => setHighlightKey(suggestion.key)}
+                      onClick={() => accept(index)}
+                      className={cn("flex w-full min-w-0 items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm", index === highlight && "bg-accent")}
+                    >
+                      {suggestion.kind === "command" ? (
+                        <SlashIcon className="size-3.5 shrink-0 text-muted-foreground" />
+                      ) : suggestion.kind === "skill" ? (
+                        <SparklesIcon className="size-3.5 shrink-0 text-muted-foreground" />
+                      ) : (
+                        <FileIcon className="size-3.5 shrink-0 text-muted-foreground" />
+                      )}
+                      <span className={cn("shrink-0 font-medium", suggestion.kind === "command" && "font-mono text-[13px]")}>{suggestion.label}</span>
+                      <span className="min-w-0 truncate text-xs text-muted-foreground">{suggestion.detail}</span>
+                    </button>
+                  </Fragment>
+                ))
+              )}
+            </div>
+          </div>
+        ) : null}
+        {attachments.length > 0 ? (
+          <div className="flex flex-wrap gap-2 px-3 pt-3">
+            {attachments.map((attachment) => (
+              <div key={attachment.id} className="group/attachment relative">
+                <img src={attachment.url} alt="" className="size-14 rounded-lg border object-cover" />
+                <button
+                  type="button"
+                  aria-label={t("composer.removeAttachment")}
+                  onClick={() => actions.updateDraft(props.draftKey, (current) => ({
+                    ...current,
+                    attachments: current.attachments.filter((item) => item.id !== attachment.id),
+                  }))}
+                  className="absolute -top-1.5 -right-1.5 flex size-5 items-center justify-center rounded-full border bg-popover text-muted-foreground shadow-sm hover:text-foreground"
+                >
+                  <XIcon className="size-3" />
+                </button>
+              </div>
+            ))}
+          </div>
+        ) : null}
+        <ComposerReplies draftKey={props.draftKey} replies={replies} />
+        {reviews.length ? (
+          <ul data-composer-reviews className="mx-3 mt-2 max-h-32 space-y-1 overflow-auto">
+            {reviews.map((note) => (
+              <li key={note.id} className="flex items-start gap-2 rounded-md border bg-muted/40 px-2 py-1.5 text-xs">
+                <div className="min-w-0 flex-1">
+                  <div className="truncate font-mono text-info-foreground" title={reviewLabel(note)}>{reviewLabel(note)}</div>
+                  <div className="whitespace-pre-wrap break-words">{note.text}</div>
+                </div>
+                <Button type="button" size="icon-xs" variant="ghost" aria-label={t("composer.removeAttachment")}
+                  onClick={() => actions.updateDraft(props.draftKey, (current) => ({
+                    ...current, reviews: current.reviews.filter((entry) => entry.id !== note.id),
+                  }))}><XIcon /></Button>
+              </li>
+            ))}
+          </ul>
+        ) : null}
+        <textarea
+          ref={textareaRef}
+          data-composer={props.draftKey}
+          data-codex-draft={codexDraft ? "" : undefined}
+          value={draft}
+          rows={1}
+          disabled={props.readOnly}
+          placeholder={props.placeholder}
+          onChange={(event) => {
+            const { value, selectionStart, selectionEnd } = event.currentTarget;
+            voiceCaretRef.current = {
+              draftKey: props.draftKey,
+              start: selectionStart,
+              end: selectionEnd,
+            };
+            setDraft(value);
+            updateTrigger(value, selectionStart);
+            if (codexDraft && value.length) warmCodexDraft(event.currentTarget);
+          }}
+          onSelect={(event) => {
+            if (document.activeElement === event.currentTarget) {
+              voiceCaretRef.current = {
+                draftKey: props.draftKey,
+                start: event.currentTarget.selectionStart,
+                end: event.currentTarget.selectionEnd,
+              };
+            }
+            updateTrigger(event.currentTarget.value, event.currentTarget.selectionStart);
+          }}
+          onBlur={(event) => {
+            voiceCaretRef.current = {
+              draftKey: props.draftKey,
+              start: event.currentTarget.selectionStart,
+              end: event.currentTarget.selectionEnd,
+            };
+            setTimeout(() => setTrigger(null), 120);
+          }}
+          onPaste={(event) => {
+            const data = event.clipboardData;
+            const fromFiles = [...data.files].filter(isImageFile);
+            const images =
+              fromFiles.length > 0
+                ? fromFiles
+                : [...data.items]
+                    .map((item) => (item.kind === "file" && item.type.startsWith("image/") ? item.getAsFile() : null))
+                    .filter((file): file is File => file !== null);
+            if (images.length > 0) {
+              event.preventDefault();
+              void addFiles(images);
+            }
+          }}
+          onKeyDown={(event) => {
+            if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+            if (event.key === "Enter" && window.matchMedia("(pointer: coarse)").matches) return;
+            if (trigger && suggestions.length > 0) {
+              if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+                event.preventDefault();
+                const delta = event.key === "ArrowDown" ? 1 : -1;
+                setHighlightKey(suggestions[(highlight + delta + suggestions.length) % suggestions.length]!.key);
+                return;
+              }
+              if (event.key === "Enter" || event.key === "Tab") {
+                event.preventDefault();
+                accept(highlight);
+                return;
+              }
+            }
+            if (event.key === "Escape" && trigger) {
+              event.preventDefault();
+              setTrigger(null);
+              return;
+            }
+            if (event.key === "Enter" && !event.shiftKey) {
+              event.preventDefault();
+              const alternate = (event.ctrlKey || event.metaKey) ? alternateSendMode : null;
+              void submit(alternate ?? defaultSendMode);
+            }
+          }}
+          className="block max-h-[calc(var(--arco-viewport-height,100dvh)*0.4)] min-h-[3.25rem] w-full resize-none bg-transparent px-4 pt-3.5 pb-1 text-base leading-relaxed text-foreground outline-none placeholder:text-placeholder disabled:cursor-not-allowed sm:text-sm"
+        />
+        <div className="flex items-end gap-1.5 px-2 pt-1 pb-2">
+          <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-0.5 gap-y-1">
+            <Menu>
+              <Tip label={t("composer.add")}>
+                <MenuTrigger disabled={props.readOnly} className={cn(composerControlClass, "px-1.5")} aria-label={t("composer.add")}>
+                  <PlusIcon />
+                </MenuTrigger>
+              </Tip>
+              <MenuPopup side="top" align="start" className="w-56" finalFocus={textareaRef}>
+                <MenuItem disabled={props.readOnly} onClick={attach}>
+                  <PaperclipIcon />
+                  <span className="flex min-w-0 flex-col">
+                    <span className="truncate">{t("composer.attach")}</span>
+                    {!props.imageInput ? <MenuItemHint>{t("composer.noImages", { agent: props.agentName })}</MenuItemHint> : null}
+                  </span>
+                </MenuItem>
+                {canMention ? (
+                  <MenuItem onClick={startMention}>
+                    <FileIcon />
+                    <span className="min-w-0 flex-1 truncate">{t("composer.mentionFile")}</span>
+                    <kbd className="font-mono text-xs text-muted-foreground">@</kbd>
+                  </MenuItem>
+                ) : null}
+                {canCommand ? (
+                  <MenuItem onClick={startCommand}>
+                    <SlashIcon />
+                    <span className="min-w-0 flex-1 truncate">{t("composer.slashCommand")}</span>
+                    <kbd className="font-mono text-xs text-muted-foreground">/</kbd>
+                  </MenuItem>
+                ) : null}
+              </MenuPopup>
+            </Menu>
+            {props.leading}
+            {primary.map((option) => (
+              <OptionPicker
+                key={option.id}
+                option={option}
+                defaultValue={props.defaultOptions?.[option.id]}
+                compact={option.category !== "model"}
+                disabled={props.readOnly}
+                onChange={(value) => props.onOptionChange(option.id, value)}
+              />
+            ))}
+            {extra.length > 0 ? (
+              <Popover>
+                <Tip label={t("composer.moreOptions")}>
+                  <PopoverTrigger disabled={props.readOnly} className={cn(composerControlClass, "px-1.5")} aria-label={t("composer.moreOptions")}>
+                    <SlidersHorizontalIcon />
+                  </PopoverTrigger>
+                </Tip>
+                <PopoverPopup side="top" align="start" className="w-80 p-1.5">
+                  {extra.map((option) => (
+                    <div key={option.id} className="flex min-w-0 items-center justify-between gap-3 rounded-md ps-2">
+                      <span className="min-w-0 truncate text-sm text-muted-foreground" title={option.description ?? option.name}>
+                        {option.name}
+                      </span>
+                      <OptionPicker
+                        option={option}
+                        defaultValue={props.defaultOptions?.[option.id]}
+                        disabled={props.readOnly}
+                        onChange={(value) => props.onOptionChange(option.id, value)}
+                      />
+                    </div>
+                  ))}
+                </PopoverPopup>
+              </Popover>
+            ) : null}
+          </div>
+          <input
+            ref={fileInputRef}
+            type="file"
+            multiple
+            hidden
+            onChange={(event) => {
+              if (event.target.files) void addFiles(event.target.files);
+              event.target.value = "";
+            }}
+          />
+          <div className="flex shrink-0 items-center gap-1.5">
+            {!props.readOnly && window.isSecureContext ? <VoiceButton disabled={sending} onTranscript={insertTranscript} /> : null}
+            {showStop ? (
+              <Tip label={t("composer.stop")}>
+                <button
+                  type="button"
+                  aria-label={t("composer.stop")}
+                  onClick={props.onStop}
+                  className="flex size-9 shrink-0 cursor-pointer items-center justify-center rounded-full bg-destructive/90 text-white shadow-xs shadow-destructive/24 inset-shadow-[0_1px_rgb(255_255_255/16%)] transition-colors hover:bg-destructive sm:size-8"
+                >
+                  {stopIcon}
+                </button>
+              </Tip>
+            ) : null}
+            {!showStop || hasContent ? (
+              <ComposerSendButton running={props.running} defaultMode={defaultSendMode} alternateMode={alternateSendMode} disabled={!canSend}
+                sending={sending} blocked={props.sendBlocked} textarea={textareaRef} onSend={(mode) => void submit(mode)} />
+            ) : null}
+          </div>
+        </div>
+      </div>
+      {props.below || contextVisible || limitsVisible || speed ? (
+        <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 px-1 pt-1.5 text-muted-foreground">
+          <div className="flex min-w-0 items-center gap-1">{props.below}</div>
+          {contextVisible || limitsVisible || speed ? (
+            <div className="ms-auto flex min-w-0 items-center gap-0.5">
+              {contextVisible ? <ContextMeter used={contextUsed!} window={contextWindow!} /> : null}
+              {speed ? <OutputSpeedMeter speed={speed} /> : null}
+              {limitsVisible ? <RateLimitBadge source={limits} /> : null}
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function OutputSpeedMeter({ speed }: { speed: NonNullable<ThreadUsage["outputSpeed"]> }) {
+  const hintId = useId();
+  const t = useT();
+  const lang = useLang();
+  const numeric = outputRate(speed);
+  if (numeric === null) return null;
+  const rate = numeric.toLocaleString(htmlLangTag(lang), { maximumFractionDigits: 1 });
+  const rateLabel = `${speed.approximate ? "≈" : ""}${rate} tok/s`;
+  const label = speed.basis === "turnAverage" ? t("composer.speedAverage", { value: rateLabel }) : rateLabel;
+  const hint = t(outputSpeedHint(speed));
+  return (
+    <>
+      <Tip label={hint}>
+        <span role="img" tabIndex={0} aria-label={label} aria-describedby={hintId} className={usageChipClass}>
+          <GaugeIcon className="size-3.5 shrink-0" aria-hidden />
+          <span className="whitespace-nowrap tabular-nums">{label}</span>
+        </span>
+      </Tip>
+      <span id={hintId} className="sr-only">{hint}</span>
+    </>
+  );
+}
+
+const stopIcon = (
+  <svg width="12" height="12" viewBox="0 0 12 12" fill="currentColor" aria-hidden="true">
+    <rect x="2" y="2" width="8" height="8" rx="1.5" />
+  </svg>
+);
+
+function ContextMeter({ used, window }: { used: number; window: number }) {
+  const t = useT();
+  const ratio = Math.min(1, used / window);
+  const percent = Math.round(ratio * 100);
+  const tone: UsageTone = percent >= 90 ? "error" : percent >= 80 ? "warning" : null;
+  const radius = 6;
+  const circumference = 2 * Math.PI * radius;
+  const summary = t("composer.contextUsed", { n: percent });
+  const details = (
+    <div className="flex flex-col gap-0.5">
+      <span className="text-foreground">{summary}</span>
+      <span className="text-muted-foreground tabular-nums">
+        {t("composer.contextTokens", { used: formatTokens(used), window: formatTokens(window) })}
+      </span>
+    </div>
+  );
+  return (
+    <Tip label={details}>
+      <span role="img" tabIndex={0} aria-label={summary} className={usageChipClass}>
+        <svg width="14" height="14" viewBox="0 0 16 16" aria-hidden className="shrink-0 -rotate-90">
+          <circle cx="8" cy="8" r={radius} fill="none" strokeWidth="2.25" className="stroke-muted-foreground/30 dark:stroke-muted-foreground/20" />
+          {ratio > 0 ? (
+            <circle
+              cx="8"
+              cy="8"
+              r={radius}
+              fill="none"
+              strokeWidth="2.25"
+              strokeLinecap="round"
+              strokeDasharray={circumference}
+              strokeDashoffset={circumference * (1 - ratio)}
+              className={tone === "error" ? "stroke-error" : tone === "warning" ? "stroke-warning" : "stroke-muted-foreground"}
+            />
+          ) : null}
+        </svg>
+        <span className="text-muted-foreground">{t("composer.contextShort")}</span>
+        <span className={usageValueClass(tone)}>{percent}%</span>
+      </span>
+    </Tip>
+  );
+}

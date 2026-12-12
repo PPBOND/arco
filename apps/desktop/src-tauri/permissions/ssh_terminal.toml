@@ -1,0 +1,4 @@
+[[permission]]
+identifier = "allow-ssh-terminal"
+description = "Allows the local window to connect, read, write and close a desktop SSH session."
+commands.allow = ["ssh_terminal"]

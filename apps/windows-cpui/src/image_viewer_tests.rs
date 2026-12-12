@@ -1,0 +1,329 @@
+use super::*;
+use crate::Conversation;
+use base64::{Engine, engine::general_purpose::STANDARD};
+use cpui::accesskit::{Node, Role};
+use cpui::{App, Context, Key, Offscreen, Theme};
+
+/// The conversation fixture, which opens `open` in the viewer on its first frame.
+struct Page {
+    app: Conversation,
+    open: Option<Rc<RefCell<Picture>>>,
+}
+
+impl App for Page {
+    fn ui(&mut self, ui: &mut Ui<'_>) {
+        if let Some(picture) = self.open.take() {
+            self.app.viewer.open(ui, picture);
+        }
+        self.app.render(ui);
+    }
+}
+
+struct Run {
+    context: Context,
+    target: Offscreen,
+    page: Page,
+}
+
+impl Run {
+    fn frame(&mut self) {
+        self.context.frame(&mut self.target, &mut self.page);
+    }
+
+    fn frames(&mut self, count: usize) {
+        for _ in 0..count {
+            self.frame();
+        }
+    }
+
+    fn nodes(&self) -> Vec<Node> {
+        let tree = self.context.accessibility();
+        tree.nodes.into_iter().map(|(_, node)| node).collect()
+    }
+
+    fn find(&self, role: Role, label: &str) -> Option<Node> {
+        (self.nodes().into_iter()).rfind(|node| node.role() == role && node.label() == Some(label))
+    }
+
+    /// The viewer's image: the last button so named, as the dialog is declared over the
+    /// timeline, whose images are named "preview image".
+    fn image(&self) -> Bounds {
+        bounds(&self.find(Role::Button, assets::t("item.image")).expect("viewer image"))
+    }
+
+    fn dialog(&self) -> Option<Bounds> {
+        self.find(Role::Dialog, assets::t("item.image"))
+            .map(|node| bounds(&node))
+    }
+
+    fn press(&mut self, at: (f32, f32)) {
+        let input = &mut self.context.input;
+        (input.pointer, input.pressed, input.down) = (Some(at), true, true);
+        self.frame();
+    }
+
+    fn release(&mut self) {
+        let input = &mut self.context.input;
+        (input.released, input.down) = (true, false);
+        self.frame();
+    }
+
+    fn click_at(&mut self, at: (f32, f32)) {
+        self.press(at);
+        self.release();
+        self.frames(2);
+    }
+
+    fn click(&mut self, label: &str) {
+        let node = self.find(Role::Button, label).expect(label);
+        self.click_at(bounds(&node).center());
+    }
+
+    fn shortcut(&mut self, shortcut: Shortcut) {
+        self.context.input.shortcuts.push(shortcut);
+        self.frames(2);
+    }
+
+    fn zoom(&self) -> Option<f32> {
+        self.page.app.viewer.zoom
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Bounds {
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+}
+
+impl Bounds {
+    fn size(self) -> (f32, f32) {
+        (self.x1 - self.x0, self.y1 - self.y0)
+    }
+
+    fn center(self) -> (f32, f32) {
+        ((self.x0 + self.x1) / 2., (self.y0 + self.y1) / 2.)
+    }
+}
+
+fn bounds(node: &Node) -> Bounds {
+    let b = node.bounds().expect("bounds");
+    Bounds {
+        x0: b.x0 as f32,
+        y0: b.y0 as f32,
+        x1: b.x1 as f32,
+        y1: b.y1 as f32,
+    }
+}
+
+fn still(width: u32, height: u32) -> Rc<RefCell<Picture>> {
+    let pixels = vec![160; width as usize * height as usize * 4];
+    let bitmap = Bitmap::from_rgba(width, height, pixels).unwrap();
+    Rc::new(RefCell::new(Picture::Still(bitmap)))
+}
+
+/// The 128 × 128 icon as a conversation carries it, decoded by the image worker.
+fn encoded() -> Rc<RefCell<Picture>> {
+    let png = include_bytes!("../../desktop/src-tauri/icons/128x128.png");
+    Rc::new(RefCell::new(Picture::Encoded {
+        mime: "image/png".into(),
+        data: STANDARD.encode(png),
+    }))
+}
+
+/// Opens `picture` in the fixture conversation in a `width` × `height` window, and renders
+/// until it is decoded and shown.
+fn open(picture: Rc<RefCell<Picture>>, (width, height): (f32, f32), dark: bool) -> Run {
+    let mut app = crate::render_tests::conversation_fixture();
+    if dark {
+        app.product.prefs["theme"] = serde_json::json!("dark");
+    }
+    let fonts = assets::fonts(&app.product.prefs);
+    let mut run = Run {
+        context: Context::new(Theme::light()),
+        target: Offscreen::with_fonts(width, height, 1., &fonts).unwrap(),
+        page: Page {
+            app,
+            open: Some(picture.clone()),
+        },
+    };
+    // One decode thread serves every test in the process, so under a parallel run the picture
+    // can arrive a few frames late.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        run.frame();
+        let decoded = !picture.borrow().loading();
+        let shown = run.find(Role::Button, assets::t("item.image")).is_some();
+        if (decoded && shown) || Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    run.frames(2);
+    run
+}
+
+#[test]
+fn a_large_image_fits_the_window_in_a_frame_as_tight_as_the_image() {
+    for (window, dark) in [
+        ((1152., 720.), false),
+        ((1152., 720.), true),
+        ((640., 480.), false),
+    ] {
+        let run = open(still(3000, 2000), window, dark);
+        let image = run.image();
+        let dialog = run.dialog().expect("dialog");
+        let (width, height) = window;
+        for edge in [image, dialog] {
+            assert!(
+                edge.x0 >= MARGIN - 0.5
+                    && edge.y0 >= MARGIN - 0.5
+                    && edge.x1 <= width - MARGIN + 0.5
+                    && edge.y1 <= height - MARGIN + 0.5,
+                "{window:?}: {edge:?}"
+            );
+        }
+        let (w, h) = image.size();
+        assert!((w / h - 1.5).abs() < 0.01, "{window:?}: {image:?}");
+        // Fitted: as large as the window's height allows.
+        assert!(h >= largest_view(window).1 - 1., "{window:?}: {image:?}");
+        assert!(dialog.size().0 - w <= 2. * PAD + 1., "{dialog:?} {image:?}");
+        assert_eq!(run.zoom(), None);
+        assert!(
+            run.find(Role::Button, "100%").is_some(),
+            "the toggle offers full size"
+        );
+    }
+}
+
+#[test]
+fn small_images_are_never_blown_up_and_sit_centered() {
+    for (picture, side) in [(encoded(), 128.), (still(16, 16), 16.)] {
+        let mut run = open(picture, (1152., 720.), false);
+        let image = run.image();
+        let (w, h) = image.size();
+        assert!((w - side).abs() < 0.5 && (h - side).abs() < 0.5, "{image:?}");
+        let dialog = run.dialog().expect("dialog");
+        assert!(dialog.size().0 >= MIN_VIEW.0 + 2. * PAD - 0.5, "{dialog:?}");
+        assert!((image.center().0 - dialog.center().0).abs() < 1., "{image:?} {dialog:?}");
+        let toggle = run.find(Role::Button, "100%").expect("toggle");
+        assert!(toggle.is_disabled(), "it already shows at 100%");
+        // A click on the scrim closes it.
+        run.click_at((8., 360.));
+        assert!(run.dialog().is_none());
+        assert!(run.page.app.viewer.picture.is_none());
+    }
+}
+
+#[test]
+fn full_size_scrolls_and_pans_and_a_drag_is_not_a_click() {
+    let mut run = open(still(3000, 2000), (1152., 720.), false);
+    let fitted = run.image();
+    run.click_at(fitted.center());
+    assert_eq!(run.zoom(), Some(1.));
+    let full = run.image();
+    assert!(
+        (full.size().0 - 3000.).abs() < 0.5 && (full.size().1 - 2000.).abs() < 0.5,
+        "{full:?}"
+    );
+    let dialog = run.dialog().expect("dialog");
+    assert!(full.size().0 > dialog.size().0 && full.size().1 > dialog.size().1);
+    // The point clicked, the middle, stays under the pointer.
+    let (x, y) = (full.center().0 - fitted.center().0, full.center().1 - fitted.center().1);
+    assert!(x.abs() < 2. && y.abs() < 2., "{fitted:?} {full:?}");
+
+    run.context.input.pointer = Some(dialog.center());
+    run.context.input.scroll = 300.;
+    run.frames(2);
+    let scrolled = run.image();
+    assert!(scrolled.y0 < full.y0 - 100., "{full:?} {scrolled:?}");
+
+    let from = dialog.center();
+    run.press(from);
+    run.frame();
+    for step in 1..=4 {
+        let step = step as f32;
+        run.context.input.pointer = Some((from.0 + 30. * step, from.1 + 20. * step));
+        run.frame();
+    }
+    run.release();
+    run.frames(2);
+    assert_eq!(run.zoom(), Some(1.), "the drag pans rather than toggles");
+    let panned = run.image();
+    assert!(
+        (panned.x0 - scrolled.x0 - 120.).abs() < 2. && (panned.y0 - scrolled.y0 - 80.).abs() < 2.,
+        "{scrolled:?} {panned:?}"
+    );
+
+    run.click_at(panned.center());
+    assert_eq!(run.zoom(), None, "a click fits it again");
+}
+
+#[test]
+fn the_toolbar_names_its_controls_and_the_keyboard_zooms() {
+    let mut run = open(still(3000, 2000), (1152., 720.), false);
+    for label in [
+        assets::t("native.zoomOut"),
+        assets::t("native.zoomIn"),
+        "100%",
+        assets::t("common.copy"),
+        assets::t("common.close"),
+    ] {
+        assert!(run.find(Role::Button, label).is_some(), "{label}");
+    }
+    let size = "3000 × 2000";
+    assert!(
+        run.nodes()
+            .iter()
+            .any(|node| node.label() == Some(size) || node.value() == Some(size))
+    );
+    run.shortcut(Shortcut::new('='));
+    assert_eq!(run.zoom(), Some(0.33));
+    run.click(assets::t("native.zoomIn"));
+    assert_eq!(run.zoom(), Some(0.5));
+    run.shortcut(Shortcut::new('-'));
+    assert_eq!(run.zoom(), Some(0.33));
+    run.shortcut(Shortcut::new('0'));
+    assert_eq!(run.zoom(), None);
+    run.click(assets::t("common.close"));
+    assert!(run.dialog().is_none());
+    assert!(run.page.app.viewer.picture.is_none());
+}
+
+#[test]
+fn escape_closes_and_the_next_picture_opens_fitted() {
+    let mut run = open(still(3000, 2000), (1152., 720.), false);
+    let fitted = run.image();
+    run.click_at(fitted.center());
+    assert_eq!(run.zoom(), Some(1.));
+    run.context.input.keys.push(Key::Escape);
+    run.frames(2);
+    assert!(run.dialog().is_none());
+    let viewer = &run.page.app.viewer;
+    assert!(viewer.picture.is_none() && viewer.zoom.is_none() && viewer.scroll.is_none());
+    run.page.open = Some(still(2000, 3000));
+    run.frames(3);
+    assert_eq!(run.zoom(), None);
+    let (w, h) = run.image().size();
+    assert!((h / w - 1.5).abs() < 0.01, "{w} × {h}");
+}
+
+#[test]
+fn zoom_steps_stop_at_the_ends_and_anchor_the_point_under_the_pointer() {
+    assert_eq!(step(0.302, 0.302, true), 0.33);
+    assert_eq!(step(0.302, 0.302, false), 0.25);
+    assert_eq!(step(0.25, 0.302, false), 0.25);
+    assert_eq!(step(0.13, 0.13, false), 0.13);
+    assert_eq!(step(4., 1., true), 4.);
+    let small = measure((1152., 720.), (16, 16), None);
+    assert_eq!((small.fit, small.image, small.view), (1., (16., 16.), MIN_VIEW));
+    let before = measure((1152., 720.), (3000, 2000), None);
+    let after = measure((1152., 720.), (3000, 2000), Some(1.));
+    let middle = (before.view.0 / 2., before.view.1 / 2.);
+    let (x, y) = anchored(before, after, (0., 0.), middle);
+    assert!((x + after.view.0 / 2. - 1500.).abs() < 1., "{x}");
+    assert!((y + after.view.1 / 2. - 1000.).abs() < 1., "{y}");
+    let corner = anchored(before, after, (0., 0.), (0., 0.));
+    assert_eq!(corner, (0., 0.));
+}

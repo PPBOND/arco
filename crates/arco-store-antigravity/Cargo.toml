@@ -1,0 +1,15 @@
+[package]
+name = "arco-store-antigravity"
+description = "Read-only reader for Antigravity's local conversation store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+rusqlite = { version = "0.43", default-features = false, features = ["bundled"] }
+serde_json.workspace = true
+arco-agent-api = { path = "../arco-agent-api" }
+arco-proto = { path = "../arco-proto" }
+arco-store-sqlite = { path = "../arco-store-sqlite" }

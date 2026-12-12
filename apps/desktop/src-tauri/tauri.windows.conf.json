@@ -1,0 +1,17 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "bundle": {
+    "targets": ["nsis"],
+    "resources": {
+      "../../../third_party/cpui/LICENSE": "licenses/cpui/LICENSE",
+      "../../../third_party/cpui/NOTICE": "licenses/cpui/NOTICE",
+      "../../../third_party/cpui/README.md": "licenses/cpui/README.md",
+      "../../../third_party/cpui/fonts/Inter-LICENSE.txt": "licenses/fonts/Inter-LICENSE.txt",
+      "../../../third_party/cpui/fonts/STIXTwoMath-LICENSE.txt": "licenses/fonts/STIXTwoMath-LICENSE.txt"
+    },
+    "windows": {
+      "webviewInstallMode": {"type": "skip"},
+      "nsis": {"installerHooks": "./windows/hooks.nsh"}
+    }
+  }
+}

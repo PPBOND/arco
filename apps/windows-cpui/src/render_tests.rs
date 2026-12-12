@@ -1,0 +1,819 @@
+use super::*;
+use arco_proto::{
+    ConfigCategory, ConfigChoice, ConfigOption, ContentBlock, Item, ItemKind, rpc::Settings,
+};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use cpui::{Context, Offscreen, Theme};
+use serde_json::json;
+
+struct Fixture(Conversation);
+impl App for Fixture {
+    fn ui(&mut self, ui: &mut Ui<'_>) {
+        self.0.render(ui);
+    }
+}
+fn fixture() -> Fixture {
+    let mut app = Conversation::default();
+    app.product.prefs =
+        json!({"language":"zh","theme":"light","themeId":"default","chatFontSize":14.0});
+    app.product.settings = serde_json::to_value(Settings::default()).unwrap();
+    app.product.ready = true;
+    app.product.agent = "codex".into();
+    let summary:ThreadSummary=serde_json::from_value(json!({"id":"codex:fixture","nativeId":"fixture","agentId":"codex","title":"Parity fixture","cwd":"C:/fixture/workspace","source":"cli","status":"idle","updatedAt":0,"live":false,"resumable":true,"childCount":1,"archived":false})).unwrap();
+    app.selected = summary.id.clone();
+    app.upsert(vec![summary.clone()]);
+    app.product.thread = Some(summary);
+    for (id, name) in [("sandbox", "Sandbox"), ("approval", "Approval policy")] {
+        app.product.options.push(ConfigOption {
+            id: id.into(),
+            name: name.into(),
+            description: None,
+            category: ConfigCategory::Mode,
+            current_value: "default".into(),
+            choices: vec![ConfigChoice {
+                value: "default".into(),
+                name: name.into(),
+                description: None,
+                group: None,
+                danger: false,
+            }],
+        });
+    }
+    app.timeline.set(Item {
+        id: "user".into(),
+        ordinal: 0,
+        ts: None,
+        turn_id: None,
+        kind: ItemKind::UserMessage {
+            content: vec![
+                ContentBlock::Text {
+                    text: "Inspect the attachment.".into(),
+                },
+                ContentBlock::Image {
+                    mime_type: "image/png".into(),
+                    data: Some(
+                        STANDARD
+                            .encode(include_bytes!("../../desktop/src-tauri/icons/128x128.png")),
+                    ),
+                    uri: None,
+                },
+            ],
+        },
+    });
+    app.timeline.set(Item{id:"answer".into(),ordinal:3,ts:None,turn_id:None,kind:ItemKind::AgentMessage{streaming:false,text:"## Fixture review\n\nMixed text · 中文 · العربية\n\n| File | Result |\n| --- | --- |\n| sample.txt | OK |\n\n$$\\frac{1}{2}$$\n\n```rust\nlet n = 2;\n```".into()}});
+    Fixture(app)
+}
+pub(crate) fn conversation_fixture() -> Conversation {
+    fixture().0
+}
+fn render(app: &mut Fixture, width: f32, height: f32) -> (Context, Offscreen) {
+    let fonts = assets::fonts(&app.0.product.prefs);
+    let mut target = Offscreen::with_fonts(width, height, 1.25, &fonts).unwrap();
+    let mut context = Context::new(Theme::light());
+    for _ in 0..4 {
+        context.frame(&mut target, app);
+    }
+    (context, target)
+}
+pub(crate) fn save(target: &Offscreen, name: &str) {
+    let Some(directory) = std::env::var_os("ARCO_SNAPSHOT_DIR") else {
+        return;
+    };
+    std::fs::create_dir_all(&directory).unwrap();
+    let path = std::path::PathBuf::from(directory).join(format!("{name}.png"));
+    let frame = target.snapshot();
+    let file = std::fs::File::create(path).unwrap();
+    let mut encoder = png::Encoder::new(file, frame.width, frame.height);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder.write_header().unwrap();
+    let pixels: Vec<u8> = frame
+        .pixels
+        .iter()
+        .flat_map(|value| {
+            [
+                (value >> 16) as u8,
+                (value >> 8) as u8,
+                *value as u8,
+                (value >> 24) as u8,
+            ]
+        })
+        .collect();
+    writer.write_image_data(&pixels).unwrap();
+}
+#[test]
+fn settings_routes_render_defaults_and_decimal_sizes() {
+    for page in [
+        "general",
+        "threads",
+        "appearance",
+        "notifications",
+        "agents",
+        "voice",
+        "remote",
+        "about",
+    ] {
+        let mut app = fixture();
+        app.0.product.settings_page = Some(page.into());
+        app.0.product.prefs["chatFontSize"] = json!(15.5);
+        let (context, target) = render(&mut app, 1152., 720.);
+        let tree = context.accessibility();
+        assert!(!tree.nodes.is_empty(), "{page}");
+        save(&target, &format!("settings-{page}"));
+    }
+}
+#[test]
+fn notification_groups_follow_settings_and_fit_narrow_and_wide_windows() {
+    for (width, mode, badge) in [
+        (900., "off", false),
+        (900., "notifications", true),
+        (1152., "off", true),
+        (1536., "notifications", true),
+    ] {
+        let mut app = fixture();
+        app.0.product.settings_page = Some("notifications".into());
+        app.0.product.settings["notifications"] = json!({"mode":mode,"badgeEnabled":badge});
+        let (context, target) = render(&mut app, width, 720.);
+        let tree = context.accessibility();
+        for (label, visible) in [
+            ("仅后台会话提醒", mode != "off"),
+            ("会话完成时", mode != "off"),
+            ("显示角标计数", true),
+            ("计数范围", badge),
+            ("清零时机", badge),
+        ] {
+            let node = tree.nodes.iter().find(|(_, n)| n.label() == Some(label));
+            assert_eq!(node.is_some(), visible, "{width} {mode} {label}");
+            if let Some((_, node)) = node {
+                let bounds = node.bounds().unwrap();
+                assert!(
+                    bounds.x0 >= 468. && bounds.x1 <= f64::from(width),
+                    "{label}: {bounds:?}"
+                );
+            }
+        }
+        save(&target, &format!("notifications-{width}-{mode}-{badge}"));
+    }
+}
+#[test]
+fn switches_stay_beside_their_text_when_other_controls_drop_below() {
+    let mut app = fixture();
+    app.0.product.settings_page = Some("notifications".into());
+    app.0.product.settings["notifications"] = json!({"mode":"notifications"});
+    let (context, target) = render(&mut app, 900., 720.);
+    let tree = context.accessibility();
+    let bounds = |label, switch: bool| {
+        tree.nodes
+            .iter()
+            .find(|(_, n)| {
+                let is_switch = n.role() == cpui::accesskit::Role::Switch;
+                // A switch is named by its label; text carries the words as its value.
+                is_switch == switch
+                    && (n.label() == Some(label) || (!switch && n.value() == Some(label)))
+            })
+            .unwrap()
+            .1
+            .bounds()
+            .unwrap()
+    };
+    let text = bounds("会话完成时", false);
+    let switch = bounds("会话完成时", true);
+    assert!(
+        switch.y0 < text.y1 && switch.y1 > text.y0,
+        "{text:?} {switch:?}"
+    );
+    save(&target, "notifications-900-inline-switches");
+}
+#[test]
+fn notification_controls_keep_the_reference_client_geometry() {
+    let mut app = fixture();
+    app.0.product.settings_page = Some("notifications".into());
+    app.0.product.settings["notifications"] = json!({"mode":"off"});
+    let (context, target) = render(&mut app, 1424., 892.);
+    let tree = context.accessibility();
+    let bounds = |label, role| {
+        tree.nodes
+            .iter()
+            .find(|(_, n)| n.role() == role && n.label() == Some(label))
+            .unwrap()
+            .1
+            .bounds()
+            .unwrap()
+    };
+    let mode = bounds("提醒方式", cpui::accesskit::Role::ComboBox);
+    assert_eq!(
+        (mode.x0, mode.y0, mode.x1, mode.y1),
+        (1083., 106., 1243., 134.)
+    );
+    let badge = bounds("显示角标计数", cpui::accesskit::Role::Switch);
+    assert_eq!(
+        (badge.x0, badge.y0, badge.x1, badge.y1),
+        (1213., 227., 1243., 245.)
+    );
+    save(&target, "notifications-reference-geometry");
+}
+#[cfg(windows)]
+#[test]
+fn notification_group_controls_receive_pointer_input() {
+    let mut app = fixture();
+    app.0.product.settings_page = Some("notifications".into());
+    let mut d = crate::test_driver::Driver::with_size(app, 1152., 720.);
+    d.frame();
+    d.frame();
+    d.click(cpui::accesskit::Role::Switch, "仅后台会话提醒");
+    assert_eq!(
+        d.app.0.product.settings["notifications"]["backgroundOnly"],
+        false
+    );
+    d.click(cpui::accesskit::Role::Switch, "仅后台会话提醒");
+    assert_eq!(
+        d.app.0.product.settings["notifications"]["backgroundOnly"],
+        true
+    );
+}
+#[test]
+fn settings_controls_keep_names_and_horizontal_navigation_at_high_zoom() {
+    use cpui::accesskit::Role;
+    for language in ["zh", "de"] {
+        for (page, fields) in [
+            (
+                "general",
+                vec![
+                    ("settings.language", Role::ComboBox),
+                    ("settings.keepRunning", Role::Switch),
+                ],
+            ),
+            (
+                "threads",
+                vec![
+                    ("settings.composerShowContext", Role::Switch),
+                    ("settings.activityWindow", Role::RadioGroup),
+                ],
+            ),
+            (
+                "appearance",
+                vec![
+                    ("settings.interfaceFont", Role::ComboBox),
+                    ("settings.codeWrap", Role::Switch),
+                ],
+            ),
+        ] {
+            let mut app = fixture();
+            app.0.product.settings_page = Some(page.into());
+            app.0.product.prefs["language"] = json!(language);
+            app.0.product.prefs["uiZoom"] = json!(1.5);
+            app.0.product.prefs["fontSans"] = json!("Arial");
+            app.0.product.prefs["fontMono"] = json!("Consolas");
+            let before = app.0.product.prefs.clone();
+            let (context, target) = render(&mut app, 900., 720.);
+            let tree = context.accessibility();
+            for (key, role) in fields {
+                let label = assets::text(&before, key);
+                let node = tree
+                    .nodes
+                    .iter()
+                    .find(|(_, n)| n.role() == role && n.label() == Some(label.as_str()))
+                    .unwrap_or_else(|| panic!("{language} {page} {key}"));
+                let bounds = node.1.bounds().unwrap();
+                assert!(bounds.x0 >= 0. && bounds.x1 <= 900., "{key}: {bounds:?}");
+            }
+            let nav_bounds = |page| {
+                let label = assets::text(&before, &format!("settings.{page}"));
+                tree.nodes
+                    .iter()
+                    .find(|(_, n)| n.role() == Role::Link && n.label() == Some(label.as_str()))
+                    .unwrap()
+                    .1
+                    .bounds()
+                    .unwrap()
+            };
+            assert!((nav_bounds("general").y0 - nav_bounds("threads").y0).abs() < 1.);
+            assert_eq!(app.0.product.prefs, before);
+            assert!(app.0.product.pending.is_empty());
+            save(&target, &format!("settings-{page}-{language}-zoom-1.5"));
+        }
+    }
+}
+#[test]
+fn normal_and_workspace_composers_align_input_and_footer() {
+    for (name, width, workspace) in [
+        ("chat", 1152., false),
+        ("workspace-wide", 1536., true),
+        ("workspace-narrow", 1024., true),
+    ] {
+        let mut app = fixture();
+        app.0.workspace.open = workspace;
+        app.0.workspace.cwd = "C:/fixture/workspace".into();
+        let (mut context, mut target) = render(&mut app, width, 720.);
+        let blue = |target: &Offscreen| {
+            target
+                .snapshot()
+                .pixels
+                .iter()
+                // The attachment is the app icon: a navy plate and a cyan bolt, both far bluer
+                // than red, unlike anything else in the fixture.
+                .filter(|&&pixel| {
+                    let r = (pixel >> 16) & 255;
+                    let b = pixel & 255;
+                    b > r + 20
+                })
+                .count()
+        };
+        // The composer's tray leaves the lower part of the thumbnail in view at this height;
+        // without the decoded image no pixel is this blue at all.
+        // One decode thread serves every test in the process, so under a parallel run the
+        // attachment can arrive a few frames late.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while name == "chat" && blue(&target) <= 1000 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            context.frame(&mut target, &mut app);
+        }
+        let tree = context.accessibility();
+        let input = tree
+            .nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some(crate::assets::t("native.messageLabel")))
+            .and_then(|(_, n)| n.bounds())
+            .expect("composer input");
+        let send = tree
+            .nodes
+            .iter()
+            .find(|(_, n)| {
+                n.role() == cpui::accesskit::Role::Button
+                    && n.label() == Some(crate::assets::t("composer.send"))
+            })
+            .and_then(|(_, n)| n.bounds())
+            .expect("send control");
+        save(&target, name);
+        if name == "chat" {
+            let blue = blue(&target);
+            assert!(
+                blue > 1000,
+                "recovered attachment must remain visible: {blue}"
+            );
+        }
+        assert!(
+            // The original footer uses 8px padding and the input uses 16px.
+            send.x0 >= input.x0 - 1. && send.x1 <= input.x1 + 9.,
+            "{name}: input={input:?}, send={send:?}"
+        );
+    }
+}
+#[test]
+fn composer_keeps_attachment_bytes_across_frames() {
+    let mut app = fixture();
+    let selected = app.0.selected.clone();
+    let content = ContentBlock::Image {
+        mime_type: "image/png".into(),
+        data: Some("opaque attachment data".repeat(50_000)),
+        uri: None,
+    };
+    app.0
+        .product
+        .attachments
+        .insert(selected.clone(), vec![content.clone()]);
+    let _ = render(&mut app, 1152., 720.);
+    assert_eq!(app.0.product.attachments[&selected], [content]);
+}
+
+#[test]
+fn composer_numbers_each_image_and_gives_it_its_own_remove_button() {
+    let mut app = fixture();
+    let selected = app.0.selected.clone();
+    let image = ContentBlock::Image {
+        mime_type: "image/png".into(),
+        data: Some("AA==".into()),
+        uri: None,
+    };
+    app.0
+        .product
+        .attachments
+        .insert(selected, vec![image.clone(), image]);
+    let (state, _) = render(&mut app, 1152., 720.);
+    let labels: Vec<String> = state
+        .accessibility()
+        .nodes
+        .iter()
+        .filter_map(|(_, node)| node.label().map(str::to_owned))
+        .collect();
+    let name = crate::assets::t("item.image");
+    assert!(labels.contains(&format!("{name} 1")), "{labels:?}");
+    assert!(labels.contains(&format!("{name} 2")), "{labels:?}");
+    let remove = crate::assets::t("composer.removeAttachment");
+    assert_eq!(labels.iter().filter(|label| *label == remove).count(), 2);
+}
+
+#[test]
+fn startup_empty_state_waits_for_an_explicit_new_conversation() {
+    let mut app = fixture();
+    app.0.selected.clear();
+    app.0.product.thread = None;
+    let (state, target) = render(&mut app, 1152., 720.);
+    let tree = state.accessibility();
+    save(&target, "startup-empty");
+    assert_eq!(
+        tree.nodes
+            .iter()
+            .filter(|(_, n)| n.role() == cpui::accesskit::Role::Button
+                && n.label() == Some(assets::t("sidebar.newThread")))
+            .count(),
+        2
+    );
+    assert!(
+        !tree
+            .nodes
+            .iter()
+            .any(|(_, n)| n.label() == Some(crate::assets::t("native.messageLabel")))
+    );
+    app.0.new_thread(None);
+    let (state, _) = render(&mut app, 1152., 720.);
+    assert!(
+        state
+            .accessibility()
+            .nodes
+            .iter()
+            .any(|(_, n)| n.label() == Some(crate::assets::t("native.messageLabel")))
+    );
+    app.0.open("codex:fixture".into());
+    assert!(!app.0.product.new_thread_open);
+}
+
+#[cfg(windows)]
+#[test]
+fn the_project_chevron_toggles_without_navigating() {
+    let mut app = fixture();
+    let path = "C:/fixture/workspace";
+    app.0.product.projects = vec![arco_proto::Project {
+        path: path.into(),
+        name: "workspace".into(),
+        exists: true,
+        pinned: false,
+        hidden: false,
+        added: true,
+        thread_count: 1,
+        root_thread_count: 1,
+        last_activity_at: Some(0),
+        last_root_activity_at: Some(0),
+    }];
+    app.0.product.prefs["projectExpanded"] = json!({(path):false});
+    let selected = app.0.selected.clone();
+    let mut d = crate::test_driver::Driver::with_size(app, 1152., 720.);
+    d.click(cpui::accesskit::Role::Button, "项目: workspace");
+    assert_eq!(d.app.0.product.prefs["projectExpanded"][path], true);
+    assert_eq!(d.app.0.selected, selected);
+    d.frame();
+    d.click(cpui::accesskit::Role::Button, "项目: workspace");
+    assert_eq!(d.app.0.product.prefs["projectExpanded"][path], false);
+    assert_eq!(d.app.0.selected, selected);
+}
+
+#[test]
+fn an_empty_window_keeps_core_errors_visible_across_navigation() {
+    for update in [
+        backend::Update::Failed("fixture startup failure".into()),
+        backend::Update::Disconnected("fixture disconnected".into()),
+    ] {
+        let mut app = fixture();
+        app.0.selected.clear();
+        app.0.product.thread = None;
+        app.0.update_model(update);
+        let error = app.0.status.clone();
+        let (state, _) = render(&mut app, 1152., 720.);
+        assert!(
+            state.accessibility().nodes.iter().any(
+                |(_, n)| n.label() == Some(error.as_str()) || n.value() == Some(error.as_str())
+            )
+        );
+        app.0.new_thread(None);
+        assert_eq!(app.0.status, error);
+        app.0.open("codex:fixture".into());
+        assert_eq!(app.0.status, error);
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn search_and_sidebar_shortcuts_preserve_composition_and_toggle_once() {
+    let mut d = crate::test_driver::Driver::with_size(fixture(), 1152., 720.);
+    d.ctx.input.shortcuts.push(cpui::Shortcut::command('b'));
+    d.frame();
+    d.frame();
+    assert_eq!(d.app.0.product.prefs["sidebarCollapsed"], true);
+    d.ctx.input.preedit = "拼".into();
+    d.ctx.input.shortcuts.push(cpui::Shortcut::command('k'));
+    d.frame();
+    assert!(
+        !d.nodes()
+            .iter()
+            .any(|(_, n)| n.role() == cpui::accesskit::Role::Dialog)
+    );
+    d.ctx.input.preedit.clear();
+    d.ctx.input.shortcuts.push(cpui::Shortcut::command('k'));
+    d.frame();
+    d.frame();
+    assert!(
+        d.nodes()
+            .iter()
+            .any(|(_, n)| n.role() == cpui::accesskit::Role::Dialog && n.label() == Some("搜索"))
+    );
+    d.ctx.input.shortcuts.push(cpui::Shortcut::command('k'));
+    d.frame();
+    d.frame();
+    assert!(
+        !d.nodes()
+            .iter()
+            .any(|(_, n)| n.role() == cpui::accesskit::Role::Dialog)
+    );
+}
+#[test]
+fn usage_preferences_control_the_visible_limits_and_context() {
+    for (limits, context, display, expected) in [
+        (true, true, "remaining", "5h 20%"),
+        (true, false, "used", "5h 80%"),
+        (false, true, "remaining", ""),
+        (false, false, "used", ""),
+    ] {
+        let mut app = fixture();
+        app.0.product.prefs["composerShowLimits"] = json!(limits);
+        app.0.product.prefs["composerShowContext"] = json!(context);
+        app.0.product.prefs["usageDisplay"] = json!(display);
+        app.0.product.usage.last_turn = Some(arco_proto::TokenUsage {
+            input: Some(300),
+            context_window: Some(1000),
+            ..Default::default()
+        });
+        app.0.product.usage.rate_limits =
+            serde_json::from_value(json!([{"label":"5h","usedPercent":80}])).unwrap();
+        let (state, _) = render(&mut app, 1152., 720.);
+        let tree = state.accessibility();
+        let labels: Vec<_> = tree
+            .nodes
+            .iter()
+            .filter(|(_, node)| node.role() == cpui::accesskit::Role::Button)
+            .filter_map(|(_, node)| node.label())
+            .collect();
+        assert_eq!(labels.iter().any(|label| label.starts_with("5h ")), limits);
+        if limits {
+            assert!(labels.contains(&expected));
+        }
+        assert_eq!(labels.iter().any(|label| label.contains("30%")), context);
+    }
+}
+#[test]
+fn a_new_agent_never_inherits_the_previous_threads_usage() {
+    let mut app = fixture();
+    app.0.product.usage.last_turn = Some(arco_proto::TokenUsage {
+        input: Some(300),
+        context_window: Some(1000),
+        ..Default::default()
+    });
+    app.0.product.usage.rate_limits =
+        serde_json::from_value(json!([{"label":"OLD","usedPercent":80}])).unwrap();
+    app.0.new_thread(None);
+    assert_eq!(app.0.product.usage, arco_proto::ThreadUsage::default());
+    app.0.product.agent = "new-agent".into();
+    app.0.product.agents=serde_json::from_value(json!([{"id":"new-agent","name":"New","kind":"codex","installed":true,"auth":{"state":"ok","methods":[]},"capabilities":{"imageInput":true,"midTurnInput":true,"resume":true,"listSessions":true},"rateLimits":[{"label":"NEW","usedPercent":50}]}])).unwrap();
+    let (state, _) = render(&mut app, 1152., 720.);
+    let tree = state.accessibility();
+    let labels: Vec<_> = tree
+        .nodes
+        .iter()
+        .filter_map(|(_, node)| node.label())
+        .collect();
+    assert!(labels.contains(&"NEW 50%"));
+    assert!(
+        !labels
+            .iter()
+            .any(|label| label.contains("OLD") || label.contains("30%"))
+    );
+}
+
+#[test]
+fn the_composer_shows_the_agents_newest_limits_over_the_conversations_older_reading() {
+    let mut app = fixture();
+    app.0.product.prefs["usageDisplay"] = json!("used");
+    app.0.product.usage.rate_limits =
+        serde_json::from_value(json!([{"label":"5h","usedPercent":80}])).unwrap();
+    app.0.product.agents=serde_json::from_value(json!([{"id":"codex","name":"Codex","kind":"codex","installed":true,"auth":{"state":"ok","methods":[]},"capabilities":{"imageInput":true,"midTurnInput":true,"resume":true,"listSessions":true},"rateLimits":[{"label":"5h","usedPercent":30,"resetsAt":null}]}])).unwrap();
+    let (state, _) = render(&mut app, 1152., 720.);
+    let tree = state.accessibility();
+    let labels: Vec<_> = tree
+        .nodes
+        .iter()
+        .filter_map(|(_, node)| node.label())
+        .collect();
+    assert!(labels.contains(&"5h 30%"), "{labels:?}");
+    assert!(!labels.contains(&"5h 80%"));
+}
+
+#[test]
+fn output_speed_footer_uses_the_precise_window_and_describes_its_basis() {
+    for basis in [
+        arco_proto::OutputSpeedBasis::CounterWindow,
+        arco_proto::OutputSpeedBasis::TurnAverage,
+    ] {
+        let mut app = fixture();
+        app.0.product.usage.output_speed = Some(arco_proto::OutputSpeed {
+            tokens: 100,
+            ms: 1000,
+            approximate: true,
+            basis: Some(basis),
+            elapsed_micros: Some(2_000_000),
+        });
+        let (context, target) = render(&mut app, 1000., 720.);
+        let tree = context.accessibility();
+        let label = tree
+            .nodes
+            .iter()
+            .find(|(_, n)| {
+                n.value().is_some_and(|text| text.contains("≈50.0 tok/s"))
+                    || n.label().is_some_and(|text| text.contains("≈50.0 tok/s"))
+            })
+            .expect("microsecond counter rate")
+            .1
+            .clone();
+        assert!(
+            label
+                .description()
+                .is_some_and(|text| text.contains(match basis {
+                    arco_proto::OutputSpeedBasis::CounterWindow => "对应观测时段",
+                    _ => "整轮耗时",
+                }))
+        );
+        save(
+            &target,
+            match basis {
+                arco_proto::OutputSpeedBasis::CounterWindow => "speed-counter",
+                _ => "speed-turn",
+            },
+        );
+    }
+}
+
+#[test]
+fn overlay_tokens_follow_the_popover_palette_in_every_theme() {
+    let custom = json!({"id":"custom-tip","light":{"background":"#ffffff","foreground":"#111111"},"overrides":{"light":{"popover":"#fafafa"}}});
+    let mut cases: Vec<(serde_json::Value, serde_json::Value, bool)> = Vec::new();
+    for theme in assets::product()["themes"].as_array().unwrap() {
+        for dark in [false, true] {
+            let palette = theme[if dark { "dark" } else { "light" }].clone();
+            cases.push((json!({"themeId":theme["id"]}), palette, dark));
+        }
+    }
+    let palette = crate::colors::tokens(&custom, false).unwrap();
+    cases.push((
+        json!({"themeId":"custom-tip","customThemes":[custom]}),
+        palette,
+        false,
+    ));
+    assert_eq!(cases.len(), 21);
+    for (prefs, palette, dark) in cases {
+        let theme = assets::theme(&prefs, dark);
+        let token = |name: &str| assets::color(&palette[name]);
+        let id = format!("{} dark={dark}", prefs["themeId"]);
+        assert_eq!(theme.tooltip, token("popover"), "{id}");
+        assert_eq!(theme.tooltip_foreground, token("foreground"), "{id}");
+        assert_eq!(theme.tooltip_border, token("border"), "{id}");
+        assert_eq!(theme.selection, token("primary").alpha(0.28), "{id}");
+        assert_eq!(theme.scrim, token("background").alpha(0.6), "{id}");
+        assert_eq!(theme.is_dark(), dark, "{id}");
+    }
+}
+
+#[test]
+fn a_scoped_control_tooltip_draws_popover_colors_at_the_window_text_size() {
+    struct Page {
+        label: &'static str,
+    }
+    impl App for Page {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            let mut scoped = ui.theme();
+            scoped.font_size_sm = 24.;
+            scoped.foreground = scoped.foreground.alpha(0.8);
+            ui.column().p(40).children(|ui| {
+                ui.with_theme(scoped, |ui| {
+                    ui.button(self.label).ghost().small().tooltip(self.label);
+                });
+            });
+        }
+    }
+    let label = "Tooltip HHHH";
+    for dark in [false, true] {
+        // Grove separates the popover, card and border tokens clearly in both modes.
+        let prefs = json!({"language":"en","themeId":"grove"});
+        let theme = assets::theme(&prefs, dark);
+        let mut target = Offscreen::with_fonts(400., 200., 1., &assets::fonts(&prefs)).unwrap();
+        let mut context = Context::new(theme);
+        let mut page = Page { label };
+        context.frame(&mut target, &mut page);
+        let bounds = |context: &Context, role| {
+            context
+                .accessibility()
+                .nodes
+                .iter()
+                .find(|(_, n)| n.role() == role)
+                .and_then(|(_, n)| n.bounds())
+        };
+        let button = bounds(&context, cpui::accesskit::Role::Button).expect("button");
+        let start = Instant::now();
+        context.input.pointer = Some((
+            ((button.x0 + button.x1) / 2.) as f32,
+            ((button.y0 + button.y1) / 2.) as f32,
+        ));
+        context.input.time = Some(start);
+        context.frame(&mut target, &mut page);
+        context.input.time = Some(start + std::time::Duration::from_millis(300));
+        for _ in 0..2 {
+            context.frame(&mut target, &mut page);
+        }
+        let tip = bounds(&context, cpui::accesskit::Role::Tooltip).expect("tooltip");
+        save(
+            &target,
+            &format!("tooltip-{}", if dark { "dark" } else { "light" }),
+        );
+        assert!((button.y0 - tip.y1 - 6.).abs() < 0.5, "{tip:?} {button:?}");
+        let centers = ((tip.x0 + tip.x1) / 2., (button.x0 + button.x1) / 2.);
+        assert!((centers.0 - centers.1).abs() < 1., "{tip:?} {button:?}");
+        assert!(tip.y1 - tip.y0 < 32., "window text size, not 24px: {tip:?}");
+        let snapshot = target.snapshot();
+        let pixel = |x: f64, y: f64| {
+            let value = snapshot.pixels[y as usize * snapshot.width as usize + x as usize];
+            [(value >> 16) & 255, (value >> 8) & 255, value & 255].map(|c| c as i32)
+        };
+        let rgb =
+            |color: cpui::Color| [color.r, color.g, color.b].map(|c| (c * 255.).round() as i32);
+        let distance =
+            |a: [i32; 3], b: [i32; 3]| (0..3).map(|i| (a[i] - b[i]).abs()).max().unwrap();
+        let middle = ((tip.y0 + tip.y1) / 2.).floor();
+        assert!(
+            distance(pixel(tip.x0 + 4., middle), rgb(theme.tooltip)) <= 2,
+            "background {:?}",
+            pixel(tip.x0 + 4., middle)
+        );
+        // A dark tooltip keeps its border; a light one is outlined by a ring of shadow just
+        // outside it.
+        let (edge, expected) = if dark {
+            (tip.x0, rgb(theme.border))
+        } else {
+            (tip.x0 - 1., rgb(theme.background))
+        };
+        let edge = distance(pixel(edge, middle), expected);
+        assert!(
+            if dark { edge <= 4 } else { edge >= 3 },
+            "edge {:?}",
+            pixel(tip.x0 - 1., middle)
+        );
+        let ink = (tip.y0 as usize + 3..tip.y1 as usize - 3)
+            .flat_map(|y| (tip.x0 as usize + 9..tip.x1 as usize - 9).map(move |x| (x, y)))
+            .map(|(x, y)| distance(pixel(x as f64, y as f64), rgb(theme.foreground)))
+            .min()
+            .unwrap();
+        assert!(ink < 80, "text should use the foreground token: {ink}");
+    }
+}
+#[test]
+fn file_links_show_their_type_icon_name_and_lines() {
+    use cpui::accesskit::Role;
+    let mut app = fixture();
+    let text = "See [apps/windows-cpui/src/chat.rs](apps/windows-cpui/src/chat.rs#L24-L27) and [the manifest](Cargo.toml).";
+    app.0.timeline.set(Item {
+        id: "answer".into(),
+        ordinal: 3,
+        ts: None,
+        turn_id: None,
+        kind: ItemKind::AgentMessage {
+            streaming: false,
+            text: text.into(),
+        },
+    });
+    let (context, target) = render(&mut app, 1152., 720.);
+    let tree = context.accessibility();
+    let link = |label: &str| {
+        tree.nodes
+            .iter()
+            .find(|(_, n)| n.role() == Role::Link && n.label() == Some(label))
+            .and_then(|(_, n)| n.bounds())
+            .unwrap_or_else(|| panic!("{label}"))
+    };
+    let name = link("chat.rs");
+    assert!(
+        !tree.nodes.iter().any(|(_, n)| n
+            .label()
+            .is_some_and(|label| label.contains("apps/windows-cpui"))),
+        "a path label shows only the file's name"
+    );
+    link("the manifest");
+    // The Rust icon's orange sits in the 22 pixels before the name.
+    let frame = target.snapshot();
+    let scale = 1.25;
+    let orange = (((name.x0 - 22.) * scale) as usize..(name.x0 * scale) as usize)
+        .flat_map(|x| ((name.y0 * scale) as usize..(name.y1 * scale) as usize).map(move |y| (x, y)))
+        .filter(|&(x, y)| {
+            let pixel = frame.pixels[y * frame.width as usize + x];
+            let (r, g, b) = ((pixel >> 16) & 255, (pixel >> 8) & 255, pixel & 255);
+            r > 200 && g > 80 && g < 150 && b < 110
+        })
+        .count();
+    assert!(orange > 20, "the Rust icon shows before the name: {orange}");
+    save(&target, "file-links");
+}

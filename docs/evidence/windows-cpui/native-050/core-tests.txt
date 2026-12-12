@@ -1,0 +1,30 @@
+running 27 tests
+test history::native::codex::tests::aborted_rollout_turns_end_as_cancelled ... ok
+test history::native::codex::tests::bad_databases_do_not_hide_records_from_healthy_sources ... ok
+test history::native::codex::tests::cancelled_database_discovery_cannot_become_a_missing_profile ... ok
+test history::native::codex::tests::cancelled_jsonl_rows_are_errors_instead_of_successful_partial_history ... ok
+test history::native::codex::tests::imports_only_present_local_coding_catalog_rows ... ok
+test history::native::codex::tests::missing_state_rollout_is_a_cached_miss_until_the_next_inventory ... ok
+test history::native::codex::tests::native_exec_state_and_rollout_preserve_explicit_completion_metadata ... ok
+test history::native::codex::tests::projected_collaboration_uses_the_live_tool_title_and_interrupted_status ... ok
+test history::native::codex::tests::projected_commands_keep_the_original_command_and_output ... ok
+test history::native::codex::tests::projection_pages_keep_sparse_ordinals_and_skip_unsupported_items ... ok
+test history::native::codex::tests::projection_spans_group_unindexed_turns_and_distinguish_homes ... ok
+test history::native::codex::tests::projects_completed_file_changes_with_their_turn_ids ... ok
+test history::native::codex::tests::reads_all_segments_of_a_compressed_rollout ... ok
+test history::native::codex::tests::reads_latest_token_count_with_rollout_or_projection_items ... ok
+test history::native::codex::tests::restores_completed_file_changes_when_reopening_a_rollout ... ok
+test history::native::codex::tests::restores_user_images_when_reopening_a_rollout ... ok
+test history::native::codex::tests::rollout_activity_uses_the_latest_native_timestamp_across_segments ... ok
+test history::native::codex::tests::threads_started_under_the_former_name_still_count_as_arco ... ok
+test history::native::codex::tests::two_codex_homes_keep_their_own_threads_and_prefer_the_primary_on_a_collision ... ok
+test history::native::codex::tests::typed_projection_find_reads_messages_and_untyped_rows_and_folds_like_lowercase ... ok
+test history::native::codex::tests::typed_projection_reads_return_the_same_transcript_as_reading_every_row ... ok
+test history::native::codex::tests::typed_projection_reads_skip_rows_whose_type_maps_to_no_item ... ok
+test history::native::codex::tests::web_state_records_cannot_be_reintroduced_by_projections ... ok
+test history::tests::authoritative_codex_sync_prunes_legacy_catalog_stubs ... ok
+test history::tests::compact_compressed_marks_keep_projection_fallback_and_status_tags ... ok
+test history::tests::indexed_codex_history_opens_a_page_and_keeps_its_cursor_until_materialization ... ok
+test registry::codex_profiles_do_not_follow_an_unlisted_primary_or_accept_relative_paths ... ok
+
+test result: ok. 27 passed; 0 failed; 0 ignored; 0 measured; 188 filtered out; finished in 0.32s

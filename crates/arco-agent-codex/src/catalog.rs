@@ -1,0 +1,556 @@
+use std::{collections::BTreeMap, path::Path};
+
+use arco_agent_api::Result;
+use arco_proto::{ConfigCategory, ConfigChoice, ConfigOption};
+use serde_json::{Value, json};
+
+use crate::{
+    App, bad_request,
+    mapping::{array, string},
+    unavailable,
+};
+
+#[derive(Default)]
+pub(crate) struct Catalog {
+    models: Vec<Value>,
+    modes: Vec<Value>,
+    permissions: Vec<Value>,
+    approvals: Option<Vec<Value>>,
+    sandboxes: Option<Vec<Value>>,
+    default_permissions: Option<String>,
+    default_approval: Option<String>,
+    default_sandbox: Option<String>,
+    default_service_tier: Option<String>,
+    /// Codex's own `fast_mode` feature switch; off hides the speed choice as Codex does.
+    speed_disabled: bool,
+}
+
+/// The tier Codex documents as standard speed.
+const STANDARD_TIER: &str = "default";
+
+impl Catalog {
+    pub(crate) async fn load(app: &App, cwd: Option<&Path>) -> Result<Self> {
+        let params = cwd.map_or_else(|| json!({}), |cwd| json!({"cwd": cwd}));
+        let permissions = pages(app, "permissionProfile/list", params.clone());
+        let config = app.call("config/read", params);
+        let (models, modes, permissions, config, requirements) = tokio::try_join!(
+            pages(app, "model/list", json!({})),
+            async { Ok(app.call("collaborationMode/list", json!({})).await.ok()) },
+            async { Ok(permissions.await.unwrap_or_default()) },
+            async { Ok(config.await.ok()) },
+            async { Ok(app.requirements().await) },
+        )?;
+        let mut catalog = Self {
+            models,
+            permissions,
+            ..Self::default()
+        };
+        if let Some(response) = modes {
+            catalog.modes = array(&response["data"]).to_vec();
+        }
+        if let Some(response) = config {
+            let config = &response["config"];
+            catalog.default_approval = choice_id(&config["approval_policy"]);
+            catalog.default_sandbox = string(config, "sandbox_mode");
+            catalog.default_service_tier = string(config, "service_tier");
+            catalog.speed_disabled = config["features"]["fast_mode"] == false;
+            catalog.default_permissions = string(config, "default_permissions").or_else(|| {
+                match catalog.default_sandbox.as_deref()? {
+                    "read-only" => Some(":read-only".into()),
+                    "workspace-write" => Some(":workspace".into()),
+                    "danger-full-access" => Some(":danger-full-access".into()),
+                    _ => None,
+                }
+            });
+        }
+        catalog.approvals = requirements["allowedApprovalPolicies"].as_array().cloned();
+        catalog.sandboxes = requirements["allowedSandboxModes"].as_array().cloned();
+        Ok(catalog)
+    }
+
+    fn model(&self, selected: &BTreeMap<String, String>) -> Option<&Value> {
+        match selected.get("model") {
+            Some(model) => self
+                .models
+                .iter()
+                .find(|entry| model_id(entry) == Some(model)),
+            None => self.models.iter().find(|entry| entry["isDefault"] == true),
+        }
+    }
+
+    pub(crate) fn options(&self, selected: &BTreeMap<String, String>) -> Vec<ConfigOption> {
+        let model = self.model(selected);
+        let models = self.models.iter().filter_map(|model| {
+            let id = model_id(model)?;
+            Some(choice(
+                id,
+                model["displayName"].as_str().unwrap_or(id),
+                string(model, "description"),
+            ))
+        });
+        let efforts = model
+            .into_iter()
+            .flat_map(|entry| array(&entry["supportedReasoningEfforts"]))
+            .filter_map(|entry| {
+                let id = entry["reasoningEffort"].as_str()?;
+                Some(choice(id, id, string(entry, "description")))
+            });
+        let speeds = self.speeds(model);
+        let modes = self.modes.iter().filter_map(|entry| {
+            let id = entry["mode"].as_str()?;
+            Some(choice(id, entry["name"].as_str().unwrap_or(id), None))
+        });
+        let permissions: Vec<_> = self
+            .permissions
+            .iter()
+            .filter(|profile| profile["allowed"] != false)
+            .filter_map(|profile| {
+                let id = profile["id"].as_str()?;
+                let name = match id {
+                    ":read-only" => "Read only",
+                    ":workspace" => "Workspace",
+                    ":danger-full-access" => "Full access",
+                    other => profile["name"].as_str().unwrap_or(other),
+                };
+                let description = string(profile, "description")
+                    .or_else(|| sandbox_description(id.trim_start_matches(':')).map(str::to_owned));
+                Some(choice(id, name, description))
+            })
+            .collect();
+        let approvals: Vec<_> = match &self.approvals {
+            Some(allowed) => allowed.iter().filter_map(choice_id).collect(),
+            None => ["on-request", "never"]
+                .into_iter()
+                .chain(
+                    self.default_approval
+                        .as_deref()
+                        .filter(|value| !matches!(*value, "on-request" | "never")),
+                )
+                .map(str::to_owned)
+                .collect(),
+        };
+        let approvals = approvals.iter().map(|id| match id.as_str() {
+            "on-request" => choice(
+                id,
+                "On request",
+                Some("Ask for approval when needed".into()),
+            ),
+            "never" => choice(
+                id,
+                "Never ask",
+                Some("Run commands and edits without approval prompts".into()),
+            ),
+            value if value.starts_with('{') => choice(id, "Granular", None),
+            value => choice(id, value, None),
+        });
+        let sandboxes = self
+            .sandbox_modes()
+            .into_iter()
+            .filter(|_| permissions.is_empty())
+            .map(|id| {
+                let name = match id {
+                    "read-only" => "Read only",
+                    "workspace-write" => "Workspace",
+                    "danger-full-access" => "Full access",
+                    value => value,
+                };
+                choice(id, name, sandbox_description(id).map(str::to_owned))
+            })
+            .collect::<Vec<_>>();
+        let mut options: Vec<_> = [
+            option(
+                "model",
+                "Model",
+                ConfigCategory::Model,
+                selected,
+                model.and_then(model_id),
+                models,
+            ),
+            option(
+                "effort",
+                "Reasoning effort",
+                ConfigCategory::ThoughtLevel,
+                selected,
+                model.and_then(|model| model["defaultReasoningEffort"].as_str()),
+                efforts,
+            ),
+            option(
+                "serviceTier",
+                "Speed",
+                ConfigCategory::Other,
+                selected,
+                self.default_service_tier
+                    .as_deref()
+                    .or_else(|| model.and_then(|model| model["defaultServiceTier"].as_str()))
+                    .or(Some(STANDARD_TIER)),
+                speeds.into_iter(),
+            ),
+            option(
+                "mode",
+                "Collaboration mode",
+                ConfigCategory::Mode,
+                selected,
+                self.modes
+                    .iter()
+                    .find(|mode| mode["mode"] == "default")
+                    .and_then(|mode| mode["mode"].as_str()),
+                modes,
+            ),
+            option(
+                "permissions",
+                "Sandbox profile",
+                ConfigCategory::Mode,
+                selected,
+                self.default_permissions.as_deref(),
+                permissions.into_iter(),
+            ),
+            option(
+                "approvalPolicy",
+                "Approval policy",
+                ConfigCategory::Mode,
+                selected,
+                self.default_approval.as_deref(),
+                approvals,
+            ),
+            option(
+                "sandbox",
+                "Sandbox",
+                ConfigCategory::Mode,
+                selected,
+                self.default_sandbox.as_deref(),
+                sandboxes.into_iter(),
+            ),
+        ]
+        .into_iter()
+        .filter(|entry| !entry.choices.is_empty())
+        .collect();
+        arco_agent_api::normalize_option_danger(&mut options);
+        options
+    }
+
+    /// Standard speed plus the service tiers the model offers, named as Codex names them. Empty when
+    /// the model offers none.
+    fn speeds(&self, model: Option<&Value>) -> Vec<ConfigChoice> {
+        let Some(model) = model.filter(|_| !self.speed_disabled) else {
+            return Vec::new();
+        };
+        let mut tiers: Vec<_> = array(&model["serviceTiers"])
+            .iter()
+            .filter_map(|tier| {
+                let id = tier["id"].as_str()?;
+                Some(choice(
+                    id,
+                    tier["name"].as_str().unwrap_or(id),
+                    string(tier, "description"),
+                ))
+            })
+            .collect();
+        if tiers.is_empty() && model.get("serviceTiers").is_none() {
+            tiers = array(&model["additionalSpeedTiers"])
+                .iter()
+                .filter_map(Value::as_str)
+                .map(|id| choice(id, id, None))
+                .collect();
+        }
+        tiers.retain(|tier| tier.value != STANDARD_TIER);
+        if tiers.is_empty() {
+            return tiers;
+        }
+        std::iter::once(choice(STANDARD_TIER, "Standard", None))
+            .chain(tiers)
+            .collect()
+    }
+
+    fn sandbox_modes(&self) -> Vec<&str> {
+        match &self.sandboxes {
+            Some(allowed) => allowed.iter().filter_map(Value::as_str).collect(),
+            None => vec!["read-only", "workspace-write", "danger-full-access"],
+        }
+    }
+
+    pub(crate) fn validate(
+        &self,
+        id: &str,
+        value: &str,
+        selected: &BTreeMap<String, String>,
+    ) -> Result<()> {
+        let advertised = self
+            .options(selected)
+            .iter()
+            .find(|option| option.id == id)
+            .map(|option| option.choices.iter().any(|choice| choice.value == value));
+        let permitted =
+            advertised.unwrap_or_else(|| match id {
+                "sandbox" => self.sandbox_modes().contains(&value),
+                _ => false,
+            }) || (id == "approvalPolicy" && self.approvals.is_none() && value == "untrusted");
+        if permitted {
+            Ok(())
+        } else {
+            Err(bad_request(format!(
+                "Unsupported Codex option {id}={value}"
+            )))
+        }
+    }
+
+    pub(crate) fn start_params(
+        &self,
+        cwd: &Path,
+        selected: &BTreeMap<String, String>,
+    ) -> Result<(Value, Value)> {
+        if selected.contains_key("permissions") && selected.contains_key("sandbox") {
+            return Err(bad_request(
+                "Codex permissions and sandbox cannot be selected together",
+            ));
+        }
+        let mut thread = json!({ "cwd": cwd });
+        let mut turn = json!({});
+        for (id, value) in selected {
+            self.validate(id, value, selected)?;
+            match id.as_str() {
+                "mode" => {}
+                "effort" => turn["effort"] = json!(value),
+                "approvalPolicy" => thread[id] = approval_value(value),
+                _ => thread[id] = json!(value),
+            }
+        }
+        Ok((thread, turn))
+    }
+
+    pub(crate) fn collaboration(
+        &self,
+        mode: &str,
+        selected: &BTreeMap<String, String>,
+    ) -> Result<Value> {
+        self.validate("mode", mode, selected)?;
+        let model = selected
+            .get("model")
+            .map(String::as_str)
+            .or_else(|| self.model(selected).and_then(model_id))
+            .ok_or_else(|| bad_request("Codex collaboration mode requires a model"))?;
+        let mut settings = json!({"model": model});
+        if let Some(effort) = selected.get("effort") {
+            settings["reasoning_effort"] = json!(effort);
+        }
+        Ok(json!({"mode": mode, "settings": settings}))
+    }
+}
+
+/// What a built-in sandbox, or the permission profile named after it, lets Codex do.
+fn sandbox_description(id: &str) -> Option<&'static str> {
+    match id {
+        "read-only" => Some("Read files; ask before changing anything"),
+        "workspace" | "workspace-write" => Some("Edit inside the project; ask to go beyond it"),
+        "danger-full-access" => Some("No sandbox restrictions"),
+        _ => None,
+    }
+}
+
+fn model_id(model: &Value) -> Option<&str> {
+    model["model"].as_str().or_else(|| model["id"].as_str())
+}
+
+fn choice(value: &str, name: &str, description: Option<String>) -> ConfigChoice {
+    ConfigChoice {
+        value: value.to_owned(),
+        name: name.to_owned(),
+        description,
+        group: None,
+        danger: false,
+    }
+}
+
+fn option(
+    id: &str,
+    name: &str,
+    category: ConfigCategory,
+    selected: &BTreeMap<String, String>,
+    default: Option<&str>,
+    choices: impl Iterator<Item = ConfigChoice>,
+) -> ConfigOption {
+    ConfigOption {
+        id: id.into(),
+        name: name.into(),
+        description: None,
+        category,
+        current_value: selected
+            .get(id)
+            .cloned()
+            .or_else(|| default.map(str::to_owned))
+            .unwrap_or_default(),
+        choices: choices.collect(),
+    }
+}
+
+pub(crate) fn choice_id(value: &Value) -> Option<String> {
+    if let Some(value) = value.as_str() {
+        Some(value.to_owned())
+    } else if value.is_object() {
+        Some(value.to_string())
+    } else {
+        None
+    }
+}
+
+pub(crate) fn approval_value(value: &str) -> Value {
+    if value.starts_with('{') {
+        serde_json::from_str(value).unwrap_or_else(|_| json!(value))
+    } else {
+        json!(value)
+    }
+}
+
+pub(crate) async fn pages(app: &App, method: &str, mut params: Value) -> Result<Vec<Value>> {
+    let mut entries = Vec::new();
+    loop {
+        let mut page = app.call(method, params.clone()).await?;
+        if let Some(items) = page["data"].as_array_mut() {
+            entries.append(items);
+        }
+        let Some(cursor) = string(&page, "nextCursor") else {
+            return Ok(entries);
+        };
+        if params["cursor"] == cursor {
+            return Err(unavailable(format!("Codex {method} repeated its cursor")));
+        }
+        params["cursor"] = json!(cursor);
+    }
+}
+
+pub(crate) fn open_browser(url: &str) -> Result<()> {
+    if !url.starts_with("https://")
+        && !url.starts_with("http://localhost:")
+        && !url.starts_with("http://127.0.0.1:")
+    {
+        return Err(unavailable("Codex returned an unsupported sign-in URL"));
+    }
+    if url.contains(['\0', '\r', '\n']) {
+        return Err(unavailable("Codex returned an invalid sign-in URL"));
+    }
+    launch_browser(url)
+}
+
+#[cfg(windows)]
+fn launch_browser(url: &str) -> Result<()> {
+    use std::ptr::null;
+    use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+
+    let verb: Vec<u16> = "open\0".encode_utf16().collect();
+    let url: Vec<u16> = url.encode_utf16().chain([0]).collect();
+    let result = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            url.as_ptr(),
+            null(),
+            null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if result as isize <= 32 {
+        return Err(unavailable("Could not open the Codex sign-in URL"));
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn launch_browser(url: &str) -> Result<()> {
+    let opener = if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    let mut opener = std::process::Command::new(opener);
+    #[cfg(target_os = "linux")]
+    arco_agent_api::process::remove_appimage_environment(&mut opener);
+    let status = opener
+        .arg(url)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+    if !status.is_ok_and(|status| status.success()) {
+        return Err(unavailable("Could not open the Codex sign-in URL"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn service_tier_ids_remain_native_and_belong_to_the_effective_model() {
+        let catalog = Catalog {
+            models: vec![
+                json!({"model":"standard-model", "isDefault":true,
+                    "serviceTiers":[{"id":"priority","name":"Fast"}]}),
+                json!({"model":"fast-model", "serviceTiers":[
+                    {"id":"ultrafast","name":"Ultra fast","description":"Native tier"}]}),
+            ],
+            ..Default::default()
+        };
+        assert!(
+            catalog
+                .validate("serviceTier", "ultrafast", &BTreeMap::new())
+                .is_err()
+        );
+        let selected = BTreeMap::from([
+            ("model".into(), "fast-model".into()),
+            ("serviceTier".into(), "ultrafast".into()),
+        ]);
+        let options = catalog.options(&selected);
+        let speed = options
+            .iter()
+            .find(|option| option.id == "serviceTier")
+            .unwrap();
+        assert_eq!(speed.current_value, "ultrafast");
+        assert_eq!(
+            speed
+                .choices
+                .iter()
+                .map(|choice| choice.value.as_str())
+                .collect::<Vec<_>>(),
+            ["default", "ultrafast"]
+        );
+        assert_eq!(speed.choices[1].name, "Ultra fast");
+        assert_eq!(speed.choices[1].description.as_deref(), Some("Native tier"));
+        let (thread, turn) = catalog
+            .start_params(Path::new("scratch"), &selected)
+            .unwrap();
+        assert_eq!(thread["serviceTier"], "ultrafast");
+        assert!(thread.get("collaborationMode").is_none());
+        assert!(turn.get("collaborationMode").is_none());
+    }
+
+    #[test]
+    fn an_empty_current_tier_catalog_does_not_reintroduce_deprecated_tiers() {
+        let mut catalog = Catalog {
+            models: vec![json!({"model":"model", "isDefault":true, "serviceTiers":[],
+                "additionalSpeedTiers":["ultrafast"]})],
+            ..Default::default()
+        };
+        assert!(
+            catalog
+                .options(&BTreeMap::new())
+                .iter()
+                .all(|option| option.id != "serviceTier")
+        );
+        catalog.models[0]
+            .as_object_mut()
+            .unwrap()
+            .remove("serviceTiers");
+        assert!(
+            catalog
+                .validate("serviceTier", "ultrafast", &BTreeMap::new())
+                .is_ok()
+        );
+        catalog.speed_disabled = true;
+        assert!(
+            catalog
+                .options(&BTreeMap::new())
+                .iter()
+                .all(|option| option.id != "serviceTier")
+        );
+    }
+}

@@ -1,0 +1,8 @@
+[
+  'thread/resume p2 2',
+  'turn/start p2 2',
+  'thread/resume p1 1',
+  'turn/start p1 1'
+]
+Responsive=True
+ClosedWithin15Seconds=True

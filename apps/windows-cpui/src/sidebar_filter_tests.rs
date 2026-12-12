@@ -1,0 +1,262 @@
+//! The sidebar's filters dialog, driven in real rendered frames. With `ARCO_SNAPSHOT_DIR` each
+//! state is also written as PNG.
+use crate::{Conversation, assets, backend::Command, test_driver::Driver};
+use cpui::accesskit::{Node, Rect, Role, Toggled};
+use cpui::{App, Context, Offscreen, Theme, Ui};
+use serde_json::json;
+
+struct Page {
+    app: Conversation,
+    open: bool,
+}
+impl App for Page {
+    fn ui(&mut self, ui: &mut Ui<'_>) {
+        if std::mem::take(&mut self.open) {
+            ui.open_dialog("filters");
+        }
+        self.app.render(ui);
+    }
+}
+
+fn agent(id: &str, name: &str, kind: &str, installed: bool) -> arco_proto::AgentInfo {
+    serde_json::from_value(json!({
+        "id": id, "name": name, "kind": kind, "installed": installed,
+        "auth": {"state": "ok", "methods": []},
+        "capabilities": {
+            "imageInput": true, "midTurnInput": false, "resume": true, "listSessions": true
+        }
+    }))
+    .unwrap()
+}
+
+/// Two installed agents, two that are not, and a session of an agent no longer listed.
+fn fixture() -> Conversation {
+    let mut app = crate::render_tests::conversation_fixture();
+    app.product.agents = vec![
+        agent("codex", "Codex", "codex", true),
+        agent("claude", "Claude Code", "claude", true),
+        agent("kiro", "Kiro", "acp", false),
+        agent("gemini", "Gemini", "acp", false),
+    ];
+    let thread = serde_json::from_value(json!({
+        "id": "scratch:one", "nativeId": "one", "agentId": "scratch", "title": "Scratch",
+        "cwd": "C:/fixture/workspace", "source": "cli", "status": "idle", "updatedAt": 0,
+        "live": false, "resumable": true, "childCount": 0, "archived": false
+    }))
+    .unwrap();
+    app.upsert(vec![thread]);
+    app
+}
+
+fn driver(app: Conversation, width: f32, height: f32) -> Driver<Page> {
+    let fonts = assets::fonts(&app.product.prefs);
+    let mut driver = Driver {
+        r: Offscreen::with_fonts(width, height, 1.25, &fonts).unwrap(),
+        ctx: Context::new(Theme {
+            motion: 0.,
+            ..Theme::light()
+        }),
+        app: Page { app, open: true },
+    };
+    for _ in 0..4 {
+        driver.frame();
+    }
+    driver
+}
+
+fn t(key: &'static str) -> &'static str {
+    assets::t(key)
+}
+
+fn within(inner: Rect, outer: Rect) -> bool {
+    inner.x0 >= outer.x0 && inner.x1 <= outer.x1 && inner.y0 >= outer.y0 && inner.y1 <= outer.y1
+}
+
+fn dialog(d: &Driver<Page>) -> Rect {
+    d.node(Role::Dialog, t("sidebar.filter")).bounds().unwrap()
+}
+
+/// The node of `role` named `label` in the dialog, not one of the window behind it.
+fn find(d: &Driver<Page>, role: Role, label: &str) -> Option<Node> {
+    let panel = dialog(d);
+    d.nodes().into_iter().map(|(_, node)| node).find(|node| {
+        node.role() == role
+            && node.label() == Some(label)
+            && node.bounds().is_some_and(|bounds| within(bounds, panel))
+    })
+}
+
+fn node(d: &Driver<Page>, role: Role, label: &str) -> Node {
+    find(d, role, label).unwrap_or_else(|| panic!("no {role:?} {label} in the dialog"))
+}
+
+fn press(d: &mut Driver<Page>, role: Role, label: &str) {
+    let target = node(d, role, label);
+    d.click_node(&target);
+    d.frame();
+}
+
+fn save(d: &Driver<Page>, name: &str) {
+    let Some(directory) = std::env::var_os("ARCO_SNAPSHOT_DIR") else {
+        return;
+    };
+    std::fs::create_dir_all(&directory).unwrap();
+    let path = std::path::PathBuf::from(directory).join(format!("{name}.png"));
+    let frame = d.r.snapshot();
+    let file = std::fs::File::create(path).unwrap();
+    let mut encoder = png::Encoder::new(file, frame.width, frame.height);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder.write_header().unwrap();
+    let pixels: Vec<u8> = frame
+        .pixels
+        .iter()
+        .flat_map(|value| {
+            [
+                (value >> 16) as u8,
+                (value >> 8) as u8,
+                *value as u8,
+                (value >> 24) as u8,
+            ]
+        })
+        .collect();
+    writer.write_image_data(&pixels).unwrap();
+}
+
+#[test]
+fn filter_chips_write_the_filters_and_clearing_restores_the_defaults() {
+    let mut app = fixture();
+    let (backend, mut commands) = crate::backend::Backend::recording();
+    app.backend = Some(backend);
+    let mut d = driver(app, 1152., 900.);
+    save(&d, "sidebar-filters-open");
+
+    // Installed agents and agents with sessions lead; the others wait behind one chip.
+    for label in ["Codex", "Claude Code", "scratch"] {
+        assert_eq!(
+            node(&d, Role::Button, label).toggled(),
+            Some(Toggled::False)
+        );
+    }
+    assert!(find(&d, Role::Button, "Kiro").is_none());
+    let more = t("sidebar.showMore").replace("{n}", "2");
+    press(&mut d, Role::Button, &more);
+    assert!(find(&d, Role::Button, "Kiro").is_some());
+    assert!(find(&d, Role::Button, "Gemini").is_some());
+    assert!(find(&d, Role::Button, t("sidebar.showLess")).is_some());
+    assert!(node(&d, Role::Button, t("sidebar.clearFilters")).is_disabled());
+
+    while commands.try_recv().is_ok() {}
+    d.app.app.product.catalog_again = false;
+    press(&mut d, Role::Button, "Codex");
+    let filters = &d.app.app.product.prefs["filters"];
+    assert_eq!(filters["agentIds"], json!(["codex"]));
+    assert_eq!(
+        node(&d, Role::Button, "Codex").toggled(),
+        Some(Toggled::True)
+    );
+    let mut listed = false;
+    while let Ok(command) = commands.try_recv() {
+        listed |= matches!(command, Command::Catalog(_));
+    }
+    assert!(
+        listed || d.app.app.product.catalog_again,
+        "a changed filter lists the catalogue again"
+    );
+
+    press(&mut d, Role::Button, t("source.cli"));
+    press(&mut d, Role::Switch, t("sidebar.showArchived"));
+    let filters = &d.app.app.product.prefs["filters"];
+    assert_eq!(filters["sources"], json!(["cli"]));
+    assert_eq!(filters["showArchived"], json!(true));
+    assert!(!node(&d, Role::Button, t("sidebar.clearFilters")).is_disabled());
+    save(&d, "sidebar-filters-chosen");
+
+    press(&mut d, Role::Button, t("sidebar.clearFilters"));
+    assert_eq!(
+        d.app.app.product.prefs["filters"],
+        json!({
+            "agentIds": [], "sources": [], "showArchived": false, "showHidden": false,
+            "showInternal": false
+        })
+    );
+    assert_eq!(
+        node(&d, Role::Button, "Codex").toggled(),
+        Some(Toggled::False)
+    );
+    assert!(node(&d, Role::Button, t("sidebar.clearFilters")).is_disabled());
+}
+
+#[test]
+fn keyboard_focus_stays_on_an_agent_chip_when_choosing_it_reorders_the_chips() {
+    let mut d = driver(fixture(), 1152., 900.);
+    let more = t("sidebar.showMore").replace("{n}", "2");
+    press(&mut d, Role::Button, &more);
+    // Kiro is fourth; choosing it moves it ahead of scratch, and clearing it moves it back.
+    press(&mut d, Role::Button, "Kiro");
+    let kiro = |d: &Driver<Page>| {
+        let panel = dialog(d);
+        let found = d.nodes().into_iter().find(|(_, node)| {
+            node.role() == Role::Button
+                && node.label() == Some("Kiro")
+                && node.bounds().is_some_and(|bounds| within(bounds, panel))
+        });
+        found.unwrap().0
+    };
+    for chosen in [json!([]), json!(["kiro"])] {
+        assert_eq!(d.ctx.accessibility().focus, kiro(&d));
+        d.key(cpui::Key::Space);
+        d.frame();
+        assert_eq!(d.app.app.product.prefs["filters"]["agentIds"], chosen);
+    }
+    assert_eq!(d.ctx.accessibility().focus, kiro(&d));
+    assert_eq!(
+        node(&d, Role::Button, "scratch").toggled(),
+        Some(Toggled::False)
+    );
+}
+
+#[test]
+fn the_filters_dialog_ends_at_its_footer() {
+    for (width, height) in [(1152., 900.), (420., 720.)] {
+        let d = driver(fixture(), width, height);
+        save(&d, &format!("sidebar-filters-{width}"));
+        let panel = dialog(&d);
+        let last = node(&d, Role::Switch, t("sidebar.showInternal"));
+        let last = last.bounds().unwrap();
+        let clear = node(&d, Role::Button, t("sidebar.clearFilters"));
+        let clear = clear.bounds().unwrap();
+        let close = node(&d, Role::Button, t("common.close")).bounds().unwrap();
+        assert!(
+            panel.x0 >= 0. && panel.x1 <= f64::from(width),
+            "{width}: {panel:?}"
+        );
+        assert!(
+            panel.height() < f64::from(height) - 120.,
+            "{width}: the dialog is as tall as its content {panel:?}"
+        );
+        assert!(
+            clear.y0 > last.y1 && clear.y0 - last.y1 < 48.,
+            "{width}: the footer follows the last row {last:?} {clear:?}"
+        );
+        assert!(
+            panel.y1 - clear.y1 < 32.,
+            "{width}: nothing below the footer {panel:?} {clear:?}"
+        );
+        assert!(
+            (clear.y0 - close.y0).abs() < 0.5 && clear.x1 < close.x0,
+            "{width}: {clear:?} {close:?}"
+        );
+        assert!(
+            panel.x1 - close.x1 < 28.,
+            "{width}: the footer ends at the panel's edge {panel:?} {close:?}"
+        );
+        for label in ["Codex", "Claude Code", t("source.unknown")] {
+            let chip = node(&d, Role::Button, label).bounds().unwrap();
+            assert!(
+                (chip.height() - 28.).abs() < 0.5,
+                "{width}: {label} {chip:?}"
+            );
+        }
+    }
+}

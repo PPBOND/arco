@@ -1,0 +1,7 @@
+running 2 tests
+test conversation_perf_tests::perf_streaming ... PERF {"test":"streaming","window":[1440,900],"runs":5,"results":[{"messages":3000,"stream":{"frame_ms":{"n":1000,"median":0.678,"p95":3.075,"max":6.169},"phase_median_ms":{"build":0.313,"layout":0.149,"prepare":0.065,"draw":0.164},"passes":{"n":1000,"median":1.0,"p95":3.0,"max":4.0}}}]}
+ok
+test conversation_perf_tests::perf_wheel_scroll ... PERF {"test":"wheel_scroll","window":[1440,900],"runs":5,"results":[{"messages":3000,"up":{"frame_ms":{"n":1000,"median":2.201,"p95":4.562,"max":9.074},"phase_median_ms":{"build":0.712,"layout":0.288,"prepare":0.076,"draw":1.059},"passes":{"n":1000,"median":2.0,"p95":4.0,"max":4.0}},"down":{"frame_ms":{"n":1000,"median":1.936,"p95":4.011,"max":7.893},"phase_median_ms":{"build":0.563,"layout":0.229,"prepare":0.071,"draw":1.026},"passes":{"n":1000,"median":2.0,"p95":3.0,"max":4.0}}}]}
+ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 651 filtered out; finished in 7.22s

@@ -1,0 +1,172 @@
+# Arco architecture
+
+## Shape
+
+```mermaid
+flowchart TD
+    Native[Windows CPUI window] -->|Authenticated desktop connector|Core[arco-core]
+    Web[Remote web client] -->|HTTP and WebSocket|Core
+    Tauri[Other desktop platforms: Tauri WebView] -->|HTTP and WebSocket|Core
+    Core --> Index[SQLite and FTS5: index-v6.db]
+    Core -->|Read only|History[Native agent history stores]
+    Core -->|stdio and owned process trees|Agents[Installed Claude, Codex and ACP runtimes]
+```
+
+The desktop app and `arco serve` share the same core. Windows uses CPUI in the core's process, with a tray icon and single-instance handling. Its desktop connector retains the same RPC, authorization and session contracts. Remote browsers retain the web client; other desktop platforms retain the Tauri shell.
+
+## Data directory
+
+Everything Arco writes is under `~/.arco` (`ARCO_HOME` overrides):
+
+- `core.lock`: an operating system lock held for the lifetime of the core. Each data directory has one owner. To run a desktop or CLI build alongside another core, give each a different `ARCO_HOME`.
+- `config.json`: `Settings` from `arco-proto`.
+- `state.json`: local bootstrap token, session token hashes, paired devices, per-device preferences, thread and project overlays, cached agent options and official rate-limit snapshots.
+- `index-v6.db`: the current thread index and full-text search. Disposable; rebuilt from the agents' stores. Previous `index.db` files are left untouched and are not opened or migrated.
+- `raw/<sha256(thread-id)>.jsonl`: wire log of each session attached in Arco (4 MiB per-session ring cap preserving the launch/handshake prefix; `spawn` env values and Codex `config/read` replies redacted).
+- `logs/core.log`: Arco's own diagnostic log (256 KiB rolling window).
+- `worktrees/<id>/<repository>`: Git worktrees created on request for a new thread (`workspace.createWorktree`). Git registers each one in its repository, so it lists with that repository's worktrees.
+- `reviews/`: workspace review notes. The core keys the atomic JSON files by canonical workspace or Git worktree, path, and view type. Each note retains its snapshot fingerprint and source range.
+
+Arco also reads one optional file it never writes: `rate-limits.json`, a rate-limit feed that a separate local tool may keep up to date. Arco watches it and parses at most 512 KiB of it. Missing or malformed files are ignored, and entries for unknown agents are dropped.
+
+```json
+{ "version": 1, "updatedAt": 1796246350012,
+  "agents": { "codex": { "source": "Shown as the source", "override": true, "updatedAt": 1796246354535,
+    "limits": [ { "label": "5h", "usedPercent": 8.5, "resetsAt": 1796255130000, "detail": "Optional second line" } ] } } }
+```
+
+The core resolves each agent's limits with one rule. An entry with `"override": true` always wins. Otherwise the newer of the agent's own reading and the feed entry wins, and either one fills in when the other is missing. Fetching quota with an agent's credentials belongs to that separate tool; Arco itself only runs an agent's own read-only quota command (for example `agy usage --json`).
+
+See [SECURITY.md](../SECURITY.md) for the full local data boundary, redaction rules, and paired-device restrictions.
+
+## Agent adapters
+
+Adapters implement `arco_agent_api::Agent` and emit `SessionEvent`s. The core assigns item ordinals and produces the UI's `arco_proto::ThreadEvent`s. A multiplexed session's raw log contains the process launch, handshake, and wire traffic for that session.
+
+Detection: a binary is looked up in `Settings.agents[id].binaryPath`, then `PATH`, then well-known install locations (npm global shims are resolved to the real executable; the Claude desktop app's bundled `claude` and Devin Desktop's bundled `devin` are fallbacks). Detection never installs or downloads anything.
+
+The Linux AppImage uses bundled paths for its WebView. Agent processes and the workspace's Git, system file opener, editor, and terminal commands inherit the host environment with AppImage mount paths removed. Paths outside the bundle and configured agent environment overrides remain available.
+
+### Codex: `codex app-server`
+
+The native protocol of the Codex desktop app and IDE extension. Each active Codex home has its own app server. Arco starts additional servers on demand and closes them on agent release.
+
+By default Arco uses one Codex home. To opt into shared history, put a JSON array of absolute Codex home directories in `codex-homes.json` under the Arco data directory. Restart Arco after editing it. The list applies only when it includes the current home and no explicit `CODEX_HOME` is set in Arco's agent settings. All paired clients can access the combined catalog. Only include profiles that should share that access.
+
+New sessions use the active home. The active home wins on duplicate IDs, followed by the remaining directories in list order. The index records which directory owns each entry for paging, search and usage. Before attaching, branching or editing history, Arco checks the thread ID against the native state tables. If a multi-profile lookup cannot confirm ownership, the operation fails without launching a session. The child receives its own `CODEX_HOME` and handles its own sign-in.
+
+- `initialize` with `clientInfo { name: "arco", title: "Arco", version }`, then `initialized`.
+- New thread: `thread/start` with `cwd` only. Model, reasoning effort, approval policy and sandbox are sent only when the user changed them. Never send `baseInstructions`, `developerInstructions`, dynamic tools or config overrides.
+- Turn: `turn/start`; while running, a new message uses `turn/steer`; stop is `turn/interrupt`.
+- Server requests (`item/commandExecution/requestApproval`, `item/fileChange/requestApproval`, `item/permissions/requestApproval`, `item/tool/requestUserInput`, `mcpServer/elicitation/request`) become `InteractionRequest` items.
+- History: local inventory and native `thread/turns/list` and `thread/items/list`. When the server reports that the requested thread is unloaded or the paging method is unavailable, use `thread/read` with turns included. Continue with `thread/resume`.
+- Options: `model/list` (models and their reasoning efforts), the collaboration/approval presets the server reports. Account: `account/read`, `account/login/*`, `account/rateLimits/read`.
+- Mentions: `skills/list` fills the composer's `@` menu. A chosen skill is inserted as `$name` text, which Codex resolves itself; a name shared by several skills is inserted as `[$name](path)`. Mentioned files stay as paths in the text, because Codex's structured `mention` input selects skills, plugins and apps, not files.
+- Everything in `~/.codex/config.toml` keeps working because Codex itself reads it: ChatGPT login, API keys, custom providers and gateways, hooks, MCP servers, skills. Arco has no provider logic.
+- Generate the protocol types for the installed version with `codex app-server generate-json-schema` / `generate-ts` when in doubt; tolerate unknown fields and methods.
+
+### Claude Code: `claude -p` with stream-json in both directions
+
+This is the protocol the official Claude Agent SDK uses under the hood. One process per live thread.
+
+- Start: `claude -p --input-format stream-json --output-format stream-json --verbose --include-partial-messages` plus `--session-id <uuid>` (new) or `--resume <id>` (existing), in the thread's cwd. Permission prompts go to the host over the stdio control channel (verify the exact flag against the installed CLI and the SDK's own spawn code).
+- Never pass `--system-prompt`, `--append-system-prompt`, `--mcp-config`, `--settings`, `--setting-sources`, `--tools`, `--allowedTools`, `--bare` or `--safe-mode`. With none of them the CLI uses its own Claude Code system prompt and loads user, project and local settings, so hooks, `CLAUDE.md`, skills, plugins and MCP servers behave as in the terminal.
+- Control protocol: `initialize`, `can_use_tool` (permission requests, including `AskUserQuestion`), `interrupt`, `set_permission_mode`, `set_model`, and `apply_flag_settings` for the effort level and fast mode, sent only after the user changes them. Reference: the `@anthropic-ai/claude-agent-sdk` package (types in `sdk.d.ts`) and the open-source Python SDK.
+- History: `~/.claude/projects/<encoded cwd>/<session>.jsonl`, read-only. Sidechain (sub-agent) records are shown under their `Task` tool call.
+
+### ACP agents: built-in presets & custom commands
+
+One generic ACP v1 client (`agent-client-protocol` crate or a small hand-written JSON-RPC layer; pick whichever is lighter and more tolerant). One process per agent serves all of that agent's sessions, covering 20 built-in presets (`antigravity`, `devin`, `kiro`, `gemini`, `opencode`, `cursor`, `copilot`, `goose`, `cline`, `kimi`, `qwen-code`, `droid`, `amp`, `auggie`, `vibe`, `kilo`, `grok`, `deepseek`, `codebuddy`, `pi`) and any user-configured stdio ACP command.
+
+- `initialize` with `clientCapabilities { fs: { readTextFile: false, writeTextFile: false }, terminal: false }` so the agent uses its own tools and Arco adds nothing.
+- `session/new` with `cwd` and `mcpServers: []`. Prompts are forwarded as typed: text, images, resource links for mentioned files.
+- `session/update` notifications map to items; `session/request_permission` and elicitation become `InteractionRequest`s; `session/cancel` stops a turn.
+- Kiro uses `_session/steer` for plain text during an active turn, including while a permission is pending. The user message appears when Kiro reports injection. Structured inputs wait for the next turn. Kiro V3 persistent consent uses the requested resource and workspace scope. An explicitly selected permission preset is applied on session creation or live attachment. History reads and option preparation use native defaults.
+- Models, modes and thinking levels come from the agent's `configOptions` / `modes` and are changed with `session/set_config_option` / `session/set_mode`.
+- History: `session/list` where advertised, `session/load` to read and continue.
+- Auth: when the agent answers `auth_required`, the UI offers the agent's own `authMethods`; `authenticate` runs the agent's flow. Arco never sees a credential.
+- Antigravity is launched exactly as Google documents for ACP clients: the unmodified `agy` binary with the single argument `acp`, signed in with its own cached login (or any other method the agent offers, such as a Gemini API key from the environment). On the first options request with no usable cached catalog, Arco asks ACP for an unsent, reusable session and reads its native model, thought-level and mode choices. Subsequent lookups use the versioned catalog. This does not send a prompt or apply any choice to an existing conversation. See `docs/agents/antigravity.md` for the policy background.
+- Devin is launched as `devin acp --process-model in-process`.
+
+## Sessions
+
+- A thread id is `<agentId>:<nativeSessionId>`. Threads exist whether or not Arco started them; attaching a live native session to one makes it `live`.
+- Each open thread keeps its items in memory and an event log with a per-thread `seq`. Clients open a thread, get the newest page of items plus the current `seq`, then receive `thread.event`s. After a reconnect the client opens the thread again and replaces its copy.
+- Sending to a thread that is not live resumes the native session first (`thread/resume`, `--resume`, `session/load` or `session/resume`). If the agent cannot resume it, the thread is read-only (`resumable: false`).
+- The `idleReleaseMinutes` setting controls live sessions with no running turn, open request, queued message, side question, or post-prompt descendant still running. The same work makes quitting or installing an update ask first. On multiplexed runtimes, descendant protection applies to all attached sessions. Runtime helpers that appear late can also hold the process open. Later calls restart released runtimes on demand. Dormant protocol history polls slow down to about once a minute. File changes and open history threads still trigger timely refreshes.
+- Windows uses a Job Object with `KILL_ON_JOB_CLOSE` for each owned process tree. On Unix a watchdog in the original process group detects stop, drop, and loss of the core, including a hard kill. It kills the original group. On Linux (`/proc`) and macOS (`libproc`) it also checks the descendant tree every 50 ms and at shutdown, and kills recorded descendants that moved to other groups or sessions after checking PID and start time. This covers up to 8,192 tracked processes per tree. A process that leaves the group and is reparented between snapshots can escape Unix tracking. Browsers launched through the system sign-in flow outside the owned process tree remain under system control.
+
+## History (read-only)
+
+The history readers produce `ThreadSummary` rows for the index and items on demand:
+
+| Agent | Listing | Items | Continue |
+|---|---|---|---|
+| Codex | Native state DB, archived and active rollouts, stored history projections, and cached Desktop catalogs. `thread/list` on installations without a readable state DB. | Paged native turns and items, with a read-only projection or rollout fallback, including compressed segments. Catalog-only sessions have titles and no local body. | `thread/resume` for local sessions |
+| Claude Code | scan `~/.claude/projects/**/*.jsonl` | parse the JSONL | `--resume <id>` |
+| Antigravity (CLI/ACP store) | ACP `session/list` | ACP `session/load` | same session |
+| Antigravity (desktop app store) | `~/.gemini/antigravity/conversation_summaries.db` | `conversations/<id>.db` (`steps` protobuf, decoded best-effort; text from the FTS tables) | read-only unless ACP can load it |
+| DeepSeek Harness | ACP inventory plus read-only V4 logs from the DSH session store. Archive state comes from the local DSH workspace registry and is overridden by explicit Arco choices. | V4 JSONL or Zstandard session logs, with ACP replay where supported. | ACP session/resume |
+| Devin | Read-only local SQLite inventory on Windows where available, otherwise ACP `session/list` | Read the saved main chain from SQLite when available, otherwise ACP `session/load`. | same session via ACP |
+| Kiro and custom ACP | ACP `session/list` | ACP `session/load`. Kiro's native JSONL can supply verified turn boundaries and elapsed time for matching replayed prompts. | native ACP capabilities |
+
+Foreign SQLite readers take no write or exclusive locks and create no files. A WAL database is read with `mode=ro`, using a shared read mark for the duration of one short batch in the Antigravity store. An unavailable WAL is retried on a subsequent scan. A database without a WAL can be opened with `immutable=1`. The index stores summaries and searchable text only and can be deleted at any time. A file watcher keeps threads that are being written by other apps fresh. Watching must not keep files locked on Windows.
+
+The core opens `index-v6.db` before serving requests. It creates the current schema without scanning or repairing a previous index generation. One worker per agent lists metadata and reads changed transcripts one at a time. The native mark and successfully indexed mark are separate, so interrupted work resumes on the next scan. Message text and item targets are replaced in the same transaction; item targets do not repeat the history fingerprint. File notifications trigger debounced scans, with polling for protocol sources and missed file events. Devin's local snapshot supports browsing and indexing while another process holds the native session or before ACP sign-in. Resuming still requires ACP sign-in and the native session lock.
+
+`ThreadSource` comes from the agent's own records, with one exception: a session Arco created or forked is remembered in `~/.arco/state.json` and keeps `ThreadSource::Arco` after the agent's store reports how it was launched (for example Claude's `sdk-cli` entrypoint). A Arco session is never internal. Internal means the native record says the session was non-interactive or a sub-agent; Arco does not infer it from prompt text, because wrapper conventions belong to the user, not to the product.
+
+`updatedAt` is the newest event timestamp recorded in the native session, not the file's modification time. Agents append untimestamped metadata (titles, tool lists, lineage) long after the conversation, so mtime is only a fallback when a record carries no timestamps.
+
+Historical `TurnEnd` items carry completion metadata supported by the source. A generic ACP replay can infer a boundary when a settled answer is followed by the next user input. Native completion events can also close the final turn. Timestamps, elapsed time and token usage are optional.
+
+## Git history and blame (read-only)
+
+`workspace.gitLog`, `workspace.gitCommit` and `workspace.gitBlame` run in the core with gitoxide (`gix`), on blocking worker threads, without the git binary. Status, diff and review still run `git` as before. A repository is discovered from the workspace and opened with its own and the user's configuration only: no system configuration (finding it on Windows runs `git`), no include files and no `GIT_*` environment overrides. The one exception is `core.autocrlf`, which Git for Windows sets system-wide: when neither the repository nor the user sets it, the system gitconfig file is read directly once per process (`/etc/gitconfig`, or `etc/gitconfig` beside Git for Windows), honouring `GIT_CONFIG_NOSYSTEM` and `GIT_CONFIG_SYSTEM`. Blame converts line endings with gitoxide's built-in pipeline and the `text`, `eol` and `binary` attributes, taking a `.gitattributes` missing from the work tree from the index as Git does; it reads the index once per index version and file, keeping only the `.gitattributes` entries on the file's path and the file's staged blob; filter drivers, text conversion and other configured commands are never run, objects are never fetched, and nothing is written. Remote clients reach only work trees inside known projects, and file paths are checked like `workspace.gitDiff`.
+
+Repository history walks once per repository and scope in date order with children first, using the commit-graph file when present (a shallow clone walks by commit time instead). The History list and the Graph page through the same kept rows. Graph lanes are laid out in the core as rows arrive. The lanes keep a map from awaited commit to lane and a set of free lanes, so placing a commit costs its parents' lookups rather than a scan of every lane. Every 256 rows the core keeps only the awaited commits and the next colour, and rebuilds the map and free set when it restores one, so any row window is drawn by replaying at most 256 rows. A page carries only the line segments that cross the requested lane window (at most 64 lanes), so a page of a graph with hundreds of branches stays as small as one with a few; the client shows the lanes that fit beside the titles, marks nodes outside them with an arrow at the edge, and moves the window with buttons, a sideways scroll or by selecting a commit. File history follows renames and Git's default merge simplification, scanning a bounded number of commits per request and resuming on the next. Blame starts from the work tree bytes, converted to what `git add` would store, and HEAD, so uncommitted lines have no commit, and caches 512-line blocks. It also returns the preview snapshot of the bytes it read, and the client pauses attributions when that differs from the text on screen. Both follow renames the way `git log --follow` does: only where a commit adds the followed file, and comparing it only with the files that commit deleted, so a commit that moves many files costs one comparison per deleted file. Commit details detect renames among all changed files, comparing contents only while added times deleted files stay under 10,000. Walks are replaced when HEAD or any ref moves, blame when HEAD or the file's bytes change, and unused walks are dropped after 30 seconds so their mapped pack and commit-graph files are released.
+
+## Background work
+
+An agent's tools can leave processes running after its turn ends (background shells, delegated agents). Each runtime records its existing child processes before the first user prompt. Live descendants that appear after that snapshot count as possible background work across turns and sessions on that runtime. Idle release waits for them because releasing the agent process ends its tree. `threads.detach` refuses with `background_work` until the client confirms with `force`. Every release is logged with its reason. Arco never prompts the agent when background work finishes; whether the agent resumes on its own is native behaviour.
+
+## Links between agents
+
+When an agent starts a delegated session, the child runtime stores it separately. The linker looks for the parent tool call using the following evidence.
+
+1. **Exact**. The agent's store names the parent, or the launch returned the child's session ID. A later read of the same background shell handle can supply this output for the launch.
+2. **Prompt**: the child's first user message is contained in the parent's command line or in a file that command read from stdin.
+3. **Heuristic**. A CLI invocation in the same working directory whose time window contains the child's start. A command Arco cannot interpret (a script, a wrapper) qualifies as a launch when it ran in the background or for at least 10 seconds; a non-interactive child in the same directory that started within 60 seconds of it, and while it was running, links when exactly one launch matches. No wrapper syntax is parsed.
+
+A link sets `ThreadSummary.parent` on the child and adds the child to `ToolCall.childThreadIds` on the parent's tool call. Links are recomputed incrementally as either side changes, so a running child shows up under the running tool call and streams as its file grows.
+
+Matching prefers exact evidence, then prompts, then matching directories and execution windows. Known timestamps rule out a child that started before the parent call. Ambiguous matches at the strongest tier stay unlinked unless the native store identifies a parent. Native sub-agent sessions appear under their parents when that relationship is available. Inline sidechains remain timeline items.
+
+`arco threads` lists indexed roots, including archived roots. `arco threads --children-of <id>` lists children. `arco threads --search <phrase>` searches titles and messages. `arco links` lists the tier and both thread IDs and titles.
+
+## Server and remote access
+
+- The server binds `127.0.0.1`. The desktop client can explicitly enable remote access and start Tailscale Serve on HTTPS port `8443` for the machine's Tailscale DNS name. Arco runs a process-scoped Serve entry in the background. Disabling remote access or exiting removes that entry. If the Serve process exits, Core clears its address and pending pairing code, disconnects its clients, and publishes the new status. Arco refuses to take an occupied port `8443`.
+- The host can instead explicitly allow one HTTPS origin served by an independently managed reverse proxy. The proxy forwards HTTP and WebSocket to the same loopback Core instance. A headless host can declare the origin with `arco serve --port … --remote-url …`. See [remote access](remote.md).
+- LAN access binds a second listener on the private IPv4 address of the interface that carries the default route (same port when free), serving the same app over plain HTTP. Requests on it are classified by the listener, never by `Host`: they must name that exact address, accept only an `http` origin, never reach local token exchange, and use the TCP peer for pairing limits (`X-Forwarded-For` is ignored). Stopping LAN access closes the listener and its sockets.
+- With `remoteResume` on, the server restarts the method kept in `state.json` (`remote`, cleared when the user stops remote access) at launch, retrying for about a minute while Tailscale or the network comes up; the last failure is reported as `resumeError`.
+- All HTTP routes and WebSocket upgrades check `Host` and any supplied `Origin`. The active remote authority must match the configured proxy or Arco's active Serve entry. Only the loopback origin supports local token exchange. Stopping remote access or switching its origin clears the pairing code and disconnects sockets on the old origin.
+- The desktop exchanges its bootstrap token for a local session token. Remote devices exchange a single-use, 10-minute code for a paired session token. Global and per-peer budgets apply to each pairing code. The core stores session hashes and validates the supplied token in `app.hello` or the HTTP bearer header. WebSockets must authenticate within four seconds. Disabling remote access or revoking a device closes its remote sockets. The local client can revoke its issued session tokens through `remote.revokeDevice` with device ID `local`.
+- HTTP endpoints: `GET /api/health`, `POST /api/auth/local`, `POST /api/auth/pair`, `GET /api/ws`, and the static UI with SPA fallback. Everything else goes over the WebSocket (see `docs/API.md`).
+- The UI is embedded in the binary from `apps/web/dist`. In development `ARCO_WEB_DIR` serves it from disk, and the Vite dev server proxies `/api` to the core.
+
+## Verifiable cleanliness
+
+1. **Raw view.** `threads.raw` returns the wire log, including the command line and the names of environment overrides used to start the agent. Environment override values are masked.
+2. **Footprint test.** An integration test runs full sessions against fake agents with `HOME`/`USERPROFILE` pointed at a temp directory, snapshots the tree before and after, and fails on any change outside `.arco` that the fake agent did not make itself.
+3. **No-injection test.** For every adapter, a test sends a prompt through a fake agent and asserts that the user text arrives byte-for-byte and that no system prompt, instruction, tool or MCP field is present in any outgoing message.
+4. **Orphan test.** Start agents, kill the core hard, assert no child survives.
+
+## Milestones
+
+- **M0** core skeleton, three adapters, `arco probe <agent>` (new session, one prompt, streaming, one permission round-trip, resume by id) with wire logs.
+- **M1** server + UI + desktop shell on Windows: new and continued threads for all four agents.
+- **M2** history for all four agents, filters, full-text search.
+- **M3** links between agents, live child sessions.
+- **M4** remote access: pairing, `tailscale serve`, phone layout, reconnect.
+- **M5** macOS and Linux builds, installers, `arco serve`, docs.

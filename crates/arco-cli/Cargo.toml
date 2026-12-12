@@ -1,0 +1,31 @@
+[package]
+name = "arco-cli"
+description = "Arco command-line interface"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[features]
+default = []
+claude = ["arco-core/claude"]
+codex = ["arco-core/codex"]
+acp = ["arco-core/acp"]
+antigravity-store = ["arco-core/antigravity-store"]
+
+[[bin]]
+name = "arco"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+open = "5"
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal"] }
+arco-agent-api = { path = "../arco-agent-api" }
+arco-core = { path = "../arco-core" }
+arco-proto = { path = "../arco-proto" }
+
+[dev-dependencies]
+tempfile = "3"

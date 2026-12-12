@@ -1,0 +1,62 @@
+[package]
+name = "arco-core"
+description = "Local Arco service and session manager"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[features]
+default = []
+claude = ["dep:arco-agent-claude"]
+codex = ["dep:arco-agent-codex", "dep:arco-store-antigravity", "dep:zstd"]
+acp = ["dep:arco-agent-acp", "dep:winreg", "dep:zstd"]
+antigravity-store = ["acp", "dep:arco-store-antigravity"]
+
+[dependencies]
+axum = { version = "0.8", features = ["ws"] }
+getrandom = "0.3"
+gix = { version = "0.90.0", default-features = false, features = ["blame", "max-performance", "sha1", "sha256"] }
+humantime = "2"
+ignore = "0.4"
+mime_guess = "2"
+notify = "8.2"
+rusqlite = { version = "0.43", default-features = false, features = ["bundled", "cache", "hooks"] }
+serde.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
+sha2 = "0.10"
+subtle = "2"
+tempfile = "3"
+tokio = { version = "1", features = ["fs", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
+arco-agent-api = { path = "../arco-agent-api" }
+arco-agent-acp = { path = "../arco-agent-acp", optional = true }
+arco-agent-claude = { path = "../arco-agent-claude", optional = true }
+arco-agent-codex = { path = "../arco-agent-codex", optional = true }
+arco-proto = { path = "../arco-proto" }
+arco-store-antigravity = { path = "../arco-store-antigravity", optional = true }
+zstd = { version = "0.13", default-features = false, optional = true }
+open = "5"
+base64 = "0.22"
+futures-util = "0.3"
+libloading = "0.8"
+tar = "0.4"
+bzip2-rs = "0.1"
+reqwest = { version = "0.13", default-features = false, features = ["stream", "multipart", "json", "native-tls"] }
+memchr = "2.8.3"
+arc-swap = "1.7.1"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
+tokio-tungstenite = "0.29"
+
+[[test]]
+name = "websocket"
+harness = false
+
+[target."cfg(windows)".dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_LibraryLoader", "Win32_System_Threading"] }
+winreg = { version = "0.55", optional = true }
+
+[target."cfg(unix)".dependencies]
+libc = "0.2"

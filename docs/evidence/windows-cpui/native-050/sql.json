@@ -1,0 +1,197 @@
+{
+  "python": "3.12.10",
+  "sqlite": "3.49.1",
+  "baseline": "SELECT min(started_at), max(coalesce(completed_at,started_at)), count(*) FROM thread_turns WHERE thread_id=?1",
+  "candidate": "SELECT thread_id, min(started_at), max(coalesce(completed_at, started_at)) FROM thread_turns WHERE thread_id IN (SELECT key FROM json_each(?1)) GROUP BY thread_id",
+  "data": [
+    {
+      "threads": 256,
+      "turns": 1024,
+      "indexed": false,
+      "matched": 256,
+      "old_ms": [
+        10.55,
+        10.286,
+        10.448,
+        10.556,
+        11.355
+      ],
+      "new_ms": [
+        1.024,
+        0.893,
+        0.776,
+        0.808,
+        1.108
+      ],
+      "old_plan": [
+        "SCAN thread_turns"
+      ],
+      "old_median": 10.55,
+      "new_plan": [
+        "SCAN thread_turns",
+        "LIST SUBQUERY 1",
+        "SCAN json_each VIRTUAL TABLE INDEX 1:",
+        "CREATE BLOOM FILTER",
+        "USE TEMP B-TREE FOR GROUP BY"
+      ],
+      "new_median": 0.893
+    },
+    {
+      "threads": 256,
+      "turns": 1024,
+      "indexed": true,
+      "matched": 256,
+      "old_ms": [
+        1.041,
+        0.861,
+        0.851,
+        0.877,
+        0.878
+      ],
+      "new_ms": [
+        0.66,
+        0.657,
+        0.607,
+        0.607,
+        0.626
+      ],
+      "old_plan": [
+        "SEARCH thread_turns USING INDEX turns_thread_id (thread_id=?)"
+      ],
+      "old_median": 0.877,
+      "new_plan": [
+        "SEARCH thread_turns USING INDEX turns_thread_id (thread_id=?)",
+        "LIST SUBQUERY 1",
+        "SCAN json_each VIRTUAL TABLE INDEX 1:",
+        "CREATE BLOOM FILTER"
+      ],
+      "new_median": 0.626
+    },
+    {
+      "threads": 512,
+      "turns": 2048,
+      "indexed": false,
+      "matched": 512,
+      "old_ms": [
+        43.475,
+        51.157,
+        54.824,
+        69.439,
+        93.322
+      ],
+      "new_ms": [
+        2.944,
+        2.487,
+        3.409,
+        3.461,
+        3.908
+      ],
+      "old_plan": [
+        "SCAN thread_turns"
+      ],
+      "old_median": 54.824,
+      "new_plan": [
+        "SCAN thread_turns",
+        "LIST SUBQUERY 1",
+        "SCAN json_each VIRTUAL TABLE INDEX 1:",
+        "CREATE BLOOM FILTER",
+        "USE TEMP B-TREE FOR GROUP BY"
+      ],
+      "new_median": 3.409
+    },
+    {
+      "threads": 512,
+      "turns": 2048,
+      "indexed": true,
+      "matched": 512,
+      "old_ms": [
+        2.763,
+        3.242,
+        3.191,
+        3.246,
+        3.096
+      ],
+      "new_ms": [
+        1.93,
+        1.829,
+        3.466,
+        3.317,
+        1.896
+      ],
+      "old_plan": [
+        "SEARCH thread_turns USING INDEX turns_thread_id (thread_id=?)"
+      ],
+      "old_median": 3.191,
+      "new_plan": [
+        "SEARCH thread_turns USING INDEX turns_thread_id (thread_id=?)",
+        "LIST SUBQUERY 1",
+        "SCAN json_each VIRTUAL TABLE INDEX 1:",
+        "CREATE BLOOM FILTER"
+      ],
+      "new_median": 1.93
+    },
+    {
+      "threads": 1024,
+      "turns": 4096,
+      "indexed": false,
+      "matched": 1024,
+      "old_ms": [
+        208.486,
+        185.68,
+        189.781,
+        188.177,
+        171.595
+      ],
+      "new_ms": [
+        5.76,
+        4.575,
+        3.956,
+        3.976,
+        3.58
+      ],
+      "old_plan": [
+        "SCAN thread_turns"
+      ],
+      "old_median": 188.177,
+      "new_plan": [
+        "SCAN thread_turns",
+        "LIST SUBQUERY 1",
+        "SCAN json_each VIRTUAL TABLE INDEX 1:",
+        "CREATE BLOOM FILTER",
+        "USE TEMP B-TREE FOR GROUP BY"
+      ],
+      "new_median": 3.976
+    },
+    {
+      "threads": 1024,
+      "turns": 4096,
+      "indexed": true,
+      "matched": 1024,
+      "old_ms": [
+        4.67,
+        3.618,
+        3.403,
+        3.322,
+        4.118
+      ],
+      "new_ms": [
+        2.604,
+        2.534,
+        3.223,
+        2.471,
+        2.574
+      ],
+      "old_plan": [
+        "SEARCH thread_turns USING INDEX turns_thread_id (thread_id=?)"
+      ],
+      "old_median": 3.618,
+      "new_plan": [
+        "SEARCH thread_turns USING INDEX turns_thread_id (thread_id=?)",
+        "LIST SUBQUERY 1",
+        "SCAN json_each VIRTUAL TABLE INDEX 1:",
+        "CREATE BLOOM FILTER"
+      ],
+      "new_median": 2.574
+    }
+  ]
+}

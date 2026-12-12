@@ -1,0 +1,13 @@
+[package]
+name = "arco-proto"
+description = "Wire contract between the Arco core and its UI clients"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+ts-rs = { version = "12", features = ["serde-json-impl", "no-serde-warnings"] }

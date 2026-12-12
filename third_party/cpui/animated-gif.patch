@@ -1,0 +1,272 @@
+diff --git a/crates/cpui/Cargo.toml b/crates/cpui/Cargo.toml
+index 1229b3a..41e901f 100644
+--- a/crates/cpui/Cargo.toml
++++ b/crates/cpui/Cargo.toml
+@@ -25,6 +25,7 @@ accesskit.workspace = true
+ accesskit_winit.workspace = true
+ zune-jpeg = { workspace = true, optional = true }
+ image-webp = { workspace = true, optional = true }
++gif = { version = "0.14", optional = true }
+ # Where lines may break.
+ icu_segmenter.workspace = true
+ fluent-bundle = { workspace = true, optional = true }
+@@ -40,6 +41,7 @@ png = []
+ jpeg = ["dep:zune-jpeg"]
+ # WebP decoding (`Bitmap::from_webp`).
+ webp = ["dep:image-webp"]
++gif = ["dep:gif"]
+ # Wraps Thai, Lao, Khmer and Myanmar between words; without it, anywhere between characters.
+ # Their dictionaries add about 1.1 MB to the program.
+ word-break = []
+diff --git a/crates/cpui/src/animated_gif.rs b/crates/cpui/src/animated_gif.rs
+new file mode 100644
+index 0000000..1dfd417
+--- /dev/null
++++ b/crates/cpui/src/animated_gif.rs
+@@ -0,0 +1,158 @@
++use std::io::{self, Cursor};
++use std::sync::Arc;
++use std::time::Duration;
++
++use gif::{ColorOutput, DecodeOptions, Decoder, DisposalMethod, Repeat};
++
++use crate::Bitmap;
++
++type Reader = Decoder<Cursor<Arc<[u8]>>>;
++
++/// A GIF decoded one frame at a time. Frames share the logical screen size.
++pub struct AnimatedGif {
++    source: Arc<[u8]>,
++    reader: Reader,
++    canvas: Vec<u8>,
++    previous: Option<Region>,
++    bitmap: Bitmap,
++    delay: Option<Duration>,
++    frames: usize,
++    repeats: u32,
++}
++
++struct Region {
++    x: usize,
++    y: usize,
++    w: usize,
++    h: usize,
++    disposal: DisposalMethod,
++    saved: Vec<u8>,
++}
++
++fn invalid(message: &'static str) -> gif::DecodingError {
++    io::Error::new(io::ErrorKind::InvalidData, message).into()
++}
++
++fn reader(source: &Arc<[u8]>) -> Result<Reader, gif::DecodingError> {
++    let mut options = DecodeOptions::new();
++    options.set_color_output(ColorOutput::RGBA);
++    options.check_frame_consistency(true);
++    options.read_info(Cursor::new(source.clone()))
++}
++
++impl AnimatedGif {
++    /// Decodes the first frame. The logical screen is limited to 64 MiB of RGBA.
++    pub fn decode(source: Arc<[u8]>) -> Result<Self, gif::DecodingError> {
++        let reader = reader(&source)?;
++        let (w, h) = (usize::from(reader.width()), usize::from(reader.height()));
++        let len = w
++            .checked_mul(h)
++            .and_then(|n| n.checked_mul(4))
++            .filter(|n| (1..=64 * 1024 * 1024).contains(n))
++            .ok_or_else(|| invalid("GIF logical screen exceeds the pixel budget"))?;
++        let mut image = Self {
++            source,
++            reader,
++            canvas: vec![0; len],
++            previous: None,
++            bitmap: Bitmap::from_rgba(1, 1, [0; 4].to_vec()).unwrap(),
++            delay: None,
++            frames: 0,
++            repeats: 0,
++        };
++        if !image.read_frame()? {
++            return Err(invalid("GIF contains no frames"));
++        }
++        Ok(image)
++    }
++
++    /// The composited frame at the logical screen size.
++    pub fn bitmap(&self) -> &Bitmap {
++        &self.bitmap
++    }
++
++    /// Time to keep the current frame, or None after playback ends.
++    pub fn delay(&self) -> Option<Duration> {
++        self.delay
++    }
++
++    /// Advances one frame, respecting transparency, disposal and GIF loop limits.
++    pub fn advance(&mut self) -> Result<(), gif::DecodingError> {
++        if self.delay.is_none() {
++            return Ok(());
++        }
++        self.delay = None;
++        if self.read_frame()? {
++            return Ok(());
++        }
++        let repeat = match self.reader.repeat() {
++            Repeat::Infinite => true,
++            Repeat::Finite(n) => self.repeats < u32::from(n),
++        };
++        if self.frames > 1 && repeat {
++            self.reader = reader(&self.source)?;
++            self.canvas.fill(0);
++            self.previous = None;
++            self.frames = 0;
++            self.repeats = self.repeats.saturating_add(1);
++            self.read_frame()?;
++        }
++        Ok(())
++    }
++
++    fn read_frame(&mut self) -> Result<bool, gif::DecodingError> {
++        let (width, height) = (self.reader.width(), self.reader.height());
++        let Some(f) = self.reader.read_next_frame()? else {
++            return Ok(false);
++        };
++        let stride = usize::from(width) * 4;
++        if let Some(p) = self.previous.take() {
++            for y in 0..p.h {
++                let start = (p.y + y) * stride + p.x * 4;
++                let row = &mut self.canvas[start..start + p.w * 4];
++                match p.disposal {
++                    DisposalMethod::Background => row.fill(0),
++                    DisposalMethod::Previous => {
++                        row.copy_from_slice(&p.saved[y * p.w * 4..(y + 1) * p.w * 4])
++                    }
++                    _ => {}
++                }
++            }
++        }
++        let mut rect = Region {
++            x: f.left.into(),
++            y: f.top.into(),
++            w: f.width.into(),
++            h: f.height.into(),
++            disposal: f.dispose,
++            saved: Vec::new(),
++        };
++        if rect.x + rect.w > usize::from(width) || rect.y + rect.h > usize::from(height) {
++            return Err(invalid("GIF frame exceeds logical screen"));
++        }
++        for y in 0..rect.h {
++            let start = (rect.y + y) * stride + rect.x * 4;
++            let row = &mut self.canvas[start..start + rect.w * 4];
++            if rect.disposal == DisposalMethod::Previous {
++                rect.saved.extend_from_slice(row);
++            }
++            let pixels = &f.buffer[y * rect.w * 4..(y + 1) * rect.w * 4];
++            for (dst, src) in row.chunks_exact_mut(4).zip(pixels.chunks_exact(4)) {
++                if src[3] != 0 {
++                    dst.copy_from_slice(src);
++                }
++            }
++        }
++        let delay_ms = if f.delay < 2 {
++            100
++        } else {
++            u64::from(f.delay) * 10
++        };
++        self.delay = Some(Duration::from_millis(delay_ms));
++        self.bitmap = Bitmap::from_rgba(width.into(), height.into(), self.canvas.clone())
++            .ok_or_else(|| invalid("invalid GIF pixel count"))?;
++        self.frames += 1;
++        self.previous = Some(rect);
++        Ok(true)
++    }
++}
+diff --git a/crates/cpui/src/lib.rs b/crates/cpui/src/lib.rs
+index 3ca3ec8..3506121 100644
+--- a/crates/cpui/src/lib.rs
++++ b/crates/cpui/src/lib.rs
+@@ -111,6 +111,10 @@ mod guides {
+ mod access;
+ mod action;
+ mod app;
++#[cfg(feature = "gif")]
++mod animated_gif;
++#[cfg(feature = "gif")]
++pub use animated_gif::AnimatedGif;
+ mod clipboard;
+ mod context;
+ mod date;
+diff --git a/crates/cpui/src/ui/image.rs b/crates/cpui/src/ui/image.rs
+index ef8dbd5..3fb425a 100644
+--- a/crates/cpui/src/ui/image.rs
++++ b/crates/cpui/src/ui/image.rs
+@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
+
+ use super::{Element, Kind, Response, Ui, Widget};
+ use crate::element::Content;
++use crate::input::KeySet;
+ use crate::style::{Sizing, Style};
+
+ /// A bitmap of non-premultiplied RGBA pixels in rows. Clones share the data.
+@@ -275,6 +276,7 @@ pub struct Image {
+     width: Sizing,
+     height: Sizing,
+     alt: Range<u32>,
++    actionable: bool,
+ }
+
+ impl<'a> Ui<'a> {
+@@ -296,12 +298,18 @@ impl<'a> Ui<'a> {
+             width: Sizing::Fit,
+             height: Sizing::Fit,
+             alt: 0..0,
++            actionable: false,
+         };
+         Element::new(self, image)
+     }
+ }
+
+ impl Element<'_, '_, Image> {
++    /// Makes this image an accessible, keyboard-activatable button with the given label.
++    pub fn button(self, label: impl fmt::Display) -> Self {
++        self.alt(label).with(|image| image.actionable = true)
++    }
++
+     /// The accessible name. Without it the image is decorative and not announced.
+     ///
+     /// # Examples
+@@ -375,13 +383,28 @@ impl Element<'_, '_, Image> {
+ impl Widget for Image {
+     fn show(self, ui: &mut Ui<'_>) -> Response {
+         let id = ui.next_id(Kind::Image);
+-        let response = ui.respond(id);
+-        let style = Style::default().w(self.width).h(self.height);
++        let mut response = ui.respond(id);
++        let mut style = Style::default().w(self.width).h(self.height);
++        if self.actionable {
++            let (focused, ring) = ui.take_focus(id, KeySet::ACTIVATE);
++            if ui.activated(focused) {
++                response.activate();
++            }
++            style = style.focus_ring(&ui.ctx.theme, ring);
++        }
+         let content = (self.bitmap.width as f32, self.bitmap.height as f32);
+         let node = ui.leaf(style, content, Content::Image(self.bitmap));
+-        ui.decoration(id, node);
+-        if !self.alt.is_empty() {
+-            ui.describe(id, node, accesskit::Role::Image).label = self.alt;
++        if self.actionable {
++            ui.interactive(id, node);
++            let disabled = ui.disabled;
++            let access = ui.describe(id, node, accesskit::Role::Button);
++            access.label = self.alt;
++            access.disabled = disabled;
++        } else {
++            ui.decoration(id, node);
++            if !self.alt.is_empty() {
++                ui.describe(id, node, accesskit::Role::Image).label = self.alt;
++            }
+         }
+         response
+     }

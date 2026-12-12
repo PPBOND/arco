@@ -1,0 +1,317 @@
+use std::{
+    collections::{BTreeMap, HashSet},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+};
+
+use arco_agent_acp::AcpAgent;
+use arco_agent_api::{
+    Agent, AgentError, AgentOptions, EventSink, Result, Session, SessionPage, SessionRecord,
+    StartRequest, Transcript, async_trait,
+};
+use arco_proto::{
+    AgentInfo, ThreadSource,
+    rpc::{AuthenticateResult, ErrorCode},
+};
+use arco_store_antigravity::Store;
+
+use crate::{bad_request, internal};
+
+pub(crate) struct Antigravity {
+    acp: AcpAgent,
+    roots: [PathBuf; 2],
+    acp_records: Mutex<Vec<SessionRecord>>,
+}
+
+impl Antigravity {
+    pub(crate) fn new(acp: AcpAgent, home: PathBuf) -> Self {
+        let gemini = home.join(".gemini");
+        Self {
+            acp,
+            roots: [gemini.join("antigravity"), gemini.join("antigravity-cli")],
+            acp_records: Mutex::default(),
+        }
+    }
+
+    async fn acp_list(&self) -> Result<Option<Vec<SessionRecord>>> {
+        let mut sessions = Vec::new();
+        let mut cursor = None;
+        let mut seen = HashSet::new();
+        loop {
+            let page = self.acp.list(cursor).await?;
+            if page.incomplete {
+                return Ok(None);
+            }
+            sessions.extend(page.sessions);
+            let Some(next) = page.next_cursor else {
+                return Ok(Some(sessions));
+            };
+            if !seen.insert(next.clone()) {
+                return Err(internal("ACP returned a repeated history cursor"));
+            }
+            cursor = Some(next);
+        }
+    }
+
+    async fn list_combined(&self, use_acp: bool) -> Result<SessionPage> {
+        let roots = self.roots.clone();
+        let disk = arco_agent_api::blocking::run("antigravity.history.inventory", move || {
+            Ok(roots.map(|root| Store::open(root).list_with_native_activity()))
+        });
+        let (disk, acp) = tokio::join!(disk, async {
+            if use_acp {
+                self.acp_list().await
+            } else {
+                Ok(None)
+            }
+        });
+        if let Ok(Some(records)) = &acp {
+            self.acp_records.lock().unwrap().clone_from(records);
+        }
+        let mut sessions: BTreeMap<_, _> = self
+            .acp_records
+            .lock()
+            .unwrap()
+            .iter()
+            .cloned()
+            .map(|record| (record.native_id.clone(), record))
+            .collect();
+        let mut disk_error = None;
+        for result in disk? {
+            match result {
+                Ok(records) => {
+                    for (mut record, native_activity) in records {
+                        if let Some(acp) = sessions.get(&record.native_id) {
+                            merge_acp_record(&mut record, native_activity, acp);
+                        }
+                        sessions.insert(record.native_id.clone(), record);
+                    }
+                }
+                Err(error) => disk_error = Some(error),
+            }
+        }
+        let incomplete = disk_error.is_some() || (use_acp && !matches!(&acp, Ok(Some(_))));
+        if let Err(error) = acp {
+            if sessions.is_empty() {
+                return Err(disk_error.unwrap_or(error));
+            }
+        }
+        let mut sessions: Vec<_> = sessions.into_values().collect();
+        sessions.sort_by(|left, right| {
+            right
+                .updated_at
+                .cmp(&left.updated_at)
+                .then_with(|| left.native_id.cmp(&right.native_id))
+        });
+        Ok(SessionPage {
+            sessions,
+            next_cursor: None,
+            incomplete,
+        })
+    }
+
+    async fn read_saved(&self, native_id: &str) -> Result<Option<Transcript>> {
+        let roots = self.roots.clone();
+        let id = native_id.to_owned();
+        arco_agent_api::blocking::run("antigravity.history.read", move || {
+            arco_store_antigravity::read_saved(&roots, &id)
+        })
+        .await
+    }
+}
+
+fn merge_acp_record(record: &mut SessionRecord, native_activity: Option<i64>, acp: &SessionRecord) {
+    if record.source != ThreadSource::Desktop {
+        record.resumable = acp.resumable;
+    }
+    record.model = record.model.take().or_else(|| acp.model.clone());
+    let acp_activity = (acp.updated_at != 0)
+        .then_some(acp.updated_at)
+        .or(acp.created_at);
+    record.updated_at = native_activity
+        .max(acp_activity)
+        .unwrap_or(record.updated_at);
+}
+
+#[async_trait]
+impl Agent for Antigravity {
+    fn id(&self) -> &str {
+        self.acp.id()
+    }
+
+    fn snapshot(&self) -> Option<AgentInfo> {
+        let mut info = self.acp.snapshot()?;
+        info.capabilities.list_sessions |= self.roots.iter().any(|path| path.is_dir());
+        Some(info)
+    }
+
+    async fn info(&self) -> AgentInfo {
+        let mut info = self.acp.info().await;
+        info.capabilities.list_sessions |= self.roots.iter().any(|path| path.is_dir());
+        info
+    }
+
+    async fn authenticate(&self, method_id: &str) -> Result<AuthenticateResult> {
+        self.acp.authenticate(method_id).await
+    }
+
+    fn options_need_session(&self) -> bool {
+        true
+    }
+
+    fn prepare_options_on_cache_miss(&self) -> bool {
+        self.acp.prepare_options_on_cache_miss()
+    }
+
+    async fn options(
+        &self,
+        cwd: Option<&Path>,
+        selected: &BTreeMap<String, String>,
+    ) -> Result<AgentOptions> {
+        self.acp.options(cwd, selected).await
+    }
+
+    async fn prepare_options(
+        &self,
+        cwd: Option<&Path>,
+        selected: &BTreeMap<String, String>,
+    ) -> Result<AgentOptions> {
+        self.acp.prepare_options(cwd, selected).await
+    }
+
+    async fn list(&self, cursor: Option<String>) -> Result<SessionPage> {
+        if cursor.is_some() {
+            return Err(bad_request("Antigravity does not return a list cursor"));
+        }
+        self.list_combined(true).await
+    }
+
+    async fn list_without_runtime(&self) -> Result<Option<SessionPage>> {
+        self.list_combined(false).await.map(Some)
+    }
+
+    async fn read(&self, native_id: &str, cwd: Option<&Path>) -> Result<Transcript> {
+        let saved = self.read_saved(native_id).await;
+        if let Ok(Some(transcript)) = saved {
+            return Ok(transcript);
+        }
+        self.acp
+            .read(native_id, cwd)
+            .await
+            .map_err(|error| match saved {
+                Err(saved) => AgentError::new(
+                    error.code,
+                    format!("{}; local history: {}", error.message, saved.message),
+                ),
+                Ok(_) => error,
+            })
+    }
+
+    async fn read_without_runtime(&self, native_id: &str) -> Result<Option<Transcript>> {
+        match self.read_saved(native_id).await {
+            Err(error) if error.code == ErrorCode::Busy => Ok(None),
+            result => result,
+        }
+    }
+
+    async fn start(&self, req: StartRequest, sink: EventSink) -> Result<Arc<dyn Session>> {
+        self.acp.start(req, sink).await
+    }
+
+    async fn attach(
+        &self,
+        native_id: &str,
+        cwd: Option<&Path>,
+        sink: EventSink,
+    ) -> Result<Arc<dyn Session>> {
+        self.acp.attach(native_id, cwd, sink).await
+    }
+
+    async fn shutdown(&self) {
+        self.acp.shutdown().await;
+    }
+
+    async fn maintain(&self) {
+        self.acp.maintain().await;
+    }
+
+    fn runtime_running(&self) -> bool {
+        self.acp.runtime_running()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_cli_records_inherit_protocol_resumability() {
+        let acp = SessionRecord {
+            native_id: "conversation".into(),
+            title: "Conversation".into(),
+            preview: None,
+            cwd: None,
+            created_at: None,
+            updated_at: 2,
+            source: ThreadSource::Unknown,
+            origin: None,
+            model: Some("model".into()),
+            resumable: true,
+            parent_native_id: None,
+            internal: false,
+        };
+        for (source, resumable) in [(ThreadSource::Desktop, false), (ThreadSource::Cli, true)] {
+            let mut disk = SessionRecord {
+                source,
+                resumable: false,
+                model: None,
+                updated_at: 1,
+                ..acp.clone()
+            };
+            merge_acp_record(&mut disk, Some(1), &acp);
+            assert_eq!(disk.resumable, resumable);
+            assert_eq!(disk.model, acp.model);
+            assert_eq!(disk.updated_at, 2);
+            disk.updated_at = 3;
+            merge_acp_record(&mut disk, None, &acp);
+            assert_eq!(disk.updated_at, 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn saved_empty_conversations_open_without_the_agent() {
+        let home = tempfile::tempdir().unwrap();
+        let conversations = home.path().join(".gemini/antigravity-cli/conversations");
+        std::fs::create_dir_all(&conversations).unwrap();
+        rusqlite::Connection::open(conversations.join("0000-1.db"))
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE steps (idx integer PRIMARY KEY, step_type integer, \
+                 status integer, step_payload blob, error_details blob)",
+            )
+            .unwrap();
+        std::fs::write(conversations.join("0000-2.db"), b"not a database").unwrap();
+        let spec = arco_agent_acp::SpawnSpec::new(home.path().join("missing-agy.exe"));
+        let agent = Antigravity::new(
+            AcpAgent::new("antigravity", "Antigravity", spec),
+            home.path().to_owned(),
+        );
+
+        assert!(agent.prepare_options_on_cache_miss());
+        assert!(agent.read("0000-1", None).await.unwrap().items.is_empty());
+        let indexed = agent.read_without_runtime("0000-1").await.unwrap();
+        assert!(indexed.is_some_and(|transcript| transcript.items.is_empty()));
+
+        let error = agent.read("0000-2", None).await.unwrap_err();
+        assert_eq!(error.code, ErrorCode::AgentUnavailable);
+        assert!(
+            error
+                .message
+                .contains("; local history: antigravity store:"),
+            "{}",
+            error.message
+        );
+        let error = agent.read_without_runtime("0000-2").await.unwrap_err();
+        assert_eq!(error.code, ErrorCode::Internal);
+    }
+}

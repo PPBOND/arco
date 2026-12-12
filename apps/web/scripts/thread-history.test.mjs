@@ -1,0 +1,118 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { scrollAnchorDelta } from "../src/components/chat/timelineScroll.ts";
+import { lowerBound } from "../src/lib/lowerBound.ts";
+import { prependHistory, readOlderBatch, THREAD_PAGE_SIZE } from "../src/state/threadHistory.ts";
+import { emitLiveText, resetThreadEvents, subscribeThreadText, threadEvents } from "../src/state/liveText.ts";
+
+test("loading 30,000 messages copies a linear number of items and keeps their order", async () => {
+  const total = 30_000;
+  const history = Array.from({ length: total }, (_, index) => ({ id: String(index), ordinal: index }));
+  let items = history.slice(-THREAD_PAGE_SIZE);
+  const known = new Map(items.map((item) => [item.id, item]));
+  let copied = 0;
+  let batches = 0;
+  let requests = 0;
+
+  while (items.length < total) {
+    const previous = items.length;
+    const batch = await readOlderBatch({
+      before: items[0].ordinal,
+      loadedCount: items.length,
+      isCurrent: () => true,
+      isKnown: (id) => known.has(id),
+      fetchPage: async (before, limit) => {
+        requests += 1;
+        assert(limit <= 1_000);
+        const start = Math.max(0, before - limit);
+        return { items: history.slice(start, before), hasMore: start > 0 };
+      },
+    });
+    items = prependHistory(items, batch.pages, known);
+    assert(items.length > previous);
+    copied += items.length;
+    batches += 1;
+  }
+
+  assert.deepEqual(items, history);
+  assert(copied <= total * 4, `copied ${copied} entries`);
+  assert(batches < 16, `committed ${batches} batches`);
+  assert(requests < 45, `made ${requests} page requests`);
+  assert.equal(lowerBound(items, (item) => item.ordinal >= 15_000), 15_000);
+  assert.equal(lowerBound(items, (item) => item.ordinal >= total), total);
+  console.log(`Batches: ${batches}; requests: ${requests}; copied entries: ${copied}`);
+});
+
+test("a jump handles sparse ordinals and overlaps, and discards an abandoned response", async () => {
+  const current = [{ id: "last", ordinal: 400 }];
+  const known = new Map(current.map((item) => [item.id, item]));
+  const requests = [];
+  const batch = await readOlderBatch({
+    before: 400,
+    loadedCount: 1,
+    through: 6,
+    isCurrent: () => true,
+    isKnown: (id) => known.has(id),
+    fetchPage: async (before) => {
+      requests.push(before);
+      return before === 400
+        ? { items: [{ id: "a", ordinal: 55 }, { id: "last", ordinal: 400 }], hasMore: true }
+        : { items: [{ id: "old", ordinal: 6 }, { id: "a", ordinal: 55 }], hasMore: false };
+    },
+  });
+  assert.deepEqual(requests, [400, 55]);
+  assert.deepEqual(prependHistory(current, batch.pages, known).map((item) => item.ordinal), [6, 55, 400]);
+  assert.equal(prependHistory(current, [[{ id: "old", ordinal: 6 }]], known), current);
+
+  let currentGeneration = true;
+  const abandoned = await readOlderBatch({
+    before: 6,
+    loadedCount: 3,
+    isCurrent: () => currentGeneration,
+    isKnown: () => false,
+    fetchPage: async () => {
+      currentGeneration = false;
+      return { items: [{ id: "stale", ordinal: 3 }], hasMore: false };
+    },
+  });
+  assert.equal(abandoned, null);
+  assert(!known.has("stale"));
+});
+
+test("restoring an anchor keeps a collapsed message within the viewport", () => {
+  const scroller = { getBoundingClientRect: () => ({ top: 100 }) };
+  const row = { getBoundingClientRect: () => ({ top: 120, height: 180 }) };
+  assert.equal(scrollAnchorDelta(scroller, row, -3760), 20);
+  assert.equal(scrollAnchorDelta(scroller, row, -20), 40);
+  assert.equal(scrollAnchorDelta(scroller, row, 10), 10);
+});
+
+test("streaming keeps the latest text synchronously and notifies once per frame", () => {
+  const frames = [];
+  const previous = globalThis.requestAnimationFrame;
+  globalThis.requestAnimationFrame = (callback) => frames.push(callback);
+  const threadId = "fixture:live";
+  const initial = { id: "answer", type: "agent_message", text: "", streaming: true, ordinal: 1 };
+  resetThreadEvents(threadId, [initial], 0);
+  let notified = 0;
+  const unsubscribe = subscribeThreadText(threadId, () => { notified += 1; });
+  try {
+    emitLiveText(threadId, { ...initial, text: "First" });
+    emitLiveText(threadId, { ...initial, text: "First second" });
+    assert.equal(threadEvents.get(threadId).changed.get(initial.id).text, "First second");
+    assert.equal(notified, 0);
+    assert.equal(frames.length, 1);
+    frames.shift()();
+    assert.equal(notified, 1);
+
+    emitLiveText(threadId, { ...initial, text: "Previous snapshot" });
+    resetThreadEvents(threadId, [initial], 3);
+    frames.shift()();
+    assert.equal(notified, 1);
+  } finally {
+    unsubscribe();
+    threadEvents.delete(threadId);
+    if (previous === undefined) delete globalThis.requestAnimationFrame;
+    else globalThis.requestAnimationFrame = previous;
+  }
+});

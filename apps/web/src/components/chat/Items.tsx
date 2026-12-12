@@ -1,0 +1,735 @@
+import {
+  BotIcon,
+  CheckIcon,
+  CircleAlertIcon,
+  CircleCheckIcon,
+  CircleDashedIcon,
+  CircleDotIcon,
+  CopyIcon,
+  FileIcon,
+  FilePenIcon,
+  FileTextIcon,
+  FolderInputIcon,
+  GitForkIcon,
+  GlobeIcon,
+  HandIcon,
+  InfoIcon,
+  LightbulbIcon,
+  ListTodoIcon,
+  PencilIcon,
+  PlugIcon,
+  SearchIcon,
+  TerminalIcon,
+  Trash2Icon,
+  TriangleAlertIcon,
+  Undo2Icon,
+  WrenchIcon,
+  XIcon,
+} from "~/components/icons";
+import { memo, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { client } from "~/api/client";
+import type { ItemOf, Question, ToolKind } from "~/api/types";
+import { htmlLangTag, type Translate, useLang, useT } from "~/i18n";
+import { clockTime, formatDuration, formatTokens } from "~/lib/format";
+import { cn, copyText } from "~/lib/utils";
+import { streamText } from "~/state/liveText";
+import { actions, useStore } from "~/state/store";
+import { AgentIcon } from "../AgentIcon";
+import { Button } from "../ui/button";
+import { Tip } from "../ui/overlay";
+import { Kbd, Spinner } from "../ui/primitives";
+import { ZoomableImage } from "../ui/ZoomableImage";
+import { ChildOutcome, exitCodeOf } from "./ChildOutcome";
+import { Markdown, StreamingMarkdown } from "./Markdown";
+import { useUnobservedBefore } from "./threadContext";
+import { useFindReveal } from "./threadFind";
+import { DiffBlock, JsonBlock, TerminalBlock, TextBlock, diffStats } from "./ToolDetails";
+import { WorkLogDetails, WorkLogRow } from "./WorkLog";
+
+const toolIcons: Record<ToolKind, typeof WrenchIcon> = {
+  read: FileTextIcon,
+  edit: FilePenIcon,
+  delete: Trash2Icon,
+  move: FolderInputIcon,
+  search: SearchIcon,
+  execute: TerminalIcon,
+  think: LightbulbIcon,
+  fetch: GlobeIcon,
+  agent: BotIcon,
+  mcp: PlugIcon,
+  other: WrenchIcon,
+};
+
+function Timestamp({ ts }: { ts: number | null }) {
+  const lang = useLang();
+  if (!ts) return null;
+  return (
+    <span className="hidden shrink-0 text-2xs tabular-nums text-muted-foreground/70 opacity-0 transition-opacity group-hover/timeline-row:opacity-100 sm:inline">
+      {clockTime(ts, false, htmlLangTag(lang))}
+    </span>
+  );
+}
+
+const COLLAPSE_HEIGHT_PX = 176;
+
+function CollapsibleUserText({ itemId, text }: { itemId: string; text: string }) {
+  const t = useT();
+  const innerRef = useRef<HTMLDivElement>(null);
+  const [overflowing, setOverflowing] = useState<boolean | null>(null);
+  const [expanded, setExpanded] = useState(false);
+  useFindReveal((id) => id === itemId, () => setExpanded(true));
+
+  useLayoutEffect(() => {
+    const el = innerRef.current;
+    if (!el) return;
+    const measure = () => setOverflowing(el.scrollHeight > COLLAPSE_HEIGHT_PX + 12);
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [text]);
+
+  return (
+    <>
+      <div
+        className={cn(
+          overflowing === null && !expanded && "max-h-[188px] overflow-hidden",
+          overflowing &&
+            !expanded &&
+            "max-h-44 overflow-hidden [mask-image:linear-gradient(to_bottom,black_calc(100%-1.75rem),transparent)]",
+        )}
+      >
+        <div ref={innerRef} data-find-text className="chat-prose whitespace-pre-wrap break-words text-sm leading-relaxed">
+          {text}
+        </div>
+      </div>
+      {overflowing ? (
+        <Button
+          size="xs"
+          variant="ghost-muted"
+          aria-expanded={expanded}
+          className="mt-1 -ms-1.5 h-6 text-xs"
+          onClick={() => setExpanded((v) => !v)}
+        >
+          {expanded ? t("item.showLess") : t("item.showFull")}
+        </Button>
+      ) : null}
+    </>
+  );
+}
+
+export const UserMessage = memo(function UserMessage({
+  item,
+  onEdit,
+  onRewindFiles,
+}: {
+  item: ItemOf<"user_message">;
+  onEdit?: () => void;
+  onRewindFiles?: () => void;
+}) {
+  const t = useT();
+  const [copied, setCopied] = useState(false);
+  const text = item.content.map((block) => (block.type === "text" ? block.text : "")).join("\n");
+  const images = item.content.filter((block) => block.type === "image");
+  const files = item.content.filter((block) => block.type === "file");
+  return (
+    <div className="group flex flex-col items-end gap-1">
+      {images.length > 0 ? (
+        <div className="flex max-w-[80%] flex-wrap justify-end gap-1.5">
+          {images.map((image, index) => {
+            const src = image.data ? `data:${image.mimeType};base64,${image.data}` : image.uri;
+            return src ? <ZoomableImage key={index} src={src} alt={t("item.image")} className="max-h-40 max-w-56 rounded-xl border object-contain" /> : null;
+          })}
+        </div>
+      ) : null}
+      {text ? (
+        <div className="min-w-0 max-w-[80%] rounded-2xl bg-message px-4 py-2.5 text-message-foreground">
+          <CollapsibleUserText itemId={item.id} text={text} />
+          {files.length > 0 ? (
+            <div className="mt-2 flex flex-wrap gap-1.5">
+              {files.map((file, index) =>
+                file.type === "file" ? (
+                  <span key={index} className="inline-flex max-w-full items-center gap-1 rounded-md bg-background/60 px-1.5 py-0.5 font-mono text-xs text-muted-foreground">
+                    <FileIcon className="size-3 shrink-0" />
+                    <span className="truncate">{file.path}</span>
+                  </span>
+                ) : null,
+              )}
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+      <div className="flex items-center gap-1.5 pe-1 text-xs tabular-nums text-muted-foreground opacity-0 transition-opacity focus-within:opacity-100 group-hover:opacity-100 pointer-coarse:opacity-100">
+        <span>{clockTime(item.ts)}</span>
+        <Button
+          size="icon-xs"
+          variant="ghost-muted"
+          className="size-5"
+          aria-label={t("common.copy")}
+          onClick={() => {
+            void copyText(text).then(() => {
+              setCopied(true);
+              setTimeout(() => setCopied(false), 1200);
+            });
+          }}
+        >
+          {copied ? <CheckIcon className="size-3" /> : <CopyIcon className="size-3" />}
+        </Button>
+        {onRewindFiles ? (
+          <Tip label={t("history.rewindFiles")}>
+            <Button size="icon-xs" variant="ghost-muted" className="size-5" aria-label={t("history.rewindFiles")} onClick={onRewindFiles}>
+              <Undo2Icon className="size-3" />
+            </Button>
+          </Tip>
+        ) : null}
+        {onEdit ? (
+          <Tip label={t("history.rollback")}>
+            <Button size="icon-xs" variant="ghost-muted" className="size-5" aria-label={t("history.rollback")} onClick={onEdit}>
+              <PencilIcon className="size-3" />
+            </Button>
+          </Tip>
+        ) : null}
+      </div>
+    </div>
+  );
+});
+
+export const AgentMessage = memo(function AgentMessage({ item, source }: { item: ItemOf<"agent_message">; source: object }) {
+  return (
+    <div data-find-text data-agent-passage className="min-w-0 px-0.5 text-sm leading-relaxed text-foreground">
+      {item.text ? (item.streaming
+        ? <StreamingMarkdown text={item.text} source={source} append={streamText(item)} className="streaming" />
+        : <Markdown text={item.text} previewImages />) : null}
+      {item.streaming && !item.text ? <span className="inline-block h-3.5 w-1.5 animate-pulse rounded-[1px] bg-foreground/55" /> : null}
+    </div>
+  );
+});
+
+/** While thinking streams, the newest heading (or sentence) shows progress; afterwards the start. */
+function reasoningPreview(text: string, streaming: boolean) {
+  const flat = (value: string) => value.replace(/\*\*/g, "").replace(/\s+/g, " ").trim();
+  if (!streaming) return flat(text);
+  const heading = [...text.matchAll(/^[ \t]*\*\*(.+?)\*\*[ \t]*$/gm)].at(-1)?.[1];
+  if (heading) return flat(heading);
+  const paragraph = text.split(/\n\s*\n/).map(flat).filter(Boolean).at(-1) ?? "";
+  let start = 0;
+  let previous = 0;
+  for (let index = 0; index < paragraph.length - 1; index += 1) {
+    const char = paragraph[index]!;
+    if ("。！？".includes(char) || (".!?".includes(char) && paragraph[index + 1] === " ")) {
+      previous = start;
+      start = index + 1;
+    }
+  }
+  const last = paragraph.slice(start).trim();
+  return start > 0 && last.length < 12 ? paragraph.slice(previous).trim() : last;
+}
+
+export const Reasoning = memo(function Reasoning({ item, source }: { item: ItemOf<"reasoning">; source: object }) {
+  const t = useT();
+  const [open, setOpen] = useState(false);
+  const detailsRef = useRef<HTMLDivElement>(null);
+  const following = useRef(true);
+  const append = item.streaming ? streamText(item) : undefined;
+  const preview = reasoningPreview(item.streaming ? append?.tail ?? item.text.slice(-4096) : item.text, item.streaming);
+  useLayoutEffect(() => {
+    const details = detailsRef.current;
+    if (details && item.streaming && following.current) details.scrollTop = details.scrollHeight;
+  }, [item.text, item.streaming, open]);
+  return (
+    <WorkLogRow
+      icon={<LightbulbIcon className="size-4" />}
+      expanded={open && !!preview}
+      onToggle={
+        preview
+          ? () => {
+              following.current = true;
+              setOpen(!open);
+            }
+          : undefined
+      }
+      label={
+        <span className="flex min-w-0 items-baseline gap-1.5">
+          <span className={cn("shrink-0 text-foreground/80", item.streaming && "live-tool-shine")}>
+            {item.streaming ? t("item.thinking") : t("item.thought")}
+          </span>
+          {!open && preview ? <span className="min-w-0 truncate text-muted-foreground">{preview}</span> : null}
+        </span>
+      }
+      trailing={<Timestamp ts={item.ts} />}
+    >
+      {open && preview ? (
+        <WorkLogDetails
+          ref={detailsRef}
+          onScroll={(event) => {
+            const details = event.currentTarget;
+            following.current = details.scrollHeight - details.scrollTop - details.clientHeight < 24;
+          }}
+          className="max-h-96 overflow-auto text-sm text-muted-foreground"
+        >
+          <div data-agent-passage>
+            {item.streaming ? <StreamingMarkdown text={item.text} source={source} append={append} /> : <Markdown text={item.text} />}
+          </div>
+        </WorkLogDetails>
+      ) : null}
+    </WorkLogRow>
+  );
+});
+
+const SHELL_WRAPPER =
+  /^"?(?:[^"]*[\\/])?(?:pwsh|powershell|bash|sh|zsh|cmd)(?:\.exe)?"?\s+(?:-(?:NoProfile|NoLogo|NonInteractive)\s+)*(?:-Command|-c|-lc|\/c)\s+([\s\S]+)$/i;
+
+/** Agents often run commands through a shell wrapper; show the command the user cares about. */
+export function unwrapShell(command: string) {
+  const match = SHELL_WRAPPER.exec(command.trim());
+  if (!match) return command;
+  const inner = match[1]!.trim();
+  const quote = inner[0];
+  return (quote === '"' || quote === "'") && inner.endsWith(quote) && inner.length > 1 ? inner.slice(1, -1) : inner;
+}
+
+function toolTitle(item: ItemOf<"tool_call">) {
+  if (item.kind === "execute") {
+    const lines = unwrapShell(item.title).split("\n").filter((line) => line.trim());
+    return lines.length > 1 ? `${lines[0]} …` : (lines[0] ?? item.title);
+  }
+  const diffs = item.content.filter((block) => block.type === "diff");
+  if (item.kind === "edit" && diffs.length > 0 && !/[./\\]/.test(item.title)) {
+    const names = diffs.map((block) => (block as { path: string }).path.split(/[\\/]/).at(-1) ?? block.path);
+    return `${item.title} · ${names.slice(0, 3).join(", ")}${names.length > 3 ? ` +${names.length - 3}` : ""}`;
+  }
+  return item.title;
+}
+
+function toolSummary(item: ItemOf<"tool_call">) {
+  const stats = diffStats(item.content);
+  if (stats.additions + stats.deletions === 0) return null;
+  return (
+    <span className="shrink-0 font-mono text-xs tabular-nums">
+      <span className="text-diff-addition-foreground">+{stats.additions}</span>{" "}
+      <span className="text-diff-deletion-foreground">−{stats.deletions}</span>
+    </span>
+  );
+}
+
+function ToolCallContent({ item, threadId, running }: {
+  item: ItemOf<"tool_call">; threadId: string; running: boolean;
+}) {
+  const t = useT();
+  const deferred = item.content.some((block) => block.type === "terminal" && block.outputDeferred);
+  const [attempt, retry] = useState(0);
+  const [result, setResult] = useState<{
+    item: ItemOf<"tool_call">;
+    attempt: number;
+    full: ItemOf<"tool_call"> | null;
+  }>();
+  useEffect(() => {
+    if (!deferred) return;
+    let cancelled = false;
+    client().request("threads.items", { threadId, before: item.ordinal + 1, limit: 1 })
+      .then(({ items: [full] }) => {
+        if (cancelled) return;
+        const sameItem = full?.type === "tool_call" && full.id === item.id && full.ordinal === item.ordinal;
+        setResult({ item, attempt, full: sameItem ? full : null });
+      })
+      .catch(() => {
+        if (!cancelled) setResult({ item, attempt, full: null });
+      });
+    return () => { cancelled = true; };
+  }, [deferred, item, threadId, attempt]);
+  const loaded = result?.item === item && result.attempt === attempt ? result : undefined;
+  const content = loaded?.full?.content ?? item.content;
+  return (
+    <>
+      {content.map((block, index) => {
+        switch (block.type) {
+          case "terminal":
+            return <TerminalBlock key={index} command={block.command && unwrapShell(block.command)} output={block.output} exitCode={block.exitCode} running={running} />;
+          case "diff":
+            return <DiffBlock key={index} block={block} />;
+          case "text":
+            return <TextBlock key={index} text={block.text} />;
+          case "image":
+            return block.data ? <ZoomableImage key={index} src={`data:${block.mimeType};base64,${block.data}`} alt={t("item.image")} className="max-h-64 max-w-full rounded-lg border" /> : null;
+        }
+      })}
+      {deferred && !loaded ? <Spinner className="size-3.5" /> : null}
+      {deferred && loaded?.full === null ? (
+        <button type="button" onClick={() => retry((count) => count + 1)} className="self-start text-xs text-muted-foreground hover:text-foreground hover:underline">
+          {t("common.retry")}
+        </button>
+      ) : null}
+    </>
+  );
+}
+
+export const ToolCallRow = memo(function ToolCallRow({ item, threadId }: { item: ItemOf<"tool_call">; threadId: string }) {
+  const t = useT();
+  const [open, setOpen] = useState(false);
+  const [showRaw, setShowRaw] = useState(false);
+  const Icon = toolIcons[item.kind] ?? WrenchIcon;
+  const unobservedBefore = useUnobservedBefore();
+  const running = item.status === "in_progress" && item.ordinal > unobservedBefore;
+  const failed = item.status === "failed";
+  const exitCode = failed ? exitCodeOf(item) : null;
+  const expandable = item.content.length > 0 || item.input !== null || item.output !== null;
+  return (
+    <div>
+      <WorkLogRow
+        icon={running ? <Spinner className="size-3.5" /> : <Icon className={cn("size-4", failed && "text-error")} />}
+        expanded={open}
+        onToggle={expandable ? () => setOpen(!open) : undefined}
+        label={
+          <span title={item.title} className={cn(failed ? "text-destructive-foreground" : "text-secondary-label", running && "live-tool-shine")}>
+            {toolTitle(item)}
+          </span>
+        }
+        trailing={
+          <>
+            {toolSummary(item)}
+            {item.status === "pending" ? <span className="shrink-0 text-xs text-warning-foreground">{t("item.pending")}</span> : null}
+            {item.status === "cancelled" ? <span className="shrink-0 text-xs text-muted-foreground">{t("item.stop.cancelled")}</span> : null}
+            {exitCode !== null ? <span className="shrink-0 text-xs tabular-nums text-error-foreground">{t("item.exitCode", { code: exitCode })}</span> : null}
+            {failed ? <XIcon className="size-3 shrink-0 text-error" aria-label={t("item.failed")} /> : null}
+            <Timestamp ts={item.ts} />
+          </>
+        }
+      >
+        {open ? (
+          <WorkLogDetails>
+            <ToolCallContent item={item} threadId={threadId} running={running} />
+            {item.input !== null || item.output !== null ? (
+              showRaw ? (
+                <>
+                  {item.input !== null ? <JsonBlock label={`${t("item.input")}${item.name ? ` · ${item.name}` : ""}`} value={item.input} /> : null}
+                  {item.output !== null ? <JsonBlock label={t("item.output")} value={item.output} /> : null}
+                </>
+              ) : (
+                <button type="button" onClick={() => setShowRaw(true)} className="self-start text-xs text-muted-foreground hover:text-foreground hover:underline">
+                  {t("item.raw")} ({item.name ?? item.kind})
+                </button>
+              )
+            ) : null}
+          </WorkLogDetails>
+        ) : null}
+      </WorkLogRow>
+      {item.childThreadIds.map((childId) => (
+        <ChildSessionCapsule key={childId} threadId={childId} call={item} callRunning={running} />
+      ))}
+    </div>
+  );
+});
+
+function ChildSessionCapsule({ threadId, call, callRunning }: { threadId: string; call: ItemOf<"tool_call">; callRunning: boolean }) {
+  const t = useT();
+  const summary = useStore((s) => s.threads[threadId] ?? s.open[threadId]?.summary);
+  const agentId = summary?.agentId ?? threadId.split(":")[0]!;
+  const agent = useStore((s) => s.agents.find((a) => a.id === agentId));
+  const active = useStore((s) => s.rightDrawer?.kind === "child" && s.rightDrawer.threadId === threadId);
+  return (
+    <button
+      type="button"
+      data-child-capsule={threadId}
+      aria-pressed={active}
+      onClick={() => actions.openChildDrawer(threadId)}
+      className={cn(
+        "group/capsule my-1 ms-7 flex w-[calc(100%-1.75rem)] min-w-0 cursor-pointer items-center gap-2 rounded-lg border bg-card/60 px-2.5 py-1.5 text-left text-sm transition-colors hover:bg-accent/60 dark:bg-white/[0.015]",
+        active && "border-ring/50 bg-accent/70 ring-1 ring-ring/25",
+      )}
+    >
+      <AgentIcon agentId={agentId} className="size-4 shrink-0" />
+      <span className="shrink-0 font-medium">{t("item.delegatedTo", { agent: agent?.name ?? agentId })}</span>
+      <span className="min-w-0 flex-1 truncate text-muted-foreground">{summary?.title}</span>
+      <ChildOutcome child={summary} call={call} callRunning={callRunning} />
+      <span className="shrink-0 text-xs text-muted-foreground group-hover/capsule:text-foreground">{t("item.inspect")}</span>
+    </button>
+  );
+}
+
+export const PlanCard = memo(function PlanCard({ item }: { item: ItemOf<"plan"> }) {
+  const t = useT();
+  const done = item.entries.filter((entry) => entry.status === "completed").length;
+  return (
+    <div className="rounded-xl border bg-card/60 px-3 py-2.5 dark:bg-white/[0.015]">
+      <div className="mb-1.5 flex items-center gap-2 text-sm">
+        <ListTodoIcon className="size-4 text-icon-muted" />
+        <span className="font-medium">{t("item.plan")}</span>
+        <span className="text-xs text-muted-foreground">{t("item.planProgress", { done, total: item.entries.length })}</span>
+      </div>
+      <ol className="flex flex-col gap-1">
+        {item.entries.map((entry, index) => (
+          <li key={index} className="flex items-start gap-2 text-sm leading-relaxed">
+            {entry.status === "completed" ? (
+              <CircleCheckIcon className="mt-1 size-3.5 shrink-0 text-success" />
+            ) : entry.status === "in_progress" ? (
+              <CircleDotIcon className="mt-1 size-3.5 shrink-0 text-info" />
+            ) : (
+              <CircleDashedIcon className="mt-1 size-3.5 shrink-0 text-muted-foreground" />
+            )}
+            <span className={cn(entry.status === "completed" ? "text-muted-foreground line-through decoration-muted-foreground/40" : entry.status === "in_progress" ? "font-medium" : "text-foreground/80")}>
+              {entry.content}
+            </span>
+          </li>
+        ))}
+      </ol>
+    </div>
+  );
+});
+
+function resolutionLabel(item: ItemOf<"request">, t: Translate) {
+  const resolution = item.resolution;
+  if (!resolution) return null;
+  if (resolution.type === "cancelled") return t("request.cancelled");
+  if (resolution.type === "answered") {
+    const answers = Object.values(resolution.answers).flat().join(", ");
+    return answers ? `${t("request.answered")}: ${answers}` : t("request.answered");
+  }
+  const option = item.body.type === "permission" ? item.body.options.find((o) => o.id === resolution.optionId) : null;
+  return t("request.chosen", { label: option?.label ?? resolution.optionId });
+}
+
+export const RequestItem = memo(function RequestItem({ item, threadId, shortcuts }: { item: ItemOf<"request">; threadId: string; shortcuts?: boolean }) {
+  const t = useT();
+  if (item.resolution) {
+    const rejected =
+      item.resolution.type === "cancelled" ||
+      (item.resolution.type === "selected" &&
+        item.body.type === "permission" &&
+        item.body.options.find((o) => o.id === (item.resolution as { optionId: string }).optionId)?.kind.startsWith("reject"));
+    return (
+      <WorkLogRow
+        icon={<HandIcon className="size-4" />}
+        label={
+          <span className="flex min-w-0 items-baseline gap-1.5">
+            <span className="min-w-0 truncate">{item.title}</span>
+            <span className={cn("shrink-0", rejected ? "text-destructive-foreground" : "text-foreground")}>{resolutionLabel(item, t)}</span>
+          </span>
+        }
+        trailing={<Timestamp ts={item.ts} />}
+      />
+    );
+  }
+  return (
+    <div className="overflow-hidden rounded-xl border border-warning/40 bg-warning-surface/60 shadow-composer">
+      <div className="flex items-start gap-2.5 px-3.5 pt-3">
+        <HandIcon className="mt-0.5 size-4 shrink-0 text-warning-foreground" />
+        <div className="min-w-0 flex-1">
+          <div className="text-xs font-medium text-warning-foreground">{t("request.waiting")}</div>
+          <div className="mt-0.5 text-sm font-medium text-foreground">{item.title}</div>
+          {item.detail ? (
+            <pre className="mt-2 max-h-40 overflow-auto whitespace-pre-wrap break-words rounded-lg border bg-background/70 px-2.5 py-1.5 font-mono text-xs text-foreground/90">
+              {item.detail}
+            </pre>
+          ) : null}
+        </div>
+      </div>
+      {item.body.type === "permission" ? (
+        <div className="flex flex-wrap gap-2 px-3.5 pt-3 pb-3 ps-10">
+          {item.body.options.map((option, index) => (
+            <Button
+              key={option.id}
+              size="sm"
+              variant={option.kind.startsWith("reject") ? "outline" : index === 0 ? "default" : "outline"}
+              onClick={() => void actions.respond(threadId, item.requestId, { type: "selected", optionId: option.id })}
+            >
+              {option.label}
+              {shortcuts && index < 9 ? (
+                <Kbd className="-me-1 h-4 min-w-4 bg-current/12 px-1 text-[10px] text-current opacity-70 max-sm:hidden">{index + 1}</Kbd>
+              ) : null}
+            </Button>
+          ))}
+        </div>
+      ) : (
+        <QuestionsForm item={item} questions={item.body.questions} threadId={threadId} />
+      )}
+    </div>
+  );
+});
+
+function QuestionsForm({ item, questions, threadId }: { item: ItemOf<"request">; questions: Question[]; threadId: string }) {
+  const t = useT();
+  const [answers, setAnswers] = useState<Record<string, string[]>>({});
+  const [free, setFree] = useState<Record<string, string>>({});
+  const complete = questions.every((q) => (answers[q.id]?.length ?? 0) > 0 || (free[q.id] ?? "").trim());
+  const toggle = (question: Question, label: string) => {
+    const current = answers[question.id] ?? [];
+    const next = question.multiSelect ? (current.includes(label) ? current.filter((l) => l !== label) : [...current, label]) : [label];
+    setAnswers({ ...answers, [question.id]: next });
+  };
+  return (
+    <form
+      className="flex flex-col gap-4 px-3.5 pt-3 pb-3 ps-10"
+      onSubmit={(event) => {
+        event.preventDefault();
+        const result: Record<string, string[]> = {};
+        for (const question of questions) {
+          const text = (free[question.id] ?? "").trim();
+          result[question.id] = [...(answers[question.id] ?? []), ...(text ? [text] : [])];
+        }
+        void actions.respond(threadId, item.requestId, { type: "answered", answers: result });
+      }}
+    >
+      {questions.map((question) => (
+        <fieldset key={question.id} className="flex flex-col gap-1.5">
+          <legend className="mb-1.5 text-sm">
+            {question.header ? <span className="me-1.5 text-xs font-medium uppercase tracking-wide text-muted-foreground">{question.header}</span> : null}
+            <span className="text-foreground">{question.text}</span>
+          </legend>
+          <div className="flex flex-wrap gap-1.5">
+            {question.choices.map((choice) => {
+              const selected = answers[question.id]?.includes(choice.label) ?? false;
+              return (
+                <button
+                  key={choice.label}
+                  type="button"
+                  aria-pressed={selected}
+                  onClick={() => toggle(question, choice.label)}
+                  className={cn(
+                    "flex min-w-0 flex-col items-start rounded-lg border px-2.5 py-1.5 text-left text-sm transition-colors",
+                    selected ? "border-primary/60 bg-primary/8 text-foreground ring-1 ring-primary/30" : "border-input bg-background/70 hover:bg-accent",
+                  )}
+                >
+                  <span className="flex items-center gap-1.5 font-medium">
+                    {question.multiSelect ? (
+                      <span className={cn("flex size-3.5 items-center justify-center rounded-[3px] border", selected && "border-primary bg-primary text-primary-foreground")}>
+                        {selected ? <CheckIcon className="size-2.5" /> : null}
+                      </span>
+                    ) : null}
+                    {choice.label}
+                  </span>
+                  {choice.description ? <span className="text-xs text-muted-foreground">{choice.description}</span> : null}
+                </button>
+              );
+            })}
+          </div>
+          {question.allowFreeText ? (
+            <input
+              value={free[question.id] ?? ""}
+              onChange={(event) => setFree({ ...free, [question.id]: event.target.value })}
+              placeholder={t("request.otherPlaceholder")}
+              className="h-8 w-full max-w-sm rounded-md border border-input bg-background/70 px-2.5 text-sm outline-none placeholder:text-placeholder focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/24"
+            />
+          ) : null}
+        </fieldset>
+      ))}
+      <div className="flex gap-2">
+        <Button size="sm" type="submit" disabled={!complete}>
+          {t("request.submit")}
+        </Button>
+        <Button size="sm" type="button" variant="ghost-muted" onClick={() => void actions.respond(threadId, item.requestId, { type: "cancelled" })}>
+          {t("request.dismiss")}
+        </Button>
+      </div>
+    </form>
+  );
+}
+
+export const NoticeRow = memo(function NoticeRow({ item }: { item: ItemOf<"notice"> }) {
+  const Icon = item.level === "error" ? CircleAlertIcon : item.level === "warning" ? TriangleAlertIcon : InfoIcon;
+  return (
+    <WorkLogRow
+      icon={<Icon className={cn("size-4", item.level === "error" ? "text-error" : item.level === "warning" ? "text-warning" : "text-info")} />}
+      label={
+        <span className={cn(item.level === "error" ? "text-error-foreground" : item.level === "warning" ? "text-warning-foreground" : "text-secondary-label")}>
+          {item.text}
+        </span>
+      }
+      trailing={<Timestamp ts={item.ts} />}
+    />
+  );
+});
+
+function CopyAnswerButton({ readAnswer }: { readAnswer: () => string }) {
+  const t = useT();
+  const [copied, setCopied] = useState(false);
+  return (
+    <Tip label={copied ? t("common.copied") : t("item.copyAnswer")}>
+      <Button
+        size="icon-xs"
+        variant="ghost-muted"
+        aria-label={t("item.copyAnswer")}
+        onClick={() => {
+          void copyText(readAnswer()).then(() => {
+            setCopied(true);
+            setTimeout(() => setCopied(false), 1200);
+          });
+        }}
+      >
+        {copied ? <CheckIcon className="size-3.5 text-success" /> : <CopyIcon className="size-3.5" />}
+      </Button>
+    </Tip>
+  );
+}
+
+/** Copy for an answer whose native history recorded no turn end. */
+export const AnswerFooter = memo(function AnswerFooter({ readAnswer }: { readAnswer: () => string }) {
+  return (
+    <div className="group/turn-footer flex items-center gap-2 px-0.5 pt-0.5 text-[11px] text-muted-foreground/75">
+      <div className="flex items-center gap-0.5 opacity-60 transition-opacity hover:opacity-100 focus-within:opacity-100 group-hover/turn-footer:opacity-100 pointer-coarse:opacity-100">
+        <CopyAnswerButton readAnswer={readAnswer} />
+      </div>
+    </div>
+  );
+});
+
+export const TurnEnd = memo(function TurnEnd({
+  item,
+  readAnswer,
+  isLast,
+  onFork,
+  forkLabel,
+}: {
+  item: ItemOf<"turn_end">;
+  readAnswer?: () => string;
+  isLast?: boolean;
+  onFork?: () => void;
+  forkLabel?: string;
+}) {
+  const t = useT();
+  const forkText = forkLabel ?? t("item.forkFromHere");
+  const stopLabel = item.stopReason !== "end_turn" ? t(`item.stop.${item.stopReason}`) : null;
+  const duration = item.durationMs != null ? t("item.turnEnd", { duration: formatDuration(item.durationMs) }) : null;
+  const tokens =
+    item.usage && (item.usage.input != null || item.usage.output != null)
+      ? t("item.turnTokens", { input: formatTokens(item.usage.input), output: formatTokens(item.usage.output) })
+      : null;
+  const hasCopy = !!readAnswer;
+  if (!stopLabel && !duration && !tokens && !hasCopy && !onFork) return null;
+
+  const meta = duration ?? tokens;
+  return (
+    <div className="group/turn-footer flex items-center gap-2 px-0.5 pt-0.5 text-[11px] tabular-nums text-muted-foreground/75">
+      {stopLabel ? (
+        <span className={cn("font-medium", item.stopReason === "error" ? "text-error-foreground" : "text-warning-foreground")}>
+          {stopLabel}
+        </span>
+      ) : null}
+      {hasCopy || onFork ? (
+        <div
+          className={cn(
+            "flex items-center gap-0.5 transition-opacity hover:opacity-100 focus-within:opacity-100 group-hover/turn-footer:opacity-100 pointer-coarse:opacity-100",
+            isLast ? "opacity-75" : "opacity-60",
+          )}
+        >
+          {readAnswer ? <CopyAnswerButton readAnswer={readAnswer} /> : null}
+          {onFork ? (
+            <Tip label={forkText}>
+              <Button size="icon-xs" variant="ghost-muted" aria-label={forkText} onClick={onFork}>
+                <GitForkIcon className="size-3.5" />
+              </Button>
+            </Tip>
+          ) : null}
+        </div>
+      ) : null}
+      {meta ? (
+        duration && tokens ? (
+          <Tip label={tokens}>
+            <span className="cursor-default select-none">{duration}</span>
+          </Tip>
+        ) : (
+          <span className="select-none">{meta}</span>
+        )
+      ) : null}
+    </div>
+  );
+});

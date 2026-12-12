@@ -1,0 +1,826 @@
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    path::PathBuf,
+};
+
+use serde_json::{json, Value};
+use arco_agent_api::{codex_internal_source, ItemDraft, Result, SessionRecord, Transcript};
+use arco_proto::{
+    ContentBlock, ItemKind, MentionKind, MentionTarget, NoticeLevel, PlanEntry, PlanStatus,
+    RateLimit, StopReason, ThreadSource, TokenUsage, ToolCall, ToolContent, ToolKind, ToolLocation,
+    ToolStatus,
+};
+
+use crate::bad_request;
+
+pub(crate) fn string(value: &Value, key: &str) -> Option<String> {
+    value[key].as_str().map(str::to_owned)
+}
+
+pub(crate) fn display_path(path: &str) -> String {
+    if let Some(unc) = path.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else {
+        path.strip_prefix(r"\\?\").unwrap_or(path).to_owned()
+    }
+}
+
+pub(crate) fn command_text(command: &str) -> String {
+    let Some((program, args)) = command
+        .strip_prefix('"')
+        .and_then(|text| text.split_once('"'))
+    else {
+        return command.to_owned();
+    };
+    if program.as_bytes().get(1) == Some(&b':')
+        || program.starts_with(r"\\\\")
+        || program.starts_with(r"\\?\")
+    {
+        let program = if program.starts_with(r"\\?\") {
+            program.to_owned()
+        } else {
+            program.replace(r"\\", r"\")
+        };
+        return format!("\"{}\"{args}", display_path(&program));
+    }
+    command.to_owned()
+}
+
+pub(crate) fn array(value: &Value) -> &[Value] {
+    value.as_array().map_or(&[], Vec::as_slice)
+}
+
+pub(crate) fn millis(value: &Value) -> Option<i64> {
+    value.as_i64().and_then(|seconds| seconds.checked_mul(1000))
+}
+
+/// Codex has no structured file mention. Its `mention` input selects skills, plugins and apps, and
+/// a path ending in `SKILL.md` selects that skill. As in the Codex TUI, a mentioned file reaches the
+/// agent as the path in the text.
+pub(crate) fn without_file_hints(mut content: Vec<ContentBlock>) -> Vec<ContentBlock> {
+    content.retain(|block| !matches!(block, ContentBlock::File { .. }));
+    content
+}
+
+pub(crate) fn input(content: Vec<ContentBlock>) -> Result<Value> {
+    let items: Result<Vec<_>> = content
+        .into_iter()
+        .filter_map(|block| {
+            Some(Ok(match block {
+                ContentBlock::Text { text } => {
+                    json!({"type": "text", "text": text, "text_elements": []})
+                }
+                ContentBlock::Image {
+                    data: Some(data),
+                    mime_type,
+                    ..
+                } => {
+                    json!({"type": "image", "url": format!("data:{mime_type};base64,{data}")})
+                }
+                ContentBlock::Image { uri: Some(url), .. } => {
+                    json!({"type": "image", "url": url})
+                }
+                ContentBlock::Image { .. } => {
+                    return Some(Err(bad_request("Codex image requires data or a URI")))
+                }
+                ContentBlock::File { .. } => return None,
+            }))
+        })
+        .collect();
+    Ok(json!(items?))
+}
+
+pub fn image_content(url: &str) -> ContentBlock {
+    if let Some((mime, data)) = url
+        .strip_prefix("data:")
+        .and_then(|value| value.split_once(";base64,"))
+    {
+        ContentBlock::Image {
+            mime_type: mime.into(),
+            data: Some(data.into()),
+            uri: None,
+        }
+    } else {
+        ContentBlock::Image {
+            mime_type: String::new(),
+            data: None,
+            uri: Some(url.into()),
+        }
+    }
+}
+
+pub fn user_content(input: &Value) -> Option<ContentBlock> {
+    Some(match input["type"].as_str()? {
+        "text" => ContentBlock::Text {
+            text: string(input, "text")?,
+        },
+        "image" => image_content(input["url"].as_str().or_else(|| input["fileId"].as_str())?),
+        "localImage" => ContentBlock::Image {
+            mime_type: String::new(),
+            data: None,
+            uri: string(input, "path"),
+        },
+        "mention" | "skill" => ContentBlock::File {
+            path: display_path(input["path"].as_str()?),
+            name: string(input, "name"),
+        },
+        _ => return None,
+    })
+}
+
+pub(crate) fn record(thread: &Value) -> Option<SessionRecord> {
+    let source = &thread["source"];
+    if arco_agent_api::codex_web_source(source) {
+        return None;
+    }
+    let originator = string(thread, "originator");
+    let origin_key = originator
+        .as_deref()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let source_kind = match (origin_key.as_str(), source.as_str()) {
+        // Threads started under a former name keep that client name in Codex's store.
+        ("arco" | "verre" | "vetro", _) => ThreadSource::Arco,
+        ("codex desktop" | "codex_desktop" | "codex_app" | "codex app", _) => ThreadSource::Desktop,
+        (_, Some("exec")) | ("codex_exec", _) => ThreadSource::Exec,
+        (_, Some("cli")) | ("codex_cli_rs", _) => ThreadSource::Cli,
+        (_, Some("vscode")) | ("codex_vscode", _) => ThreadSource::Ide,
+        _ => ThreadSource::Unknown,
+    };
+    let origin = originator.or_else(|| {
+        source
+            .as_str()
+            .map(str::to_owned)
+            .or_else(|| string(source, "custom"))
+            .or_else(|| source.as_object().map(|_| source.to_string()))
+    });
+    let preview = string(thread, "preview").filter(|value| !value.is_empty());
+    let record = SessionRecord {
+        native_id: string(thread, "id")?,
+        title: string(thread, "name")
+            .filter(|value| !value.is_empty())
+            .or_else(|| preview.clone())
+            .unwrap_or_else(|| "Codex thread".into()),
+        preview,
+        cwd: thread["cwd"].as_str().map(display_path).map(PathBuf::from),
+        created_at: millis(&thread["createdAt"]),
+        updated_at: millis(&thread["updatedAt"]).unwrap_or_default(),
+        source: source_kind,
+        origin,
+        model: string(thread, "model"),
+        resumable: thread["ephemeral"] != true,
+        parent_native_id: string(thread, "parentThreadId")
+            .or_else(|| string(&source["subagent"]["thread_spawn"], "parent_thread_id")),
+        internal: codex_internal_source(source),
+    };
+    Some(record.classify("codex"))
+}
+
+pub(crate) fn transcript(thread: &Value) -> Transcript {
+    let mut items = Vec::new();
+    for turn in array(&thread["turns"]) {
+        let Some(id) = turn["id"].as_str() else {
+            continue;
+        };
+        for raw in array(&turn["items"]) {
+            if let Some(item) = item(raw, Some(id), false) {
+                items.push(item);
+            }
+        }
+        if let Some(end) = turn_end(turn, None) {
+            items.push(end);
+        }
+    }
+    Transcript {
+        items,
+        ..Transcript::default()
+    }
+}
+
+pub(crate) fn item(raw: &Value, turn_id: Option<&str>, streaming: bool) -> Option<ItemDraft> {
+    let item_type = raw["type"].as_str()?;
+    let Some(id) = raw["id"].as_str() else {
+        arco_agent_api::drift::report("codex", "item without id", Some(item_type));
+        return None;
+    };
+    let kind = match item_type {
+        "userMessage" => ItemKind::UserMessage {
+            content: array(&raw["content"])
+                .iter()
+                .filter_map(user_content)
+                .collect(),
+        },
+        "agentMessage" => ItemKind::AgentMessage {
+            text: string(raw, "text").filter(|text| !text.is_empty())?,
+            streaming,
+        },
+        "reasoning" => ItemKind::Reasoning {
+            text: reasoning_text(raw),
+            streaming,
+        },
+        "plan" => ItemKind::Plan {
+            entries: plan_text(raw["text"].as_str().unwrap_or_default()),
+        },
+        "hookPrompt" => notice(NoticeLevel::Info, "Codex hook prompt", raw),
+        "contextCompaction" => notice(NoticeLevel::Info, "Codex compacted the context", raw),
+        "enteredReviewMode" | "exitedReviewMode" => notice(NoticeLevel::Info, "Codex review", raw),
+        item_type => match tool(item_type, id, raw, streaming) {
+            Some(tool) => ItemKind::ToolCall(tool),
+            None => {
+                arco_agent_api::drift::report("codex", "app-server item", Some(item_type));
+                return None;
+            }
+        },
+    };
+    Some(ItemDraft {
+        id: id.into(),
+        ts: raw["startedAtMs"]
+            .as_i64()
+            .or_else(|| raw["completedAtMs"].as_i64()),
+        turn_id: turn_id.map(str::to_owned),
+        kind,
+    })
+}
+
+pub(crate) fn reasoning_text(raw: &Value) -> String {
+    array(&raw["summary"])
+        .iter()
+        .chain(array(&raw["content"]))
+        .filter_map(Value::as_str)
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+pub(crate) fn plan_text(text: &str) -> Vec<PlanEntry> {
+    (!text.is_empty())
+        .then(|| PlanEntry {
+            content: text.into(),
+            status: PlanStatus::Pending,
+        })
+        .into_iter()
+        .collect()
+}
+
+pub(crate) fn plan_steps(raw: &Value) -> Vec<PlanEntry> {
+    array(raw)
+        .iter()
+        .filter_map(|entry| {
+            Some(PlanEntry {
+                content: string(entry, "step")?,
+                status: match entry["status"].as_str() {
+                    Some("completed") => PlanStatus::Completed,
+                    Some("inProgress") => PlanStatus::InProgress,
+                    _ => PlanStatus::Pending,
+                },
+            })
+        })
+        .collect()
+}
+
+fn tool(item_type: &str, id: &str, raw: &Value, streaming: bool) -> Option<ToolCall> {
+    let mut tool = ToolCall {
+        call_id: id.into(),
+        kind: ToolKind::Other,
+        name: string(raw, "tool"),
+        title: item_type.into(),
+        status: match raw["status"].as_str() {
+            Some("inProgress") => ToolStatus::InProgress,
+            Some("failed" | "declined" | "interrupted") => ToolStatus::Failed,
+            Some("completed") => ToolStatus::Completed,
+            _ if streaming => ToolStatus::InProgress,
+            _ => ToolStatus::Completed,
+        },
+        input: non_null(&raw["arguments"]),
+        output: non_null(&raw["result"]).or_else(|| non_null(&raw["error"])),
+        content: Vec::new(),
+        locations: Vec::new(),
+        child_thread_ids: Vec::new(),
+    };
+    match item_type {
+        "commandExecution" => {
+            tool.kind = ToolKind::Execute;
+            let command = raw["command"].as_str().map(command_text);
+            let cwd = raw["cwd"].as_str().map(display_path);
+            tool.title = command.clone().unwrap_or_else(|| "Run command".into());
+            tool.input = Some(json!({"command": command, "cwd": cwd}));
+            tool.content.push(ToolContent::Terminal {
+                command,
+                cwd,
+                output: string(raw, "aggregatedOutput").unwrap_or_default(),
+                output_deferred: None,
+                exit_code: raw["exitCode"]
+                    .as_i64()
+                    .and_then(|code| i32::try_from(code).ok()),
+            });
+        }
+        "fileChange" => {
+            tool.kind = ToolKind::Edit;
+            tool.title = "Edit files".into();
+            tool.content = diffs(&raw["changes"]);
+            tool.locations = locations(&raw["changes"]);
+        }
+        "mcpToolCall" => {
+            tool.kind = ToolKind::Mcp;
+            let server = raw["server"].as_str().unwrap_or("MCP");
+            let name = raw["tool"].as_str().unwrap_or("tool");
+            tool.title = format!("{server}: {name}");
+            tool.content = array(&raw["result"]["content"])
+                .iter()
+                .filter_map(mcp_content)
+                .collect();
+        }
+        "dynamicToolCall" => {
+            tool.title = string(raw, "tool").unwrap_or_else(|| "Tool call".into());
+            tool.output = non_null(&raw["contentItems"]);
+        }
+        "webSearch" => {
+            tool.kind = ToolKind::Search;
+            tool.title = string(raw, "query")
+                .filter(|query| !query.is_empty())
+                .unwrap_or_else(|| "Web search".into());
+            tool.input = Some(json!({"query": raw["query"], "action": raw["action"]}));
+        }
+        "collabAgentToolCall" => {
+            tool.kind = ToolKind::Agent;
+            tool.title = string(raw, "tool").unwrap_or_else(|| "Collaborate with agent".into());
+            tool.input = non_null(&raw["prompt"]);
+            tool.output = non_null(&raw["agentsStates"]);
+            if raw["tool"] == "spawnAgent" {
+                tool.child_thread_ids = array(&raw["receiverThreadIds"])
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(|id| format!("codex:{id}"))
+                    .collect();
+            }
+        }
+        "subAgentActivity" => {
+            tool.kind = ToolKind::Agent;
+            tool.title = string(raw, "kind").unwrap_or_else(|| "Sub-agent activity".into());
+            tool.output = Some(raw.clone());
+            if let Some(id) = raw["agentThreadId"].as_str() {
+                tool.child_thread_ids = vec![format!("codex:{id}")];
+            }
+        }
+        "imageView" => {
+            tool.kind = ToolKind::Read;
+            tool.title = "View image".into();
+            tool.locations = locations(&json!([raw]));
+        }
+        _ => return None,
+    }
+    Some(tool)
+}
+
+fn mcp_content(raw: &Value) -> Option<ToolContent> {
+    match raw["type"].as_str()? {
+        "text" => Some(ToolContent::Text {
+            text: string(raw, "text")?,
+        }),
+        "image" => Some(ToolContent::Image {
+            mime_type: string(raw, "mimeType")?,
+            data: string(raw, "data")?,
+        }),
+        _ => None,
+    }
+}
+
+fn non_null(raw: &Value) -> Option<Value> {
+    (!raw.is_null()).then(|| raw.clone())
+}
+
+pub(crate) fn diffs(raw: &Value) -> Vec<ToolContent> {
+    array(raw)
+        .iter()
+        .filter_map(|change| {
+            let diff = string(change, "diff");
+            let kind = change["kind"]["type"].as_str().or(change["kind"].as_str());
+            let (old_text, new_text, unified) = match kind {
+                Some("add") => (None, diff, None),
+                Some("delete") => (diff, None, None),
+                _ if change["oldText"].is_string() || change["newText"].is_string() => {
+                    (string(change, "oldText"), string(change, "newText"), None)
+                }
+                _ if diff
+                    .as_ref()
+                    .is_some_and(|text| text.lines().any(|line| line.starts_with("@@ "))) =>
+                {
+                    (None, None, diff)
+                }
+                _ => {
+                    let (mut previous, mut next) = (String::new(), String::new());
+                    for line in diff.as_deref().unwrap_or_default().split_inclusive('\n') {
+                        if let Some(removed) = line.strip_prefix('-') {
+                            previous.push_str(removed);
+                        } else if let Some(added) = line.strip_prefix('+') {
+                            next.push_str(added);
+                        } else {
+                            previous.push_str(line);
+                            next.push_str(line);
+                        }
+                    }
+                    (Some(previous), Some(next), None)
+                }
+            };
+            Some(ToolContent::Diff {
+                path: display_path(change["path"].as_str()?),
+                old_text,
+                new_text,
+                unified,
+            })
+        })
+        .collect()
+}
+
+/// Reads a completed edit from a Codex history item or legacy rollout event.
+pub fn recorded_file_change(
+    id: String,
+    turn_id: Option<String>,
+    ts: Option<i64>,
+    changes: &Value,
+) -> Option<ItemDraft> {
+    let content = if let Some(changes) = changes.as_object() {
+        changes.iter().filter_map(|(path, change)| {
+            let (old_text, new_text, unified) = match change["type"].as_str()? {
+                "add" => (None, Some(change["content"].as_str()?.to_owned()), None),
+                "delete" => (Some(change["content"].as_str()?.to_owned()), None, None),
+                "update" => (None, None, Some(change["unified_diff"].as_str()?.to_owned())),
+                _ => return None,
+            };
+            Some(ToolContent::Diff {
+                path: display_path(path),
+                old_text,
+                new_text,
+                unified,
+            })
+        }).collect::<Vec<_>>()
+    } else {
+        diffs(changes)
+    };
+    if content.is_empty() {
+        return None;
+    }
+    let locations = content.iter().filter_map(|block| match block {
+        ToolContent::Diff { path, .. } => Some(ToolLocation { path: path.clone(), line: None }),
+        _ => None,
+    }).collect();
+    Some(ItemDraft {
+        id: id.clone(),
+        ts,
+        turn_id,
+        kind: ItemKind::ToolCall(ToolCall {
+            call_id: id,
+            kind: ToolKind::Edit,
+            name: None,
+            title: "Edit files".into(),
+            status: ToolStatus::Completed,
+            input: None,
+            output: None,
+            content,
+            locations,
+            child_thread_ids: Vec::new(),
+        }),
+    })
+}
+
+pub(crate) fn locations(raw: &Value) -> Vec<ToolLocation> {
+    array(raw)
+        .iter()
+        .filter_map(|change| {
+            Some(ToolLocation {
+                path: display_path(change["path"].as_str()?),
+                line: None,
+            })
+        })
+        .collect()
+}
+
+pub(crate) fn notice(level: NoticeLevel, text: impl Into<String>, detail: &Value) -> ItemKind {
+    ItemKind::Notice {
+        level,
+        text: text.into(),
+        detail: non_null(detail),
+    }
+}
+
+pub(crate) fn global_notice(method: &str) -> bool {
+    matches!(
+        method,
+        "warning"
+            | "configWarning"
+            | "deprecationNotice"
+            | "guardianWarning"
+            | "windows/worldWritableWarning"
+    )
+}
+
+fn startup_config_notice(method: &str, text: &str) -> bool {
+    if matches!(method, "configWarning" | "deprecationNotice") {
+        return true;
+    }
+    method == "warning"
+        && (text.contains("unrecognized configuration setting")
+            || text.contains("Under-development features enabled:")
+            || text.contains("suppress_unstable_features_warning"))
+}
+
+pub(crate) fn notification_notice(method: &str, params: &Value) -> Option<ItemKind> {
+    let (level, text) = match method {
+        "error" => (
+            NoticeLevel::Error,
+            params["error"]["message"]
+                .as_str()
+                .unwrap_or("Codex error")
+                .into(),
+        ),
+        "hook/started" | "hook/completed" => {
+            let run = &params["run"];
+            let name = run["eventName"].as_str().unwrap_or("hook");
+            let status = run["status"]
+                .as_str()
+                .unwrap_or(if method == "hook/started" {
+                    "started"
+                } else {
+                    "completed"
+                });
+            (NoticeLevel::Info, format!("Codex hook {name}: {status}"))
+        }
+        "model/rerouted" => {
+            let from = params["fromModel"].as_str().unwrap_or("unknown");
+            let to = params["toModel"].as_str().unwrap_or("unknown");
+            (
+                NoticeLevel::Warning,
+                format!("Codex switched models from {from} to {to}"),
+            )
+        }
+        _ if global_notice(method) => {
+            let text = string(params, "message")
+                .or_else(|| string(params, "summary"))
+                .unwrap_or_else(|| "Codex warning".into());
+            let level = if startup_config_notice(method, &text) {
+                NoticeLevel::Info
+            } else {
+                NoticeLevel::Warning
+            };
+            (level, text)
+        }
+        _ => return None,
+    };
+    Some(notice(level, text, params))
+}
+
+pub(crate) fn turn_end(turn: &Value, usage: Option<TokenUsage>) -> Option<ItemDraft> {
+    let id = turn["id"].as_str()?;
+    let stop_reason = match turn["status"].as_str()? {
+        "completed" => StopReason::EndTurn,
+        "interrupted" => StopReason::Cancelled,
+        "failed" => StopReason::Error,
+        _ => return None,
+    };
+    Some(ItemDraft {
+        id: format!("{id}:end"),
+        ts: millis(&turn["completedAt"]),
+        turn_id: Some(id.into()),
+        kind: ItemKind::TurnEnd {
+            stop_reason,
+            usage,
+            duration_ms: turn["durationMs"].as_u64(),
+        },
+    })
+}
+
+pub(crate) fn tokens(raw: &Value, window: Option<u64>) -> Option<TokenUsage> {
+    raw.as_object()?;
+    Some(TokenUsage {
+        input: raw["inputTokens"].as_u64(),
+        cached_input: raw["cachedInputTokens"].as_u64(),
+        output: raw["outputTokens"].as_u64(),
+        reasoning: raw["reasoningOutputTokens"].as_u64(),
+        context_used: None,
+        context_window: window,
+    })
+}
+
+pub(crate) fn limit_id(raw: &Value) -> String {
+    string(raw, "limitId").unwrap_or_else(|| "codex".into())
+}
+
+pub(crate) fn rate_limits(buckets: &BTreeMap<String, Value>) -> Vec<RateLimit> {
+    buckets
+        .iter()
+        .flat_map(|(id, bucket)| {
+            let label = bucket["limitName"].as_str().unwrap_or(id);
+            ["primary", "secondary"].into_iter().filter_map(move |key| {
+                let window = &bucket[key];
+                let Some(used_percent) = window["usedPercent"].as_f64() else {
+                    if !window.is_null() {
+                        arco_agent_api::drift::report("codex", "rate limit window", Some(key));
+                    }
+                    return None;
+                };
+                let duration = match window["windowDurationMins"].as_u64() {
+                    Some(mins) if mins % 1440 == 0 => format!("{}d", mins / 1440),
+                    Some(mins) if mins % 60 == 0 => format!("{}h", mins / 60),
+                    Some(mins) => format!("{mins}m"),
+                    None => key.into(),
+                };
+                Some(RateLimit {
+                    label: format!("{label} ({duration})"),
+                    used_percent: used_percent.clamp(0.0, 100.0),
+                    resets_at: millis(&window["resetsAt"]),
+                    detail: None,
+                })
+            })
+        })
+        .collect()
+}
+
+/// Enabled skills from `skills/list`, inserted as `$name`, which Codex resolves itself. A name
+/// shared by several skills is inserted as `[$name](path)` so Codex selects the exact one, and its
+/// scope and folder tell the entries apart. Such a skill whose path contains `)` cannot be written
+/// that way and is left out.
+pub(crate) fn skill_mentions(result: &Value) -> Vec<MentionTarget> {
+    let mut seen = HashSet::new();
+    let skills: Vec<_> = array(&result["data"])
+        .iter()
+        .flat_map(|entry| array(&entry["skills"]))
+        .filter(|skill| skill["enabled"].as_bool() != Some(false))
+        .filter_map(|skill| {
+            let name = skill["name"].as_str()?;
+            let path = skill["path"].as_str()?;
+            (mentionable(name) && seen.insert((name, path))).then_some((name, path, skill))
+        })
+        .collect();
+    let mut counts = HashMap::<&str, usize>::new();
+    for (name, _, _) in &skills {
+        *counts.entry(name).or_default() += 1;
+    }
+    skills
+        .iter()
+        .filter(|(name, path, _)| counts[name] == 1 || !path.contains(')'))
+        .map(|&(name, path, skill)| {
+            let description = [
+                &skill["interface"]["shortDescription"],
+                &skill["shortDescription"],
+                &skill["description"],
+            ]
+            .into_iter()
+            .filter_map(Value::as_str)
+            .filter_map(|text| text.lines().map(str::trim).find(|line| !line.is_empty()))
+            .next();
+            if counts[name] == 1 {
+                return MentionTarget {
+                    kind: MentionKind::Skill,
+                    name: name.to_owned(),
+                    description: description.map(str::to_owned),
+                    insert: format!("${name}"),
+                };
+            }
+            let folder = path
+                .rsplit_once(['/', '\\'])
+                .map_or(path, |(folder, _)| folder);
+            MentionTarget {
+                kind: MentionKind::Skill,
+                name: name.to_owned(),
+                description: Some(
+                    skill["scope"]
+                        .as_str()
+                        .map_or_else(|| folder.to_owned(), |scope| format!("{scope} · {folder}")),
+                ),
+                insert: format!("[${name}]({path})"),
+            }
+        })
+        .collect()
+}
+
+/// Codex's own `$name` grammar, minus the environment variable names it never treats as tools.
+fn mentionable(name: &str) -> bool {
+    const ENV: &[&str] = &[
+        "PATH",
+        "HOME",
+        "USER",
+        "SHELL",
+        "PWD",
+        "TMPDIR",
+        "TEMP",
+        "TMP",
+        "LANG",
+        "TERM",
+        "XDG_CONFIG_HOME",
+    ];
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b':'))
+        && !ENV.iter().any(|env| env.eq_ignore_ascii_case(name))
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn enabled_skills_insert_codex_mentions() {
+        let result = json!({ "data": [{ "cwd": "/repo", "errors": [], "skills": [
+            { "name": "pdf:pdf", "path": "/a/pdf/SKILL.md", "enabled": true,
+              "description": "Long text", "interface": { "shortDescription": "Read PDFs\nmore" } },
+            { "name": "review", "path": "/repo/.agents/skills/review/SKILL.md", "enabled": true, "scope": "repo",
+              "description": "Review code" },
+            { "name": "review", "path": "/home/.codex/skills/review/SKILL.md", "enabled": true,
+              "description": "" },
+            { "name": "off", "path": "/a/off/SKILL.md", "enabled": false, "description": "x" },
+            { "name": "has space", "path": "/a/s/SKILL.md", "enabled": true, "description": "x" },
+            { "name": "Path", "path": "/a/p/SKILL.md", "enabled": true, "description": "x" },
+            { "name": "pdf:pdf", "path": "/a/pdf/SKILL.md", "enabled": true, "description": "dup" },
+            { "name": "review", "path": "/odd (x)/SKILL.md", "enabled": true, "description": "x" },
+            { "name": "paren", "path": "/a (b)/SKILL.md", "enabled": true, "description": "x" },
+        ]}]});
+        let targets = skill_mentions(&result);
+        let inserts: Vec<_> = targets
+            .iter()
+            .map(|target| target.insert.as_str())
+            .collect();
+        assert_eq!(
+            inserts,
+            [
+                "$pdf:pdf",
+                "[$review](/repo/.agents/skills/review/SKILL.md)",
+                "[$review](/home/.codex/skills/review/SKILL.md)",
+                "$paren",
+            ]
+        );
+        assert_eq!(targets[0].description.as_deref(), Some("Read PDFs"));
+        assert_eq!(
+            targets[1].description.as_deref(),
+            Some("repo · /repo/.agents/skills/review")
+        );
+        assert_eq!(
+            targets[2].description.as_deref(),
+            Some("/home/.codex/skills/review")
+        );
+        assert!(targets
+            .iter()
+            .all(|target| target.kind == MentionKind::Skill));
+    }
+
+    #[test]
+    fn file_hints_stay_in_the_text() {
+        let input = input(vec![
+            ContentBlock::Text {
+                text: "Read @skills/x/SKILL.md".into(),
+            },
+            ContentBlock::File {
+                path: "skills/x/SKILL.md".into(),
+                name: None,
+            },
+        ])
+        .unwrap();
+        assert_eq!(
+            input,
+            json!([{ "type": "text", "text": "Read @skills/x/SKILL.md", "text_elements": [] }])
+        );
+    }
+    #[test]
+    fn downgrades_startup_config_notices_to_info_only() {
+        let level = |method: &str, text: &str| match notification_notice(
+            method,
+            &json!({ "message": text }),
+        ) {
+            Some(ItemKind::Notice { level, .. }) => level,
+            other => panic!("unexpected notice for {method}: {other:?}"),
+        };
+
+        assert_eq!(
+            level(
+                "warning",
+                "Codex is ignoring 1 unrecognized configuration setting."
+            ),
+            NoticeLevel::Info
+        );
+        assert_eq!(
+            level(
+                "warning",
+                "Under-development features enabled: async_compaction."
+            ),
+            NoticeLevel::Info
+        );
+        assert_eq!(
+            level("configWarning", "Deprecated setting"),
+            NoticeLevel::Info
+        );
+        assert_eq!(level("deprecationNotice", "Old flag"), NoticeLevel::Info);
+        assert_eq!(
+            level(
+                "warning",
+                "Codex compacted the conversation to stay within the context window."
+            ),
+            NoticeLevel::Warning
+        );
+        assert_eq!(
+            level("guardianWarning", "Blocked shell action"),
+            NoticeLevel::Warning
+        );
+    }
+}

@@ -1,0 +1,30 @@
+# Native UI notices
+
+CPUI is based on upstream commit
+`4da1047e52188abc401ef2c61330541dffafb34a` from
+https://github.com/DEEIX-AI/cpui. Arco applies the adjacent
+`animated-gif.patch` and `native-document.patch`; the pinned result is
+recorded in `apps/windows-cpui/prepare-sdk.mjs`.
+
+The native patch pauses animation clocks and repaint timers while minimized,
+retains the last layout and pending repaint, and invalidates one restored frame.
+Occlusion is tracked separately from minimization and application visibility.
+
+`LICENSE` and `NOTICE` are unmodified upstream texts. The notice retains
+the rendering layer's Winc attribution under Apache-2.0. The Winc application
+is not bundled; no Winc application source or logos were copied. The retained
+project names identify their authors and sources.
+
+The Windows installer places these files in `licenses/cpui`, and the
+following font notices in `licenses/fonts`:
+
+- Inter: `fonts/Inter-LICENSE.txt`, copied from the same pinned CPUI
+  `assets/fonts/Inter-LICENSE.txt`. The native UI embeds Inter-Regular.ttf
+  in `apps/windows-cpui/src/assets.rs`.
+- STIX Two Math: `fonts/STIXTwoMath-LICENSE.txt`, copied from
+  `latex-rust` 3.0.3's `fonts/stix-two-math/OFL.txt`. The native math
+  renderer uses that crate's embedded STIX font via `MathFont::stix_two_math`.
+  The crate records upstream revision
+  `b0759a07fcd8d6225bf9f78a9a323df881bf8d22`.
+
+Both font notices preserve their authors' complete SIL Open Font License 1.1.

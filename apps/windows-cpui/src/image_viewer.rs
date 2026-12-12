@@ -1,0 +1,481 @@
+//! The image viewer: a picture from a conversation in a lightbox fitted to the window. A click on
+//! the image, the toolbar, the keyboard or Ctrl with the wheel zooms it, and dragging pans it.
+
+use crate::{assets, document::Picture};
+use cpui::{Bitmap, CursorIcon, Response, Shortcut, Ui};
+use std::{
+    cell::RefCell,
+    rc::Rc,
+    time::{Duration, Instant},
+};
+
+/// The dialog every opening site shares.
+const KEY: &str = "image";
+/// Space between the frame and the window's edges.
+const MARGIN: f32 = 32.;
+/// Space inside the frame around the toolbar and the image.
+const PAD: f32 = 8.;
+/// The image's corners; the frame's are this plus `PAD`, so the two curves run together.
+const RADIUS: f32 = 8.;
+const TOOLBAR: f32 = 28.;
+const GAP: f32 = 8.;
+/// The smallest viewport: a tiny image sits in its middle, and the toolbar fits above it.
+const MIN_VIEW: (f32, f32) = (320., 160.);
+/// The zoom levels the toolbar and the keyboard step through.
+const STEPS: [f32; 11] = [0.25, 0.33, 0.5, 0.67, 0.75, 1., 1.25, 1.5, 2., 3., 4.];
+const MAX_ZOOM: f32 = 4.;
+/// How far the pointer moves, in logical pixels, before a press on the image pans it rather
+/// than clicks it.
+const DRAG_SLOP: f32 = 3.;
+
+/// The open picture and how it is zoomed and panned: reset whenever a picture opens or the
+/// dialog closes.
+#[derive(Default)]
+pub(crate) struct Viewer {
+    picture: Option<Rc<RefCell<Picture>>>,
+    /// The zoom chosen; `None` fits the image to the window.
+    zoom: Option<f32>,
+    drag: Option<Drag>,
+    /// Scroll offsets for the frame after a zoom, which lays the new size out.
+    scroll: Option<(f32, f32)>,
+    /// Focus moved into the dialog once it showed.
+    focused: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Drag {
+    from: (f32, f32),
+    offset: (f32, f32),
+    moved: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Action {
+    /// Fit ⇄ 100%, keeping the point under the pointer, if any, in place.
+    Toggle(Option<(f32, f32)>),
+    Step(bool),
+    Pinch(f32, (f32, f32)),
+    Fit,
+}
+
+/// Sizes in logical pixels of an image `size` pixels large at a zoom.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Geometry {
+    size: (u32, u32),
+    /// The zoom that fits it to the window, never above 100%.
+    fit: f32,
+    zoom: f32,
+    image: (f32, f32),
+    /// The viewport: the image, within the window's margins and at least `MIN_VIEW`.
+    view: (f32, f32),
+}
+
+impl Viewer {
+    /// Shows `picture` fitted to the window.
+    pub(crate) fn open(&mut self, ui: &mut Ui<'_>, picture: Rc<RefCell<Picture>>) {
+        *self = Self {
+            picture: Some(picture),
+            ..Self::default()
+        };
+        ui.open_dialog(KEY);
+    }
+
+    pub(crate) fn show(&mut self, ui: &mut Ui<'_>) {
+        let Some(picture) = self.picture.clone().filter(|_| ui.is_dialog_open(KEY)) else {
+            *self = Self::default();
+            return;
+        };
+        let frame = picture.borrow_mut().frame(Instant::now(), ui.waker());
+        let loading = picture.borrow().loading();
+        let retry = picture.borrow().retry();
+        let window = ui.window_size();
+        let shown = frame.map(|(bitmap, delay)| {
+            if let Some(delay) = delay {
+                ui.request_repaint_after(delay);
+            }
+            let geometry = measure(window, bitmap.size(), self.zoom);
+            (bitmap, geometry)
+        });
+        if let Some(retry) = retry {
+            ui.request_repaint_after(retry);
+        }
+        let view = shown.as_ref().map_or_else(
+            || MIN_VIEW.0.min(largest_view(window).0),
+            |(_, geometry)| geometry.view.0,
+        );
+        let mut theme = ui.theme();
+        theme.surface = assets::color(&assets::current_palette()["popover"]);
+        theme.radius_lg = RADIUS + PAD;
+        let close = ui.with_theme(theme, |ui| {
+            ui.dialog(KEY)
+                .title(assets::t("item.image"))
+                .compact()
+                .w(view + 2. * PAD)
+                .children(|ui| self.body(ui, shown.as_ref(), loading))
+        });
+        if close == Some(true) {
+            ui.close_dialog(KEY);
+        }
+        if !ui.is_dialog_open(KEY) {
+            *self = Self::default();
+        }
+    }
+
+    /// The toolbar over the image; returns whether to close.
+    fn body(&mut self, ui: &mut Ui<'_>, shown: Option<&(Bitmap, Geometry)>, loading: bool) -> bool {
+        ui.column()
+            .w_fill()
+            .p(PAD)
+            .gap(GAP)
+            .items_center()
+            .children(|ui| {
+                let (action, close) = self.toolbar(ui, shown);
+                match shown {
+                    Some((bitmap, geometry)) => {
+                        let (offset, picked) = self.stage(ui, bitmap, *geometry);
+                        if let Some(action) = action.or(picked).or(keyboard(ui)) {
+                            self.apply(ui, action, *geometry, offset);
+                        }
+                    }
+                    None => placeholder(ui, loading),
+                }
+                close
+            })
+    }
+
+    /// The image's size, its zoom and the controls; returns what they ask for, and whether to
+    /// close.
+    fn toolbar(
+        &mut self,
+        ui: &mut Ui<'_>,
+        shown: Option<&(Bitmap, Geometry)>,
+    ) -> (Option<Action>, bool) {
+        let mut action = None;
+        let mut close = false;
+        ui.row()
+            .w_fill()
+            .h(TOOLBAR)
+            .pl(4)
+            .gap(2)
+            .items_center()
+            .children(|ui| {
+                let size = shown.map_or_else(String::new, |(_, geometry)| {
+                    format!("{} × {}", geometry.size.0, geometry.size.1)
+                });
+                ui.text(size).text_sm().muted().truncate().w_fill();
+                if let Some((bitmap, geometry)) = shown {
+                    let smallest = geometry.zoom <= smallest_zoom(geometry.fit) * 1.001;
+                    if tool(ui, "zoom-out", assets::t("native.zoomOut"), smallest) {
+                        action = Some(Action::Step(false));
+                    }
+                    ui.text(format!("{:.0}%", geometry.zoom * 100.))
+                        .text_sm()
+                        .muted()
+                        .w(44)
+                        .text_align(cpui::Align::Center);
+                    let largest = geometry.zoom >= MAX_ZOOM * 0.999;
+                    if tool(ui, "zoom-in", assets::t("native.zoomIn"), largest) {
+                        action = Some(Action::Step(true));
+                    }
+                    // The workspace file preview's toggle: it names the zoom it goes to.
+                    let label = if self.zoom.is_some() {
+                        assets::t("native.fitImage")
+                    } else {
+                        "100%"
+                    };
+                    let same = self.zoom.is_none() && geometry.fit >= 1.;
+                    if ui.button(label).ghost().small().disabled(same).clicked() {
+                        action = Some(Action::Toggle(None));
+                    }
+                    if tool(ui, "copy", assets::t("common.copy"), false)
+                        && let Some(image) = cpui::ClipboardImage::from_bitmap(bitmap)
+                    {
+                        ui.copy_image(image);
+                        ui.toast(assets::t("common.copied")).success();
+                    }
+                }
+                close = tool(ui, "x", assets::t("common.close"), false);
+            });
+        (action, close)
+    }
+
+    /// The image in its viewport, which scrolls once the image is larger. Returns the viewport's
+    /// scroll offsets this frame, and the zoom a click or a pinch on it asks for.
+    fn stage(
+        &mut self,
+        ui: &mut Ui<'_>,
+        bitmap: &Bitmap,
+        geometry: Geometry,
+    ) -> ((f32, f32), Option<Action>) {
+        let (image_w, image_h) = geometry.image;
+        let (view_w, view_h) = geometry.view;
+        let backdrop = ui.theme().muted;
+        let (image, area) = ui
+            .scroll()
+            .both_axes()
+            .size(view_w, view_h)
+            .rounded(RADIUS)
+            .bg(backdrop)
+            .children_with_response(|ui| {
+                ui.column()
+                    .size(image_w.max(view_w), image_h.max(view_h))
+                    .center()
+                    .children(|ui| {
+                        ui.image(bitmap)
+                            .size(image_w, image_h)
+                            .button(assets::t("item.image"))
+                            .response()
+                    })
+            });
+        if !std::mem::replace(&mut self.focused, true) {
+            ui.focus(&image);
+        }
+        let offset = match self.scroll.take() {
+            Some((x, y)) => {
+                ui.set_scroll_offset_x(&area, x);
+                ui.set_scroll_offset(&area, y);
+                (x, y)
+            }
+            None => (ui.scroll_offset_x(&area), ui.scroll_offset(&area)),
+        };
+        let pointer = ui.input().pointer;
+        let scrollable = image_w > view_w || image_h > view_h;
+        self.pan(ui, (&image, &area), pointer, offset, scrollable);
+        let moved = self.drag.is_some_and(|drag| drag.moved);
+        if !image.pressed() {
+            self.drag = None;
+        }
+        let zoomable = self.zoom.is_some() || geometry.fit < 1.;
+        if self.drag.is_some_and(|drag| drag.moved) {
+            ui.set_cursor(CursorIcon::Grabbing);
+        } else if image.hovered() && zoomable {
+            ui.set_cursor(if self.zoom.is_some() {
+                CursorIcon::ZoomOut
+            } else {
+                CursorIcon::ZoomIn
+            });
+        }
+        // Points from the viewport's top left. The scroll area reports no rect of its own, so its
+        // origin comes from the image, which sits centered in it when smaller and scrolls with it.
+        let shown = image.rect();
+        let inset = |image: f32, view: f32| ((view - image) / 2.).max(0.);
+        let origin = (
+            shown.x - inset(image_w, view_w) + offset.0,
+            shown.y - inset(image_h, view_h) + offset.1,
+        );
+        let local = |(x, y): (f32, f32)| (x - origin.0, y - origin.1);
+        // A pinch tells its center from the widget's rect: the image's, or the area's empty one,
+        // which leaves it in window coordinates.
+        let pinch = [(&image, shown), (&area, area.rect())].map(|(on, at)| {
+            let pinch = ui.pinch_on(on)?;
+            Some((
+                pinch.factor,
+                local((pinch.center.0 + at.x, pinch.center.1 + at.y)),
+            ))
+        });
+        // The second click of a double click would undo the first.
+        let action = if let Some((factor, at)) = pinch[0].or(pinch[1]) {
+            Some(Action::Pinch(factor, at))
+        } else if image.clicked() && image.clicks() <= 1 && !moved && zoomable {
+            Some(Action::Toggle(
+                pointer.filter(|_| image.hovered()).map(local),
+            ))
+        } else {
+            None
+        };
+        (offset, action)
+    }
+
+    /// Scrolls the viewport with the pointer while a press on the image that can scroll drags.
+    fn pan(
+        &mut self,
+        ui: &mut Ui<'_>,
+        (image, area): (&Response, &Response),
+        pointer: Option<(f32, f32)>,
+        offset: (f32, f32),
+        scrollable: bool,
+    ) {
+        let Some(pointer) = pointer.filter(|_| image.pressed()) else {
+            return;
+        };
+        if let Some(drag) = &mut self.drag {
+            let (dx, dy) = (pointer.0 - drag.from.0, pointer.1 - drag.from.1);
+            drag.moved |= dx.abs().max(dy.abs()) > DRAG_SLOP;
+            if drag.moved {
+                ui.set_scroll_offset_x(area, (drag.offset.0 - dx).max(0.));
+                ui.set_scroll_offset(area, (drag.offset.1 - dy).max(0.));
+            }
+        } else if scrollable {
+            self.drag = Some(Drag {
+                from: pointer,
+                offset,
+                moved: false,
+            });
+        }
+    }
+
+    /// Takes the zoom `action` asks for, from the next frame, keeping the point it is about
+    /// where it is.
+    fn apply(&mut self, ui: &mut Ui<'_>, action: Action, geometry: Geometry, offset: (f32, f32)) {
+        let (zoom, at) = match action {
+            Action::Toggle(at) => (self.zoom.is_none().then_some(1.), at),
+            Action::Step(up) => (Some(step(geometry.zoom, geometry.fit, up)), None),
+            Action::Pinch(factor, at) => {
+                let zoom = geometry.zoom * factor;
+                (
+                    Some(zoom.clamp(smallest_zoom(geometry.fit), MAX_ZOOM)),
+                    Some(at),
+                )
+            }
+            Action::Fit => (None, None),
+        };
+        // A zoom that equals the fit is the fit, which follows the window as it is resized.
+        let zoom = zoom.filter(|zoom| (zoom / geometry.fit - 1.).abs() > 0.005);
+        if zoom == self.zoom {
+            return;
+        }
+        let after = measure(ui.window_size(), geometry.size, zoom);
+        let center = (geometry.view.0 / 2., geometry.view.1 / 2.);
+        self.scroll = Some(anchored(geometry, after, offset, at.unwrap_or(center)));
+        self.zoom = zoom;
+        ui.request_repaint_after(Duration::ZERO);
+    }
+}
+
+/// The zoom the keyboard asks for: + and - step, 0 fits, with or without Ctrl.
+fn keyboard(ui: &Ui<'_>) -> Option<Action> {
+    if pressed(
+        ui,
+        [
+            Shortcut::new('='),
+            Shortcut::new('=').shift(),
+            Shortcut::new('+'),
+            Shortcut::command('='),
+            Shortcut::command('=').shift(),
+            Shortcut::command('+'),
+        ],
+    ) {
+        Some(Action::Step(true))
+    } else if pressed(ui, [Shortcut::new('-'), Shortcut::command('-')]) {
+        Some(Action::Step(false))
+    } else if pressed(ui, [Shortcut::new('0'), Shortcut::command('0')]) {
+        Some(Action::Fit)
+    } else {
+        None
+    }
+}
+
+fn pressed<const N: usize>(ui: &Ui<'_>, keys: [Shortcut; N]) -> bool {
+    keys.into_iter().any(|key| ui.shortcut_pressed(key))
+}
+
+/// What shows while the picture decodes, or once it cannot.
+fn placeholder(ui: &mut Ui<'_>, loading: bool) {
+    ui.column().w_fill().h(MIN_VIEW.1).center().children(|ui| {
+        if loading {
+            ui.spinner()
+                .size(20)
+                .aria_label(assets::t("common.loading"));
+        } else {
+            ui.text(assets::t("native.imageUnavailable"))
+                .text_sm()
+                .muted();
+        }
+    });
+}
+
+/// A toolbar icon button, as `assets::button` draws one, that can be disabled.
+fn tool(ui: &mut Ui<'_>, icon: &str, label: &str, disabled: bool) -> bool {
+    let icon = assets::icon(ui, icon, false);
+    let mut theme = ui.theme();
+    theme.font_size_sm = 14.;
+    theme.muted = assets::color(&assets::current_palette()["accent"]);
+    ui.with_theme(theme, |ui| {
+        ui.button(label)
+            .icon(&icon)
+            .icon_only()
+            .ghost()
+            .small()
+            .tooltip(label)
+            .disabled(disabled)
+            .clicked()
+    })
+}
+
+/// The largest viewport the window has room for.
+fn largest_view(window: (f32, f32)) -> (f32, f32) {
+    (
+        (window.0 - 2. * (MARGIN + PAD)).max(1.),
+        (window.1 - 2. * (MARGIN + PAD) - TOOLBAR - GAP).max(1.),
+    )
+}
+
+/// An image `size` pixels large in `window` at `zoom`, or fitted to it: one pixel per logical
+/// pixel at most, so that a small image is never blown up.
+fn measure(window: (f32, f32), size: (u32, u32), zoom: Option<f32>) -> Geometry {
+    let largest = largest_view(window);
+    let (width, height) = (size.0.max(1) as f32, size.1.max(1) as f32);
+    let fit = (largest.0 / width).min(largest.1 / height).min(1.);
+    let zoom = zoom.unwrap_or(fit);
+    // Whole pixels; the fit times a side can land a hair under the side it was made from.
+    let whole = |side: f32| (side * zoom + 1e-3).floor().max(1.);
+    let image = (whole(width), whole(height));
+    let view = (
+        image.0.clamp(MIN_VIEW.0.min(largest.0), largest.0),
+        image.1.clamp(MIN_VIEW.1.min(largest.1), largest.1),
+    );
+    Geometry {
+        size,
+        fit,
+        zoom,
+        image,
+        view,
+    }
+}
+
+/// Zooming out stops at a quarter, or at the fit of an image larger than four windows.
+fn smallest_zoom(fit: f32) -> f32 {
+    fit.min(STEPS[0])
+}
+
+/// The next zoom level up or down from `zoom`.
+fn step(zoom: f32, fit: f32, up: bool) -> f32 {
+    let next = if up {
+        STEPS.into_iter().find(|&level| level > zoom * 1.01)
+    } else {
+        STEPS.into_iter().rev().find(|&level| level < zoom * 0.99)
+    };
+    next.unwrap_or(if up { MAX_ZOOM } else { 0. })
+        .clamp(smallest_zoom(fit), MAX_ZOOM)
+}
+
+/// The scroll offsets that keep the image's point under `at`, from the viewport's top left,
+/// under the same place in the viewport as the image goes from `before` to `after`.
+fn anchored(before: Geometry, after: Geometry, offset: (f32, f32), at: (f32, f32)) -> (f32, f32) {
+    let axis = |image: (f32, f32), view: (f32, f32), offset: f32, at: f32| {
+        // A smaller image is centered in the viewport.
+        let inset = |image: f32, view: f32| ((view - image) / 2.).max(0.);
+        let point = ((offset + at - inset(image.0, view.0)) / image.0).clamp(0., 1.);
+        let at = at * view.1 / view.0;
+        let scrolled = point * image.1 + inset(image.1, view.1) - at;
+        scrolled.clamp(0., (image.1 - view.1).max(0.))
+    };
+    (
+        axis(
+            (before.image.0, after.image.0),
+            (before.view.0, after.view.0),
+            offset.0,
+            at.0,
+        ),
+        axis(
+            (before.image.1, after.image.1),
+            (before.view.1, after.view.1),
+            offset.1,
+            at.1,
+        ),
+    )
+}
+
+#[cfg(test)]
+#[path = "image_viewer_tests.rs"]
+mod tests;

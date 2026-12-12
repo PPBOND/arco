@@ -1,0 +1,9 @@
+running 1 test
+test conversation_perf_tests::compare_chat_paint_paths ... PATH 0 {"frame_ms":{"n":1000,"median":2.385,"p95":4.724,"max":8.633},"phase_median_ms":{"build":0.642,"layout":0.257,"prepare":0.073,"draw":1.358},"passes":{"n":1000,"median":2.0,"p95":4.0,"max":4.0}}
+PATH 1 {"frame_ms":{"n":1000,"median":2.402,"p95":4.601,"max":8.329},"phase_median_ms":{"build":0.651,"layout":0.277,"prepare":0.071,"draw":1.32},"passes":{"n":1000,"median":2.0,"p95":4.0,"max":4.0}}
+PATH 2 {"frame_ms":{"n":1000,"median":2.262,"p95":4.428,"max":7.045},"phase_median_ms":{"build":0.621,"layout":0.251,"prepare":0.07,"draw":1.265},"passes":{"n":1000,"median":2.0,"p95":4.0,"max":4.0}}
+PATH 4 {"frame_ms":{"n":1000,"median":2.195,"p95":4.368,"max":7.336},"phase_median_ms":{"build":0.598,"layout":0.253,"prepare":0.07,"draw":1.225},"passes":{"n":1000,"median":2.0,"p95":4.0,"max":4.0}}
+PATH 7 {"frame_ms":{"n":1000,"median":2.474,"p95":4.773,"max":8.236},"phase_median_ms":{"build":0.695,"layout":0.286,"prepare":0.073,"draw":1.368},"passes":{"n":1000,"median":2.0,"p95":4.0,"max":4.0}}
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 652 filtered out; finished in 19.63s

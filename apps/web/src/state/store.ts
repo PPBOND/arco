@@ -1,0 +1,1912 @@
+import { create } from "zustand";
+import { shallow } from "zustand/shallow";
+import { authApi, client } from "~/api/client";
+import { type ConnectionStatus, RpcFailure } from "~/api/protocol";
+import { getSession, pairedDraftStorageKey } from "~/api/session";
+import type {
+  AgentInfo,
+  AppInfo,
+  ConfigOption,
+  ContentBlock,
+  ThreadSendMode,
+  GitStatusResult,
+  Item,
+  OpenTarget,
+  Project,
+  QueuedMessage,
+  RemoteStatus,
+  RequestResolution,
+  ReviewNote,
+  RewindFilesResult,
+  ServerEvent,
+  Settings,
+  SlashCommand,
+  ThreadEvent,
+  ThreadOpenResult,
+  ThreadStatus,
+  ThreadSummary,
+  ThreadUsage,
+  UpdateCheckResult,
+  VoiceStatus,
+  WorktreesResult,
+} from "~/api/types";
+import { translate } from "~/i18n";
+import { pageVisible } from "~/lib/desktopChrome";
+import { normalizePathKey } from "~/lib/format";
+import { lowerBound } from "~/lib/lowerBound";
+import { randomId } from "~/lib/utils";
+import {
+  type NotificationKind,
+  computeBadgeCount,
+  hasPopup,
+  hasSound,
+  playNotificationChime,
+  resolvedNotificationSettings,
+  setBrowserBadge,
+  unlockNotificationAudio,
+} from "~/lib/notifications";
+import { connectPrefs, type Filters, flushPrefs, getPrefs, getStoredUnreadCompleted, type PrefsData, resolvedLanguage, sanitizeFilters, savePrefs, saveUnreadCompleted, setSidebarCollapsed, usePrefs } from "./prefs";
+import { errorMessage, toast } from "./toast";
+import { emitLiveText, resetThreadEvents, threadEvents, trackTextDelta } from "./liveText";
+import { prependHistory, readOlderBatch, THREAD_PAGE_SIZE } from "./threadHistory";
+
+export interface OpenThread {
+  summary: ThreadSummary;
+  items: Item[];
+  hasMore: boolean;
+  snapshotSeq: number;
+  options: ConfigOption[];
+  commands: SlashCommand[];
+  usage: ThreadUsage;
+  queue: QueuedMessage[];
+  scrollSignal: number;
+  loadingOlder: boolean;
+}
+
+export interface DraftAttachment {
+  id: number;
+  mimeType: string;
+  data: string;
+  url: string;
+}
+
+export interface DraftReply {
+  id: string;
+  quote: string;
+  text: string;
+}
+
+/** `commit` is set when the note is on a commit's changes rather than the work tree's. */
+type DraftReview = ReviewNote & { agentPath?: string; commit?: string };
+
+interface Draft {
+  text: string;
+  attachments: DraftAttachment[];
+  mentioned: string[];
+  reviews: DraftReview[];
+  replies: DraftReply[];
+}
+
+interface SendAttempt {
+  id: string;
+  target: string;
+  restored?: boolean;
+}
+
+interface StoredDraft extends Pick<Draft, "text" | "mentioned"> {
+  pending?: SendAttempt;
+  reviews?: DraftReview[];
+  replies?: DraftReply[];
+}
+
+export const emptyDraft: Draft = { text: "", attachments: [], mentioned: [], reviews: [], replies: [] };
+
+let attachmentSeq = 0;
+export const nextAttachmentId = () => ++attachmentSeq;
+
+let sideQuestionSeq = 0;
+
+export type Route =
+  | { view: "empty" }
+  | { view: "thread"; threadId: string }
+  | { view: "new"; projectPath: string | null; agentId: string | null }
+  | { view: "settings"; section: SettingsSection };
+
+export type SettingsSection = "general" | "threads" | "appearance" | "notifications" | "agents" | "voice" | "remote" | "about";
+
+export const SETTINGS_SECTIONS: readonly SettingsSection[] = ["general", "threads", "appearance", "notifications", "agents", "voice", "remote", "about"];
+
+export type RightDrawer =
+  | { kind: "raw" }
+  | { kind: "changes"; turnId?: string; path?: string }
+  | { kind: "children"; parentId: string }
+  | { kind: "child"; threadId: string; fromParentId?: string }
+  | { kind: "preview"; cwd: string; path: string; line?: number }
+  | { kind: "files"; cwd: string; focus: number; file?: { path: string; line?: number } }
+  | { kind: "side" };
+
+/** Find within the primary thread view. Opened by Ctrl+F or a search result. */
+export interface ThreadFind {
+  threadId: string;
+  query: string;
+  /** Message to land on first, from a search result. */
+  target: string | null;
+  /** Bumped by each open so an already open bar refocuses and selects its query. */
+  focus: number;
+}
+
+export interface SideQuestion {
+  id: number;
+  question: string;
+  /** Both stay null while the agent is answering. */
+  answer: string | null;
+  error: string | null;
+}
+
+interface State {
+  connection: ConnectionStatus;
+  /** A release request the server refused because the thread still has background processes. */
+  detachPrompt: { threadId: string; message: string } | null;
+  app: AppInfo | null;
+  agents: AgentInfo[];
+  agentsLoading: boolean;
+  projects: Project[];
+  settings: Settings | null;
+  threads: Record<string, ThreadSummary>;
+  threadsLoaded: boolean;
+  open: Record<string, OpenThread>;
+  remote: RemoteStatus | null;
+  route: Route;
+  filters: Filters;
+  projectExpanded: Record<string, boolean>;
+  rightDrawer: RightDrawer | null;
+  paletteOpen: boolean;
+  find: ThreadFind | null;
+  mobileSidebarOpen: boolean;
+  drafts: Record<string, Draft>;
+  unconfirmedDrafts: Record<string, boolean>;
+  sideQuestions: Record<string, SideQuestion[]>;
+  authLost: boolean;
+  /** Cursor of the newest-first list; null when everything is loaded. */
+  threadsCursor: string | null;
+  /** Per project: undefined = not paged yet, null = all of it loaded, string = more after this. */
+  projectCursors: Record<string, string | null>;
+  loadingMore: boolean;
+  /** Threads that finished while the user was looking elsewhere; cleared when the thread is opened. */
+  unreadCompleted: Record<string, boolean>;
+  /** Read-only Git summary per working directory, fetched when a thread opens or a turn ends. */
+  gitStatus: Record<string, GitStatusResult>;
+  /** Read-only list of Git worktrees per working directory. */
+  worktrees: Record<string, WorktreesResult>;
+  voice: VoiceStatus | null;
+  voiceProgress: { stage: string; downloadedBytes: number; totalBytes: number; done: boolean; error: string | null } | null;
+  updateCheck: UpdateCheckResult | null;
+  updateChecking: boolean;
+  updateInstalling: boolean;
+  updateConfirm: string | null;
+  updateProgress: { stage: string; downloadedBytes: number; totalBytes: number | null; done: boolean; error: string | null } | null;
+}
+
+export function routeFromLocation(): Route {
+  const path = location.pathname.replace(/\/+$/, "");
+  const query = new URLSearchParams(location.search);
+  const thread = /^\/t\/(.+)$/.exec(path);
+  if (thread) return { view: "thread", threadId: decodeURIComponent(thread[1]!) };
+  if (path === "/new") return { view: "new", projectPath: query.get("project"), agentId: query.get("agent") };
+  const settings = /^\/settings(?:\/(\w+))?$/.exec(path);
+  if (settings) {
+    const section = (settings[1] ?? "general") as SettingsSection;
+    return { view: "settings", section: SETTINGS_SECTIONS.includes(section) ? section : "general" };
+  }
+  return { view: "empty" };
+}
+
+function routeToUrl(route: Route) {
+  const keep = new URLSearchParams(location.search);
+  for (const key of ["project", "agent"]) keep.delete(key);
+  let path = "/";
+  if (route.view === "thread") path = `/t/${encodeURIComponent(route.threadId)}`;
+  if (route.view === "settings") path = `/settings/${route.section}`;
+  if (route.view === "new") {
+    path = "/new";
+    if (route.projectPath) keep.set("project", route.projectPath);
+    if (route.agentId) keep.set("agent", route.agentId);
+  }
+  const search = keep.toString();
+  return `${path}${search ? `?${search}` : ""}`;
+}
+
+const LAST_THREAD_KEY = "arco:last-thread";
+let restoringThreadId: string | null = null;
+
+function lastThread() {
+  try {
+    return localStorage.getItem(LAST_THREAD_KEY);
+  } catch {
+    return null;
+  }
+}
+
+function rememberThreadRoute(route: Route) {
+  if (route.view === "settings") return;
+  try {
+    if (route.view === "thread") localStorage.setItem(LAST_THREAD_KEY, route.threadId);
+    else localStorage.removeItem(LAST_THREAD_KEY);
+  } catch {
+    // Browser storage can be disabled.
+  }
+}
+
+function initialDrawer(panel: string | null): RightDrawer | null {
+  if (panel === "raw") return { kind: "raw" };
+  if (panel === "changes") return { kind: "changes" };
+  return null;
+}
+
+export const useStore = create<State>(() => ({
+  connection: "connecting",
+  detachPrompt: null,
+  app: null,
+  agents: [],
+  agentsLoading: true,
+  projects: [],
+  settings: null,
+  threads: {},
+  threadsLoaded: false,
+  open: {},
+  remote: null,
+  route: routeFromLocation(),
+  filters: sanitizeFilters(getPrefs().filters),
+  projectExpanded: getPrefs().projectExpanded ?? {},
+  rightDrawer: initialDrawer(new URLSearchParams(location.search).get("panel")),
+  paletteOpen: new URLSearchParams(location.search).get("palette") === "1",
+  find: null,
+  mobileSidebarOpen: new URLSearchParams(location.search).get("sidebar") === "1",
+  drafts: {},
+  unconfirmedDrafts: {},
+  sideQuestions: {},
+  authLost: false,
+  threadsCursor: null,
+  projectCursors: {},
+  loadingMore: false,
+  unreadCompleted: getStoredUnreadCompleted(),
+  gitStatus: {},
+  worktrees: {},
+  voice: null,
+  voiceProgress: null,
+  updateCheck: null,
+  updateChecking: false,
+  updateInstalling: false,
+  updateConfirm: null,
+  updateProgress: null,
+}));
+
+const set = useStore.setState;
+const get = useStore.getState;
+
+function sortItems(items: Item[]) {
+  return items.sort((a, b) => a.ordinal - b.ordinal);
+}
+
+export const itemListChanges = new WeakMap<Item[], { previous: WeakRef<Item[]>; from: number }>();
+
+function upsertItem(items: Item[], item: Item, previous?: Item) {
+  const previousOrdinal = previous?.ordinal ?? item.ordinal;
+  let index = lowerBound(items, (entry) => entry.ordinal >= previousOrdinal);
+  while (items[index]?.ordinal === previousOrdinal && items[index]?.id !== item.id) index++;
+  if (items[index]?.id !== item.id) index = previous ? items.findIndex((entry) => entry.id === item.id) : -1;
+  const next = items.slice();
+  let from = index;
+  if (index >= 0 && items[index]!.ordinal === item.ordinal) {
+    next[index] = item;
+  } else {
+    if (index >= 0) next.splice(index, 1);
+    const insertion = lowerBound(next, (entry) => entry.ordinal > item.ordinal);
+    next.splice(insertion, 0, item);
+    from = index < 0 ? insertion : Math.min(index, insertion);
+  }
+  itemListChanges.set(next, { previous: new WeakRef(items), from });
+  return next;
+}
+
+function patchOpen(threadId: string, patch: (thread: OpenThread) => Partial<OpenThread>) {
+  const thread = get().open[threadId];
+  if (!thread) return;
+  const next = { ...thread, ...patch(thread) };
+  set({ open: { ...get().open, [threadId]: next } });
+  if (next.items !== thread.items && recentThreads.has(threadId)) trimRecentThreads();
+}
+
+const BUSY = new Set<ThreadSummary["status"]>(["running", "awaiting_input"]);
+const ACTIVE_ORDER: Partial<Record<ThreadStatus, number>> = { awaiting_input: 0, error: 1, running: 2 };
+
+export function hasUnseenFailure(thread: ThreadSummary) {
+  return thread.status === "error" && !!thread.unseenFailureId;
+}
+
+export function needsThreadAttention(thread: ThreadSummary) {
+  return BUSY.has(thread.status) || hasUnseenFailure(thread);
+}
+
+function isThreadVisible(threadId: string) {
+  const route = get().route;
+  return route.view === "thread" && route.threadId === threadId && pageVisible();
+}
+
+function alertThread(thread: ThreadSummary, kind: NotificationKind, key: "notify.finished" | "notify.needsInput" | "notify.failed") {
+  const { app, settings } = get();
+  const notif = resolvedNotificationSettings(settings);
+  if (hasSound(notif.mode)) void playNotificationChime(kind);
+  if (!app || app.remoteClient || !hasPopup(notif.mode)) return;
+  const lang = resolvedLanguage(usePrefs.getState().language);
+  void client()
+    .request("app.notify", { title: thread.title, body: translate(lang, key), threadId: thread.id })
+    .catch(() => undefined);
+}
+
+function noticeCompletion(thread: ThreadSummary) {
+  if (!get().threadsLoaded || thread.parent || isExcludedCodexThread(thread)) return;
+  const current = get().threads[thread.id] ?? get().open[thread.id]?.summary;
+  if (thread.archived || current?.archived) return;
+  const notif = resolvedNotificationSettings(get().settings);
+  const visible = isThreadVisible(thread.id);
+  if (!visible && !get().unreadCompleted[thread.id]) {
+    badgeClearedOnFocus = false;
+    const unreadCompleted = { ...get().unreadCompleted, [thread.id]: true };
+    set({ unreadCompleted });
+    saveUnreadCompleted(unreadCompleted);
+  }
+  if (notif.onComplete && (!notif.backgroundOnly || !visible)) {
+    alertThread(thread, "complete", "notify.finished");
+  }
+}
+
+function noticeTransitions(threads: ThreadSummary[]) {
+  if (!get().threadsLoaded) return;
+  const notif = resolvedNotificationSettings(get().settings);
+  for (const thread of threads) {
+    const before = get().threads[thread.id] ?? get().open[thread.id]?.summary;
+    if (!before || before.status === thread.status || thread.parent) continue;
+    const visible = isThreadVisible(thread.id);
+    const shouldAlert = !notif.backgroundOnly || !visible;
+    if (thread.status === "awaiting_input") {
+      if (notif.onInput && shouldAlert) alertThread(thread, "input", "notify.needsInput");
+    } else if (hasUnseenFailure(thread)) {
+      if (notif.onError && shouldAlert) alertThread(thread, "error", "notify.failed");
+    }
+  }
+}
+
+function clearUnread(threadId: string) {
+  if (!get().unreadCompleted[threadId]) return;
+  const unreadCompleted = { ...get().unreadCompleted };
+  delete unreadCompleted[threadId];
+  set({ unreadCompleted });
+  saveUnreadCompleted(unreadCompleted);
+}
+
+let summaryVersion = 0;
+const summaryUpdatedAt = new Map<string, number>();
+const summaryRemovedAt = new Map<string, number>();
+
+export function isThreadRemoved(id: string) {
+  return summaryRemovedAt.has(id);
+}
+
+function mergeSummaries(threads: ThreadSummary[]) {
+  threads = threads.filter((thread) => !isExcludedCodexThread(thread));
+  if (threads.length === 0) return;
+  noticeTransitions(threads);
+  const version = ++summaryVersion;
+  const next = { ...get().threads };
+  const unreadCompleted = { ...get().unreadCompleted };
+  let unreadChanged = false;
+  for (const thread of threads) {
+    next[thread.id] = thread;
+    summaryUpdatedAt.set(thread.id, version);
+    summaryRemovedAt.delete(thread.id);
+    if (thread.archived && unreadCompleted[thread.id]) {
+      delete unreadCompleted[thread.id];
+      unreadChanged = true;
+    }
+  }
+  const open = { ...get().open };
+  for (const thread of threads) if (open[thread.id]) open[thread.id] = { ...open[thread.id]!, summary: thread };
+  set(unreadChanged ? { threads: next, open, unreadCompleted } : { threads: next, open });
+  if (unreadChanged) saveUnreadCompleted(unreadCompleted);
+}
+
+function applyThreadEvent(threadId: string, stream: NonNullable<ReturnType<typeof threadEvents.get>>, event: ThreadEvent) {
+  switch (event.type) {
+    case "item_added":
+    case "item_updated": {
+      const previous = stream.items.get(event.item.id);
+      stream.items.set(event.item.id, event.item);
+      stream.changed.delete(event.item.id);
+      patchOpen(threadId, (thread) => ({ items: upsertItem(thread.items, event.item, previous) }));
+      break;
+    }
+    case "text_delta": {
+        const item = stream.changed.get(event.itemId) ?? stream.items.get(event.itemId);
+        if (!item) return;
+        let updated: Item;
+        if (item.type === "agent_message" || item.type === "reasoning") {
+          updated = { ...item, text: item.text + event.delta };
+        } else if (item.type === "tool_call") {
+          const content = item.content.slice();
+          const first = content[0];
+          const last = content.at(-1);
+          if (first?.type === "terminal") content[0] = { ...first, output: first.output + event.delta };
+          else if (last?.type === "text") content[content.length - 1] = { ...last, text: last.text + event.delta };
+          else content.push({ type: "text", text: event.delta });
+          updated = { ...item, content };
+        } else {
+          return;
+        }
+        if ((updated.type === "agent_message" || updated.type === "reasoning") && !updated.streaming) {
+          stream.items.set(updated.id, updated);
+          stream.changed.delete(updated.id);
+          patchOpen(threadId, (thread) => ({ items: upsertItem(thread.items, updated, item) }));
+        } else {
+          trackTextDelta(item, updated, event.delta);
+          emitLiveText(threadId, updated);
+        }
+      break;
+    }
+    case "summary":
+      mergeSummaries([event.thread]);
+      break;
+    case "options":
+      patchOpen(threadId, () => ({ options: event.options }));
+      break;
+    case "commands":
+      patchOpen(threadId, () => ({ commands: event.commands }));
+      break;
+    case "usage":
+      patchOpen(threadId, () => ({ usage: event.usage }));
+      break;
+    case "queue":
+      patchOpen(threadId, () => ({ queue: event.messages }));
+      break;
+  }
+}
+
+function handleEvent(event: ServerEvent) {
+  switch (event.event) {
+    case "thread.event": {
+      const { threadId, seq } = event.data;
+      const thread = threadEvents.get(threadId);
+      if (!thread || seq <= thread.seq) return;
+      if (seq !== thread.seq + 1) {
+        void actions.openThread(threadId, true);
+        return;
+      }
+      thread.seq = seq;
+      applyThreadEvent(threadId, thread, event.data.event);
+      break;
+    }
+    case "threads.upserted":
+      mergeSummaries(event.data.threads);
+      break;
+    case "thread.completed":
+      noticeCompletion(event.data.thread);
+      break;
+    case "threads.removed": {
+      const version = ++summaryVersion;
+      const threads = { ...get().threads };
+      const unreadCompleted = { ...get().unreadCompleted };
+      let unreadChanged = false;
+      for (const id of event.data.threadIds) {
+        delete threads[id];
+        summaryUpdatedAt.delete(id);
+        summaryRemovedAt.set(id, version);
+        if (unreadCompleted[id]) {
+          delete unreadCompleted[id];
+          unreadChanged = true;
+        }
+      }
+      set(unreadChanged ? { threads, unreadCompleted } : { threads });
+      if (unreadChanged) saveUnreadCompleted(unreadCompleted);
+      for (const id of event.data.threadIds) {
+        if (recentThreads.has(id)) actions.closeThread(id);
+      }
+      const { route, rightDrawer } = get();
+      if (route.view === "thread" && event.data.threadIds.includes(route.threadId)) {
+        actions.navigate({ view: "empty" }, true);
+        actions.closeThread(route.threadId);
+      } else if (rightDrawer?.kind === "child" && event.data.threadIds.includes(rightDrawer.threadId)) {
+        actions.closeDrawer();
+        actions.closeThread(rightDrawer.threadId);
+      }
+      break;
+    }
+    case "agents.updated":
+      set({ agents: event.data.agents, agentsLoading: false });
+      break;
+    case "projects.updated":
+      set({ projects: event.data.projects });
+      break;
+    case "remote.updated":
+      set({ remote: event.data.status });
+      break;
+    case "app.navigate":
+      actions.navigate({ view: "thread", threadId: event.data.threadId });
+      break;
+    case "voice.progress":
+      set({ voiceProgress: event.data });
+      if (event.data.done) void actions.refreshVoice();
+      break;
+    case "update.progress":
+      set({
+        updateProgress: event.data,
+        updateInstalling: !event.data.done,
+      });
+      if (event.data.error) toast.error(event.data.error);
+      break;
+    case "index.progress":
+      break;
+    case "app.resync":
+      void loadLists().catch((error) => toast.error(errorMessage(error)));
+      for (const id of Object.keys(get().open)) void actions.openThread(id, true).catch(() => undefined);
+      break;
+  }
+}
+
+const FIRST_PAGE = 500;
+const PROJECT_PAGE = 200;
+let threadsLoadGen = 0;
+
+async function loadThreads(sidebarReady?: Promise<void>) {
+  const generation = ++threadsLoadGen;
+  const startedVersion = summaryVersion;
+  const api = client();
+  const listParams = rootListParams();
+  const [page, active] = await Promise.all([
+    api.request("threads.list", { ...listParams, limit: FIRST_PAGE }),
+    api.request("threads.active", {}).catch((error: unknown) => {
+      if (error instanceof RpcFailure && error.code === "not_found") return { threads: [] };
+      throw error;
+    }),
+  ]);
+  if (generation !== threadsLoadGen) return;
+
+  const extraById = new Map<string, ThreadSummary>();
+  let extraScanComplete = !listParams.sources && listParams.includeInternal && page.nextCursor === null;
+  const knownIds = new Set<string>([
+    ...page.threads.map((thread) => thread.id),
+    ...active.threads.map((thread) => thread.id),
+  ]);
+  const missingUnread = new Set(
+    Object.entries(get().unreadCompleted)
+      .filter(([id, flag]) => flag && !knownIds.has(id) && (summaryUpdatedAt.get(id) ?? 0) <= startedVersion)
+      .map(([id]) => id),
+  );
+  if (missingUnread.size > 0 && !extraScanComplete) {
+    let cursor: string | undefined;
+    for (let pages = 0; pages < 4 && missingUnread.size > 0; pages++) {
+      const scan = await api
+        .request("threads.list", {
+          includeArchived: true,
+          includeChildren: false,
+          includeInternal: true,
+          limit: FIRST_PAGE,
+          ...(cursor ? { cursor } : {}),
+        })
+        .catch(() => null);
+      if (generation !== threadsLoadGen) return;
+      if (!scan) break;
+      for (const thread of scan.threads) {
+        if (missingUnread.delete(thread.id)) extraById.set(thread.id, thread);
+      }
+      if (!scan.nextCursor) {
+        extraScanComplete = true;
+        break;
+      }
+      cursor = scan.nextCursor;
+    }
+  }
+
+  if (sidebarReady) await sidebarReady;
+  if (generation !== threadsLoadGen) return;
+  const latest = get().threads;
+  const open = get().open;
+  const removedDuringLoad = (id: string) => (summaryRemovedAt.get(id) ?? 0) > startedVersion;
+  const keepNewer = (thread: ThreadSummary) =>
+    (summaryUpdatedAt.get(thread.id) ?? 0) > startedVersion && latest[thread.id] ? latest[thread.id]! : thread;
+
+  const map: Record<string, ThreadSummary> = {};
+  for (const thread of Object.values(latest)) if (thread.parent && open[thread.parent.threadId]) map[thread.id] = thread;
+  const inProgress = (thread: ThreadSummary) => !thread.parent && (needsThreadAttention(thread) || thread.live);
+  for (const thread of Object.values(latest)) if (inProgress(thread)) map[thread.id] = thread;
+  for (const { summary } of Object.values(open)) if (inProgress(summary) && !removedDuringLoad(summary.id)) map[summary.id] ??= keepNewer(summary);
+  for (const thread of page.threads) if (!isExcludedCodexThread(thread) && !removedDuringLoad(thread.id)) map[thread.id] = keepNewer(thread);
+  for (const thread of active.threads) if (!isExcludedCodexThread(thread) && !removedDuringLoad(thread.id)) map[thread.id] ??= keepNewer(thread);
+  for (const [id, ver] of summaryUpdatedAt) {
+    if (ver > startedVersion && latest[id] && !removedDuringLoad(id)) map[id] = latest[id]!;
+  }
+
+  const unreadCompleted = { ...get().unreadCompleted };
+  let unreadChanged = false;
+  for (const [id, flag] of Object.entries(unreadCompleted)) {
+    if (!flag) continue;
+    const verified = map[id] ?? (extraById.has(id) ? keepNewer(extraById.get(id)!) : undefined);
+    if (verified) {
+      if (verified.archived || verified.parent || isExcludedCodexThread(verified)) {
+        delete unreadCompleted[id];
+        unreadChanged = true;
+      } else {
+        map[id] ??= verified;
+      }
+    } else if (extraScanComplete || removedDuringLoad(id)) {
+      delete unreadCompleted[id];
+      unreadChanged = true;
+    } else if (latest[id] && !latest[id]!.archived) {
+      map[id] ??= latest[id]!;
+    }
+  }
+  set({
+    threads: map,
+    threadsLoaded: true,
+    threadsCursor: page.nextCursor,
+    projectCursors: {},
+    ...(unreadChanged ? { unreadCompleted } : {}),
+  });
+  if (unreadChanged) saveUnreadCompleted(unreadCompleted);
+}
+
+let agentsInflight: Promise<AgentInfo[]> | null = null;
+let settingsInflight: Promise<Settings> | null = null;
+
+function fetchSettings(): Promise<Settings> {
+  return settingsInflight ??= client().request("settings.get", {}).finally(() => {
+    settingsInflight = null;
+  });
+}
+
+function fetchAgents(refresh: boolean): Promise<AgentInfo[]> {
+  if (!refresh && agentsInflight) return agentsInflight;
+  set({ agentsLoading: true });
+  const promise = client()
+    .request(refresh ? "agents.refresh" : "agents.list", {})
+    .then(({ agents }) => {
+      set({ agents, agentsLoading: false });
+      return agents;
+    })
+    .finally(() => {
+      if (agentsInflight === promise) agentsInflight = null;
+      set({ agentsLoading: false });
+    });
+  if (!refresh) agentsInflight = promise;
+  return promise;
+}
+
+async function loadLists() {
+  const api = client();
+  const previousSettings = get().settings;
+  void fetchAgents(false).catch((error) => toast.error(errorMessage(error)));
+  const sidebarReady = Promise.all([
+    api.request("projects.list", {}),
+    fetchSettings().catch(() => null),
+  ]).then(([{ projects }, settings]) =>
+    set({ projects, ...(settings && get().settings === previousSettings ? { settings } : {}) }),
+  );
+  await Promise.all([
+    sidebarReady,
+    loadThreads(sidebarReady),
+    api.request("voice.status", {}).then((voice) => set({ voice })).catch(() => undefined),
+  ]);
+}
+
+export function isCatalogStub(thread: Pick<ThreadSummary, "origin">) {
+  return !!thread.origin?.startsWith("Codex desktop catalog (");
+}
+
+export function isActiveRootThread(
+  thread: ThreadSummary,
+  filters: Pick<Filters, "showArchived" | "showInternal">,
+  unreadCompleted: Record<string, boolean> = get().unreadCompleted,
+) {
+  return (
+    !thread.parent &&
+    (needsThreadAttention(thread) || !!unreadCompleted[thread.id]) &&
+    !isCatalogStub(thread) &&
+    (BUSY.has(thread.status) || filters.showArchived || !thread.archived) &&
+    (thread.live || !thread.internal || filters.showInternal)
+  );
+}
+
+export function compareActive(a: ThreadSummary, b: ThreadSummary) {
+  return (ACTIVE_ORDER[a.status] ?? 9) - (ACTIVE_ORDER[b.status] ?? 9) || b.updatedAt - a.updatedAt;
+}
+
+export function isExcludedCodexThread(thread: Pick<ThreadSummary, "agentId" | "origin" | "source">) {
+  return thread.agentId === "codex" && (
+    thread.source === "cloud" ||
+    thread.origin === "chatgpt" ||
+    thread.origin === "Codex desktop catalog (cloud)" ||
+    thread.origin === "Codex desktop catalog (remote)"
+  );
+}
+
+/** Sidebar lists hold root threads only, so child sessions never eat into a page. */
+function rootListParams() {
+  const { showInternal, sources } = get().filters;
+  return {
+    includeArchived: true,
+    includeChildren: false,
+    includeInternal: showInternal,
+    ...(sources.length > 0 ? { sources } : {}),
+  };
+}
+
+async function loadChildren(threadId: string) {
+  const page = await client().request("threads.list", {
+    parentId: threadId,
+    includeChildren: true,
+    includeInternal: true,
+    includeArchived: true,
+    limit: 100,
+  });
+  const threads = page.threads.filter((thread) => !isExcludedCodexThread(thread));
+  mergeSummaries(threads);
+  return threads;
+}
+
+let prefsLoaded = false;
+let prefsLoading: Promise<void> | undefined;
+
+async function loadPrefs() {
+  const api = client();
+  const remote = await api
+    .request("prefs.get", {})
+    .then(({ prefs }) => (prefs && typeof prefs === "object" && !Array.isArray(prefs) ? (prefs as PrefsData) : null))
+    .catch(() => undefined);
+  if (remote === undefined) return;
+  const prefs = connectPrefs(remote, (prefs) => api.request("prefs.set", { prefs: prefs as never }));
+  set({
+    projectExpanded: prefs.projectExpanded ?? get().projectExpanded,
+    filters: sanitizeFilters(prefs.filters),
+    unreadCompleted: { ...getStoredUnreadCompleted(), ...get().unreadCompleted },
+  });
+  prefsLoaded = true;
+}
+
+async function syncLists() {
+  if (prefsLoaded) {
+    flushPrefs();
+  } else {
+    prefsLoading ??= loadPrefs().finally(() => { prefsLoading = undefined; });
+    await prefsLoading;
+  }
+  if (get().connection === "open") await loadLists();
+}
+
+let started = false;
+let updateCheckTimer: ReturnType<typeof setTimeout> | null = null;
+let updateCheckDone = false;
+let badgeClearedOnFocus = false;
+let lastBadgeCount: number | null = null;
+
+function syncBadge() {
+  const { app, threads, unreadCompleted, settings, connection } = get();
+  if (!app) return;
+  const notif = resolvedNotificationSettings(settings);
+  const effectiveUnread = notif.badgeClear === "on_window_focus" && badgeClearedOnFocus ? {} : unreadCompleted;
+  const count = computeBadgeCount(threads, effectiveUnread, notif);
+  if (lastBadgeCount === count) return;
+  lastBadgeCount = count;
+  if (!app.remoteClient && connection === "open") {
+    void client().request("app.setBadge", { count }).catch(() => undefined);
+  } else {
+    setBrowserBadge(count);
+  }
+}
+
+export function startSync() {
+  if (started) return;
+  started = true;
+  const initialRoute = get().route;
+  let pendingRestore = initialRoute.view === "empty" && location.pathname === "/" ? lastThread() : null;
+  if (initialRoute.view === "thread") rememberThreadRoute(initialRoute);
+  useStore.subscribe((state, previous) => {
+    if (state.route !== previous.route) {
+      pendingRestore = null;
+      if (state.route.view !== "thread" || state.route.threadId !== restoringThreadId) restoringThreadId = null;
+      rememberThreadRoute(state.route);
+    }
+    if (state.app !== previous.app || state.connection !== previous.connection ||
+        state.threads !== previous.threads || state.unreadCompleted !== previous.unreadCompleted ||
+        state.settings !== previous.settings) syncBadge();
+  });
+  const unlock = () => unlockNotificationAudio();
+  window.addEventListener("pointerdown", unlock, { once: true, passive: true });
+  window.addEventListener("keydown", unlock, { once: true, passive: true });
+  const api = client();
+  api.onEvent(handleEvent);
+  api.onStatus((status, { info, reconnected }) => {
+    const drafts = info?.remoteClient && !get().app ? restorePairedDrafts() : undefined;
+    set({ connection: status, ...(info ? { app: info } : {}), ...(drafts ? { drafts } : {}) });
+    if (status === "closed") {
+      authApi()
+        .session()
+        .then((session) => {
+          if (session !== null) return;
+          if (get().app?.remoteClient) {
+            draftStorageKey = null;
+            sendAttempts.clear();
+            set({ authLost: true, drafts: {}, unconfirmedDrafts: {} });
+          } else {
+            set({ authLost: true });
+          }
+        })
+        .catch(() => undefined);
+    }
+    if (status !== "open") return;
+    lastReportedPresence = undefined;
+    reportPresence();
+    lastBadgeCount = null;
+    syncBadge();
+    void syncLists().catch((error) => toast.error(errorMessage(error)));
+    if (info && !info.remoteClient && !updateCheckDone && !updateCheckTimer) {
+      updateCheckTimer = setTimeout(() => {
+        updateCheckTimer = null;
+        if (get().connection !== "open" || get().app?.remoteClient) return;
+        void actions.checkUpdate(true).then((result) => {
+          if (!result) return;
+          updateCheckDone = true;
+          if (result.available && result.latestVersion) {
+            const lang = resolvedLanguage(usePrefs.getState().language);
+            toast.info(translate(lang, "update.availableToast", { version: `v${result.latestVersion}` }));
+          }
+        });
+      }, 4500);
+    }
+    if (reconnected) for (const id of Object.keys(get().open)) void actions.openThread(id, true).catch(() => undefined);
+  });
+  api.start();
+  window.addEventListener("popstate", () => {
+    const route = routeFromLocation();
+    set(routePatch(route));
+    if (route.view === "thread" && pageVisible()) clearUnread(route.threadId);
+  });
+  const seen = () => {
+    if (!pageVisible()) return;
+    if (pendingRestore) {
+      restoringThreadId = pendingRestore;
+      actions.navigate({ view: "thread", threadId: pendingRestore }, true);
+    }
+    const notif = resolvedNotificationSettings(get().settings);
+    if (notif.badgeClear === "on_window_focus") {
+      if (!badgeClearedOnFocus) {
+        badgeClearedOnFocus = true;
+        syncBadge();
+      }
+    }
+    const route = get().route;
+    if (route.view === "thread") clearUnread(route.threadId);
+  };
+  document.addEventListener("visibilitychange", seen);
+  document.addEventListener("visibilitychange", reportPresence);
+  window.addEventListener("arco:window-visibility", reportPresence);
+  window.addEventListener("arco:window-visibility", seen);
+  window.addEventListener("focus", seen);
+  if (pendingRestore && pageVisible()) seen();
+}
+
+let lastReportedPresence: boolean | undefined;
+
+/** Tells the core whether this page is on screen. */
+function reportPresence() {
+  if (get().connection !== "open") return;
+  const visible = pageVisible();
+  if (lastReportedPresence === visible) return;
+  lastReportedPresence = visible;
+  void client()
+    .request("app.presence", { visible })
+    .catch(() => undefined);
+}
+
+/** What else changes when the route does: child drawers and find belong to the thread they were opened on. */
+function routePatch(route: Route): Partial<State> {
+  const find = get().find;
+  return {
+    route,
+    mobileSidebarOpen: false,
+    ...(leavesChildDrawer(get().route, route) ? { rightDrawer: null } : {}),
+    ...(find && (route.view !== "thread" || route.threadId !== find.threadId) ? { find: null } : {}),
+  };
+}
+
+function leavesChildDrawer(from: Route, to: Route) {
+  const drawer = get().rightDrawer;
+  const kind = drawer?.kind;
+  if (kind !== "child" && kind !== "children" && kind !== "side" && kind !== "files" && kind !== "preview" && !(drawer?.kind === "changes" && drawer.turnId)) return false;
+  return from.view !== to.view || (from.view === "thread" && to.view === "thread" && from.threadId !== to.threadId);
+}
+
+const gitInflight = new Map<string, Promise<GitStatusResult | null>>();
+const worktreeInflight = new Map<string, Promise<WorktreesResult | null>>();
+const WORKTREE_PREFETCH_LIMIT = 2;
+let worktreePrefetch = new Set<string>();
+let prefetchRunning = 0;
+
+function drainWorktreePrefetch() {
+  while (prefetchRunning < WORKTREE_PREFETCH_LIMIT && worktreePrefetch.size > 0) {
+    const cwd = worktreePrefetch.values().next().value!;
+    worktreePrefetch.delete(cwd);
+    if (get().worktrees[cwd] || worktreeInflight.has(cwd)) continue;
+    prefetchRunning++;
+    void actions.refreshWorktrees(cwd).finally(() => {
+      prefetchRunning--;
+      drainWorktreePrefetch();
+    });
+  }
+}
+
+function applySnapshot(threadId: string, result: ThreadOpenResult) {
+  generations.set(threadId, (generations.get(threadId) ?? 0) + 1);
+  const previous = get().open[threadId];
+  resetThreadEvents(threadId, result.items, result.seq);
+  set({
+    open: {
+      ...get().open,
+      [threadId]: {
+        summary: result.thread,
+        items: sortItems(result.items),
+        hasMore: result.hasMore,
+        snapshotSeq: result.seq,
+        options: result.options,
+        commands: result.commands,
+        usage: result.usage,
+        queue: result.queue ?? [],
+        scrollSignal: (previous?.scrollSignal ?? 0) + 1,
+        loadingOlder: false,
+      },
+    },
+    threads: { ...get().threads, [threadId]: result.thread },
+  });
+}
+
+function threadCwd(threadId: string) {
+  return get().open[threadId]?.summary.cwd ?? get().threads[threadId]?.cwd ?? null;
+}
+
+/** Root threads in sidebar order — the Active list (same rule as the sidebar) first, then newest
+ * restricted to what the sidebar would list. Backs Alt+Arrow cycling and Alt+1..9 jumps. */
+function sidebarOrder() {
+  const { threads, filters, projects, settings } = get();
+  const prefs = usePrefs.getState();
+  const hidden = hiddenProjectKeys(projects);
+  const disabled = (agentId: string) =>
+    prefs.hideDisabledAgentHistory && settings?.agents[agentId]?.enabled === false && !filters.agentIds.includes(agentId);
+  const listed = Object.values(threads)
+    .filter(
+      (thread) =>
+        !thread.parent &&
+        !needsThreadAttention(thread) &&
+        !get().unreadCompleted[thread.id] &&
+        (prefs.sidebarScope === "all" || thread.source === "arco") &&
+        (filters.showArchived || !thread.archived) &&
+        (filters.agentIds.length === 0 || filters.agentIds.includes(thread.agentId)) &&
+        (filters.sources.length === 0 || filters.sources.includes(thread.source)) &&
+        (!thread.internal || filters.showInternal || filters.sources.includes("exec")) &&
+        (!isCatalogStub(thread) || filters.showInternal) &&
+        (filters.showHidden || !hidden.has(normalizePathKey(thread.cwd))) &&
+        !disabled(thread.agentId),
+    )
+    .sort((a, b) => b.updatedAt - a.updatedAt);
+  return [...activeThreads(), ...listed];
+}
+
+function activeThreads() {
+  const { threads, filters } = get();
+  return Object.values(threads)
+    .filter((thread) => isActiveRootThread(thread, filters))
+    .sort(compareActive);
+}
+
+const opening = new Map<string, Promise<void>>();
+const refs = new Map<string, number>();
+const RECENT_THREAD_TTL = 30_000;
+const RECENT_THREAD_LIMIT = 3;
+const RECENT_ITEM_LIMIT = RECENT_THREAD_LIMIT * THREAD_PAGE_SIZE;
+const recentThreads = new Map<string, ReturnType<typeof setTimeout>>();
+
+function forgetRecentThread(threadId: string) {
+  clearTimeout(recentThreads.get(threadId));
+  recentThreads.delete(threadId);
+}
+
+function trimRecentThreads() {
+  const { open } = get();
+  let items = 0;
+  for (const id of recentThreads.keys()) items += open[id]?.items.length ?? 0;
+  for (const id of recentThreads.keys()) {
+    if (recentThreads.size <= RECENT_THREAD_LIMIT && items <= RECENT_ITEM_LIMIT) break;
+    items -= open[id]?.items.length ?? 0;
+    actions.closeThread(id);
+  }
+}
+const sendAttempts = new Map<string, SendAttempt>();
+let draftStorageKey: string | null = null;
+
+function restorePairedDrafts() {
+  draftStorageKey = pairedDraftStorageKey(getSession());
+  if (!draftStorageKey) return undefined;
+  const drafts = new Map(Object.entries(get().drafts));
+  try {
+    const stored = JSON.parse(sessionStorage.getItem(draftStorageKey) ?? "{}") as Record<string, StoredDraft>;
+    for (const [key, draft] of Object.entries(stored)) {
+      if (!draft || typeof draft.text !== "string" || drafts.has(key)) continue;
+      const reviews = Array.isArray(draft.reviews) ? draft.reviews.filter((note) =>
+        note && typeof note.id === "string" && typeof note.path === "string" && typeof note.text === "string" &&
+        Number.isInteger(note.startLine) && Number.isInteger(note.endLine)) : [];
+      const replies = Array.isArray(draft.replies) ? draft.replies.filter((reply) =>
+        reply && typeof reply.id === "string" && typeof reply.quote === "string" && typeof reply.text === "string") : [];
+      if (!draft.text && !reviews.length && !replies.length) continue;
+      const mentioned = Array.isArray(draft.mentioned)
+        ? draft.mentioned.filter((path) => typeof path === "string")
+        : [];
+      drafts.set(key, { text: draft.text, mentioned, attachments: [], reviews, replies });
+      if (typeof draft.pending?.id === "string" && typeof draft.pending.target === "string") {
+        sendAttempts.set(key, { ...draft.pending, restored: true });
+      }
+    }
+  } catch {
+    return undefined;
+  }
+  return Object.fromEntries(drafts);
+}
+
+function persistPairedDrafts() {
+  if (!draftStorageKey) return;
+  const stored = Object.entries(get().drafts).filter(([, draft]) => draft.text || draft.reviews.length || draft.replies.length).map(([key, draft]) => [
+    key,
+    { text: draft.text, mentioned: draft.mentioned, reviews: draft.reviews, replies: draft.replies, pending: sendAttempts.get(key) },
+  ]);
+  try {
+    if (stored.length) sessionStorage.setItem(draftStorageKey, JSON.stringify(Object.fromEntries(stored)));
+    else sessionStorage.removeItem(draftStorageKey);
+  } catch {
+    try {
+      sessionStorage.removeItem(draftStorageKey);
+    } catch {
+      return;
+    }
+  }
+}
+
+async function submitDraft<T>(
+  key: string,
+  target: string,
+  request: (receipt: { clientMessageId: string; recoverOnly?: boolean }) => Promise<T>,
+): Promise<T> {
+  const previous = sendAttempts.get(key);
+  const recoverOnly = previous && (previous.restored || previous.target === target);
+  const attempt = recoverOnly ? previous : { id: randomId(), target };
+  sendAttempts.set(key, attempt);
+  persistPairedDrafts();
+  let uncertain = false;
+  let deliveryUnknown = false;
+  try {
+    const result = await request({ clientMessageId: attempt.id, ...(recoverOnly ? { recoverOnly } : {}) });
+    if (get().unconfirmedDrafts[key]) {
+      const unconfirmedDrafts = { ...get().unconfirmedDrafts };
+      delete unconfirmedDrafts[key];
+      set({ unconfirmedDrafts });
+    }
+    return result;
+  } catch (error) {
+    if (error instanceof RpcFailure) {
+      uncertain = error.code === "disconnected" || error.code === "delivery_unknown";
+      if (error.code === "delivery_unknown") {
+        deliveryUnknown = true;
+        set({ unconfirmedDrafts: { ...get().unconfirmedDrafts, [key]: true } });
+        const lang = resolvedLanguage(usePrefs.getState().language);
+        throw new RpcFailure(error.code, translate(lang, "composer.deliveryUnknown"));
+      }
+    }
+    throw error;
+  } finally {
+    if (!deliveryUnknown && get().unconfirmedDrafts[key] && !uncertain) {
+      const unconfirmedDrafts = { ...get().unconfirmedDrafts };
+      delete unconfirmedDrafts[key];
+      set({ unconfirmedDrafts });
+    }
+    if (!uncertain && sendAttempts.get(key) === attempt) {
+      sendAttempts.delete(key);
+      persistPairedDrafts();
+    }
+  }
+}
+/** Each threads.open gets a generation; a late answer to an older request is dropped. */
+const generations = new Map<string, number>();
+/** Views left while the thread was still loading; close its subscription once the open lands. */
+const closeAfterOpen = new Set<string>();
+const olderReads = new Map<string, { generation: number | undefined; promise: Promise<boolean> }>();
+
+function fetchOlderHistory(threadId: string, through?: number): Promise<boolean> {
+  const generation = generations.get(threadId);
+  const inflight = olderReads.get(threadId);
+  if (inflight && inflight.generation === generation) return inflight.promise;
+  const thread = get().open[threadId];
+  const known = threadEvents.get(threadId)?.items;
+  if (!thread?.hasMore || !known) return Promise.resolve(false);
+
+  const isCurrent = () =>
+    generations.get(threadId) === generation &&
+    get().open[threadId] !== undefined &&
+    threadEvents.get(threadId)?.items === known;
+
+  const promise = readOlderBatch({
+    before: thread.items[0]?.ordinal ?? Number.MAX_SAFE_INTEGER,
+    loadedCount: thread.items.length,
+    through,
+    fetchPage: (before, limit) => client().request("threads.items", {
+      threadId, before, limit, snapshotSeq: thread.snapshotSeq, deferTerminalOutput: true,
+    }),
+    isCurrent,
+    isKnown: (id) => known.has(id),
+  }).then((batch) => {
+    if (!batch || !isCurrent()) return false;
+    patchOpen(threadId, (current) => ({
+      items: prependHistory(current.items, batch.pages, known),
+      hasMore: batch.hasMore,
+      loadingOlder: false,
+    }));
+    return true;
+  }).catch(async (error) => {
+    if (!(error instanceof RpcFailure) || error.code !== "history_changed") throw error;
+    if (isCurrent()) await (opening.get(threadId) ?? actions.openThread(threadId, true));
+    return false;
+  }).finally(() => {
+    if (olderReads.get(threadId)?.promise !== promise) return;
+    olderReads.delete(threadId);
+    if (isCurrent() && get().open[threadId]?.loadingOlder) {
+      patchOpen(threadId, () => ({ loadingOlder: false }));
+    }
+  });
+  olderReads.set(threadId, { generation, promise });
+  patchOpen(threadId, () => ({ loadingOlder: true }));
+  return promise;
+}
+
+export const actions = {
+  navigate(route: Route, replace = false) {
+    const url = routeToUrl(route);
+    if (replace) history.replaceState(null, "", url);
+    else if (url !== `${location.pathname}${location.search}`) history.pushState(null, "", url);
+    set(routePatch(route));
+    if (route.view === "thread" && pageVisible()) clearUnread(route.threadId);
+  },
+
+  /** Alt+ArrowUp/Down: previous/next sidebar-listed thread (Active first, then recent). */
+  cycleThread(delta: 1 | -1) {
+    const order = sidebarOrder();
+    if (order.length === 0) return;
+    const route = get().route;
+    const current = route.view === "thread" ? order.findIndex((thread) => thread.id === route.threadId) : -1;
+    const next = order[(current + delta + order.length) % order.length]!;
+    if (route.view !== "thread" || next.id !== route.threadId) actions.navigate({ view: "thread", threadId: next.id });
+  },
+
+  /** Alt+1..9: jump straight to the nth Active (awaiting_input/error/running) thread. */
+  jumpToActive(index: number) {
+    const thread = activeThreads()[index];
+    if (thread) actions.navigate({ view: "thread", threadId: thread.id });
+  },
+
+  openRawDrawer() {
+    set({ rightDrawer: { kind: "raw" } });
+  },
+
+  openChangesDrawer(turnId?: string, path?: string) {
+    set({ rightDrawer: { kind: "changes", turnId, path } });
+  },
+
+  toggleChangesDrawer() {
+    const drawer = get().rightDrawer;
+    set({ rightDrawer: drawer?.kind === "changes" && !drawer.turnId ? null : { kind: "changes" } });
+  },
+
+  openChildrenDrawer(parentId: string) {
+    set({ rightDrawer: { kind: "children", parentId } });
+    void loadChildren(parentId).catch(() => undefined);
+  },
+
+  openChildDrawer(threadId: string, fromParentId?: string) {
+    set({ rightDrawer: fromParentId ? { kind: "child", threadId, fromParentId } : { kind: "child", threadId } });
+  },
+
+  /** Every session linked to a parent, including ones no tool call points at. */
+  fetchChildren(parentId: string): Promise<ThreadSummary[]> {
+    return loadChildren(parentId);
+  },
+
+  toggleSidebar() {
+    setSidebarCollapsed(!usePrefs.getState().sidebarCollapsed);
+  },
+
+  markSeen(threadId: string) {
+    clearUnread(threadId);
+  },
+
+  restoreUnread(threadId: string) {
+    const thread = get().threads[threadId];
+    if (!thread || thread.archived || thread.parent || isThreadVisible(threadId) || get().unreadCompleted[threadId]) return;
+    badgeClearedOnFocus = false;
+    const unreadCompleted = { ...get().unreadCompleted, [threadId]: true };
+    set({ unreadCompleted });
+    saveUnreadCompleted(unreadCompleted);
+  },
+
+  closeDrawer() {
+    set({ rightDrawer: null });
+  },
+
+  toggleRawDrawer() {
+    set({ rightDrawer: get().rightDrawer?.kind === "raw" ? null : { kind: "raw" } });
+  },
+
+  openThread(threadId: string, force = false): Promise<void> {
+    if (!force && get().open[threadId]) return Promise.resolve();
+    const inflight = opening.get(threadId);
+    if (inflight && !force) return inflight;
+    const generation = (generations.get(threadId) ?? 0) + 1;
+    generations.set(threadId, generation);
+    if (get().open[threadId]?.loadingOlder) patchOpen(threadId, () => ({ loadingOlder: false }));
+    const promise = client()
+      .request("threads.open", { threadId, limit: THREAD_PAGE_SIZE, deferTerminalOutput: true })
+      .then((result) => {
+        if (generations.get(threadId) !== generation) return;
+        if (closeAfterOpen.has(threadId)) return;
+        if (restoringThreadId === threadId) restoringThreadId = null;
+        resetThreadEvents(threadId, result.items, result.seq);
+        const { open, threads } = get();
+        set({
+          open: {
+            ...open,
+            [threadId]: {
+              summary: result.thread,
+              items: sortItems(result.items),
+              hasMore: result.hasMore,
+              snapshotSeq: result.seq,
+              options: result.options,
+              commands: result.commands,
+              usage: result.usage,
+              queue: result.queue ?? [],
+              scrollSignal: open[threadId]?.scrollSignal ?? 0,
+              loadingOlder: false,
+            },
+          },
+          ...(shallow(threads[threadId], result.thread) ? {} : { threads: { ...threads, [threadId]: result.thread } }),
+        });
+        if (recentThreads.has(threadId)) trimRecentThreads();
+        if (result.thread.childCount > 0) void loadChildren(threadId).catch(() => undefined);
+      })
+      .catch((error) => {
+        if (generations.get(threadId) === generation && restoringThreadId === threadId &&
+            error instanceof RpcFailure && error.code === "not_found") {
+          actions.navigate({ view: "empty" }, true);
+          return;
+        }
+        toast.error(errorMessage(error));
+        throw error;
+      })
+      .finally(() => {
+        if (opening.get(threadId) !== promise) return;
+        opening.delete(threadId);
+        if (closeAfterOpen.delete(threadId)) {
+          void client().request("threads.close", { threadId }).catch(() => undefined);
+        }
+      });
+    opening.set(threadId, promise);
+    return promise;
+  },
+
+  /** Keeps a thread open while at least one view shows it. */
+  retain(threadId: string) {
+    refs.set(threadId, (refs.get(threadId) ?? 0) + 1);
+    forgetRecentThread(threadId);
+    closeAfterOpen.delete(threadId);
+    void actions.openThread(threadId).catch(() => undefined);
+  },
+
+  release(threadId: string, keepRecent = false) {
+    const count = (refs.get(threadId) ?? 1) - 1;
+    if (count > 0) {
+      refs.set(threadId, count);
+      return;
+    }
+    refs.delete(threadId);
+    setTimeout(() => {
+      if (refs.has(threadId) || recentThreads.has(threadId)) return;
+      const { route, open } = get();
+      const thread = open[threadId];
+      if (keepRecent && route.view === "thread" && route.threadId !== threadId &&
+          thread && thread.items.length <= RECENT_ITEM_LIMIT) {
+        recentThreads.set(threadId, setTimeout(() => actions.closeThread(threadId), RECENT_THREAD_TTL));
+        trimRecentThreads();
+      } else {
+        actions.closeThread(threadId);
+      }
+    }, 0);
+  },
+
+  closeThread(threadId: string) {
+    forgetRecentThread(threadId);
+    const waitingForOpen = opening.has(threadId);
+    if (waitingForOpen) closeAfterOpen.add(threadId);
+    if (!get().open[threadId]) return;
+    const open = { ...get().open };
+    delete open[threadId];
+    threadEvents.delete(threadId);
+    set({ open });
+    if (!waitingForOpen) void client().request("threads.close", { threadId }).catch(() => undefined);
+  },
+
+  /** Reads ahead as one snapshot. A response from before a reopen or rollback is dropped. */
+  async loadOlder(threadId: string): Promise<"loaded" | "failed" | "skipped"> {
+    const generation = generations.get(threadId);
+    try {
+      return await fetchOlderHistory(threadId) ? "loaded" : "skipped";
+    } catch (error) {
+      if (generations.get(threadId) !== generation || !get().open[threadId]) return "skipped";
+      toast.error(errorMessage(error));
+      return "failed";
+    }
+  },
+
+  /** Loads older pages until the item at `ordinal` is loaded or the history ends. */
+  async loadThrough(threadId: string, ordinal: number) {
+    const generation = generations.get(threadId);
+    // A scroll request may already own the current batch. Wait for it before starting a jump
+    // farther back, so both callers share the same cursor and neither overwrites the other's page.
+    while (generations.get(threadId) === generation) {
+      const thread = get().open[threadId];
+      const before = thread?.items[0]?.ordinal;
+      if (!thread?.hasMore || before === undefined || before <= ordinal) return;
+      if (!await fetchOlderHistory(threadId, ordinal)) return;
+      const after = get().open[threadId]?.items[0]?.ordinal;
+      if (after === undefined || after >= before) return;
+    }
+  },
+
+  openFind(threadId: string, query?: string, target: string | null = null) {
+    const current = get().find;
+    const kept = current?.threadId === threadId ? current.query : "";
+    set({ find: { threadId, query: query ?? kept, target, focus: (current?.focus ?? 0) + 1 } });
+  },
+
+  setFindQuery(query: string) {
+    const current = get().find;
+    if (current) set({ find: { ...current, query, target: null } });
+  },
+
+  closeFind() {
+    if (get().find) set({ find: null });
+  },
+
+  async send(threadId: string, content: ContentBlock[], mode: ThreadSendMode) {
+    patchOpen(threadId, (thread) => ({ scrollSignal: thread.scrollSignal + 1 }));
+    await submitDraft(threadId, threadId, (receipt) =>
+      client().request("threads.send", { threadId, content, mode, ...receipt }),
+    );
+  },
+
+  async forkThread(threadId: string, turnId?: string) {
+    try {
+      const result = await client().request("threads.fork", { threadId, ...(turnId ? { turnId } : {}) });
+      set({ threads: { ...get().threads, [result.thread.id]: result.thread } });
+      actions.navigate({ view: "thread", threadId: result.thread.id });
+    } catch (error) {
+      toast.error(errorMessage(error));
+    }
+  },
+
+  async cancelQueued(threadId: string, queueId: string) {
+    await client()
+      .request("threads.cancelQueued", { threadId, queueId })
+      .catch((error) => toast.error(errorMessage(error)));
+  },
+
+  async editQueued(threadId: string, entry: QueuedMessage) {
+    const language = resolvedLanguage(usePrefs.getState().language);
+    if (entry.content.some((block) => block.type === "image" && !block.data)) {
+      toast.info(translate(language, "composer.editQueuedImageUnavailable"));
+      return false;
+    }
+    let uncertain = false;
+    try {
+      await client().request("threads.editQueued", { threadId, queueId: entry.id });
+    } catch (error) {
+      if (!(error instanceof RpcFailure) || error.code !== "disconnected") {
+        toast.error(errorMessage(error));
+        return false;
+      }
+      uncertain = true;
+    }
+    actions.restoreDraft(threadId, entry.content);
+    if (uncertain) toast.info(translate(language, "composer.editQueuedUnknown"));
+    return true;
+  },
+
+  async steerQueued(threadId: string, queueId: string) {
+    try {
+      await client().request("threads.steerQueued", { threadId, queueId });
+      patchOpen(threadId, (thread) => ({ scrollSignal: thread.scrollSignal + 1 }));
+    } catch (error) {
+      toast.error(errorMessage(error));
+    }
+  },
+
+  async start(agentId: string, cwd: string, content: ContentBlock[], options: Record<string, string>) {
+    const target = JSON.stringify([agentId, cwd, Object.entries(options).sort()]);
+    const { thread } = await submitDraft("new", target, (receipt) =>
+      client().request("threads.start", { agentId, cwd, content, options, ...receipt }),
+    );
+    mergeSummaries([thread]);
+    await actions.openThread(thread.id, true);
+    actions.navigate({ view: "thread", threadId: thread.id });
+    return thread;
+  },
+
+  async interrupt(threadId: string) {
+    await client().request("threads.interrupt", { threadId }).catch((error) => toast.error(errorMessage(error)));
+  },
+
+  async respond(threadId: string, requestId: string, resolution: RequestResolution) {
+    await client()
+      .request("threads.respond", { threadId, requestId, resolution })
+      .catch((error) => toast.error(errorMessage(error)));
+  },
+
+  async setOption(threadId: string, optionId: string, value: string) {
+    patchOpen(threadId, (thread) => ({
+      options: thread.options.map((option) => (option.id === optionId ? { ...option, currentValue: value } : option)),
+    }));
+    try {
+      const { options } = await client().request("threads.setOption", { threadId, optionId, value });
+      patchOpen(threadId, () => ({ options }));
+      return options.some((option) => option.id === optionId && option.currentValue === value);
+    } catch (error) {
+      toast.error(errorMessage(error));
+      void actions.openThread(threadId, true);
+      return false;
+    }
+  },
+
+  async updateThread(threadId: string, patch: { title?: string; archived?: boolean; pinned?: boolean }): Promise<boolean> {
+    try {
+      const { thread } = await client().request("threads.update", { threadId, ...patch });
+      mergeSummaries([thread]);
+      return true;
+    } catch (error) {
+      toast.error(errorMessage(error));
+      return false;
+    }
+  },
+
+  async setThreadDeleted(threadId: string, deleted: boolean, purge?: true) {
+    try {
+      await client().request("threads.setDeleted", { threadId, deleted, purge });
+      return true;
+    } catch (error) {
+      toast.error(errorMessage(error));
+      return false;
+    }
+  },
+
+  async acknowledgeFailure(threadId: string, failureId: string) {
+    try {
+      const { thread } = await client().request("threads.acknowledgeFailure", { threadId, failureId });
+      const current = get().threads[threadId] ?? get().open[threadId]?.summary;
+      if (current?.unseenFailureId === failureId) mergeSummaries([thread]);
+    } catch (error) {
+      toast.error(errorMessage(error));
+    }
+  },
+
+  refreshGitStatus(cwd: string): Promise<GitStatusResult | null> {
+    const inflight = gitInflight.get(cwd);
+    if (inflight) return inflight;
+    const promise = client()
+      .request("workspace.gitStatus", { cwd })
+      .then((status) => {
+        set({ gitStatus: { ...get().gitStatus, [cwd]: status } });
+        return status;
+      })
+      .catch(() => null)
+      .finally(() => gitInflight.delete(cwd));
+    gitInflight.set(cwd, promise);
+    return promise;
+  },
+
+  prefetchWorktrees(paths: string[]) {
+    worktreePrefetch = new Set(paths);
+    drainWorktreePrefetch();
+  },
+
+  refreshWorktrees(cwd: string): Promise<WorktreesResult | null> {
+    const inflight = worktreeInflight.get(cwd);
+    if (inflight) return inflight;
+    const promise = client()
+      .request("workspace.worktrees", { cwd })
+      .then((result) => {
+        set({ worktrees: { ...get().worktrees, [cwd]: result } });
+        return result;
+      })
+      .catch(() => null)
+      .finally(() => worktreeInflight.delete(cwd));
+    worktreeInflight.set(cwd, promise);
+    return promise;
+  },
+
+  async rollbackThread(threadId: string, beforeTurnId: string, lastSeenUserMessageId: string, content: ContentBlock[]) {
+    const previous = get().drafts[threadId] ?? emptyDraft;
+    const restoredImages = actions.restoreDraft(threadId, content);
+    const preserved = get().drafts[threadId];
+    try {
+      const result = await client().request("threads.rollback", { threadId, beforeTurnId, lastSeenUserMessageId });
+      applySnapshot(threadId, result);
+      const cwd = result.thread.cwd;
+      if (cwd) void actions.refreshGitStatus(cwd);
+      return { keepDraft: true, restoredImages };
+    } catch (error) {
+      toast.error(errorMessage(error));
+      const rejected = error instanceof RpcFailure && [
+        "bad_request", "busy", "background_work", "not_found", "not_resumable", "auth_required", "unauthorized",
+      ].includes(error.code);
+      if (rejected && get().drafts[threadId] === preserved) actions.updateDraft(threadId, () => previous);
+      return { keepDraft: !rejected, restoredImages };
+    }
+  },
+
+  openSideDrawer() {
+    set({ rightDrawer: { kind: "side" } });
+  },
+
+  clearSide(threadId: string) {
+    const { [threadId]: _, ...sideQuestions } = get().sideQuestions;
+    set({ sideQuestions });
+  },
+
+  askSide(threadId: string, question: string) {
+    const earlier = get().sideQuestions[threadId] ?? [];
+    const id = ++sideQuestionSeq;
+    set({ sideQuestions: { ...get().sideQuestions, [threadId]: [...earlier, { id, question, answer: null, error: null }] } });
+    const settle = (patch: Partial<SideQuestion>) => {
+      const entries = get().sideQuestions[threadId];
+      if (!entries) return;
+      const settled = entries.map((entry) => (entry.id === id ? { ...entry, ...patch } : entry));
+      set({ sideQuestions: { ...get().sideQuestions, [threadId]: settled } });
+    };
+    client()
+      .request("threads.sideQuestion", { threadId, question })
+      .then(({ answer }) => settle({ answer }))
+      .catch((error: unknown) => settle({ error: errorMessage(error) }));
+  },
+
+  async rewindFiles(threadId: string, userMessageId: string, dryRun: boolean): Promise<RewindFilesResult> {
+    const result = await client().request("threads.rewindFiles", { threadId, userMessageId, dryRun, displaysSkippedLinks: true });
+    if (!dryRun && result.canRewind) {
+      const cwd = threadCwd(threadId);
+      if (cwd) void actions.refreshGitStatus(cwd);
+    }
+    return result;
+  },
+
+  openPreviewDrawer(cwd: string, path: string, line?: number) {
+    if (cwd) {
+      const drawer = get().rightDrawer;
+      const focus = drawer?.kind === "files" && drawer.cwd === cwd ? drawer.focus : 0;
+      set({ rightDrawer: { kind: "files", cwd, focus, file: { path, line } } });
+    } else {
+      set({ rightDrawer: { kind: "preview", cwd, path, ...(line ? { line } : {}) } });
+    }
+  },
+  openFilesDrawer(cwd: string) {
+    const drawer = get().rightDrawer;
+    const current = drawer?.kind === "files" && drawer.cwd === cwd ? drawer : null;
+    set({ rightDrawer: { kind: "files", cwd, focus: (current?.focus ?? 0) + 1, file: current?.file } });
+  },
+  closeWorkspaceFile() {
+    const drawer = get().rightDrawer;
+    if (drawer?.kind === "files") set({ rightDrawer: { ...drawer, file: undefined, focus: drawer.focus + 1 } });
+  },
+
+  async openExternal(cwd: string, target: OpenTarget, path?: string, line?: number) {
+    await client()
+      .request("workspace.openExternal", { cwd, target, ...(path ? { path } : {}), ...(line ? { line } : {}) })
+      .catch((error) => toast.error(errorMessage(error)));
+  },
+
+  async detach(threadId: string, force = false): Promise<boolean> {
+    try {
+      await client().request("threads.detach", force ? { threadId, force } : { threadId });
+      return true;
+    } catch (error) {
+      if (!force && error instanceof RpcFailure && error.code === "background_work") {
+        useStore.setState({ detachPrompt: { threadId, message: error.message } });
+      } else {
+        toast.error(errorMessage(error));
+      }
+      return false;
+    }
+  },
+
+  dismissDetachPrompt() {
+    useStore.setState({ detachPrompt: null });
+  },
+
+  async addProject(path: string) {
+    const project = await client().request("projects.add", { path });
+    if (!get().projects.some((p) => p.path === project.path)) set({ projects: [...get().projects, project] });
+    return project;
+  },
+
+  /** Next page of the flat, newest-first list. */
+  async loadMoreThreads() {
+    const cursor = get().threadsCursor;
+    if (!cursor || get().loadingMore) return;
+    set({ loadingMore: true });
+    try {
+      const page = await client().request("threads.list", { ...rootListParams(), limit: FIRST_PAGE, cursor });
+      mergeSummaries(page.threads);
+      set({ threadsCursor: page.nextCursor });
+    } catch (error) {
+      toast.error(errorMessage(error));
+    } finally {
+      set({ loadingMore: false });
+    }
+  },
+
+  /** More threads of one project, independent of the flat list. */
+  async loadProjectThreads(path: string) {
+    const cursors = get().projectCursors;
+    if (cursors[path] === null || get().loadingMore) return;
+    set({ loadingMore: true });
+    try {
+      const cursor = cursors[path];
+      const page = await client().request("threads.list", {
+        projectPath: path,
+        ...rootListParams(),
+        limit: PROJECT_PAGE,
+        ...(cursor ? { cursor } : {}),
+      });
+      mergeSummaries(page.threads);
+      set({ projectCursors: { ...get().projectCursors, [path]: page.nextCursor } });
+    } catch (error) {
+      toast.error(errorMessage(error));
+    } finally {
+      set({ loadingMore: false });
+    }
+  },
+
+  refreshAgents() {
+    return fetchAgents(true);
+  },
+
+  async archiveProjectThreads(path: string) {
+    return client().request("projects.archiveThreads", { path });
+  },
+
+  async setThreadsArchived(threadIds: string[], archived: boolean) {
+    try {
+      for (let i = 0; i < threadIds.length; i += 8) {
+        const chunk = threadIds.slice(i, i + 8);
+        const results = await Promise.all(chunk.map((threadId) => client().request("threads.update", { threadId, archived })));
+        mergeSummaries(results.map((r) => r.thread));
+      }
+    } catch (error) {
+      toast.error(errorMessage(error));
+    }
+  },
+  /** Resolves to false when the folder stays listed because sessions still point at it. */
+  async removeProject(path: string) {
+    await client().request("projects.remove", { path });
+    const { projects } = await client().request("projects.list", {});
+    set({ projects });
+    return !projects.some((project) => project.path === path);
+  },
+
+  async updateProject(path: string, patch: { name?: string; pinned?: boolean; hidden?: boolean }) {
+    try {
+      const project = await client().request("projects.update", { path, ...patch });
+      set({ projects: get().projects.map((p) => (p.path === path ? project : p)) });
+    } catch (error) {
+      toast.error(errorMessage(error));
+    }
+  },
+
+  /** Records an explicit choice so the default expand rule no longer applies to this project. */
+  toggleProject(path: string, currentlyCollapsed: boolean) {
+    const projectExpanded = { ...get().projectExpanded, [path]: currentlyCollapsed };
+    savePrefs({ projectExpanded });
+    set({ projectExpanded });
+  },
+
+  setSettings(settings: Settings) {
+    set({ settings });
+  },
+
+  async ensureSettings() {
+    const previous = get().settings;
+    const settings = await fetchSettings();
+    if (get().settings === previous) set({ settings });
+  },
+
+  setFilters(patch: Partial<Filters>) {
+    const previous = get().filters;
+    const filters = { ...previous, ...patch };
+    savePrefs({ filters }, true);
+    set({ filters });
+    if ((prefsLoaded || get().threadsLoaded) && (filters.showInternal !== previous.showInternal || filters.sources.join(",") !== previous.sources.join(","))) {
+      void loadThreads().catch((error) => toast.error(errorMessage(error)));
+    }
+  },
+
+  updateDraft(key: string, update: (draft: Draft) => Draft) {
+    const drafts = { ...get().drafts };
+    const previous = drafts[key] ?? emptyDraft;
+    const draft = update(previous);
+    const changed = draft.text !== previous.text || draft.attachments !== previous.attachments || draft.mentioned !== previous.mentioned ||
+      draft.reviews !== previous.reviews || draft.replies !== previous.replies;
+    if (changed) {
+      sendAttempts.delete(key);
+    }
+    if (draft.text || draft.attachments.length || draft.mentioned.length || draft.reviews.length || draft.replies.length) drafts[key] = draft;
+    else delete drafts[key];
+    if (changed && get().unconfirmedDrafts[key]) {
+      const unconfirmedDrafts = { ...get().unconfirmedDrafts };
+      delete unconfirmedDrafts[key];
+      set({ drafts, unconfirmedDrafts });
+    } else {
+      set({ drafts });
+    }
+    persistPairedDrafts();
+  },
+  stageReview(key: string, note: DraftReview) {
+    actions.updateDraft(key, (draft) => {
+      if (draft.reviews.some((existing) => existing.id === note.id)) return draft;
+      return { ...draft, reviews: [...draft.reviews, note] };
+    });
+  },
+
+  /** Puts a sent message back in the composer, above whatever is already there. Returns false when
+   * part of it has no data left to restore. */
+  restoreDraft(key: string, content: ContentBlock[]): boolean {
+    const text = content.flatMap((block) => (block.type === "text" ? [block.text] : [])).join("\n");
+    const mentioned = content.flatMap((block) => (block.type === "file" ? [block.path] : []));
+    const images = content.filter((block) => block.type === "image");
+    const attachments = images.flatMap(({ mimeType, data }) =>
+      data ? [{ id: nextAttachmentId(), mimeType, data, url: `data:${mimeType};base64,${data}` }] : [],
+    );
+    actions.updateDraft(key, (current) => ({
+      ...current,
+      text: [text, current.text].filter((part) => part.trim()).join("\n\n"),
+      attachments: [...attachments, ...current.attachments],
+      mentioned: [...new Set([...mentioned, ...current.mentioned])],
+    }));
+    return attachments.length === images.length;
+  },
+
+  dismissUnconfirmedDraft(key: string) {
+    if (!get().unconfirmedDrafts[key]) return;
+    const unconfirmedDrafts = { ...get().unconfirmedDrafts };
+    delete unconfirmedDrafts[key];
+    set({ unconfirmedDrafts });
+  },
+
+  confirmVerbatimResend(key: string) {
+    sendAttempts.delete(key);
+    persistPairedDrafts();
+    if (get().unconfirmedDrafts[key]) {
+      const unconfirmedDrafts = { ...get().unconfirmedDrafts };
+      delete unconfirmedDrafts[key];
+      set({ unconfirmedDrafts });
+    }
+  },
+
+  async refreshVoice() {
+    try {
+      const voice = await client().request("voice.status", {});
+      set({ voice });
+      return voice;
+    } catch {
+      return null;
+    }
+  },
+
+  /** Downloads a local voice model (the active one when `modelId` is omitted). A model
+   * downloaded on purpose becomes the active one. */
+  async installVoice(modelId?: string): Promise<boolean> {
+    set({ voiceProgress: { stage: "downloading_runtime", downloadedBytes: 0, totalBytes: 1, done: false, error: null } });
+    try {
+      const voice = await client().request("voice.install", modelId ? { modelId } : {});
+      set({ voice, voiceProgress: null });
+      if (modelId && voice.activeModelId !== modelId) await actions.useVoiceModel(modelId);
+      return true;
+    } catch (error) {
+      set({ voiceProgress: null });
+      toast.error(errorMessage(error));
+      void actions.refreshVoice();
+      return false;
+    }
+  },
+
+  async uninstallVoice(modelId?: string) {
+    try {
+      const voice = await client().request("voice.uninstall", modelId ? { modelId } : {});
+      set({ voice, voiceProgress: null });
+    } catch (error) {
+      toast.error(errorMessage(error));
+    }
+  },
+
+  async useVoiceModel(modelId: string): Promise<VoiceStatus | null> {
+    try {
+      const settings = await client().request("settings.update", { patch: { voice: { modelId } } as never });
+      set({ settings });
+      return await actions.refreshVoice();
+    } catch (error) {
+      toast.error(errorMessage(error));
+      return null;
+    }
+  },
+
+  async checkUpdate(silent = false): Promise<UpdateCheckResult | null> {
+    if (get().updateChecking) return get().updateCheck;
+    set({ updateChecking: true });
+    try {
+      const updateCheck = await client().request("app.checkUpdate", {});
+      set({ updateCheck, updateChecking: false });
+      return updateCheck;
+    } catch (error) {
+      set({ updateChecking: false });
+      if (!silent) toast.error(errorMessage(error));
+      return null;
+    }
+  },
+
+  dismissUpdateConfirm() {
+    set({ updateConfirm: null });
+  },
+
+  async installUpdate(force = false) {
+    if (get().updateInstalling) return;
+    set({ updateInstalling: true, updateProgress: null, updateConfirm: null });
+    try {
+      const result = await client().request("app.installUpdate", force ? { force } : {});
+      if (!result.restarting) {
+        set({ updateInstalling: false });
+      }
+    } catch (error) {
+      if (!force && error instanceof RpcFailure && error.code === "background_work") {
+        set({ updateInstalling: false, updateConfirm: error.message });
+      } else {
+        set({ updateInstalling: false });
+        toast.error(errorMessage(error));
+      }
+    }
+  },
+};
+
+/** Keys of the projects the user hid. Hiding covers threads whose folder is the project itself,
+ * not projects in its subfolders; the core's search applies the same rule. */
+export function hiddenProjectKeys(projects: readonly Pick<Project, "path" | "hidden">[]) {
+  return new Set(projects.filter((project) => project.hidden).map((project) => normalizePathKey(project.path)));
+}
+
+/** Threads that live in a project the user hid stay out of lists and search unless shown. */
+export function useHiddenFilter() {
+  const projects = useStore((s) => s.projects);
+  const showHidden = useStore((s) => s.filters.showHidden);
+  const hidden = hiddenProjectKeys(projects);
+  return (thread: ThreadSummary) => showHidden || !hidden.has(normalizePathKey(thread.cwd));
+}
+
+/** The desktop's own window, not a paired phone: only it may open folders, editors and terminals. */
+export function useIsLocalDesktop() {
+  return useStore((s) => s.app !== null && !s.app.remoteClient);
+}

@@ -1,0 +1,10 @@
+{
+  "PRODUCTNAME": "Arco",
+  "BUNDLEID": "io.github.eveningstudy.arco",
+  "MAINBINARYNAME": "arco-desktop",
+  "ARCH": "x64",
+  "VERSION": "0.5.50",
+  "INSTALLMODE": "currentUser",
+  "ALLOWDOWNGRADES": "true",
+  "INSTALLWEBVIEW2MODE": ""
+}

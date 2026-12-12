@@ -1,0 +1,4 @@
+500 nested scenes: identical declaration order and clipped visits
+100 nodes: 10000 previous inspections, 299 new inspections
+500 nodes: 250000 previous inspections, 1499 new inspections
+2000 nodes: 4000000 previous inspections, 5999 new inspections
