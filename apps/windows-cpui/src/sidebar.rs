@@ -79,6 +79,41 @@ fn thread_mark(ui: &mut Ui<'_>, mark: model::Mark) {
             model::Mark::Unread => dot(ui, "info", 6.),
         });
 }
+/// Let the name shrink before the status, count and disclosure arrow.
+fn project_button(ui: &mut Ui<'_>, name: &str, state: Option<model::Mark>) -> cpui::Response {
+    const INSET: f32 = 10.;
+    const NAME_MAX: f32 = 152.;
+    let theme = ui.theme();
+    let response = ui.action_row(name, None, |ui, response| {
+        let hover = if response.hovered() {
+            theme.muted
+        } else {
+            theme.muted.alpha(0.)
+        };
+        ui.row()
+            .w_fill()
+            .h(theme.control_height)
+            .px(INSET)
+            .items_center()
+            .rounded(theme.radius)
+            .bg(hover)
+            .children(|ui| {
+                ui.row().w_fill().max_w(NAME_MAX).children(|ui| {
+                    ui.text(name).w_fill().truncate();
+                });
+            });
+    });
+    if let Some(state) = state {
+        ui.aria_description(&response, mark_label(state));
+    }
+    let room = (response.rect().w - 2. * INSET).min(NAME_MAX);
+    let font = cpui::Font::ui(theme.font_size);
+    if ui.font_system().measure(font, name) > room + 0.5 {
+        ui.tooltip(&response, name);
+    }
+    response
+}
+
 /// A collapsed project's most urgent state, as one dot before its count.
 fn project_mark(ui: &mut Ui<'_>, mark: model::Mark) {
     let token = match mark {
@@ -376,10 +411,9 @@ impl Conversation {
                             }
                         });}
                         Row::Project(path,name,open,count,state)=>{ui.row().w_fill().pl(18).pr(24).h(40).items_center().gap(0).children(|ui| {
-                            crate::monogram::show(ui,name);
-                            let mut theme=ui.theme();theme.spacing=10./1.75;
+                            assets::project_folder(ui,16.);
                             let state=state.filter(|_|!open);
-                            let response=ui.with_theme(theme,|ui|{let button=ui.button(name).align_start().ghost().w_fill();let button=match state{Some(state)=>button.aria_description(mark_label(state)),None=>button};button.response()});
+                            let response=project_button(ui,name,state);
                             if let Some(state)=state{project_mark(ui,state);}
                             if !open && *count > 0 { ui.text(count).text_sm().muted(); }
                             let icon=assets::icon(ui,if *open {"chevron-down"} else {"chevron-right"},false);

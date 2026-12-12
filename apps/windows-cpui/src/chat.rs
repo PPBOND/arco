@@ -849,7 +849,17 @@ fn access_control(
     } else {
         composer_style::label(option)
     };
-    let natural = composer_style::width(ui, label, 200.);
+    let mut natural = composer_style::width(ui, label, 200.);
+    // A shared mode relabels access while planning. Keep the switch in place on return.
+    if let Some(plan) = plan.filter(|p| p.index == shown) {
+        natural = natural
+            .max(composer_style::width(ui, &plan.off.name, 200.))
+            .max(composer_style::width(
+                ui,
+                assets::t("settings.permissions"),
+                200.,
+            ));
+    }
     let mut theme = ui.theme();
     if danger {
         theme.foreground = red;
@@ -1180,7 +1190,7 @@ impl Conversation {
             .iter()
             .find(|project| project.path == self.product.cwd)
             .filter(|_| !self.product.cwd.is_empty());
-        let mark = project.map(|project| (project.exists, crate::monogram::mark(&project.name)));
+        let exists = project.map(|project| project.exists);
         let title = project
             .map(|project| project.name.clone())
             .unwrap_or_else(|| assets::t("new.title").into());
@@ -1193,9 +1203,9 @@ impl Conversation {
                 // The original's `mb-6` under the heading, with the 12-pixel gap.
                 let row = ui.row().w_fill().px(inset).pb(12).gap(10);
                 row.justify_center().items_center().children(|ui| {
-                    match &mark {
-                        Some((true, mark)) => crate::monogram::paint(ui, mark, 28.),
-                        Some((false, _)) => {
+                    match exists {
+                        Some(true) => assets::project_folder(ui, 28.),
+                        Some(false) => {
                             let muted = ui.theme().muted_foreground.alpha(0.7);
                             let icon = assets::icon_color_at(ui, "folder-x", false, muted, 28.);
                             ui.image(&icon).size(28, 28);
@@ -1724,8 +1734,10 @@ impl Conversation {
                                 let chip_width = chip.as_ref().map_or(0., |chip| {
                                     let mut room = (available * 0.42).clamp(96., 240.);
                                     // Keep add, access and planning on one line before expanding the model.
-                                    let spare =
-                                        available - action_buttons - 12. - (3. * 28. + 2. * 2.);
+                                    let spare = available
+                                        - action_buttons
+                                        - 12.
+                                        - (2. * 30. + composer_style::COMPACT_PLAN);
                                     if spare < room
                                         && composer_style::plan(&self.product.options).is_some()
                                     {
@@ -1858,6 +1870,7 @@ impl Conversation {
                                             .icon_only()
                                             .ghost()
                                             .small()
+                                            .tooltip(assets::t("composer.sendOptions"))
                                             .disabled(!can_send || !has_content)
                                             .response();
                                         ui.dropdown_menu(&trigger)
@@ -2381,13 +2394,18 @@ impl Conversation {
         let shown = composer_style::access_shown(&options, &access);
         let mut reserve = 0.;
         if let Some(index) = shown {
-            let available = room - if plan.is_some() { 30. } else { 0. };
+            let available = room
+                - if plan.is_some() {
+                    composer_style::COMPACT_PLAN + 2.
+                } else {
+                    0.
+                };
             let (change, used) = access_control(ui, &options, &access, plan, index, available);
             changed = change;
             reserve = used + 2.;
         }
         if let Some(plan) = plan
-            && composer_style::plan_toggle(ui, plan, room - reserve)
+            && composer_style::plan_switch(ui, plan, room - reserve)
         {
             changed = Some((options[plan.index].id.clone(), plan.target().value.clone()));
         }

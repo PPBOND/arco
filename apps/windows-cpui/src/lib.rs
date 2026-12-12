@@ -42,7 +42,6 @@ mod hot_sessions;
 mod image_viewer;
 mod inline_images;
 mod math;
-mod monogram;
 #[cfg(windows)]
 mod native_updater;
 mod notices;
@@ -851,8 +850,10 @@ impl Conversation {
                         ui.image(&icon).size(18, 18);
                         if let Some(project) = project.as_deref().filter(|_| roomy) {
                             let font = cpui::Font::ui(ui.theme().text_size(14.));
-                            let clipped = ui.font_system().measure(font, project) > 144.5;
-                            ui.row().max_w(144).children(|ui| {
+                            const PROJECT_MAX: f32 = 104.;
+                            let clipped =
+                                ui.font_system().measure(font, project) > PROJECT_MAX + 0.5;
+                            ui.row().max_w(PROJECT_MAX).children(|ui| {
                                 let text = ui.text(project).text_size(14.).muted().truncate();
                                 // Only a name cut short repeats itself in a tooltip.
                                 if clipped {

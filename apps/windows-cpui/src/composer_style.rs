@@ -156,33 +156,67 @@ pub(super) fn plan(options: &[ConfigOption]) -> Option<Plan<'_>> {
     candidates.next().is_none().then_some(candidate)
 }
 
-pub(super) fn plan_toggle(ui: &mut Ui<'_>, plan: Plan<'_>, room: f32) -> bool {
-    let mut theme = trigger_theme(ui);
-    let accent = assets::color(&assets::current_palette()["primary"]);
-    theme.foreground = accent;
-    theme.secondary = accent.alpha(if theme.is_dark() { 0.22 } else { 0.12 });
+const PLAN_GAP: f32 = 6.;
+const PLAN_TRACK: f32 = 32.;
+pub(super) const COMPACT_PLAN: f32 = ICON_SIZE + PLAN_GAP + PLAN_TRACK + 2. * 3.;
+
+pub(super) fn plan_switch(ui: &mut Ui<'_>, plan: Plan<'_>, room: f32) -> bool {
+    let theme = controls(ui);
     let name = &plan.on.name;
-    let show_label = plan.active && width(ui, name, f32::MAX) <= room;
-    let color = if plan.active {
-        accent
+    let label = ui
+        .font_system()
+        .measure(Font::ui(theme.font_size), name)
+        .ceil();
+    let show_label = ICON_SIZE + label + PLAN_TRACK + 2. * PLAN_GAP + 12. <= room;
+    // Keep the checklist beside the switch even at the model picker's minimum width.
+    let (icon_size, gap, track, height, padding) = if room < COMPACT_PLAN {
+        (14., 4., 26., 16., 0.)
     } else {
-        theme.muted_foreground
+        (
+            ICON_SIZE,
+            PLAN_GAP,
+            PLAN_TRACK,
+            18.,
+            if show_label { 6. } else { 3. },
+        )
     };
-    let icon = assets::icon_color_at(ui, "list-todo", false, color, ICON_SIZE);
     let mut active = plan.active;
-    ui.with_theme(theme, |ui| {
-        let mut toggle = ui.toggle(&mut active, name).icon(&icon).small();
-        if !show_label {
-            toggle = toggle.icon_only();
-        }
-        if plan.active {
-            toggle
-                .tooltip(format!("{} → {}", assets::t("item.plan"), plan.off.name))
+    let (changed, row) = ui
+        .row()
+        .h(theme.control_height_sm)
+        .px(padding)
+        .gap(gap)
+        .items_center()
+        .rounded(theme.radius)
+        .hover(|style| style.bg(theme.muted))
+        .children_with_response(|ui| {
+            let color = if plan.active {
+                theme.accent
+            } else {
+                theme.muted_foreground
+            };
+            let icon = assets::icon_color_at(ui, "list-todo", false, color, icon_size);
+            ui.image(&icon).size(icon_size, icon_size);
+            if show_label {
+                ui.text(name).text_color(theme.foreground);
+            }
+            ui.switch(&mut active, "")
+                .size(track, height)
+                .aria_label(name)
                 .changed()
-        } else {
-            toggle.tooltip(assets::t("item.plan")).changed()
-        }
-    })
+        });
+    if row.hovered() {
+        ui.set_cursor(cpui::CursorIcon::Pointer);
+    }
+    if plan.active {
+        ui.tooltip(
+            &row,
+            format!("{} → {}", assets::t("item.plan"), plan.off.name),
+        );
+    } else if !show_label {
+        ui.tooltip(&row, name);
+    }
+    changed || row.clicked()
 }
 
 /// Group modes by capability, leaving a dedicated planning switch out of the menu.

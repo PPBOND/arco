@@ -2,7 +2,7 @@
 //! original `ProjectPicker`.
 
 use crate::{
-    Conversation, assets, monogram,
+    Conversation, assets,
     sidebar::{model, path_key},
 };
 use arco_proto::{Project, rpc::AppInfo};
@@ -22,8 +22,8 @@ const LABEL_ROW: f32 = 26.;
 const SEARCH: f32 = 37.;
 const LIST_PADDING: f32 = 8.;
 const FOOTER: f32 = 41.;
-/// The trigger's name stops growing here; the original's `sm:max-w-[12rem]`.
-const NAME_MAX: f32 = 192.;
+const PROJECT_NAME_MAX: f32 = 144.;
+const BRANCH_NAME_MAX: f32 = 192.;
 /// The key of the folder dialog that adds a project.
 const ADD_FOLDER: &str = "add-project-folder";
 
@@ -34,7 +34,6 @@ pub(crate) struct Candidate {
     tilde: String,
     /// Lowercase name, path and `~` path, matched against each search term.
     hay: String,
-    mark: monogram::Mark,
     pinned: bool,
     /// Pinned, current, without threads, or active within the sidebar's activity window.
     recent: bool,
@@ -153,7 +152,6 @@ pub(crate) fn candidates(
                 || cutoff.is_none_or(|cutoff| activity_at(project).is_some_and(|at| at >= cutoff));
             Candidate {
                 hay: format!("{} {} {}", project.name, project.path, tilde).to_lowercase(),
-                mark: monogram::mark(&project.name),
                 path: project.path.clone(),
                 name: project.name.clone(),
                 tilde,
@@ -345,14 +343,13 @@ impl Conversation {
         let size = ui.theme().text_size(13.);
         let medium = Font::ui(size).weight(FontWeight::MEDIUM);
         let fonts = ui.font_system();
-        let name_width = (fonts.measure(medium, &name).ceil() + 1.).min(NAME_MAX);
+        let name_width = (fonts.measure(medium, &name).ceil() + 1.).min(PROJECT_NAME_MAX);
         let branch_width = branch
             .as_deref()
-            .map(|branch| (fonts.measure(Font::ui(size), branch).ceil() + 1.).min(NAME_MAX));
-        let mark = monogram::mark(&name);
+            .map(|branch| (fonts.measure(Font::ui(size), branch).ceil() + 1.).min(BRANCH_NAME_MAX));
         let mut action = None;
         let project = place_trigger(ui, &look, assets::t("composer.project"), name_width, |ui| {
-            monogram::paint(ui, &mark, 14.);
+            assets::project_folder(ui, 14.);
             ui.text(&name)
                 .text_size(13.)
                 .font_medium()
@@ -655,7 +652,7 @@ impl Conversation {
         }
         width
     }
-    /// The trigger: monogram, name and chevron, or the quick chat icon; the name is in its
+    /// The trigger: folder, name and chevron, or the quick chat icon; the name is in its
     /// tooltip only when cut short.
     fn project_trigger(&mut self, ui: &mut Ui<'_>, available: f32) -> (Response, f32) {
         let look = look(ui);
@@ -686,12 +683,11 @@ impl Conversation {
         let fonts = ui.font_system();
         let mut name_width = fonts.measure(name_font, &name).ceil() + 1.;
         if !quick {
-            name_width = name_width.min(NAME_MAX);
+            name_width = name_width.min(PROJECT_NAME_MAX);
         }
         name_width = name_width.min((available - chrome).max(16.));
         let width = chrome + name_width;
         let open = self.product.project_picker.open;
-        let mark = (!quick && !missing).then(|| monogram::mark(&name));
         let mut trigger = None;
         ui.row().w(width).children(|ui| {
             trigger = Some(
@@ -709,8 +705,8 @@ impl Conversation {
                             look.hover.alpha(0.)
                         })
                         .children(|ui| {
-                            if let Some(mark) = &mark {
-                                monogram::paint(ui, mark, icon_size);
+                            if !quick && !missing {
+                                assets::project_folder(ui, icon_size);
                             } else {
                                 let icon = assets::icon_color_at(
                                     ui,
@@ -882,7 +878,7 @@ fn project_entry(
             .rounded(4)
             .bg(row_background(look, active))
             .children(|ui| {
-                monogram::paint(ui, &candidate.mark, 20.);
+                assets::project_folder(ui, 20.);
                 ui.column().w_fill().gap(1).children(|ui| {
                     ui.text(&candidate.name)
                         .text_size(look.size)

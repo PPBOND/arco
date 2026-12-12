@@ -326,6 +326,11 @@ pub fn svg_bitmap(source: &str, width: u32, height: u32) -> Option<Bitmap> {
     Bitmap::from_rgba(width, height, data)
 }
 
+pub fn project_folder(ui: &mut Ui<'_>, size: f32) {
+    let icon = icon_color_at(ui, "project-folder", false, Color::hex(0), size);
+    ui.image(&icon).size(size, size);
+}
+
 pub fn icon(ui: &Ui<'_>, name: &str, agent: bool) -> Bitmap {
     icon_color(ui, name, agent, ui.theme().muted_foreground)
 }
@@ -347,6 +352,8 @@ pub fn icon_color_at(ui: &Ui<'_>, name: &str, agent: bool, color: Color, size: f
             .or_insert_with(|| {
                 let source = if agent {
                     product()["agents"][name][if dark { "dark" } else { "light" }].as_str()
+                } else if name == "project-folder" {
+                    Some(include_str!("../assets/project-folder.svg"))
                 } else {
                     product()["icons"][name].as_str()
                 };

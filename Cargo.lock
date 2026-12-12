@@ -510,7 +510,6 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "tray-icon",
- "unicode-normalization",
  "unicode-segmentation",
  "uuid",
  "windows",

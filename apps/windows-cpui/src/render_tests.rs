@@ -440,6 +440,49 @@ fn startup_empty_state_waits_for_an_explicit_new_conversation() {
 
 #[cfg(windows)]
 #[test]
+fn long_project_names_leave_room_for_sidebar_counts_and_the_thread_title() {
+    use cpui::accesskit::Role;
+    let path = "C:/fixture/workspace";
+    let name = "kettu-windows-cpui-webvi-9ad31ae1";
+    for width in [220, 300] {
+        let mut app = fixture();
+        app.0.product.projects = serde_json::from_value(json!([{
+            "path":path,"name":name,"exists":true,"pinned":false,"hidden":false,"added":true,
+            "threadCount":187,"rootThreadCount":187,"lastActivityAt":0,"lastRootActivityAt":0
+        }]))
+        .unwrap();
+        app.0.product.prefs["projectExpanded"] = json!({(path): false});
+        app.0.product.prefs["sidebarWidth"] = json!(width);
+        let (ctx, frame) = render(&mut app, 1152., 720.);
+        let nodes = ctx.accessibility().nodes;
+        let bounds = |role, label: &str| {
+            nodes
+                .iter()
+                .find(|(_, n)| n.role() == role && n.label().or(n.value()) == Some(label))
+                .unwrap_or_else(|| panic!("missing {role:?} {label}"))
+                .1
+                .bounds()
+                .unwrap()
+        };
+        let project = bounds(Role::Button, name);
+        let arrow = bounds(Role::Button, &format!("项目: {name}"));
+        assert!(
+            project.x1 < arrow.x0 && arrow.x1 <= f64::from(width),
+            "{project:?} {arrow:?}"
+        );
+        // The sidebar exposes the full name on its button, the header as plain text.
+        let crumb = bounds(Role::Label, name);
+        let title = bounds(Role::Label, "Parity fixture");
+        assert!(
+            crumb.width() <= 104.5 && crumb.x1 < title.x0,
+            "{crumb:?} {title:?}"
+        );
+        save(&frame, &format!("project-labels-{width}"));
+    }
+}
+
+#[cfg(windows)]
+#[test]
 fn the_project_chevron_toggles_without_navigating() {
     let mut app = fixture();
     let path = "C:/fixture/workspace";
