@@ -5,8 +5,78 @@ use crate::{
 use cpui::{Response, Ui};
 use std::collections::HashMap;
 
+#[derive(Clone, Copy)]
+pub(crate) struct Located {
+    visible: work_projection::Visible,
+    raw: usize,
+}
+
+#[test]
+fn located_rows_match_binary_search_across_folds_gaps_and_jumps() {
+    use work_projection::Visible;
+    let rows = [(0, 0), (0, 1), (2, 0), (4, 0), (4, 1), (8, 0)]
+        .into_iter()
+        .map(|(ordinal, part)| timeline::Row {
+            ordinal,
+            part,
+            block: Block::TurnEnd,
+        })
+        .collect();
+    let item = |ordinal, part| Visible::Item {
+        ordinal,
+        part,
+        indented: false,
+        preamble: false,
+    };
+    let group = Visible::Group {
+        ordinal: 2,
+        live: false,
+        expanded: true,
+        stats: Default::default(),
+    };
+    let mut previous = None;
+    for visible in [
+        item(0, 0),
+        item(0, 1),
+        group,
+        item(2, 0),
+        item(8, 0),
+        group,
+        item(4, 0),
+        item(4, 1),
+        item(0, 1),
+    ] {
+        let (ordinal, part) = visible.anchor();
+        let located = Located::resolve(&rows, visible, previous);
+        assert_eq!(located.raw, timeline::raw_position(&rows, ordinal, part));
+        previous = Some(located);
+    }
+}
+
+impl Located {
+    fn resolve(
+        rows: &imbl::Vector<timeline::Row>,
+        visible: work_projection::Visible,
+        previous: Option<Self>,
+    ) -> Self {
+        let (ordinal, part) = visible.anchor();
+        // A folded group, hidden record or jump can break the physical sequence.
+        // Only advance when both parts of the next row's identity agree.
+        let raw = previous
+            .map(|row| row.raw + 1)
+            .filter(|&next| {
+                rows.get(next)
+                    .is_some_and(|r| (r.ordinal, r.part) == (ordinal, part))
+            })
+            .unwrap_or_else(|| timeline::raw_position(rows, ordinal, part));
+        Self { visible, raw }
+    }
+}
+
 /// Shared row rendering for the primary conversation and read-only inspectors.
 pub(crate) struct View<'a> {
+    /// Kept only for this list build, while the projection and rows are borrowed.
+    pub previous: Option<(usize, Located)>,
     pub projection: &'a work_projection::Projection,
     pub rows: &'a imbl::Vector<timeline::Row>,
     pub thoughts: &'a mut HashMap<String, reasoning::Thought>,
@@ -26,13 +96,21 @@ impl View<'_> {
     pub fn row_with_response(
         &mut self,
         ui: &mut Ui<'_>,
+        index: usize,
         visible: work_projection::Visible,
         inset: f32,
         toggle: &mut Option<u64>,
-    ) -> (Option<PaintAction>, Response) {
+    ) -> (Option<PaintAction>, Response, usize) {
         let mut result = None;
         let (ordinal, part) = visible.anchor();
-        let space = self.spacing(visible);
+        let previous = self
+            .previous
+            .filter(|(at, _)| *at + 1 == index)
+            .map(|(_, row)| row);
+        let current = Located::resolve(self.rows, visible, previous);
+        self.previous = Some((index, current));
+        let position = current.raw;
+        let space = self.spacing(index, current, previous);
         let (_, response) = ui
             .column()
             .w_fill()
@@ -66,7 +144,6 @@ impl View<'_> {
                     }
                     return;
                 };
-                let position = timeline::raw_position(self.rows, ordinal, part);
                 let row = &self.rows[position];
                 if matches!(row.block.content(), Block::TurnEnd) {
                     return;
@@ -262,21 +339,20 @@ impl View<'_> {
                 }
                 result = action;
             });
-        (result, response)
+        (result, response, position)
     }
-    fn spacing(&self, current: work_projection::Visible) -> f32 {
-        let (ordinal, part) = current.anchor();
-        let position = self.projection.position(ordinal, part);
-        let Some(previous) = position
-            .checked_sub(1)
-            .and_then(|index| self.projection.at(index))
-        else {
+    fn spacing(&self, index: usize, current: Located, previous: Option<Located>) -> f32 {
+        let Some(previous) = previous.or_else(|| {
+            let visible = self.projection.at(index.checked_sub(1)?)?;
+            Some(Located::resolve(self.rows, visible, None))
+        }) else {
             return 16.;
         };
-        let (before, before_part) = previous.anchor();
-        let current_block = &self.rows[timeline::raw_position(self.rows, ordinal, part)].block;
-        let previous_block =
-            &self.rows[timeline::raw_position(self.rows, before, before_part)].block;
+        let current_block = &self.rows[current.raw].block;
+        let previous_block = &self.rows[previous.raw].block;
+        let (current, previous) = (current.visible, previous.visible);
+        let ordinal = current.anchor().0;
+        let before = previous.anchor().0;
         if ordinal == before
             && !matches!(current, work_projection::Visible::Group { .. })
             && !matches!(previous, work_projection::Visible::Group { .. })

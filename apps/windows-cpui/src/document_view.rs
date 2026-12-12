@@ -175,6 +175,7 @@ mod tests {
                 let mut toggle = None;
                 let projection = &c.timeline.projection;
                 let mut view = timeline_view::View {
+                    previous: None,
                     projection,
                     rows: &c.timeline.rows,
                     thoughts: &mut c.timeline.thoughts,
@@ -209,8 +210,8 @@ mod tests {
                 };
                 for index in 0..projection.len() {
                     let visible = projection.at(index).unwrap();
-                    let (_, body) = ui.key(visible.key(), |ui| {
-                        view.row_with_response(ui, visible, 0., &mut toggle)
+                    let (_, body, _) = ui.key(visible.key(), |ui| {
+                        view.row_with_response(ui, index, visible, 0., &mut toggle)
                     });
                     self.rows.push((visible.anchor(), body.rect()));
                 }

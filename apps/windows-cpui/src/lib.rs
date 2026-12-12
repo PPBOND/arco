@@ -1039,6 +1039,7 @@ impl Conversation {
                     ),
                 };
                 let mut view = timeline_view::View {
+                    previous: None,
                     projection,
                     requests: &self.timeline.requests,
                     forms: &mut self.product.question_drafts,
@@ -1084,20 +1085,23 @@ impl Conversation {
                             ui.column().h(32).children(|_| {});
                             return;
                         }
-                        let arrived =
-                            arrivals.opacity(ui, projection.at(i - more).unwrap().anchor().0);
+                        let visible = projection.at(i - more).unwrap();
+                        let arrived = arrivals.opacity(ui, visible.anchor().0);
                         ui.column().w_fill().opacity(arrived).children(|ui| {
-                            let visible = projection.at(i - more).unwrap();
-                            let (paint, body) =
-                                view.row_with_response(ui, visible, inset, &mut group_toggle);
+                            let (paint, body, position) = view.row_with_response(
+                                ui,
+                                i - more,
+                                visible,
+                                inset,
+                                &mut group_toggle,
+                            );
                             if let Some(action) = paint {
                                 match action {
                                     PaintAction::Picture(open) => viewer.open(ui, open),
                                     PaintAction::Link(link) => clicked_link = Some(link),
                                 }
                             }
-                            if let work_projection::Visible::Item { ordinal, part, .. } = visible {
-                                let position = timeline::raw_position(rows, ordinal, part);
+                            if let work_projection::Visible::Item { ordinal, .. } = visible {
                                 if rows
                                     .get(position + 1)
                                     .is_none_or(|next| next.ordinal != ordinal)
@@ -1255,10 +1259,7 @@ impl Conversation {
             .filter(|cwd| !cwd.is_empty());
         let project = cwd.map(|cwd| {
             let key = sidebar::path_key(cwd);
-            self.product
-                .projects
-                .iter()
-                .find(|project| sidebar::path_key(&project.path) == key)
+            self.project_by_key(&key)
                 .map(|project| project.name.clone())
                 .unwrap_or_else(|| {
                     let trimmed = cwd.trim_end_matches(['\\', '/']);

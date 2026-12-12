@@ -983,6 +983,7 @@ impl Conversation {
                     ..Default::default()
                 };
                 let mut view = timeline_view::View {
+                    previous: None,
                     projection,
                     requests: &child.timeline.requests,
                     forms: &mut self.product.question_drafts,
@@ -1036,8 +1037,8 @@ impl Conversation {
                         }
                         ui.column().w_fill().children(|ui| {
                             let visible = projection.at(at - more).unwrap();
-                            let (paint, body) =
-                                view.row_with_response(ui, visible, 0., &mut toggle);
+                            let (paint, body, position) =
+                                view.row_with_response(ui, at - more, visible, 0., &mut toggle);
                             if let Some(action) = paint {
                                 match action {
                                     PaintAction::Picture(picture) => {
@@ -1046,8 +1047,7 @@ impl Conversation {
                                     PaintAction::Link(target) => link = Some(target),
                                 }
                             }
-                            if let work_projection::Visible::Item { ordinal, part, .. } = visible {
-                                let position = crate::timeline::raw_position(rows, ordinal, part);
+                            if let work_projection::Visible::Item { ordinal, .. } = visible {
                                 if rows
                                     .get(position + 1)
                                     .is_none_or(|next| next.ordinal != ordinal)

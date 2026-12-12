@@ -623,6 +623,15 @@ fn parent_positions(rows: &[Row]) -> Vec<Option<usize>> {
 fn slash(path: &str) -> String {
     path.replace('\\', "/")
 }
+// The selection is normalized on reveal. Git paths can still have Windows separators.
+fn selected_path(selected: &str, path: &str) -> bool {
+    selected == path
+        || (selected.len() == path.len()
+            && path.contains('\\')
+            && selected
+                .bytes()
+                .eq(path.bytes().map(|b| if b == b'\\' { b'/' } else { b })))
+}
 fn parent(path: &str) -> &str {
     path.rsplit_once('/').map_or("", |(parent, _)| parent)
 }
@@ -1056,7 +1065,7 @@ impl Conversation {
                 let response = file_row(
                     ui,
                     row,
-                    browser.selected == slash(&row.path),
+                    selected_path(&browser.selected, &row.path),
                     change,
                     changes,
                     false,
@@ -1234,9 +1243,10 @@ fn file_row(
                         ui.canvas(indent, height).paint(|p| {
                             for level in 0..row.depth {
                                 let x = level as f32 * step + 12.5;
-                                if x < indent {
-                                    p.line((x, 0.), (x, height), 1., theme.border);
+                                if x >= indent {
+                                    break;
                                 }
+                                p.line((x, 0.), (x, height), 1., theme.border);
                             }
                         });
                     }
@@ -1399,6 +1409,21 @@ fn file_row(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tree_selection_matches_normalized_paths() {
+        for path in [
+            "",
+            "main.rs",
+            "src/子目录/main.rs",
+            r"src\子目录/main.rs",
+            "src/main.RS",
+        ] {
+            for selected in ["", "main.rs", "src/子目录/main.rs", "src/main.rs"] {
+                assert_eq!(selected_path(selected, path), selected == slash(path));
+            }
+        }
+    }
     fn entry(name: &str, path: &str, directory: bool) -> Value {
         json!({"name":name,"path":path,"isDir":directory})
     }

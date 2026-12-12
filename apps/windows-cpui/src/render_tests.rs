@@ -440,6 +440,27 @@ fn startup_empty_state_waits_for_an_explicit_new_conversation() {
 
 #[cfg(windows)]
 #[test]
+fn breadcrumb_uses_first_normalized_project_and_tracks_replacements() {
+    let mut app = conversation_fixture();
+    let make = |path: &str, name: &str| {
+        serde_json::from_value(json!({
+            "path":path,"name":name,"exists":true,"pinned":false,"hidden":false,"added":true,
+            "threadCount":1,"lastActivityAt":0
+        }))
+        .unwrap()
+    };
+    app.replace_projects(vec![
+        make(r"C:\FIXTURE\Workspace\", "First"),
+        make("C:/fixture/workspace", "Second"),
+    ]);
+    assert_eq!(app.header_place().unwrap().1.as_deref(), Some("First"));
+    app.replace_projects(vec![make("C:/fixture/workspace", "Renamed")]);
+    assert_eq!(app.header_place().unwrap().1.as_deref(), Some("Renamed"));
+    app.replace_projects(vec![]);
+    assert_eq!(app.header_place().unwrap().1.as_deref(), Some("workspace"));
+}
+
+#[test]
 fn long_project_names_leave_room_for_sidebar_counts_and_the_thread_title() {
     use cpui::accesskit::Role;
     let path = "C:/fixture/workspace";
