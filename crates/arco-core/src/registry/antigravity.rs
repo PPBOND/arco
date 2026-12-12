@@ -82,6 +82,14 @@ impl Antigravity {
                 Ok(records) => {
                     for (mut record, native_activity) in records {
                         if let Some(acp) = sessions.get(&record.native_id) {
+                            // Both stores may list the same id. An empty CLI placeholder
+                            // must not mask the desktop copy, which can hold the transcript.
+                            if record.internal
+                                && record.source == ThreadSource::Cli
+                                && acp.source == ThreadSource::Desktop
+                            {
+                                continue;
+                            }
                             merge_acp_record(&mut record, native_activity, acp);
                         }
                         sessions.insert(record.native_id.clone(), record);
@@ -123,6 +131,9 @@ impl Antigravity {
 fn merge_acp_record(record: &mut SessionRecord, native_activity: Option<i64>, acp: &SessionRecord) {
     if record.source != ThreadSource::Desktop {
         record.resumable = acp.resumable;
+        if record.resumable && record.source == ThreadSource::Cli {
+            record.internal = false;
+        }
     }
     record.model = record.model.take().or_else(|| acp.model.clone());
     let acp_activity = (acp.updated_at != 0)
@@ -263,6 +274,7 @@ mod tests {
         for (source, resumable) in [(ThreadSource::Desktop, false), (ThreadSource::Cli, true)] {
             let mut disk = SessionRecord {
                 source,
+                internal: source == ThreadSource::Cli,
                 resumable: false,
                 model: None,
                 updated_at: 1,
@@ -270,6 +282,7 @@ mod tests {
             };
             merge_acp_record(&mut disk, Some(1), &acp);
             assert_eq!(disk.resumable, resumable);
+            assert!(!disk.internal);
             assert_eq!(disk.model, acp.model);
             assert_eq!(disk.updated_at, 2);
             disk.updated_at = 3;

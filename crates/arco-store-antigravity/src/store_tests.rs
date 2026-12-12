@@ -307,6 +307,83 @@ fn cli_store_source_comes_from_the_cli_logs() {
     assert_eq!(by_id("3333-c").source, ThreadSource::Cli);
 }
 
+#[test]
+fn only_anonymous_empty_acp_conversations_are_internal_until_the_first_step() {
+    let tmp = TempDir::new("acp-empty");
+    let root = tmp.0.join("antigravity-cli");
+    let dir = root.join("conversations");
+    fs::create_dir_all(&dir).unwrap();
+    fs::create_dir_all(root.join("log")).unwrap();
+    let ids = ["a1", "a2", "a3", "a4", "a5", "a6", "a7", "a8"];
+    let mut log = String::new();
+    for id in ids {
+        log.push_str(&format!("Created conversation {id}\n"));
+    }
+    fs::write(root.join("log/acp-server-1.log"), log).unwrap();
+    for id in ["a1", "a2", "a3", "a4", "a5", "a6", "b1"] {
+        drop(create_conversation(
+            &dir.join(format!("{id}.db")),
+            None,
+            &[],
+        ));
+    }
+    create_summaries(
+        &root,
+        &[
+            ("a2", "Untitled conversation", "", "", "", "", vec![]),
+            ("a3", "", "preview", "", "", "", vec![]),
+            ("a4", "", "", "", "", "", vec![]),
+            (
+                "a5",
+                "",
+                "",
+                "",
+                "",
+                "",
+                Enc::new()
+                    .msg(17, Enc::new().msg(8, Enc::new().str(2, "Reviewer")))
+                    .build(),
+            ),
+        ],
+        &[("a4", "a2")],
+    );
+    // A step that has no decodable user input is still a step.
+    Connection::open(dir.join("a6.db"))
+        .unwrap()
+        .execute("INSERT INTO steps (idx, step_type) VALUES (0, 14)", [])
+        .unwrap();
+    Connection::open(dir.join("a7.db"))
+        .unwrap()
+        .execute_batch("CREATE TABLE trajectory_meta (trajectory_id text)")
+        .unwrap();
+    fs::write(dir.join("a8.db"), b"not a database").unwrap();
+
+    let store = Store::open(&root);
+    let before = snapshot(&root);
+    let list = store.list().unwrap();
+    assert_eq!(snapshot(&root), before);
+    assert_eq!(list.len(), 9);
+    for record in list {
+        assert_eq!(record.internal, record.native_id == "a1", "{record:?}");
+    }
+    let step = user_step(0, "First prompt");
+    Connection::open(dir.join("a1.db"))
+        .unwrap()
+        .execute(
+            "INSERT INTO steps (idx, step_type, status, step_payload) VALUES (?1, ?2, ?3, ?4)",
+            params![step.0, step.1, step.2, step.3],
+        )
+        .unwrap();
+    let started = store
+        .list()
+        .unwrap()
+        .into_iter()
+        .find(|r| r.native_id == "a1")
+        .unwrap();
+    assert!(!started.internal);
+    assert_eq!(started.title, "First prompt");
+}
+
 fn rich_steps() -> Vec<StepRow> {
     let image = Enc::new()
         .str(1, "image/png")

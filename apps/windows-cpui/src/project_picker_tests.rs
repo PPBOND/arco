@@ -970,6 +970,46 @@ fn shared_planning_mode_wraps_access_details_and_never_restores_turbo() {
 }
 
 #[test]
+fn read_only_history_replaces_cached_controls_and_starts_in_the_same_project() {
+    for (dark, width) in [(false, 1024.), (true, 390.)] {
+        let (mut app, mut commands) = shared_mode_fixture(dark, "default");
+        let thread: arco_proto::ThreadSummary = serde_json::from_value(json!({
+            "id":"antigravity:saved","nativeId":"saved","agentId":"antigravity",
+            "title":"Saved","cwd":CWD,"source":"cli","status":"idle","updatedAt":0,
+            "live":false,"resumable":false,"childCount":0,"archived":false
+        }))
+        .unwrap();
+        app.selected = thread.id.clone();
+        app.product.cwd = "C:/other".into();
+        app.product.thread = Some(thread);
+        app.product.new_thread_open = false;
+        app.drafts.insert(app.selected.clone(), "preserved".into());
+        let mut d = driver(app, width, 720.);
+        assert!(!has(&d, Role::Switch, "Plan"));
+        assert!(!has(&d, Role::Button, "Default"));
+        assert!(!has(&d, Role::Button, "Gemini 4 Neon High"));
+        assert!(!has(&d, Role::MultilineTextInput, t("native.messageLabel")));
+        let new = t("sidebar.newThreadIn").replace("{name}", "arco");
+        let bounds = d.node(Role::Button, &new).bounds().unwrap();
+        assert!(bounds.x1 <= width as f64 && bounds.y1 <= 720.);
+        save(&mut d, &format!("read-only-{width}"));
+        d.app.0.change_option("mode", "plan");
+        assert_eq!(d.app.0.product.options[2].current_value, "default");
+        d.click(Role::Button, &new);
+        settle(&mut d);
+        assert!(d.app.0.selected.is_empty());
+        assert_eq!(d.app.0.product.cwd, CWD);
+        assert_eq!(d.app.0.product.agent, "antigravity");
+        assert_eq!(d.app.0.drafts["antigravity:saved"], "preserved");
+        assert!(
+            !rpcs(&mut commands)
+                .iter()
+                .any(|(_, method, _)| *method == "threads.setOption")
+        );
+    }
+}
+
+#[test]
 fn planning_changes_only_one_option_on_a_live_thread_and_reverts_on_rejection() {
     let (mut app, mut commands) = shared_mode_fixture(false, "accept-edits");
     let thread:arco_proto::ThreadSummary=serde_json::from_value(json!({"id":"antigravity:open","nativeId":"open","agentId":"antigravity","title":"Open","cwd":CWD,"source":"cli","status":"idle","updatedAt":0,"live":true,"resumable":true,"childCount":0,"archived":false})).unwrap();

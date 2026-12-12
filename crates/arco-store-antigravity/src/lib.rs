@@ -246,6 +246,8 @@ struct FileFacts {
     updated_at: Option<i64>,
     workspace: Option<PathBuf>,
     first_input: Option<String>,
+    /// False for unknown or unreadable stores as well as conversations with saved steps.
+    empty_steps: bool,
 }
 
 fn read_file_facts(path: &Path, needs_activity: bool) -> rusqlite::Result<FileFacts> {
@@ -292,14 +294,13 @@ fn read_file_facts(path: &Path, needs_activity: bool) -> rusqlite::Result<FileFa
                 }
             }
         }
-        let payload: Option<Vec<u8>> = conn
-            .query_row(
-                "SELECT step_payload FROM steps WHERE step_type = ?1 ORDER BY idx LIMIT 1",
-                [steps::STEP_USER_INPUT],
-                |r| r.get(0),
-            )
-            .optional()?
-            .flatten();
+        let (payload, empty_steps): (Option<Vec<u8>>, bool) = conn.query_row(
+            "SELECT (SELECT step_payload FROM steps WHERE step_type = ?1 ORDER BY idx LIMIT 1),
+                    NOT EXISTS (SELECT 1 FROM steps)",
+            [steps::STEP_USER_INPUT],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        facts.empty_steps = empty_steps;
         facts.first_input = payload.and_then(|p| {
             let input = Msg(&p).msg(19)?;
             input
@@ -496,7 +497,7 @@ impl Store {
             let needs_facts = summary.is_none_or(|s| {
                 s.workspace.is_none()
                     || s.created_at.is_none()
-                    || (s.title.is_empty() && s.role.is_none())
+                    || (s.title.trim().is_empty() && s.role.is_none())
             });
             let needs_activity = summary.and_then(|s| s.updated_at).is_none();
             let facts = if needs_facts || needs_activity {
@@ -520,9 +521,14 @@ impl Store {
                 .filter(|t| !t.is_empty())
                 .map(str::to_owned)
                 .or_else(|| s.role.clone())
-                .or_else(|| preview.as_deref().map(|p| shorten(p, 80)))
-                .unwrap_or_else(|| "Untitled conversation".into());
+                .or_else(|| preview.as_deref().map(|p| shorten(p, 80)));
             let mode = modes.get(id).copied();
+            // ACP can create a conversation just to read options, before the first prompt.
+            // Keep it discoverable under "show internal" until the first step or title appears.
+            let internal = mode == Some(CliMode::Acp)
+                && facts.empty_steps
+                && title.is_none()
+                && s.parent.is_none();
             let source = match self.kind {
                 StoreKind::Desktop => ThreadSource::Desktop,
                 StoreKind::Cli if mode == Some(CliMode::Print) => ThreadSource::Exec,
@@ -548,7 +554,7 @@ impl Store {
             let native_activity = s.updated_at.or(facts.updated_at.max(created_at));
             let record = SessionRecord {
                 native_id: id.to_owned(),
-                title,
+                title: title.unwrap_or_else(|| "Untitled conversation".into()),
                 preview,
                 cwd: s.workspace.clone().or(facts.workspace),
                 created_at,
@@ -558,7 +564,7 @@ impl Store {
                 model: None,
                 resumable: false,
                 parent_native_id: s.parent.clone(),
-                internal: false,
+                internal,
             };
             out.push((record.classify("antigravity"), native_activity));
         }

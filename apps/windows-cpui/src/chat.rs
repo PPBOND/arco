@@ -1338,6 +1338,78 @@ impl Conversation {
                 self.composer(ui, inset);
             });
     }
+    pub(crate) fn read_only_thread(&self) -> Option<&arco_proto::ThreadSummary> {
+        self.product.thread.as_ref().filter(|thread| {
+            !self.selected.is_empty()
+                && thread.id == self.selected
+                && !thread.live
+                && !thread.resumable
+        })
+    }
+
+    fn read_only_footer(&mut self, ui: &mut Ui<'_>, inset: f32) {
+        let Some(thread) = self.read_only_thread() else {
+            return;
+        };
+        let name = self
+            .composer_agent()
+            .map_or(thread.agent_id.as_str(), |agent| &agent.name);
+        let hint = assets::t("thread.readOnlyHint").replace("{agent}", name);
+        let project = self.header_place().and_then(|(_, name)| name);
+        let label = project
+            .as_ref()
+            .map(|name| assets::t("sidebar.newThreadIn").replace("{name}", name))
+            .unwrap_or_else(|| assets::t("sidebar.newThread").to_owned());
+        let theme = ui.theme();
+        let width = (ui.available_width() - 2. * inset - 32.).max(80.);
+        let lock = assets::icon_color_at(ui, "lock", false, theme.muted_foreground, 16.);
+        let mut start = false;
+        ui.column().w_fill().px(inset).pb(16).children(|ui| {
+            ui.column()
+                .w_fill()
+                .p(14)
+                .gap(10)
+                .rounded(12)
+                .bg(theme.muted)
+                .children(|ui| {
+                    ui.row().w_fill().gap(8).items_center().children(|ui| {
+                        ui.image(&lock).size(16, 16);
+                        ui.text(assets::t("composer.readOnly")).font_medium();
+                    });
+                    ui.text(&hint).text_sm().muted().w_fill();
+                    let natural = ui
+                        .font_system()
+                        .measure(cpui::Font::ui(theme.font_size_sm), &label)
+                        .ceil()
+                        + 2.5 * theme.spacing
+                        + 2.;
+                    let button = ui
+                        .button(&label)
+                        .small()
+                        .outline()
+                        .w(natural.min(width))
+                        .truncate();
+                    start = if natural > width {
+                        button.tooltip(&label).clicked()
+                    } else {
+                        button.clicked()
+                    };
+                });
+        });
+        if start {
+            let agent = thread.agent_id.clone();
+            let cwd = thread.cwd.clone().unwrap_or_default();
+            if self
+                .product
+                .usable_agents()
+                .any(|candidate| candidate.id == agent)
+            {
+                self.product.agent = agent;
+            }
+            self.new_thread(Some(cwd));
+        }
+    }
+
     pub(crate) fn composer_enabled(&self) -> bool {
         let sending = self.product.pending_sends.contains(&self.selected)
             || self.product.recovery.contains_key(&self.selected)
@@ -1362,6 +1434,10 @@ impl Conversation {
             && (!self.selected.is_empty() || self.product.new_thread_open)
     }
     pub(crate) fn composer(&mut self, ui: &mut Ui<'_>, inset: f32) {
+        if self.read_only_thread().is_some() {
+            self.read_only_footer(ui, inset);
+            return;
+        }
         let owner = (
             self.generation,
             self.selected.clone(),

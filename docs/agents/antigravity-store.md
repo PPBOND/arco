@@ -27,6 +27,8 @@ All files are in WAL mode. The app opens them briefly and deletes `-wal`/`-shm` 
 
 `agy` creates the conversation file at ACP `session/new`, before any prompt, so a session that was created and left without a message (for example one created only to read the model options) keeps a file with an empty `steps` table (about 420 KB of schema and free pages). `read_saved` returns such a conversation as an empty transcript, so opening or indexing it never starts the agent. A conversation whose saved steps decode to nothing in some root is left to the agent's ACP replay, even when the other root holds an empty copy. A file without a `steps` table is an unknown or half-created store, not an empty conversation: reading it fails and opening it falls back to the ACP replay as well.
 
+An ACP-created CLI file is listed under internal sessions when its `steps` table is confirmed empty and it has no title, preview, role or parent. The next scan shows it normally after a step or title appears. The registry also keeps resumable sessions and desktop copies visible. This filter never removes a file or treats an unreadable database as empty.
+
 ## Read-only access
 
 `sqlite::open_readonly` never writes, creates or deletes a file:

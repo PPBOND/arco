@@ -1200,6 +1200,9 @@ impl Conversation {
     /// Shows `value` for option `id` at once and asks the agent for it; a refusal restores the
     /// value shown before.
     pub(crate) fn change_option(&mut self, id: &str, value: &str) {
+        if self.read_only_thread().is_some() {
+            return;
+        }
         let Some(index) = self.product.options.iter().position(|option| {
             option.id == id && option.choices.iter().any(|choice| choice.value == value)
         }) else {
@@ -2036,7 +2039,11 @@ impl Conversation {
                 self.product.option_edits.remove(&key);
                 if change.generation == self.generation && change.thread == self.selected {
                     self.restore_option(change);
-                    self.status = message;
+                    self.status = if code == "not_resumable" {
+                        assets::t("composer.readOnly").to_owned()
+                    } else {
+                        message
+                    };
                 }
                 return;
             }
