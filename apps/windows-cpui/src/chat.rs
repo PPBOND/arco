@@ -1658,54 +1658,38 @@ impl Conversation {
         let docked = self.ssh.open;
         #[cfg(not(windows))]
         let docked = false;
-        // A new conversation's project and worktree sit in a tray the card rests on, so the
-        // card holds only the message and how to send it.
-        let (tray_alpha, edge) = if ui.theme().is_dark() {
-            (0.05, 0.06)
+        // An opaque tray avoids blending or repainting a shadow on each keystroke.
+        // Release both side insets when the compact Plan switch needs the last two pixels.
+        let tray_padding = if ui.available_width() - 2. * inset < 360. {
+            0
         } else {
-            (0.035, 0.08)
+            1
         };
-        let tray = ui.theme().foreground.alpha(tray_alpha);
-        let edge = ui.theme().foreground.alpha(edge);
+        let tray = theme
+            .background
+            .mix(theme.foreground, if theme.is_dark() { 0.05 } else { 0.035 });
+        let edge = if ui.files_hovering() && !creating {
+            theme.accent
+        } else {
+            theme.border_strong
+        };
         ui.column()
             .w_fill()
             .mx(inset)
             .mt(12)
             .mb(if docked { 4 } else { 12 })
             .bg(tray)
-            .border(1, edge)
+            .py(1)
+            .px(tray_padding)
             .rounded(18)
             .gap(0)
             .children(|ui| {
-                let palette = assets::current_palette();
-                let foreground = assets::color(&palette["foreground"]);
-                let background = assets::color(
-                    &palette[if ui.theme().is_dark() {
-                        "surfaceRaised"
-                    } else {
-                        "card"
-                    }],
-                );
-                let dark = ui.theme().is_dark();
-                // Files dragged over the window land in this message.
-                let card_edge = if ui.files_hovering() && !creating {
-                    assets::color(&palette["primary"]).alpha(0.6)
-                } else {
-                    foreground.alpha(if dark { 0.06 } else { 0.08 })
-                };
                 ui.column()
                     .w_fill()
                     .disabled(creating)
-                    .border(1, card_edge)
+                    .border(1, edge)
                     .rounded(16)
-                    .bg(background.alpha(0.9))
-                    // The original lifts a dark card with `0 14px 32px -18px` black at 75%; with
-                    // no negative spread here, a shorter, lighter shadow gives the same low glow.
-                    .shadow(
-                        if dark { 12 } else { 2 },
-                        if dark { 6 } else { 1 },
-                        cpui::Color::hex(0).alpha(if dark { 0.4 } else { 0.05 }),
-                    )
+                    .bg(theme.surface)
                     .gap(0)
                     .children(|ui| {
                         if has_replies {

@@ -879,7 +879,15 @@ impl Conversation {
                 }
                 // A title is often the whole first prompt; wrapped, it overflows the 48-pixel
                 // header and paints under the timeline, which has no background of its own.
-                let shown = ui.text(&title).font_medium().w_fill().truncate().response();
+                // Leave the last third of the title slot clear. The project and window
+                // actions keep their intrinsic widths even as the pane is resized.
+                let shown = ui.row().w_fill().gap(0).items_center().children(|ui| {
+                    ui.text(&title)
+                        .font_medium()
+                        .w(cpui::Sizing::Percent(2. / 3.))
+                        .truncate()
+                        .response()
+                });
                 // Only a title cut short repeats itself in a tooltip.
                 let font = cpui::Font::ui(ui.theme().font_size).weight(cpui::FontWeight::MEDIUM);
                 assets::tooltip_if_clipped(ui, &shown, &title, font, shown.rect().w);

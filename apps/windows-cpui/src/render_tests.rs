@@ -467,7 +467,7 @@ fn long_project_names_leave_room_for_sidebar_counts_and_the_thread_title() {
         let project = bounds(Role::Button, name);
         let arrow = bounds(Role::Button, &format!("项目: {name}"));
         assert!(
-            project.x1 < arrow.x0 && arrow.x1 <= f64::from(width),
+            arrow.x0 >= 0. && arrow.x1 <= project.x0 && project.x1 <= f64::from(width) - 18.,
             "{project:?} {arrow:?}"
         );
         // The sidebar exposes the full name on its button, the header as plain text.
@@ -505,6 +505,19 @@ fn the_project_chevron_toggles_without_navigating() {
     assert_eq!(d.app.0.product.prefs["projectExpanded"][path], true);
     assert_eq!(d.app.0.selected, selected);
     d.frame();
+    let folder = d
+        .node(cpui::accesskit::Role::Button, "workspace")
+        .bounds()
+        .unwrap();
+    let session = d
+        .node(cpui::accesskit::Role::Link, "Parity fixture")
+        .bounds()
+        .unwrap();
+    assert!(
+        session.y0 >= folder.y1 && session.x0 > folder.x0,
+        "{folder:?} {session:?}"
+    );
+    assert!((session.height() - 32.).abs() < 1., "{session:?}");
     d.click(cpui::accesskit::Role::Button, "项目: workspace");
     assert_eq!(d.app.0.product.prefs["projectExpanded"][path], false);
     assert_eq!(d.app.0.selected, selected);

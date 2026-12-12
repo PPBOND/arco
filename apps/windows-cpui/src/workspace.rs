@@ -1789,6 +1789,7 @@ impl Conversation {
                         .icon_only()
                         .ghost()
                         .small()
+                        .tooltip(assets::t("thread.more"))
                         .response();
                     ui.dropdown_menu(&more).children(|ui| {
                         let (cwd, full, editable) = self.open_target();

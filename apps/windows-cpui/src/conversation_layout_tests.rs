@@ -308,7 +308,10 @@ fn jump_latest_floats_above_the_composer_in_the_chat_viewport_without_consuming_
         d.app.conversation.loading = true;
         (d.ctx.input.released, d.ctx.input.down) = (true, false);
         d.frame();
-        assert_eq!(d.app.conversation.find_reveal, None);
+        assert_eq!(
+            d.app.conversation.find_reveal, None,
+            "width={width} zoom={zoom} preview={preview} jump={jump:?}"
+        );
         assert_eq!(d.app.conversation.restore, None);
         assert_eq!(d.app.conversation.pinned, None);
         assert!(
@@ -366,13 +369,14 @@ fn a_long_multiline_thread_title_stays_one_line_inside_the_header_above_the_time
         let changes = assets::text(&d.app.conversation.product.prefs, "changes.title");
         let first_action = d.node(Role::Button, &changes).bounds().unwrap();
         let bubble = text(&d, &title).bounds().unwrap();
+        crate::render_tests::save(&d.r, &format!("header-{width}-{zoom}"));
         assert!(
             header.y0 >= 0. && header.y1 <= 48.5 && header.height() < 30.,
             "The title must keep one line inside the 48-pixel header: {header:?}"
         );
         assert!(
-            header.x1 <= first_action.x0 + 0.5,
-            "The truncated title must end before the header actions: title={header:?}, action={first_action:?}"
+            header.width() > 0. && header.width() <= (first_action.x0 - header.x0) * 2. / 3. + 1.,
+            "The title must leave at least a third of its slot clear: title={header:?}, action={first_action:?}"
         );
         assert!(
             bubble.y0 >= header.y1,

@@ -7,7 +7,7 @@ Start with the [product rules](../AGENTS.md) and inspect the surrounding surface
 ## Conversation and navigation
 
 - Keep the project hierarchy legible. Indent sessions under their project, align icons to the text and distinguish the active row from hover and keyboard focus. Show project and file names in labels. Offer full paths through explicit inspection or copy actions.
-- Keep the header stable when titles are long. Truncate within the title's own bounds so actions stay visible. Clip scrolling messages to the viewport between header and composer. Avoid repeating visible text in hover hints.
+- Keep the header stable when titles are long. Limit the conversation title to two thirds of the space left after breadcrumbs and actions. Truncate on one line and show the full title on hover when clipped. Clip scrolling messages to the viewport between header and composer. Avoid repeating visible text in hover hints.
 - Use a readable text measure and consistent paragraph spacing. Align user bubbles and their actions together. Preserve line breaks, lists, code, tables, formulas and mixed CJK and Latin text. A wide code block must not narrow the next paragraph.
 - Show the newest messages on open. Loading earlier pages must preserve the first visible content and its offset. Follow new output only while the reader is at the end. Place the return-to-latest action near the bottom of the conversation, above the composer.
 - Keep reasoning, tool output, related sessions and raw logs inspectable on demand. Make pending approvals and recoverable errors visible where the user can act on them.

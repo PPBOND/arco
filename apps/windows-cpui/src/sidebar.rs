@@ -80,13 +80,20 @@ fn thread_mark(ui: &mut Ui<'_>, mark: model::Mark) {
         });
 }
 /// Let the name shrink before the status, count and disclosure arrow.
-fn project_button(ui: &mut Ui<'_>, name: &str, state: Option<model::Mark>) -> cpui::Response {
-    const INSET: f32 = 10.;
+fn project_button(
+    ui: &mut Ui<'_>,
+    name: &str,
+    state: Option<model::Mark>,
+    hover: cpui::Color,
+) -> cpui::Response {
+    const INSET: f32 = 6.;
+    const ICON: f32 = 16.;
+    const GAP: f32 = 8.;
     const NAME_MAX: f32 = 152.;
     let theme = ui.theme();
     let response = ui.action_row(name, None, |ui, response| {
         let hover = if response.hovered() {
-            theme.muted
+            hover
         } else {
             theme.muted.alpha(0.)
         };
@@ -94,20 +101,22 @@ fn project_button(ui: &mut Ui<'_>, name: &str, state: Option<model::Mark>) -> cp
             .w_fill()
             .h(theme.control_height)
             .px(INSET)
+            .gap(GAP)
             .items_center()
             .rounded(theme.radius)
             .bg(hover)
             .children(|ui| {
+                assets::project_folder(ui, ICON);
                 ui.row().w_fill().max_w(NAME_MAX).children(|ui| {
-                    ui.text(name).w_fill().truncate();
+                    ui.text(name).font_semibold().w_fill().truncate();
                 });
             });
     });
     if let Some(state) = state {
         ui.aria_description(&response, mark_label(state));
     }
-    let room = (response.rect().w - 2. * INSET).min(NAME_MAX);
-    let font = cpui::Font::ui(theme.font_size);
+    let room = (response.rect().w - 2. * INSET - ICON - GAP).min(NAME_MAX);
+    let font = cpui::Font::ui(theme.font_size).weight(cpui::FontWeight::SEMIBOLD);
     if ui.font_system().measure(font, name) > room + 0.5 {
         ui.tooltip(&response, name);
     }
@@ -373,12 +382,35 @@ impl Conversation {
             ));
         }
         let p = assets::current_palette();
+        // Compute shared row colors once per frame, outside the virtual list.
+        let default = self.product.prefs["themeId"].as_str().unwrap_or("default") == "default";
+        let (base, hover, selection) = if !default {
+            (
+                assets::color(&p["sidebar"]),
+                assets::color(&p["sidebarRowHover"]),
+                assets::color(&p["sidebarRowActive"]),
+            )
+        } else if ui.theme().is_dark() {
+            (
+                cpui::Color::hex(0x1e2128),
+                cpui::Color::hex(0x2b303a),
+                cpui::Color::hex(0x253e60),
+            )
+        } else {
+            (
+                cpui::Color::hex(0xf1f4f9),
+                cpui::Color::hex(0xe6ebf3),
+                cpui::Color::hex(0xd9e8ff),
+            )
+        };
+        // CPUI sidebar items apply half the muted fill on hover.
+        let item_hover = extend(base, hover, 2.);
         let collapsed = self.product.prefs["sidebarCollapsed"]
             .as_bool()
             .unwrap_or(false);
-        ui.column().fill().bg(assets::color(&p["sidebar"])).gap(0).children(|ui| {
+        ui.column().fill().bg(base).gap(0).children(|ui| {
             ui.row().w_fill().h(48).pl(16).pr(8).gap(8).items_center().drag_window().children(|ui| {
-                if !collapsed {let logo=assets::icon_color(ui,"arco",false,ui.theme().foreground);ui.image(&logo).size(18,18);ui.text("Arco").text_size(14.).font_medium();ui.spacer();}
+                if !collapsed {let logo=assets::icon_color_at(ui,"arco",false,ui.theme().accent,20.);ui.image(&logo).size(20,20);ui.text("Arco").text_size(16.).font_semibold();ui.spacer();}
                 if assets::button(ui,if collapsed {"panel-left-open"}else{"panel-left-close"},crate::assets::t("sidebar.collapse")) {self.pref("sidebarCollapsed",json!(!collapsed));}
             });
             if collapsed {
@@ -389,19 +421,18 @@ impl Conversation {
                 // The new-thread button ends 16 px from the edge, above the projects' add button.
                 ui.row().w_fill().pl(8).pr(16).h(40).gap(4).items_center().children(|ui| {
                     let label=assets::text(&self.product.prefs,"sidebar.search");
-                    let hover=assets::color(&p["sidebarRowHover"]);
                     let search=ui.action_row(&label,None,|ui,response| {
-                        ui.row().w_fill().h(32).px(10).gap(8).items_center().rounded(6).bg(if response.hovered(){hover}else{hover.alpha(0.)}).children(|ui| {
+                        ui.row().w_fill().h(32).px(10).gap(8).items_center().rounded(9).bg(if response.hovered(){hover}else{hover.alpha(0.65)}).children(|ui| {
                             let icon=assets::icon_color_at(ui,"search",false,ui.theme().muted_foreground,16.);
                             ui.image(&icon).size(16,16);
-                            ui.text(&label).truncate().w_fill();
+                            ui.text(&label).text_size(13.).muted().truncate().w_fill();
                         });
                     });
                     if search.clicked(){ui.open_dialog("search");}
                     if assets::button(ui,"square-pen",crate::assets::t("sidebar.newThread")){self.new_thread(None);}
                 });
                 let rows=std::mem::take(&mut self.product.sidebar);
-                ui.list(rows.len()).estimated_row_height(37).fill().row_key(|i|rows[i].key()).show(|ui,i| {
+                ui.list(rows.len()).estimated_row_height(34).fill().row_key(|i|rows[i].key()).show(|ui,i| {
                     match &rows[i] {
                         Row::Heading(title)=>{ui.row().w_fill().h(32).pl(18).pr(16).items_center().children(|ui| {
                             ui.text(title).text_size(12.).font_medium().muted();ui.spacer();
@@ -410,14 +441,13 @@ impl Conversation {
                             if assets::button(ui,"folder-plus",crate::assets::t("sidebar.addProject")){ui.show_file_dialog(ADD_PROJECT,cpui::FileDialog::open_folder());}
                             }
                         });}
-                        Row::Project(path,name,open,count,state)=>{ui.row().w_fill().pl(18).pr(24).h(40).items_center().gap(0).children(|ui| {
-                            assets::project_folder(ui,16.);
-                            let state=state.filter(|_|!open);
-                            let response=project_button(ui,name,state);
-                            if let Some(state)=state{project_mark(ui,state);}
-                            if !open && *count > 0 { ui.text(count).text_sm().muted(); }
-                            let icon=assets::icon(ui,if *open {"chevron-down"} else {"chevron-right"},false);
+                        Row::Project(path,name,open,count,state)=>{ui.row().w_fill().pl(12).pr(18).h(36).items_center().gap(0).children(|ui| {
+                            let icon=assets::icon_color_at(ui,if *open {"chevron-down"} else {"chevron-right"},false,ui.theme().muted_foreground,12.);
                             let arrow=ui.image(&icon).button(format!("{}: {name}",assets::t("sidebar.projects"))).size(12,12).clicked();
+                            let state=state.filter(|_|!open);
+                            let response=project_button(ui,name,state,hover);
+                            if let Some(state)=state{project_mark(ui,state);}
+                            if *count > 0 { ui.text(count).text_sm().tabular_nums(true).muted(); }
                             if response.clicked()||arrow{let mut expanded=self.product.prefs["projectExpanded"].as_object().cloned().unwrap_or_default();expanded.insert(path.clone(),json!(!open));self.pref("projectExpanded",json!(expanded));if !open&&(!self.product.catalog_loaded||self.product.catalog_cursor.is_some()){self.load_project_group(path);}}
                             ui.context_menu(&response).children(|ui| {
                                 if ui.menu_item(crate::assets::t("sidebar.newThread")).clicked(){self.new_thread(Some(path.clone()));}
@@ -435,18 +465,16 @@ impl Conversation {
                             let mut selected=self.selected.as_str();let mut toggle=false;
                             let active=thread.id==self.selected;
                             let mut theme=ui.theme();
-                            // The item's own padding and gap: icon at 18, title at 44.
+                            // Project threads use one extra indent. Recent and pinned copies stay flush.
+                            theme.radius_sm=8.;
                             theme.spacing=9.5;
-                            let base=assets::color(&p["sidebar"]);
-                            let hover=assets::color(&p["sidebarRowHover"]);
-                            // The item lights at half of `muted` on hover: twice the step from the
-                            // sidebar lands on the original's hover color.
-                            theme.muted=if active{assets::color(&p["sidebarRowActive"])}else{extend(base,hover,2.)};
-                            let dark=ui.theme().is_dark();
-                            let _=nested;
-                            let response=ui.row().w_fill().h(37).pl(9.+(*depth).min(6)as f32*16.).pr(9).items_center().children(|ui| {
-                                let mut row=ui.row().w_fill().h(36).rounded(6).items_center().gap(2);
-                                if active{row=row.bg(assets::color(&p["sidebarRowActive"]));if !dark{row=row.ring(1,assets::color(&p["sidebarBorder"]).alpha(0.7));}}
+                            theme.muted=if active{selection}else{item_hover};
+                            if active && default {theme.foreground=theme.foreground.mix(theme.accent,0.52);}
+                            let left=if *nested {25.} else {9.};
+                            let indent=(left+(*depth).min(6)as f32*16.).min((ui.available_width()-128.).max(left));
+                            let response=ui.row().w_fill().h(34).pl(indent).pr(9).items_center().children(|ui| {
+                                let mut row=ui.row().w_fill().h(32).rounded(8).items_center().gap(2);
+                                if active{row=row.bg(theme.muted);}
                                 let state=model::mark(thread,&self.product.prefs);
                                 row.children(|ui| ui.with_theme(theme,|ui| {
                                     let item=ui.sidebar_item(&mut selected,thread.id.as_str(),&thread.title).icon(&icon);
@@ -472,11 +500,11 @@ impl Conversation {
                                 if ui.menu_item(crate::assets::t("thread.delete")).clicked(){self.product.confirm=Some(("threads.setDeleted",json!({"threadId":thread.id,"deleted":true}),assets::t("thread.delete").into()));}
                             });
                         });}
-                        Row::More(path,count,nested)=>{{let _=nested;}ui.row().w_fill().pl(34).h(29).items_center().children(|ui| {
+                        Row::More(path,count,nested)=>{ui.row().w_fill().pl(if *nested{50}else{34}).h(29).items_center().children(|ui| {
                             let label=if *count==0{assets::text(&self.product.prefs,"sidebar.showLess")}else{assets::text(&self.product.prefs,"sidebar.showMore").replace("{n}",&count.to_string())};
                             if more_button(ui,label,false).clicked(){if *count==0{self.product.expanded.remove(path);}else{self.product.expanded.insert(path.clone());}self.product.sidebar_dirty=true;}
                         });}
-                        Row::Remote(scope,count,_,nested)=>{let pending=self.product.pages.get(scope).is_some_and(|page|page.pending);let _=nested;ui.row().w_fill().pl(34).h(29).items_center().children(|ui|{let label=assets::text(&self.product.prefs,if pending{"common.loading"}else if *count>0{"sidebar.loadMore"}else{"sidebar.loadOlder"}).replace("{n}",&count.to_string());if more_button(ui,label,pending||!self.product.connected).clicked(){match scope{crate::catalogue::Scope::Project(path)=>self.load_project_group(path),_=>self.load_page(scope.clone(),false)}}});}
+                        Row::Remote(scope,count,_,nested)=>{let pending=self.product.pages.get(scope).is_some_and(|page|page.pending);ui.row().w_fill().pl(if *nested{50}else{34}).h(29).items_center().children(|ui|{let label=assets::text(&self.product.prefs,if pending{"common.loading"}else if *count>0{"sidebar.loadMore"}else{"sidebar.loadOlder"}).replace("{n}",&count.to_string());if more_button(ui,label,pending||!self.product.connected).clicked(){match scope{crate::catalogue::Scope::Project(path)=>self.load_project_group(path),_=>self.load_page(scope.clone(),false)}}});}
                         Row::Section(key,label,count,open)=>{ui.row().w_fill().px(2).h(40).items_center().children(|ui|{let mut theme=ui.theme();theme.font_size=12.;theme.foreground=theme.muted_foreground;ui.with_theme(theme,|ui|{let icon=assets::icon(ui,if *open{"chevron-down"}else{"chevron-right"},false);let spoken=if label.contains("{n}"){label.replace("{n}",&count.to_string())}else{format!("{label} ({count})")};if section_row(ui,&spoken,section_title(label),*count,*open,&icon).clicked(){let mut groups=self.product.prefs["sidebarGroupsOpen"].as_object().cloned().unwrap_or_default();groups.insert(key.clone(),json!(!open));self.pref("sidebarGroupsOpen",json!(groups));}});});}
                         Row::Empty(_,text,nested)=>{ui.row().w_fill().pl(if *nested{44.}else{20.}).h(30).items_center().children(|ui|{ui.text(text).text_sm().muted();});}
                         Row::LoadOlder=>{ui.row().w_fill().px(4).h(37).items_center().children(|ui|{let mut theme=ui.theme();theme.font_size=12.;theme.foreground=theme.muted_foreground;ui.with_theme(theme,|ui|{if ui.button(assets::t("sidebar.loadOlder")).ghost().align_start().w_fill().disabled(self.catalog_pending||!self.product.connected).clicked(){self.more_catalogue();}});});}
