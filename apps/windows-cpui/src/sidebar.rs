@@ -431,7 +431,7 @@ impl Conversation {
                             });
                         });}
                         Row::Thread(thread,depth,_,context,nested)=>{ui.key(&thread.id,|ui| {
-                            let icon=assets::icon(ui,&thread.agent_id,true);
+                            let icon=assets::sidebar_agent_icon(ui,&thread.agent_id);
                             let mut selected=self.selected.as_str();let mut toggle=false;
                             let active=thread.id==self.selected;
                             let mut theme=ui.theme();

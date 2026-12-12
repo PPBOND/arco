@@ -338,19 +338,41 @@ pub fn icon_color(ui: &Ui<'_>, name: &str, agent: bool, color: Color) -> Bitmap 
     icon_color_at(ui, name, agent, color, 20.)
 }
 pub fn icon_color_at(ui: &Ui<'_>, name: &str, agent: bool, color: Color, size: f32) -> Bitmap {
-    thread_local! {static CACHE: RefCell<HashMap<(String, u32, bool, bool, [u8;4]),Bitmap>> = RefCell::new(HashMap::new());}
+    let kind = if agent { IconKind::Agent } else { IconKind::Ui };
+    cached_icon(ui, name, kind, color, size)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum IconKind {
+    Ui,
+    Agent,
+    SidebarAgent,
+}
+
+pub fn sidebar_agent_icon(ui: &Ui<'_>, name: &str) -> Bitmap {
+    cached_icon(
+        ui,
+        name,
+        IconKind::SidebarAgent,
+        ui.theme().muted_foreground,
+        16.,
+    )
+}
+
+fn cached_icon(ui: &Ui<'_>, name: &str, kind: IconKind, color: Color, size: f32) -> Bitmap {
+    thread_local! {static CACHE: RefCell<HashMap<(String, u32, bool, IconKind, [u8;4]),Bitmap>> = RefCell::new(HashMap::new());}
     let dark = ui.theme().is_dark();
     let resolution = (size * ui.scale_factor() * ui.zoom()).ceil().max(size) as u32;
     let rgba = [color.r, color.g, color.b, color.a].map(|v| (v.clamp(0., 1.) * 255.).round() as u8);
     CACHE.with_borrow_mut(|cache| {
-        let key = (name.to_owned(), resolution, dark, agent, rgba);
+        let key = (name.to_owned(), resolution, dark, kind, rgba);
         if cache.len() >= 128 && !cache.contains_key(&key) {
             cache.clear();
         }
         cache
             .entry(key)
             .or_insert_with(|| {
-                let source = if agent {
+                let source = if kind != IconKind::Ui {
                     product()["agents"][name][if dark { "dark" } else { "light" }].as_str()
                 } else if name == "project-folder" {
                     Some(include_str!("../assets/project-folder.svg"))
@@ -365,6 +387,13 @@ pub fn icon_color_at(ui: &Ui<'_>, name: &str, agent: bool, color: Color, size: f
                         rgba[0], rgba[1], rgba[2], rgba[3]
                     ),
                 );
+                // Keep the sidebar's 16 px slot so the 12 px mark does not shift the title.
+                let source = if kind == IconKind::SidebarAgent {
+                    let icon = source.replacen("<svg ", r#"<svg x="2" y="2" width="12" height="12" "#, 1);
+                    format!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">{icon}</svg>"#)
+                } else {
+                    source
+                };
                 svg_bitmap(&source, resolution, resolution).expect("bundled icon")
             })
             .clone()
