@@ -307,7 +307,7 @@ checksum = "33ca55ee147b1926dbea904f50fe4902494e97bc742205abbbf10c709e43815f"
 
 [[package]]
 name = "arco-agent-acp"
-version = "0.5.51"
+version = "1.0.0"
 dependencies = [
  "arco-agent-api",
  "arco-proto",
@@ -322,7 +322,7 @@ dependencies = [
 
 [[package]]
 name = "arco-agent-api"
-version = "0.5.51"
+version = "1.0.0"
 dependencies = [
  "arco-proto",
  "async-trait",
@@ -338,7 +338,7 @@ dependencies = [
 
 [[package]]
 name = "arco-agent-claude"
-version = "0.5.51"
+version = "1.0.0"
 dependencies = [
  "arco-agent-api",
  "arco-proto",
@@ -352,7 +352,7 @@ dependencies = [
 
 [[package]]
 name = "arco-agent-codex"
-version = "0.5.51"
+version = "1.0.0"
 dependencies = [
  "arco-agent-api",
  "arco-proto",
@@ -364,7 +364,7 @@ dependencies = [
 
 [[package]]
 name = "arco-cli"
-version = "0.5.51"
+version = "1.0.0"
 dependencies = [
  "arco-agent-api",
  "arco-core",
@@ -378,7 +378,7 @@ dependencies = [
 
 [[package]]
 name = "arco-core"
-version = "0.5.51"
+version = "1.0.0"
 dependencies = [
  "arc-swap",
  "arco-agent-acp",
@@ -418,7 +418,7 @@ dependencies = [
 
 [[package]]
 name = "arco-desktop"
-version = "0.5.51"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "arco-agent-api",
@@ -444,7 +444,7 @@ dependencies = [
 
 [[package]]
 name = "arco-proto"
-version = "0.5.51"
+version = "1.0.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -453,7 +453,7 @@ dependencies = [
 
 [[package]]
 name = "arco-ssh-terminal"
-version = "0.5.51"
+version = "1.0.0"
 dependencies = [
  "alacritty_terminal",
  "serde",
@@ -464,7 +464,7 @@ dependencies = [
 
 [[package]]
 name = "arco-store-antigravity"
-version = "0.5.51"
+version = "1.0.0"
 dependencies = [
  "arco-agent-api",
  "arco-proto",
@@ -475,14 +475,14 @@ dependencies = [
 
 [[package]]
 name = "arco-store-sqlite"
-version = "0.5.51"
+version = "1.0.0"
 dependencies = [
  "rusqlite",
 ]
 
 [[package]]
 name = "arco-windows-cpui"
-version = "0.5.51"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "arco-agent-api",

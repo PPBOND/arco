@@ -133,6 +133,7 @@ cargo test --workspace
 
 ## Remerciements
 
+- [CPUI](https://github.com/DEEIX-AI/cpui) — Bibliothèque Rust utilisée pour le rendu natif de l’interface Windows. [Chenyme](https://github.com/chenyme) · [DEEIX AI](https://deeix.com) · [NOTICE](../../third_party/cpui/NOTICE)
 - [T3 Code](https://github.com/pingdotgg/t3code) — référence UI/UX et composants de présentation sous licence MIT listés dans [THIRD_PARTY_NOTICES.md](../../apps/web/THIRD_PARTY_NOTICES.md).
 - [Agent Client Protocol](https://agentclientprotocol.com) — protocole client unifié sur stdio entre agents de code.
 - [LINUX DO](https://linux.do/)

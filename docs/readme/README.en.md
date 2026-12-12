@@ -32,7 +32,7 @@
 
 **Arco** (Italian for "arc", as in an electric arc) is a lightweight native UI for **22 built-in coding agents** — including **Claude Code**, **Codex**, **Cursor**, **Antigravity**, **Gemini CLI**, **DeepSeek Harness**, **Grok**, **GitHub Copilot**, **OpenCode**, **Cline**, **CodeBuddy / WorkBuddy**, **Kiro**, **Devin**, and **Pi** — plus any [Agent Client Protocol](https://agentclientprotocol.com) (ACP) tool, styled after [T3 Code](https://github.com/pingdotgg/t3code).
 
-This Windows edition of Arco builds on [Verre](https://github.com/EveningStudy/verre). It uses [CPUI](../../apps/windows-cpui/README.md) for the Windows desktop and keeps the web client for remote browsers.
+Arco uses [CPUI](../../apps/windows-cpui/README.md) for the Windows desktop and keeps the web client for remote browsers.
 
 ## Why Arco
 
@@ -84,9 +84,11 @@ Arco launches each agent's official CLI interface directly with your existing co
 
 ## Install
 
-Starting with 0.5.51, the Windows app checks for updates at startup and asks for confirmation before it runs a verified installer. Earlier builds require a manual upgrade.
+Starting with 1.0.0, the Windows app checks for updates at startup and asks for confirmation before it runs a verified installer. Earlier builds require a manual upgrade.
 
 Download the [Windows x64 release](https://github.com/PPBOND/arco/releases/latest). Use `*-setup.exe` to install Arco for the current user or `*-windows-x64.exe` to run the desktop app directly. Compare the SHA-256 digest with `SHA256SUMS.txt` before running. The binaries do not have a Windows Authenticode signature.
+
+See the [native Windows build guide](../../apps/windows-cpui/README.md) to build the desktop executable.
 
 ### Headless server
 
@@ -131,12 +133,13 @@ cargo test --workspace
 - [Remote access](../../docs/remote.md) — Tailscale Serve, custom HTTPS reverse proxy, local network, device pairing boundaries
 - [Architecture](../../docs/ARCHITECTURE.md) — Core design, storage layout, verifiable cleanliness tests
 - [WebSocket / RPC API](../../docs/API.md) — UI wire contract
-- [Desktop shell](../../docs/desktop.md) — Tauri 2 build, platform packaging, icons
+- [Desktop shell](../../docs/desktop.md) — Native Windows entry, platform packaging and icons
 - [Security policy](../../SECURITY.md) — Data boundaries, redaction rules, reporting vulnerabilities
 - [Antigravity notes](../../docs/agents/antigravity.md) & [Acceptance checklist](../../docs/ACCEPTANCE.md)
 
 ## Acknowledgements
 
+- [CPUI](https://github.com/DEEIX-AI/cpui) — The Rust UI framework that draws the native Windows desktop. [Chenyme](https://github.com/chenyme) · [DEEIX AI](https://deeix.com) · [NOTICE](../../third_party/cpui/NOTICE)
 - [T3 Code](https://github.com/pingdotgg/t3code) — UI/UX baseline and MIT-licensed presentational components listed in [apps/web/THIRD_PARTY_NOTICES.md](../../apps/web/THIRD_PARTY_NOTICES.md).
 - [Agent Client Protocol](https://agentclientprotocol.com) — unified stdio client protocol across coding agents.
 - [LINUX DO](https://linux.do/)
