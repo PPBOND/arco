@@ -138,14 +138,14 @@ impl Projection {
                         .unwrap_or(&tool.title);
                     let mut targets = invocations(command);
                     let activity = tool.kind == ToolKind::Agent
-                        && summary.agent_id == "codex"
+                        && crate::history::is_codex(&summary.agent_id)
                         && tool.title == "started"
                         && tool
                             .output
                             .as_ref()
                             .is_some_and(|output| output["agentThreadId"].is_string());
                     if tool.kind == ToolKind::Agent
-                        && (summary.agent_id != "codex"
+                        && (!crate::history::is_codex(&summary.agent_id)
                             || tool.name.as_deref() == Some("spawnAgent")
                             || activity)
                     {

@@ -588,6 +588,7 @@ impl Conversation {
                             self.test_alert(ui);
                         }
                         if refresh {
+                            self.product.codex_profiles = Default::default();
                             self.fetch("agents.refresh", json!({}), "agents");
                         }
                         match current.as_str() {

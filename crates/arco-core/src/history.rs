@@ -43,6 +43,10 @@ mod corpus;
 
 pub(crate) type Mark = (String, Option<String>, Option<String>);
 
+pub(crate) fn is_codex(id: &str) -> bool {
+    id == "codex" || crate::registry::is_codex_profile(id)
+}
+
 #[cfg(feature = "codex")]
 type CodexLocation = (std::path::PathBuf, Option<Vec<std::path::PathBuf>>);
 
@@ -643,7 +647,8 @@ impl Core {
                             inventory.antigravity_disk_scanned
                         } else {
                             inventory.files.is_empty()
-                                && !matches!(id, "claude" | "codex" | "deepseek")
+                                && !is_codex(id)
+                                && !matches!(id, "claude" | "deepseek")
                         },
                 ),
                 Ok(Err(error)) => {
@@ -667,7 +672,7 @@ impl Core {
             }
         };
         #[cfg(feature = "codex")]
-        if id == "codex" {
+        if is_codex(id) {
             if !paths.is_empty() {
                 let mut by_id: HashMap<_, _> = inventory
                     .files
@@ -677,11 +682,16 @@ impl Core {
                 for record in &list {
                     by_id.entry(record.native_id.clone()).or_default();
                 }
-                *self.codex_rollouts.write().unwrap() = Some(CodexRollouts {
-                    roots: paths.clone(),
-                    sources: inventory.codex_sources,
-                    paths: by_id,
-                });
+                let mut cache = self.codex_rollouts.write().unwrap();
+                cache.retain(|agent, _| registry.history_paths.contains_key(agent));
+                cache.insert(
+                    id.to_owned(),
+                    CodexRollouts {
+                        roots: paths.clone(),
+                        sources: inventory.codex_sources,
+                        paths: by_id,
+                    },
+                );
             }
         }
         let mut entries = HashMap::new();
@@ -1201,7 +1211,7 @@ impl Core {
             return Ok(None);
         }
         #[cfg(feature = "codex")]
-        if agent.id() == "codex" {
+        if is_codex(agent.id()) {
             if summary
                 .origin
                 .as_deref()
@@ -1209,7 +1219,7 @@ impl Core {
             {
                 return Ok(Some(Transcript::default()));
             }
-            return self.read_codex_store(&summary.native_id).await;
+            return self.read_codex_store(summary).await;
         }
         agent.read_without_runtime(&summary.native_id).await
     }
@@ -1237,18 +1247,20 @@ impl Core {
     }
 
     #[cfg(feature = "codex")]
-    async fn codex_location(&self, id: &str) -> Result<Option<CodexLocation>> {
+    async fn codex_location(&self, summary: &ThreadSummary) -> Result<Option<CodexLocation>> {
+        let agent = summary.agent_id.as_str();
+        let id = summary.native_id.as_str();
         let registry = self.registry();
         let Some(roots) = registry
             .history_paths
-            .get("codex")
+            .get(agent)
             .filter(|roots| !roots.is_empty())
         else {
             return Ok(None);
         };
         {
             let cache = self.codex_rollouts.read().unwrap();
-            if let Some(cache) = cache.as_ref().filter(|cache| cache.roots == *roots) {
+            if let Some(cache) = cache.get(agent).filter(|cache| cache.roots == *roots) {
                 if let Some(parts) = cache.paths.get(id) {
                     let index = cache.sources.get(id).copied().unwrap_or(0);
                     return Ok(Some((roots[index].clone(), Some(parts.clone()))));
@@ -1261,7 +1273,7 @@ impl Core {
             let native_id = id.to_owned();
             if let Some(owner) = blocking_history(
                 self.history_reads.clone(),
-                job("locate", "codex", Some(id)),
+                job("locate", agent, Some(id)),
                 move || thread_home(&homes, &native_id),
             )
             .await?
@@ -1273,25 +1285,26 @@ impl Core {
     }
 
     #[cfg(feature = "codex")]
-    async fn read_codex_store(&self, native_id: &str) -> Result<Option<Transcript>> {
-        let Some((root, paths)) = self.codex_location(native_id).await? else {
+    async fn read_codex_store(&self, summary: &ThreadSummary) -> Result<Option<Transcript>> {
+        let Some((root, paths)) = self.codex_location(summary).await? else {
             return Ok(None);
         };
-        let id = native_id.to_owned();
+        let id = summary.native_id.clone();
+        let profile = crate::registry::is_codex_profile(&summary.agent_id);
         blocking_history(
             self.history_reads.clone(),
-            job("read", "codex", Some(native_id)),
-            move || native::codex_fallback(&root, &id, paths),
+            job("read", &summary.agent_id, Some(&id)),
+            move || native::codex_fallback(&root, &id, paths, profile),
         )
         .await
     }
 
     #[cfg(feature = "codex")]
     async fn history_projection(&self, summary: &ThreadSummary) -> Option<CodexLocation> {
-        if summary.agent_id != "codex" || summary.live || self.history_rolled_back(summary) {
+        if !is_codex(&summary.agent_id) || summary.live || self.history_rolled_back(summary) {
             return None;
         }
-        let (root, parts) = self.codex_location(&summary.native_id).await.ok()??;
+        let (root, parts) = self.codex_location(summary).await.ok()??;
         let compressed = parts.as_ref().map(|paths| {
             paths
                 .iter()
@@ -1319,7 +1332,7 @@ impl Core {
             let id = summary.native_id.clone();
             blocking_history(
                 self.history_reads.clone(),
-                job("page", "codex", Some(&summary.id)),
+                job("page", &summary.agent_id, Some(&summary.id)),
                 move || native::codex_projection_page(&root, &id, before, limit),
             )
             .await
@@ -1345,7 +1358,7 @@ impl Core {
             let query = query.to_owned();
             blocking_history(
                 self.history_reads.clone(),
-                job("find", "codex", Some(&summary.id)),
+                job("find", &summary.agent_id, Some(&summary.id)),
                 move || native::codex_projection_find(&root, &id, &query),
             )
             .await
@@ -1367,10 +1380,11 @@ impl Core {
         {
             let (root, parts) = self.history_projection(summary).await?;
             let native_id = summary.native_id.clone();
+            let profile = crate::registry::is_codex_profile(&summary.agent_id);
             let usage = blocking_history(
                 self.history_reads.clone(),
-                job("usage", "codex", Some(&summary.id)),
-                move || native::codex_usage(&root, &native_id, parts),
+                job("usage", &summary.agent_id, Some(&summary.id)),
+                move || native::codex_usage(&root, &native_id, parts, profile),
             )
             .await
             .ok()?;
@@ -1384,7 +1398,7 @@ impl Core {
             let store = self.store.clone();
             let id = summary.id.clone();
             blocking(
-                job("remember-usage", "codex", Some(&summary.id)),
+                job("remember-usage", &summary.agent_id, Some(&summary.id)),
                 move || store.remember_history_usage(&id, usage),
             )
             .await
@@ -1422,7 +1436,7 @@ impl Core {
                 result => result,
             };
         }
-        if agent.id() == "codex"
+        if is_codex(agent.id())
             && summary
                 .origin
                 .as_deref()
@@ -1431,8 +1445,8 @@ impl Core {
             return Ok(Transcript::default());
         }
         #[cfg(feature = "codex")]
-        let local = if agent.id() == "codex" && !summary.live {
-            match self.read_codex_store(&summary.native_id).await {
+        let local = if is_codex(agent.id()) && !summary.live {
+            match self.read_codex_store(summary).await {
                 Ok(Some(transcript)) => return Ok(transcript),
                 result => result,
             }
@@ -1441,13 +1455,13 @@ impl Core {
         };
         let result = self.read_authoritative_history_items(agent, summary).await;
         #[cfg(feature = "codex")]
-        if agent.id() == "codex"
+        if is_codex(agent.id())
             && result
                 .as_ref()
                 .map_or(true, |transcript| transcript.items.is_empty())
         {
             let local = if summary.live {
-                self.read_codex_store(&summary.native_id).await
+                self.read_codex_store(summary).await
             } else {
                 local
             };
@@ -1476,7 +1490,7 @@ impl Core {
             job("native-read", agent.id(), Some(&summary.id)),
             agent.read(&summary.native_id, summary.cwd.as_deref().map(Path::new)),
         );
-        if agent.id() == "codex" {
+        if is_codex(agent.id()) {
             time::timeout(Duration::from_secs(8), read)
                 .await
                 .map_err(internal)
@@ -1759,7 +1773,7 @@ fn relevant(id: &str, path: &Path) -> bool {
         "claude" => {
             name.ends_with(".jsonl") || name.ends_with(".meta.json") || path.extension().is_none()
         }
-        "codex" => {
+        id if is_codex(id) => {
             !name.ends_with("-shm")
                 && (name.starts_with("state_")
                     || name.starts_with("thread_history_")
@@ -2663,6 +2677,69 @@ mod tests {
             assert_eq!(thread.updated_at, live.updated_at);
             assert_eq!(thread.status, ThreadStatus::Running);
             assert!(thread.live);
+        }
+    }
+
+    #[cfg(feature = "codex")]
+    #[tokio::test]
+    async fn codex_profiles_keep_identical_native_ids_in_their_own_history() {
+        let root = tempfile::tempdir().unwrap();
+        let profiles = [("codex", "first"), ("codex-0123456789abcdef", "second")];
+        let agents = profiles.map(|(id, _)| {
+            Arc::new(InventoryAgent {
+                id,
+                auth: Mutex::new(None),
+                initial_usage: None,
+                listing: Mutex::new(Err(internal("native history must not require a runtime"))),
+            }) as Arc<dyn Agent>
+        });
+        let mut registry = Registry::new(agents).unwrap();
+        for (id, text) in profiles {
+            let native = root.path().join(text);
+            fs::create_dir(&native).unwrap();
+            let state = rusqlite::Connection::open(native.join("state_1.sqlite")).unwrap();
+            state
+                .execute_batch(
+                    "CREATE TABLE threads(id, source);
+                 INSERT INTO threads VALUES ('same', 'cli');",
+                )
+                .unwrap();
+            let db = rusqlite::Connection::open(native.join("thread_history_1.sqlite")).unwrap();
+            db.execute_batch(
+                "CREATE TABLE thread_history_projection_state(thread_id, next_rollout_ordinal);
+                 INSERT INTO thread_history_projection_state VALUES ('same', 1);
+                 CREATE TABLE thread_items(thread_id, rollout_ordinal, item_json, turn_id,
+                    started_at_ms, created_at_ms, completed_at_ms);",
+            )
+            .unwrap();
+            let item = json!({"id":text, "type":"agentMessage", "text":text});
+            db.execute(
+                "INSERT INTO thread_items VALUES ('same', 0, ?1, 'turn', NULL, 10, NULL)",
+                [item.to_string()],
+            )
+            .unwrap();
+            registry = registry.watch_history(id, vec![native]);
+        }
+        let home = Home::open(root.path().join(".arco"), root.path().into()).unwrap();
+        let core = Core::new(home, registry);
+        core.refresh_history().await;
+        for (id, text) in profiles {
+            let thread = core.store.get(&format!("{id}:same")).unwrap().unwrap();
+            assert_eq!(thread.agent_id, id);
+            let (owner, cached) = core.codex_location(&thread).await.unwrap().unwrap();
+            assert_eq!(owner, root.path().join(text));
+            assert_eq!(cached, Some(Vec::new()));
+            let page = core.read_history_page(&thread, u64::MAX, 1).await.unwrap();
+            assert_eq!(page.items[0].id, text);
+            let hits = core.find_history_projection(&thread, text).await.unwrap();
+            assert_eq!(hits.matches.len(), 1);
+            let agent = core.registry().get(id).unwrap();
+            let local = core
+                .read_for_index(&agent, &thread, false)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(local.items[0].id, text);
         }
     }
 

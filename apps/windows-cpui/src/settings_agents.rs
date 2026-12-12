@@ -1,5 +1,65 @@
 use super::*;
+use arco_core::registry::{
+    codex_profile_candidate, codex_profile_candidates, codex_profile_id, codex_profile_name,
+    is_codex_profile,
+};
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+
+const PICK_CODEX_HOME: &str = "settings-codex-folder";
+
+struct ProfileChoice {
+    id: String,
+    name: String,
+    home: PathBuf,
+}
+
+#[derive(Default)]
+pub(crate) struct CodexProfiles {
+    choices: Option<Vec<ProfileChoice>>,
+    loading: Option<std::sync::mpsc::Receiver<(Vec<ProfileChoice>, bool)>>,
+}
+
+impl CodexProfiles {
+    // Directory aliases and the current account must be resolved off the render thread.
+    fn scan(&mut self, ui: &Ui<'_>, settings: &Value, picked: Option<PathBuf>) {
+        let Ok(settings) = serde_json::from_value::<arco_proto::rpc::Settings>(settings.clone())
+        else {
+            return;
+        };
+        let (send, receive) = std::sync::mpsc::sync_channel(1);
+        let wake = ui.waker();
+        self.loading = Some(receive);
+        let _ = std::thread::Builder::new()
+            .name("codex-profiles".into())
+            .spawn(move || {
+                let mut paths = codex_profile_candidates(&settings);
+                let mut invalid = false;
+                if let Some(home) = picked {
+                    if codex_profile_candidate(&settings, &home) {
+                        paths.insert(0, home);
+                    } else {
+                        invalid = true;
+                    }
+                }
+                let mut seen = BTreeSet::new();
+                let choices = paths
+                    .into_iter()
+                    .filter_map(|home| {
+                        let id = codex_profile_id(&home)?;
+                        seen.insert(id.clone()).then(|| ProfileChoice {
+                            id,
+                            name: codex_profile_name(&home),
+                            home,
+                        })
+                    })
+                    .collect();
+                if send.send((choices, invalid)).is_ok() {
+                    wake.wake();
+                }
+            });
+    }
+}
 
 #[derive(Debug)]
 struct LaunchInputError {
@@ -144,6 +204,91 @@ pub(crate) fn limit_reset(reset: Option<i64>, now: i64) -> String {
     }
 }
 impl Conversation {
+    fn codex_profile_picker(&mut self, ui: &mut Ui<'_>) {
+        let picked = ui
+            .file_dialog_result(PICK_CODEX_HOME)
+            .and_then(|paths| paths.first().cloned());
+        let state = &mut self.product.codex_profiles;
+        if picked.is_some() || (state.loading.is_none() && state.choices.is_none()) {
+            state.scan(ui, &self.product.settings, picked);
+        }
+        if let Some(rx) = &state.loading {
+            match rx.try_recv() {
+                Ok((choices, invalid)) => {
+                    state.choices = Some(choices);
+                    state.loading = None;
+                    if invalid {
+                        self.status = format!("CODEX_HOME · {}", assets::t("composer.unavailable"));
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    state.choices = Some(Vec::new());
+                    state.loading = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        let mut add = None;
+        let agents = &self.product.settings["agents"];
+        divider(ui);
+        ui.column().w_fill().px(16).py(10).gap(8).children(|ui| {
+            ui.row().w_fill().gap(8).items_center().children(|ui| {
+                ui.text(format!("Codex · {}", assets::t("settings.dataDir")))
+                    .text_size(13.)
+                    .font_medium()
+                    .w_fill()
+                    .truncate();
+                if ui
+                    .button(assets::t("composer.addFolder"))
+                    .outline()
+                    .small()
+                    .disabled(state.loading.is_some())
+                    .clicked()
+                {
+                    ui.show_file_dialog(PICK_CODEX_HOME, cpui::FileDialog::open_folder());
+                }
+            });
+            for choice in state
+                .choices
+                .iter()
+                .flatten()
+                .filter(|c| agents[&c.id].is_null())
+            {
+                ui.key(&choice.id, |ui| {
+                    ui.row().w_fill().gap(8).items_center().children(|ui| {
+                        assets::project_folder(ui, 18.);
+                        ui.column().w_fill().gap(2).children(|ui| {
+                            ui.text(&choice.name)
+                                .text_size(13.)
+                                .font_medium()
+                                .truncate()
+                                .w_fill();
+                            let path = choice.home.to_string_lossy();
+                            ui.text(&path)
+                                .text_size(12.)
+                                .muted()
+                                .truncate()
+                                .w_fill()
+                                .tooltip(&path);
+                        });
+                        if ui
+                            .button(assets::t("composer.add"))
+                            .outline()
+                            .small()
+                            .aria_label(format!("{} {}", assets::t("composer.add"), choice.name))
+                            .clicked()
+                        {
+                            add = Some((choice.id.clone(), choice.home.clone()));
+                        }
+                    });
+                });
+            }
+        });
+        if let Some((id, home)) = add {
+            self.save_agent_config(&id, json!({"enabled":true,"env":{"CODEX_HOME":home}}));
+        }
+    }
+
     fn save_agent_config(&mut self, id: &str, patch: Value) {
         let mut current = self.product.settings["agents"][id]
             .as_object()
@@ -363,6 +508,9 @@ impl Conversation {
                             }
                         });
                     });
+                if agent.id == "codex" && !read_only {
+                    self.codex_profile_picker(ui);
+                }
                 if agent.installed && !agent.rate_limits.is_empty() {
                     divider(ui);
                     ui.column().w_fill().px(16).py(12).children(|ui| {
@@ -454,11 +602,17 @@ impl Conversation {
                     .collect::<Vec<_>>()
                     .join("\n")
             });
+        let mut editable_env = config["env"].clone();
+        if is_codex_profile(&agent.id)
+            && let Some(vars) = editable_env.as_object_mut()
+        {
+            vars.retain(|key, _| !key.eq_ignore_ascii_case("CODEX_HOME"));
+        }
         let mut env = self
             .product
             .fields
             .remove(&format!("{prefix}env"))
-            .unwrap_or_else(|| env_text(&config["env"]));
+            .unwrap_or_else(|| env_text(&editable_env));
         let mut save = false;
         ui.column()
             .w_fill()
@@ -467,6 +621,16 @@ impl Conversation {
             .gap(12)
             .disabled(read_only)
             .children(|ui| {
+                if is_codex_profile(&agent.id)
+                    && let Some(home) = config["env"]["CODEX_HOME"].as_str()
+                {
+                    ui.text(format!("CODEX_HOME = {home}"))
+                        .text_size(12.)
+                        .muted()
+                        .truncate()
+                        .w_fill()
+                        .tooltip(home);
+                }
                 form_field(
                     ui,
                     "settings.binaryOverride",
@@ -499,10 +663,19 @@ impl Conversation {
             });
         if save {
             match args(&extra).and_then(|args| environment(&env).map(|env| (args, env))) {
-                Ok((args, env)) => self.save_agent_config(
-                    &agent.id,
-                    json!({"enabled":enabled,"binaryPath":if binary.trim().is_empty(){Value::Null}else{json!(binary.trim())},"extraArgs":args,"env":env}),
-                ),
+                Ok((args, mut env)) => {
+                    if is_codex_profile(&agent.id) {
+                        env.retain(|key, _| !key.eq_ignore_ascii_case("CODEX_HOME"));
+                        if let Some(home) = config["env"]["CODEX_HOME"].as_str() {
+                            env.insert("CODEX_HOME".into(), home.to_owned());
+                        }
+                    }
+                    let path = (!binary.trim().is_empty()).then(|| binary.trim());
+                    self.save_agent_config(
+                        &agent.id,
+                        json!({"enabled":enabled,"binaryPath":path,"extraArgs":args,"env":env}),
+                    );
+                }
                 Err(error) => self.report(error.message()),
             }
         }
@@ -912,6 +1085,65 @@ impl Conversation {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn codex_profile_requires_an_explicit_add_and_keeps_the_primary_settings() {
+        use crate::backend::{Backend, Command};
+        use cpui::{App, accesskit::Role};
+        struct Page(Conversation);
+        impl App for Page {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                self.0.render(ui);
+            }
+        }
+        let mut app = crate::render_tests::conversation_fixture();
+        let (backend, mut commands) = Backend::recording();
+        app.backend = Some(backend);
+        app.product.connected = true;
+        app.product.settings_page = Some("agents".into());
+        app.product.prefs["sidebarCollapsed"] = json!(true);
+        app.product.agents = serde_json::from_value(json!([{
+            "id":"codex","name":"Codex","kind":"codex","installed":true,
+            "path":"C:/tools/codex.exe","version":"1.0",
+            "auth":{"state":"ok","methods":[],"account":"ChatGPT Pro"},
+            "capabilities":{"imageInput":true,"midTurnInput":true,"resume":true,"listSessions":true}
+        }]))
+        .unwrap();
+        let base = json!({"enabled":true,"extraArgs":["--primary"]});
+        app.product.settings["agents"]["codex"] = base.clone();
+        let id = "codex-0123456789abcdef";
+        let path = "C:/Users/fixture/.kettu/agents/codex~work";
+        app.product.codex_profiles.choices = Some(vec![ProfileChoice {
+            id: id.into(),
+            home: path.into(),
+            name: "Codex · work".into(),
+        }]);
+        let mut d = crate::test_driver::Driver::with_size(Page(app), 880., 720.);
+        for _ in 0..4 {
+            d.frame();
+        }
+        crate::render_tests::save(&d.r, "codex-profiles");
+        let label = format!("{} Codex · work", assets::t("composer.add"));
+        assert!(d.app.0.product.settings["agents"][id].is_null());
+        d.click(Role::Button, &label);
+        d.frame();
+        assert_eq!(d.app.0.product.settings["agents"]["codex"], base);
+        assert_eq!(
+            d.app.0.product.settings["agents"][id]["env"]["CODEX_HOME"],
+            path
+        );
+        let mut edits = Vec::new();
+        while let Ok(command) = commands.try_recv() {
+            if let Command::Rpc(_, "settings.update", params) = command {
+                edits.push(params);
+            }
+        }
+        assert_eq!(
+            edits,
+            [json!({"patch":{"agents":{(id):{"enabled":true,"env":{"CODEX_HOME":path}}}}})]
+        );
+    }
     #[test]
     fn quota_percentages_match_used_and_remaining_preferences_at_the_boundaries() {
         assert_eq!(limit_percent(19.6, true), 20);

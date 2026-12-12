@@ -98,10 +98,11 @@ pub(super) fn inventory(agent: &str, roots: &[PathBuf]) -> Result<Inventory> {
         #[cfg(feature = "acp")]
         "deepseek" if !roots.is_empty() => deepseek::inventory(&roots[0], &mut inventory),
         #[cfg(feature = "codex")]
-        "codex" if !roots.is_empty() => {
-            inventory = codex::inventory(&roots[0])?;
+        agent if super::is_codex(agent) && !roots.is_empty() => {
+            let profile = crate::registry::is_codex_profile(agent);
+            inventory = codex::inventory(&roots[0], profile)?;
             for (index, root) in roots.iter().enumerate().skip(1) {
-                let extra = codex::inventory(root)?;
+                let extra = codex::inventory(root, profile)?;
                 inventory.authoritative &= extra.authoritative;
                 inventory.errors.extend(extra.errors);
                 for (id, file) in extra.files {
@@ -208,7 +209,7 @@ pub(super) fn file_record(
         return deepseek::record(&paths[0], &id).map(Some);
     }
     #[cfg(feature = "codex")]
-    if agent == "codex" {
+    if super::is_codex(agent) {
         return codex::rollout_record(paths, id);
     }
     Ok(None)

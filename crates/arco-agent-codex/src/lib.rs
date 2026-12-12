@@ -48,6 +48,8 @@ const TIMEOUT: Duration = Duration::from_secs(60);
 type HomeLookup = Arc<dyn Fn(&str) -> Result<Option<PathBuf>> + Send + Sync>;
 
 pub struct CodexAgent {
+    id: String,
+    name: String,
     spec: Option<SpawnSpec>,
     missing_binary_message: &'static str,
     apps: AsyncMutex<HashMap<Option<PathBuf>, Arc<App>>>,
@@ -69,11 +71,29 @@ impl CodexAgent {
 
     pub fn from_spec(spec: Option<SpawnSpec>) -> Self {
         Self {
+            id: "codex".into(),
+            name: "Codex".into(),
             spec,
             missing_binary_message: "Codex executable not found",
             apps: AsyncMutex::new(HashMap::new()),
             home_lookup: None,
         }
+    }
+
+    /// Give an independently configured Codex home its own identity and app-server pool.
+    pub fn with_profile(mut self, id: String, name: String, home: &Path) -> Self {
+        self.id = id;
+        self.name = name;
+        if let Some(spec) = &mut self.spec {
+            // Windows ignores case in environment keys. Never let an alias select another home.
+            spec.env.retain(|key, _| {
+                !key.to_str()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("CODEX_HOME"))
+            });
+            spec.env
+                .insert("CODEX_HOME".into(), home.as_os_str().to_owned());
+        }
+        self
     }
 
     pub fn with_home_lookup(
@@ -129,7 +149,7 @@ impl Default for CodexAgent {
 #[async_trait]
 impl Agent for CodexAgent {
     fn id(&self) -> &str {
-        "codex"
+        &self.id
     }
 
     fn snapshot(&self) -> Option<AgentInfo> {
@@ -139,7 +159,7 @@ impl Agent for CodexAgent {
             .is_some_and(|spec| spec.program.is_file());
         Some(AgentInfo {
             id: self.id().into(),
-            name: "Codex".into(),
+            name: self.name.clone(),
             kind: AgentKind::Codex,
             installed,
             path: self
@@ -589,6 +609,27 @@ fn account_info(response: Option<&Value>, config_reply: Option<&Value>) -> Agent
             .or_else(|| endpoint.as_ref().map(|_| "custom".into())),
         endpoint,
     }
+}
+
+#[test]
+fn codex_profile_keeps_its_identity_and_overrides_only_the_home() {
+    let home = std::env::temp_dir().join("profile");
+    let mut spec = SpawnSpec::new(std::env::current_exe().unwrap());
+    spec.env.insert("codex_home".into(), "wrong".into());
+    spec.env.insert("OTHER".into(), "preserved".into());
+    let agent = CodexAgent::from_spec(Some(spec)).with_profile(
+        "codex-1234567890abcdef".into(),
+        "Codex · Work".into(),
+        &home,
+    );
+    let info = agent.snapshot().unwrap();
+    assert_eq!(info.id, "codex-1234567890abcdef");
+    assert_eq!(info.name, "Codex · Work");
+    assert_eq!(info.kind, AgentKind::Codex);
+    let env = &agent.spec.as_ref().unwrap().env;
+    assert_eq!(env.len(), 2);
+    assert_eq!(env[std::ffi::OsStr::new("CODEX_HOME")], home.as_os_str());
+    assert_eq!(env[std::ffi::OsStr::new("OTHER")], "preserved");
 }
 
 #[test]

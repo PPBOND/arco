@@ -22,8 +22,24 @@ const WARM_IDLE: Duration = Duration::from_secs(60);
 
 #[cfg(feature = "antigravity-store")]
 pub(crate) mod antigravity;
+#[cfg(feature = "codex")]
+mod codex_profiles;
+#[cfg(feature = "codex")]
+pub use codex_profiles::{
+    codex_profile_candidate, codex_profile_candidates, codex_profile_id, codex_profile_name,
+};
 #[cfg(any(feature = "claude", feature = "acp"))]
 mod detection;
+
+/// Extra Codex agents have a stable, path-derived ID even when Codex support is disabled.
+pub fn is_codex_profile(id: &str) -> bool {
+    id.strip_prefix("codex-").is_some_and(|suffix| {
+        suffix.len() == 16
+            && suffix
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
 
 #[derive(Default)]
 pub struct Registry {
@@ -76,11 +92,15 @@ impl Registry {
     pub fn from_settings(settings: &Settings) -> Result<Self> {
         #[cfg(feature = "codex")]
         let roots = codex_homes(settings);
+        #[cfg(feature = "codex")]
+        let profiles = codex_profiles::configured(settings, &roots);
         #[allow(unused_mut)]
         let mut registry = Self::new(built_ins(
             settings,
             #[cfg(feature = "codex")]
             &roots,
+            #[cfg(feature = "codex")]
+            &profiles,
         ))?;
         #[cfg(feature = "claude")]
         registry
@@ -89,6 +109,10 @@ impl Registry {
         #[cfg(feature = "codex")]
         if !roots.is_empty() {
             registry.history_paths.insert("codex".into(), roots);
+        }
+        #[cfg(feature = "codex")]
+        for (id, home) in profiles {
+            registry.history_paths.insert(id, vec![home]);
         }
         #[cfg(feature = "antigravity-store")]
         if let Some(home) = std::env::home_dir() {
@@ -128,8 +152,10 @@ impl Registry {
                 .custom_acp_agents
                 .iter()
                 .find(|agent| &agent.id == id);
-            let same =
-                old_custom == new_custom && previous.agents.get(id) == current.agents.get(id);
+            let same = old_custom == new_custom
+                && previous.agents.get(id) == current.agents.get(id)
+                // A changed primary home can invalidate an otherwise unchanged extra profile.
+                && (!is_codex_profile(id) || next.agents.contains_key(id));
             if same {
                 next.agents.insert(id.clone(), entry.clone());
                 if let Some(paths) = self.history_paths.get(id) {
@@ -559,6 +585,7 @@ fn codex_profiles_do_not_follow_an_unlisted_primary_or_accept_relative_paths() {
 fn built_ins(
     _settings: &Settings,
     #[cfg(feature = "codex")] roots: &[PathBuf],
+    #[cfg(feature = "codex")] profiles: &BTreeMap<String, PathBuf>,
 ) -> Vec<Arc<dyn Agent>> {
     #[allow(unused_mut)]
     let mut agents: Vec<Arc<dyn Agent>> = Vec::new();
@@ -591,6 +618,15 @@ fn built_ins(
             agent = agent.with_home_lookup(move |id| crate::history::thread_home(&homes, id));
         }
         agents.push(Arc::new(agent));
+        for (id, home) in profiles {
+            let config = _settings.agents.get(id);
+            let profile =
+                arco_agent_codex::CodexAgent::from_config(binary_override(config), |path| {
+                    launch_spec(path, config)
+                })
+                .with_profile(id.clone(), codex_profile_name(home), home);
+            agents.push(Arc::new(profile));
+        }
     }
     #[cfg(feature = "acp")]
     {
@@ -637,9 +673,10 @@ fn built_ins(
         }
         let built_in_count = agents.len();
         for custom in &_settings.custom_acp_agents {
-            if agents[..built_in_count]
-                .iter()
-                .any(|agent| agent.id() == custom.id)
+            if is_codex_profile(&custom.id)
+                || agents[..built_in_count]
+                    .iter()
+                    .any(|agent| agent.id() == custom.id)
             {
                 continue;
             }
@@ -1061,6 +1098,7 @@ pub(crate) fn disabled_info(id: &str) -> AgentInfo {
     let (name, kind) = match id {
         "claude" => ("Claude Code", AgentKind::Claude),
         "codex" => ("Codex", AgentKind::Codex),
+        _ if is_codex_profile(id) => ("Codex", AgentKind::Codex),
         _ => {
             #[cfg(feature = "acp")]
             let name = ACP_BUILTINS

@@ -73,7 +73,7 @@ pub struct Core {
     git_context: review::ContextCache,
     git: Arc<git::Caches>,
     #[cfg(feature = "codex")]
-    pub(crate) codex_rollouts: RwLock<Option<crate::history::CodexRollouts>>,
+    pub(crate) codex_rollouts: RwLock<HashMap<String, crate::history::CodexRollouts>>,
     pub(crate) events: broadcast::Sender<Arc<ServerEvent>>,
     detection: RwLock<Detection>,
     detection_refresh: Mutex<()>,
@@ -1219,7 +1219,10 @@ impl Core {
         };
         let result = self.auth_result(&params.agent_id, result).await?;
         self.request_history_refresh();
-        if params.agent_id != "codex" && result.url.is_none() && result.code.is_none() {
+        if !crate::history::is_codex(&params.agent_id)
+            && result.url.is_none()
+            && result.code.is_none()
+        {
             self.set_agent_auth(&params.agent_id, AuthState::Ok).await;
         }
         Ok(result)

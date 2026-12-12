@@ -226,7 +226,11 @@ impl Core {
         id: &str,
         limit: Option<u32>,
     ) -> Result<Option<(ThreadOpenResult, Arc<Thread>)>> {
-        if !cfg!(feature = "codex") || !id.starts_with("codex:") {
+        if !cfg!(feature = "codex")
+            || !id
+                .split_once(':')
+                .is_some_and(|(agent, _)| crate::history::is_codex(agent))
+        {
             return Ok(None);
         }
         let existing = self.sessions.get(id);
@@ -386,7 +390,7 @@ impl Core {
         state.options = cached.options;
         state.commands = cached.commands;
         state.set_children(self.store.children(id)?);
-        if unknown && !matches!(agent_id, "claude" | "codex") {
+        if unknown && agent_id != "claude" && !crate::history::is_codex(agent_id) {
             state.summary.resumable = self.agent_info(agent_id).await?.capabilities.resume;
         }
         state.load_items(transcript.items);
@@ -1191,7 +1195,7 @@ impl Thread {
                 .map(|overlay| overlay.options.clone())
                 .unwrap_or_default()
         });
-        if summary.agent_id == "codex" && saved.contains_key("permissions") {
+        if crate::history::is_codex(&summary.agent_id) && saved.contains_key("permissions") {
             saved.remove("sandbox");
         }
         if let Some((id, value)) = change {
@@ -2961,7 +2965,10 @@ fn split_id(id: &str) -> Result<(&str, &str)> {
 }
 
 fn remove_incompatible_option(thread_id: &str, options: &mut BTreeMap<String, String>, id: &str) {
-    if !thread_id.starts_with("codex:") {
+    if !thread_id
+        .split_once(':')
+        .is_some_and(|(agent, _)| crate::history::is_codex(agent))
+    {
         return;
     }
     match id {

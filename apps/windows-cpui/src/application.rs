@@ -729,6 +729,7 @@ pub struct Product {
     pub prefs: Value,
     pub settings: Value,
     pub agents: Vec<AgentInfo>,
+    pub(crate) codex_profiles: crate::settings::agents::CodexProfiles,
     pub projects: Vec<Project>,
     pub(crate) project_index: std::sync::OnceLock<HashMap<String, usize>>,
     pub options: Vec<ConfigOption>,
@@ -849,6 +850,7 @@ impl Default for Product {
             prefs: json!({}),
             settings: json!({}),
             agents: Vec::new(),
+            codex_profiles: Default::default(),
             projects: Vec::new(),
             project_index: Default::default(),
             options: Vec::new(),
@@ -1728,6 +1730,9 @@ impl Conversation {
                         self.refresh();
                     }
                     "settings" => {
+                        if self.product.settings["agents"] != value["agents"] {
+                            self.product.codex_profiles = Default::default();
+                        }
                         self.product.settings = value;
                         self.product.notices.configure(&self.product.settings);
                         self.product.sidebar_dirty = true;
@@ -1736,6 +1741,9 @@ impl Conversation {
                     "settings-custom" => self.custom_agents_saved(value),
                     "settings-write" => {
                         self.fetch("settings.get", json!({}), "settings");
+                        if self.product.settings_page.as_deref() == Some("agents") {
+                            self.fetch("agents.list", json!({}), "agents");
+                        }
                         #[cfg(windows)]
                         self.refresh_voice();
                     }

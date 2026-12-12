@@ -360,6 +360,11 @@ pub fn sidebar_agent_icon(ui: &Ui<'_>, name: &str) -> Bitmap {
 }
 
 fn cached_icon(ui: &Ui<'_>, name: &str, kind: IconKind, color: Color, size: f32) -> Bitmap {
+    let name = if kind != IconKind::Ui && arco_core::registry::is_codex_profile(name) {
+        "codex"
+    } else {
+        name
+    };
     thread_local! {static CACHE: RefCell<HashMap<(String, u32, bool, IconKind, [u8;4]),Bitmap>> = RefCell::new(HashMap::new());}
     let dark = ui.theme().is_dark();
     let resolution = (size * ui.scale_factor() * ui.zoom()).ceil().max(size) as u32;

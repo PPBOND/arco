@@ -103,7 +103,11 @@ const SUMMARY: &str = "coalesce((SELECT json_set(summary,'$.archived',json(iif(t
 const CATALOG_SUMMARY: &str =
     "t.summary, l.data, (SELECT count(*) FROM links WHERE parent=t.id), t.internal";
 const JOIN: &str = "threads t LEFT JOIN links l ON l.child=t.id";
-const VISIBLE_HISTORY: &str = "NOT (t.agent='codex' AND (t.source='cloud'
+// Keep the suffix check in sync with registry::is_codex_profile. Unrelated custom
+// agents can also have a name starting with "codex-".
+const VISIBLE_HISTORY: &str = "NOT ((t.agent='codex' OR
+    (t.agent GLOB 'codex-????????????????' AND substr(t.agent,7) NOT GLOB '*[^0-9a-f]*'))
+    AND (t.source='cloud'
     OR coalesce(t.summary->>'origin','') IN
         ('chatgpt','Codex desktop catalog (cloud)','Codex desktop catalog (remote)')))";
 /// A Codex desktop catalog entry with no transcript of its own; listed with automated sessions.
@@ -1001,9 +1005,14 @@ fn cancellable_transaction<T>(
 }
 
 pub(crate) fn classified(thread: &ThreadSummary) -> bool {
+    let agent = if crate::registry::is_codex_profile(&thread.agent_id) {
+        "codex"
+    } else {
+        &thread.agent_id
+    };
     thread.internal
         || session_is_internal(
-            &thread.agent_id,
+            agent,
             thread.source,
             thread.origin.as_deref(),
             &thread.title,
@@ -2049,6 +2058,24 @@ mod tests {
             index.mark(&summary, None, id, &summary.title).unwrap();
         };
         put("codex", "local-quick", ThreadSource::Desktop, None);
+        put(
+            "codex-0123456789abcdef",
+            "profile-web",
+            ThreadSource::Cloud,
+            None,
+        );
+        put(
+            "codex-0123456789abcdef",
+            "profile-remote",
+            ThreadSource::Desktop,
+            Some("Codex desktop catalog (remote)"),
+        );
+        put(
+            "codex-0123456789abcdeg",
+            "custom-cloud",
+            ThreadSource::Cloud,
+            None,
+        );
         put("antigravity", "coding-cloud", ThreadSource::Cloud, None);
         put(
             "codex",
@@ -2081,7 +2108,10 @@ mod tests {
             .into_iter()
             .map(|t| t.native_id)
             .collect();
-        assert_eq!(default_ids, vec!["coding-cloud", "local-quick"]);
+        assert_eq!(
+            default_ids,
+            vec!["coding-cloud", "custom-cloud", "local-quick"]
+        );
 
         let cloud_sources = [ThreadSource::Cloud];
         let cloud_ids: Vec<_> = index
@@ -2098,7 +2128,7 @@ mod tests {
             .into_iter()
             .map(|t| t.native_id)
             .collect();
-        assert_eq!(cloud_ids, vec!["coding-cloud"]);
+        assert_eq!(cloud_ids, vec!["coding-cloud", "custom-cloud"]);
 
         let all_ids: Vec<_> = index
             .list(
@@ -2115,7 +2145,12 @@ mod tests {
             .collect();
         assert_eq!(
             all_ids,
-            vec!["coding-cloud", "local-catalog", "local-quick"]
+            vec![
+                "coding-cloud",
+                "custom-cloud",
+                "local-catalog",
+                "local-quick"
+            ]
         );
 
         let mut search_ids: Vec<_> = index

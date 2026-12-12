@@ -42,7 +42,7 @@ pub(crate) fn thread_home(roots: &[PathBuf], id: &str) -> Result<Option<PathBuf>
     ))
 }
 
-pub(super) fn inventory(root: &Path) -> Result<Inventory> {
+pub(super) fn inventory(root: &Path, profile: bool) -> Result<Inventory> {
     arco_agent_api::blocking::check()?;
     let mut inventory = Inventory::default();
     for (folder, archived) in [("sessions", false), ("archived_sessions", true)] {
@@ -75,7 +75,12 @@ pub(super) fn inventory(root: &Path) -> Result<Inventory> {
     let mut web_ids = HashSet::new();
     let db = databases(root)?;
     if let Some(path) = db.state {
-        match read_state(&path, &mut inventory.files, &mut web_ids) {
+        match read_state(
+            &path,
+            &mut inventory.files,
+            &mut web_ids,
+            profile.then_some(root),
+        ) {
             Ok(()) => inventory.authoritative = true,
             Err(error) => inventory
                 .errors
@@ -114,6 +119,7 @@ fn read_state(
     path: &Path,
     files: &mut HashMap<String, NativeFile>,
     web_ids: &mut HashSet<String>,
+    profile_root: Option<&Path>,
 ) -> Result<()> {
     let conn = open_readonly(path).map_err(internal)?;
     let mut stmt = conn.prepare("SELECT * FROM threads").map_err(internal)?;
@@ -153,7 +159,7 @@ fn read_state(
         let file = files.remove(&id);
         let (mut paths, disk_mark) = file.map(|file| (file.paths, file.mark)).unwrap_or_default();
         if paths.is_empty() {
-            paths.extend(rollout.filter(|path| valid_rollout(path, &id)));
+            paths.extend(rollout.filter(|path| valid_state_rollout(path, &id, profile_root)));
         }
         let stamp = paths
             .first()
@@ -489,6 +495,18 @@ fn valid_rollout(path: &Path, id: &str) -> bool {
     rollout_id(path) == Some(id) && path.symlink_metadata().is_ok_and(|meta| meta.is_file())
 }
 
+// A copied state DB may still point to a rollout in the original account. Resolve only
+// the fallback paths from that table, never every file from a directory scan.
+fn valid_state_rollout(path: &Path, id: &str, profile_root: Option<&Path>) -> bool {
+    let Some(root) = profile_root else {
+        return valid_rollout(path, id);
+    };
+    valid_rollout(path, id)
+        && root
+            .canonicalize()
+            .is_ok_and(|root| path.canonicalize().is_ok_and(|path| path.starts_with(root)))
+}
+
 fn rollout_parts(root: &Path, id: &str, cached: Option<Vec<PathBuf>>) -> Result<Vec<PathBuf>> {
     let mut parts = if let Some(parts) =
         cached.filter(|parts| parts.iter().all(|path| valid_rollout(path, id)))
@@ -515,11 +533,12 @@ pub(in crate::history) fn usage(
     root: &Path,
     id: &str,
     cached: Option<Vec<PathBuf>>,
+    profile: bool,
 ) -> Result<ThreadUsage> {
     let known_empty = cached.as_ref().is_some_and(Vec::is_empty);
     let mut parts = rollout_parts(root, id, cached)?;
     if parts.is_empty() && !known_empty {
-        parts.extend(state_rollout(root, id)?);
+        parts.extend(state_rollout(root, id, profile)?);
     }
     Ok(read_rollouts(&parts, id, false)?.usage)
 }
@@ -528,6 +547,7 @@ pub(in crate::history) fn fallback(
     root: &Path,
     id: &str,
     cached: Option<Vec<PathBuf>>,
+    profile: bool,
 ) -> Result<Option<Transcript>> {
     let known_empty = cached.as_ref().is_some_and(Vec::is_empty);
     let mut parts = rollout_parts(root, id, cached)?;
@@ -562,7 +582,7 @@ pub(in crate::history) fn fallback(
     let rollout = rollout.map_or_else(
         || {
             if parts.is_empty() && !known_empty {
-                parts.extend(state_rollout(root, id)?);
+                parts.extend(state_rollout(root, id, profile)?);
             }
             read_rollouts(&parts, id, projection.is_none())
         },
@@ -774,7 +794,7 @@ pub(in crate::history) fn projection_find(
     Ok(Some(arco_proto::rpc::ThreadFindResult { matches }))
 }
 
-fn state_rollout(root: &Path, id: &str) -> Result<Option<PathBuf>> {
+fn state_rollout(root: &Path, id: &str, profile: bool) -> Result<Option<PathBuf>> {
     let Some(path) = databases(root)?.state else {
         return Ok(None);
     };
@@ -788,7 +808,7 @@ fn state_rollout(root: &Path, id: &str) -> Result<Option<PathBuf>> {
         .optional()
         .map_err(internal)?
         .map(PathBuf::from);
-    Ok(path.filter(|path| valid_rollout(path, id)))
+    Ok(path.filter(|path| valid_state_rollout(path, id, profile.then_some(root))))
 }
 
 #[derive(serde::Deserialize)]
@@ -1500,6 +1520,38 @@ mod tests {
     }
 
     #[test]
+    fn codex_profile_does_not_follow_a_copied_rollout_path_into_another_home() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("profile");
+        fs::create_dir(&root).unwrap();
+        let id = "01a07c95-7d45-7983-a759-ad414c92947e";
+        let external = tmp
+            .path()
+            .join(format!("rollout-2026-09-07T00-00-00-{id}.jsonl"));
+        fs::write(
+            &external,
+            r#"{"type":"event_msg","payload":{"type":"user_message","message":"external"}}"#,
+        )
+        .unwrap();
+        let state = Connection::open(root.join("state_5.sqlite")).unwrap();
+        state
+            .execute_batch("CREATE TABLE threads(id, source, rollout_path)")
+            .unwrap();
+        state
+            .execute(
+                "INSERT INTO threads VALUES (?1, 'cli', ?2)",
+                (id, external.to_str().unwrap()),
+            )
+            .unwrap();
+        assert!(inventory(&root, true).unwrap().files[id].paths.is_empty());
+        assert!(fallback(&root, id, None, true).unwrap().is_none());
+        assert_eq!(
+            inventory(&root, false).unwrap().files[id].paths,
+            vec![external]
+        );
+    }
+
+    #[test]
     fn missing_state_rollout_is_a_cached_miss_until_the_next_inventory() {
         let root = tempfile::tempdir().unwrap();
         let id = "01a07c95-7d45-7983-a759-ad414c92947e";
@@ -1516,20 +1568,22 @@ mod tests {
                 (id, path.to_str().unwrap()),
             )
             .unwrap();
-        let first = inventory(root.path()).unwrap();
+        let first = inventory(root.path(), false).unwrap();
         assert!(first.files[id].paths.is_empty());
         fs::write(
             &path,
             r#"{"type":"event_msg","payload":{"type":"user_message","message":"new"}}"#,
         )
         .unwrap();
-        assert!(fallback(root.path(), id, Some(Vec::new()))
-            .unwrap()
-            .is_none());
-        let next = inventory(root.path()).unwrap();
+        assert!(
+            fallback(root.path(), id, Some(Vec::new()), false)
+                .unwrap()
+                .is_none()
+        );
+        let next = inventory(root.path(), false).unwrap();
         assert_eq!(next.files[id].paths, vec![path]);
         assert_ne!(first.files[id].mark, next.files[id].mark);
-        assert!(fallback(root.path(), id, None).unwrap().is_some());
+        assert!(fallback(root.path(), id, None, false).unwrap().is_some());
     }
 
     #[test]
@@ -1562,7 +1616,7 @@ mod tests {
              INSERT INTO thread_turns VALUES ('web',1,2), ('projected',1,2);",
             )
             .unwrap();
-        let result = inventory(root.path()).unwrap();
+        let result = inventory(root.path(), false).unwrap();
         assert!(result.authoritative);
         assert!(result.errors.is_empty());
         assert_eq!(result.files.len(), 2);
@@ -1621,7 +1675,7 @@ mod tests {
              source_updated_at, cwd, host_id, source_kind, missing_candidate);
              INSERT INTO local_thread_catalog VALUES ('healthy','Desktop',1.0,2.0,NULL,'local','cli',0)"
         ).unwrap();
-        let result = inventory(path).unwrap();
+        let result = inventory(path, false).unwrap();
         assert_eq!(result.errors.len(), 3);
         assert!(!result.authoritative);
         assert_eq!(
@@ -1657,8 +1711,8 @@ mod tests {
             let compressed = zstd::encode_all(line.as_slice(), 1).unwrap();
             fs::write(path, compressed).unwrap();
         }
-        assert_eq!(inventory(root.path()).unwrap().files.len(), 1);
-        let transcript = fallback(root.path(), id, None).unwrap().unwrap();
+        assert_eq!(inventory(root.path(), false).unwrap().files.len(), 1);
+        let transcript = fallback(root.path(), id, None, false).unwrap().unwrap();
         assert_eq!(transcript.items.len(), 2);
         assert_ne!(transcript.items[0].id, transcript.items[1].id);
         let actual: Vec<_> = transcript
@@ -1731,7 +1785,7 @@ mod tests {
 "#,
         )
         .unwrap();
-        let transcript = fallback(root.path(), id, None).unwrap().unwrap();
+        let transcript = fallback(root.path(), id, None, false).unwrap().unwrap();
         let [_, end] = transcript.items.as_slice() else {
             panic!("expected a message and its end");
         };
@@ -1761,7 +1815,7 @@ mod tests {
         )
         .unwrap();
 
-        let transcript = fallback(root.path(), id, None).unwrap().unwrap();
+        let transcript = fallback(root.path(), id, None, false).unwrap().unwrap();
         assert_eq!(transcript.items.len(), 1);
         assert_eq!(
             transcript.usage,
@@ -1801,7 +1855,7 @@ mod tests {
                 (id, item.to_string()),
             )
             .unwrap();
-        let projected = fallback(root.path(), id, None).unwrap().unwrap();
+        let projected = fallback(root.path(), id, None, false).unwrap().unwrap();
         assert_eq!(projected.items[0].id, "projected");
         assert_eq!(projected.usage, transcript.usage);
     }
@@ -1957,14 +2011,14 @@ mod tests {
         )
         .unwrap();
 
-        let inventory = inventory(root.path()).unwrap();
+        let inventory = inventory(root.path(), false).unwrap();
         assert!(inventory.authoritative && inventory.errors.is_empty());
         assert_eq!(inventory.files.len(), 1);
         let record = inventory.files[id].record.as_ref().unwrap();
         assert_eq!(record.source, ThreadSource::Exec);
         assert!(record.internal);
         assert_eq!(record.updated_at, 1_800_000_003_456);
-        let transcript = fallback(root.path(), id, None).unwrap().unwrap();
+        let transcript = fallback(root.path(), id, None, false).unwrap().unwrap();
         let [user, answer, first, second] = transcript.items.as_slice() else {
             panic!("expected the two native completion events");
         };
