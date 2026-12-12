@@ -33,6 +33,9 @@ jobs:
         with:
           components: rustfmt, clippy
 
+      - name: Prepare pinned CPUI SDK
+        run: node apps/windows-cpui/prepare-sdk.mjs
+
       - name: Cache cargo artifacts
         uses: Swatinem/rust-cache@v2
 

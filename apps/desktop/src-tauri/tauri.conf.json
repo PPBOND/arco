@@ -4,6 +4,7 @@
   "version": "1.0.0",
   "identifier": "io.github.eveningstudy.arco",
   "build": {
+    "features": ["webview-build"],
     "frontendDist": "../frontend"
   },
   "app": {

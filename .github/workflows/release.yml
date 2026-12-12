@@ -60,6 +60,10 @@ jobs:
               exit
             }
           ' Cargo.toml)
+          if [ "$RUNNER_OS" = Windows ]; then
+            test "$cargo_version" = "$tag_version"
+            exit
+          fi
           tauri_version=$(awk '
             { gsub(/\r/, "") }
             /"version"[[:space:]]*:[[:space:]]*"/ {
@@ -76,6 +80,9 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+
+      - name: Prepare pinned CPUI SDK
+        run: node apps/windows-cpui/prepare-sdk.mjs
 
       - name: Cache cargo artifacts
         uses: Swatinem/rust-cache@v2
@@ -174,20 +181,10 @@ jobs:
             if (Test-Path -LiteralPath $pfx) { Remove-Item -LiteralPath $pfx -Force }
           }
           $thumbprint = $certificates[0].Thumbprint
-          $config = Join-Path $env:RUNNER_TEMP "arco-windows-signing.json"
-          @{
-            bundle = @{ windows = @{
-              certificateThumbprint = $thumbprint
-              digestAlgorithm = "sha256"
-              timestampUrl = "http://timestamp.digicert.com"
-              tsp = $true
-            } }
-          } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $config
-          "ARCO_WINDOWS_SIGNING_CONFIG=$config" >> $env:GITHUB_ENV
           "ARCO_WINDOWS_SIGNING_THUMBPRINT=$thumbprint" >> $env:GITHUB_ENV
 
       - name: Configure updater signing (optional)
-        if: steps.signing.outputs.updater == 'true'
+        if: runner.os != 'Windows' && steps.signing.outputs.updater == 'true'
         shell: pwsh
         env:
           ARCO_UPDATER_PUBKEY: ${{ secrets.ARCO_UPDATER_PUBKEY }}
@@ -199,7 +196,48 @@ jobs:
           } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $config
           "ARCO_UPDATER_CONFIG=$config" >> $env:GITHUB_ENV
 
-      - name: Build desktop app
+      - name: Build native Windows app and installer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          ARCO_UPDATER_PUBKEY: ${{ secrets.ARCO_UPDATER_PUBKEY }}
+        run: |
+          if (!$env:ARCO_UPDATER_PUBKEY) { Remove-Item Env:ARCO_UPDATER_PUBKEY -ErrorAction SilentlyContinue }
+          cargo build --locked --release -p arco-desktop --no-default-features
+          if ($LASTEXITCODE) { throw "Windows compilation failed" }
+          $tree = cargo tree --locked -p arco-desktop --no-default-features --edges normal,build --prefix none
+          if ($LASTEXITCODE -or ($tree -match '^(tauri[- ]|wry |webview2-)')) { throw "Unexpected Windows dependency tree" }
+          $compiler = "${env:ProgramFiles(x86)}\NSIS\makensis.exe"
+          if (!(Test-Path -LiteralPath $compiler)) {
+            choco install nsis --yes --no-progress
+            if ($LASTEXITCODE) { throw "NSIS installation failed" }
+          }
+          ./apps/windows-cpui/installer/package.ps1 -Executable target/release/arco-desktop.exe -MakeNsis $compiler -CertificateThumbprint $env:ARCO_WINDOWS_SIGNING_THUMBPRINT
+
+      - name: Prepare Minisign for Windows updates
+        if: runner.os == 'Windows' && steps.signing.outputs.updater == 'true'
+        shell: pwsh
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP 'minisign.zip'
+          Invoke-WebRequest 'https://github.com/jedisct1/minisign/releases/download/2.0.1/minisign-2.0.1-win64.zip' -OutFile $zip
+          if ((Get-FileHash $zip).Hash -ne 'c96dba875b7b8ad9c0e5f1341182ee1854f03f8b0315dfd7faa39a9770297bf9') {
+            throw 'Unexpected Minisign archive'
+          }
+          Expand-Archive -LiteralPath $zip -DestinationPath $env:RUNNER_TEMP
+
+      - name: Sign Windows updater payload
+        if: runner.os == 'Windows' && steps.signing.outputs.updater == 'true'
+        shell: pwsh
+        env:
+          ARCO_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          ARCO_SIGNING_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          ARCO_UPDATER_PUBKEY: ${{ secrets.ARCO_UPDATER_PUBKEY }}
+        run: |
+          $file = Get-Item target/windows-bundle/*-setup.exe
+          ./apps/windows-cpui/installer/sign.ps1 -Installer $file.FullName -FromEnvironment -Minisign "$env:RUNNER_TEMP/minisign-win64/x86_64/minisign.exe"
+
+      - name: Build macOS or Linux desktop app
+        if: runner.os != 'Windows'
         working-directory: apps/desktop
         shell: pwsh
         env:
@@ -210,8 +248,6 @@ jobs:
           ARCO_UPDATER_PUBKEY: ${{ secrets.ARCO_UPDATER_PUBKEY }}
         run: |
           $tauriArgs = @("build")
-          if ($env:RUNNER_OS -eq "Windows") { $tauriArgs += @("--bundles", "nsis") }
-          if ($env:ARCO_WINDOWS_SIGNING_CONFIG) { $tauriArgs += @("--config", $env:ARCO_WINDOWS_SIGNING_CONFIG) }
           if ($env:ARCO_UPDATER_CONFIG) { $tauriArgs += @("--config", $env:ARCO_UPDATER_CONFIG) }
           pnpm dlx @tauri-apps/cli@2.12.6 @tauriArgs
 
@@ -258,7 +294,7 @@ jobs:
         shell: pwsh
         timeout-minutes: 3
         run: |
-          $installers = @(Get-ChildItem "apps\desktop\src-tauri\target\desktop\release\bundle\nsis\*.exe" -File)
+          $installers = @(Get-ChildItem "target\windows-bundle\*-setup.exe" -File)
           if ($installers.Count -ne 1) { throw "Expected one Windows installer" }
           $installer = $installers[0].FullName
           $installDir = Join-Path $env:RUNNER_TEMP "arco-nsis-smoke"
@@ -314,8 +350,8 @@ jobs:
           case "$RUNNER_OS" in
             Windows)
               ext=".exe"
-              copy_as "Arco-$VERSION-windows-x64-setup.exe" "$B"/nsis/*.exe
-              set -- "$B"/nsis/*.exe.sig
+              copy_as "Arco-$VERSION-windows-x64-setup.exe" target/windows-bundle/*-setup.exe
+              set -- target/windows-bundle/*-setup.exe.sig
               if [ "$#" -eq 1 ] && [ -s "$1" ]; then
                 cp -- "$1" "dist-release/Arco-$VERSION-windows-x64-setup.exe.sig"
               fi

@@ -2,11 +2,11 @@
 
 The [desktop launcher](../apps/desktop/src-tauri/src/main.rs) starts `arco-desktop`. On Windows it handles SSH password requests before handing normal startup to the [native CPUI desktop](../apps/windows-cpui/README.md). The window, tray and Rust core run in one process. The default connector uses authenticated in-memory channels. The core also serves the browser client for paired devices.
 
-On macOS and Linux, a Tauri 2 window opens the URL served by the core. On those platforms, `apps/desktop/frontend/` supplies the temporary startup page. On Windows, Tauri tooling prepares the NSIS installer.
+On macOS and Linux, a Tauri 2 window opens the URL served by the core. On those platforms, `apps/desktop/frontend/` supplies the temporary startup page. Windows builds use the native resource compiler and package directly with NSIS.
 
 ## Run in development
 
-Follow the [checkout instructions](../CONTRIBUTING.md#prepare-a-checkout) first. For a native host build, `cargo run --locked -p arco-desktop` starts the embedded core and window. For a cross-build, transfer the [Windows executable](../apps/windows-cpui/README.md#build-from-source) to the target machine.
+Follow the [checkout instructions](../CONTRIBUTING.md#prepare-a-checkout) first. On Windows, `cargo run --locked -p arco-desktop` starts the embedded core and window. On macOS and Linux, add `--features webview-build` for the platform shell and its permission manifests. For a cross-build, transfer the [Windows executable](../apps/windows-cpui/README.md#build-from-source) to the target machine.
 
 Run with a disposable `ARCO_HOME` for testing. Use the default connection to reproduce ordinary startup. To diagnose transport differences on Windows, `CPUI_DIAGNOSTIC_TRANSPORT=websocket` routes the embedded client through the loopback server. Unset it before measuring normal desktop behavior.
 
@@ -40,11 +40,11 @@ A second launch normally focuses the existing window. Use `--new-instance`, `ARC
 
 ### Windows
 
-Follow the [Windows build guide](../apps/windows-cpui/README.md#build-from-source) for the pinned CPUI SDK, embedded browser assets and x64 GNU product build. Use the [Windows bundle configuration](../apps/desktop/src-tauri/tauri.windows.conf.json) for NSIS. It includes CPUI and font licenses and the installer hooks. Check both the standalone executable and the installed application.
+Follow the [Windows build guide](../apps/windows-cpui/README.md#build-from-source) for the pinned CPUI SDK, embedded browser assets and x64 GNU product build. Run the [packaging script](../apps/windows-cpui/installer/package.ps1) with the compiled executable and stock NSIS 3. The [installer](../apps/windows-cpui/installer/Arco.nsi) includes CPUI and font licenses, preserves the per-user installation path and accepts `/P /UPDATE /R` from the native updater. Older builds without a graceful exit handler must be closed manually. Check both the standalone executable and the installed application.
 
 ### Other desktop platforms
 
-Prepare the browser assets with `pnpm --dir apps/web build` from the root. Run `pnpm dlx @tauri-apps/cli build` from `apps/desktop` to bundle for the host. Use `cargo build --locked --release -p arco-desktop` at the root for the executable alone.
+Prepare the browser assets with `pnpm --dir apps/web build` from the root. Run `pnpm dlx @tauri-apps/cli build` from `apps/desktop` to bundle for the host. The bundle configuration enables `webview-build`. Use `cargo build --locked --release -p arco-desktop --features webview-build` at the root for the executable alone.
 
 ### macOS
 

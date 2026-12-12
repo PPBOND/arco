@@ -427,6 +427,7 @@ dependencies = [
  "arco-ssh-terminal",
  "arco-windows-cpui",
  "auto-launch",
+ "embed-resource",
  "libc",
  "objc2-core-foundation",
  "objc2-core-text",
@@ -438,7 +439,6 @@ dependencies = [
  "tauri-plugin-opener",
  "tauri-plugin-single-instance",
  "tauri-plugin-updater",
- "tauri-winres",
  "tokio",
 ]
 

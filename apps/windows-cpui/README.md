@@ -15,6 +15,16 @@ cargo build --locked --release --target x86_64-pc-windows-gnu -p arco-desktop
 
 The default product output is `target/x86_64-pc-windows-gnu/release/arco-desktop.exe`. Use this executable for startup, window, tray, SSH and installer checks. See [desktop packaging](../../docs/desktop.md#build).
 
+### Package on Windows
+
+Install NSIS 3 and run PowerShell 7 from the repository root. The executable must include Arco's product name and version. For a cross-build, copy the compiled executable to the packaging host first.
+
+```powershell
+./apps/windows-cpui/installer/package.ps1 -Executable target/x86_64-pc-windows-gnu/release/arco-desktop.exe -MakeNsis "${env:ProgramFiles(x86)}/NSIS/makensis.exe"
+```
+
+The script writes the standalone executable, per-user installer and SHA-256 checksums to `target/windows-bundle`. Pass `-OutputDirectory` to choose another directory. An optional `-CertificateThumbprint` enables Windows SDK Authenticode signing of the application, uninstaller and installer. The native resource build uses `windres` or the Windows SDK resource compiler.
+
 ### SDK and product assets
 
 [prepare-sdk.mjs](prepare-sdk.mjs) checks out DEEIX-AI/cpui at `4da1047e52188abc401ef2c61330541dffafb34a` under `.orchestra/cpui-sdk`. It applies the [GIF patch](../../third_party/cpui/animated-gif.patch) and [native document patch](../../third_party/cpui/native-document.patch), then verifies tree `3cabd194c0f51ae60f7a53acb7bdfeeed16062de`. Preserve local edits on a mismatch. Keep reproducible changes in the tracked patches and pin, with the [license and notices](../../third_party/cpui/README.md).
@@ -63,6 +73,12 @@ The script creates a disposable Codex profile, workspace and Arco home in a fres
 
 The desktop checks the latest GitHub release for `latest.json`. The installer URL must match the repository, tag and x64 filename. The desktop verifies the signed version and installer bytes against [the public key](updater.pub) before displaying the final restart confirmation. Dismissing the dialog cancels installation. Windows Authenticode signing is a separate operation.
 
-A release maintainer signs the final NSIS installer locally with the Tauri CLI using `signer sign --app-version <version> <installer>`. Publish the installer, detached signature and manifest together. The manifest uses the `windows-x86_64` platform with the absolute GitHub release asset URL and detached signature string. Keep the private key on the maintainer's local machine. Forks need their own updater key and repository URL.
+Use [sign.ps1](installer/sign.ps1) with Minisign and the maintainer’s Ed25519 key to sign the finished installer locally. The script verifies the signature against the public key and writes a base64-encoded `.sig` file. The trusted comment binds both the installer name and version.
+
+```powershell
+./apps/windows-cpui/installer/sign.ps1 -Installer target/windows-bundle/Arco-1.0.0-windows-x64-setup.exe -KeyFile $HOME/.minisign/minisign.key
+```
+
+Use the version being released in the installer path. Publish the installer, detached signature and manifest together. The manifest uses the `windows-x86_64` platform with the absolute GitHub release asset URL and detached signature string. Keep the private key on the maintainer's local machine. Forks need their own updater key and repository URL.
 
 The ignored `signed_windows_release_matches_the_embedded_key_and_rejects_tampering` test reads downloaded assets from `ARCO_SIGNED_RELEASE_DIR`. It checks the signature, version and rejection of a one-byte change in memory without executing the installer.

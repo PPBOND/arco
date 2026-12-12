@@ -296,6 +296,12 @@ cargo build --locked --release --target x86_64-pc-windows-gnu -p arco-desktop
 
 准备脚本会检出固定版本的 CPUI，应用本仓库的补丁并校验结果。Web 构建产物供远程浏览器使用。Windows 桌面入口为 `target/x86_64-pc-windows-gnu/release/arco-desktop.exe`。
 
+制作 Windows 安装包时，在 Windows 上安装 NSIS 3，使用 PowerShell 7 直接打包。安装包、免安装版和校验文件会生成在 `target/windows-bundle`。
+
+```powershell
+./apps/windows-cpui/installer/package.ps1 -Executable target/x86_64-pc-windows-gnu/release/arco-desktop.exe -MakeNsis "${env:ProgramFiles(x86)}/NSIS/makensis.exe"
+```
+
 只需要命令行工具时，在准备好 Web 资源后单独构建。
 
 ```sh

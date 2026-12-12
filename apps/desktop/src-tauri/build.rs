@@ -1,4 +1,38 @@
 fn main() {
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+        return webview_build();
+    }
+    println!("cargo:rerun-if-changed=icons/icon.ico");
+    println!("cargo:rerun-if-changed=windows/arco.rc.in");
+    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("arco.rc");
+    let icon = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("icons/icon.ico");
+    let resource = include_str!("windows/arco.rc.in")
+        .replace("@ICON@", &icon.to_string_lossy().replace('\\', "/"))
+        .replace("@VERSION@", env!("CARGO_PKG_VERSION"))
+        .replace("@MAJOR@", env!("CARGO_PKG_VERSION_MAJOR"))
+        .replace("@MINOR@", env!("CARGO_PKG_VERSION_MINOR"))
+        .replace("@PATCH@", env!("CARGO_PKG_VERSION_PATCH"));
+    std::fs::write(&out, resource).expect("write Windows resource script");
+    embed_resource::compile_for(&out, ["arco-desktop"], embed_resource::NONE)
+        .manifest_required()
+        .expect("compile Arco version information and icon");
+
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("gnu") {
+        // MinGW's automatic exports can exhaust the PE export ordinal table.
+        println!("cargo:rustc-link-arg-cdylib=-Wl,--exclude-all-symbols");
+    }
+
+    if cfg!(not(target_os = "windows"))
+        && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc")
+        && std::env::var("PROFILE").as_deref() == Ok("release")
+    {
+        // Cross release builds strip debug info, so imported CRT PDBs are unnecessary.
+        println!("cargo:rustc-link-arg=/DEBUG:NONE");
+    }
+}
+
+#[cfg(all(feature = "webview-build", not(windows)))]
+fn webview_build() {
     for path in [
         "tauri.conf.json",
         "icons",
@@ -12,31 +46,10 @@ fn main() {
     ] {
         println!("cargo:rerun-if-changed={path}");
     }
-    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
-        tauri_winres::WindowsResource::new()
-            .set_icon("icons/icon.ico")
-            .set("ProductName", "Arco")
-            .set("FileDescription", "Arco")
-            .set("FileVersion", env!("CARGO_PKG_VERSION"))
-            .set("ProductVersion", env!("CARGO_PKG_VERSION"))
-            .compile()
-            .expect("compile Windows application resources");
-    } else {
-        tauri_build::build();
-    }
+    tauri_build::build();
+}
 
-    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
-        && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("gnu")
-    {
-        // MinGW's automatic exports can exhaust the PE export ordinal table.
-        println!("cargo:rustc-link-arg-cdylib=-Wl,--exclude-all-symbols");
-    }
-
-    if cfg!(not(target_os = "windows"))
-        && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc")
-        && std::env::var("PROFILE").as_deref() == Ok("release")
-    {
-        // Cross release builds strip debug info, so imported CRT PDBs are unnecessary.
-        println!("cargo:rustc-link-arg=/DEBUG:NONE");
-    }
+#[cfg(not(all(feature = "webview-build", not(windows))))]
+fn webview_build() {
+    panic!("macOS and Linux desktop builds require --features webview-build");
 }

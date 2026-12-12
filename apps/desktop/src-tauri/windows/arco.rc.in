@@ -1,0 +1,25 @@
+#pragma code_page(65001)
+1 ICON "@ICON@"
+
+1 VERSIONINFO
+FILEVERSION @MAJOR@,@MINOR@,@PATCH@,0
+PRODUCTVERSION @MAJOR@,@MINOR@,@PATCH@,0
+FILEOS 0x40004
+FILETYPE 1
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "FileDescription", "Arco\0"
+            VALUE "FileVersion", "@VERSION@\0"
+            VALUE "OriginalFilename", "arco-desktop.exe\0"
+            VALUE "ProductName", "Arco\0"
+            VALUE "ProductVersion", "@VERSION@\0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END
