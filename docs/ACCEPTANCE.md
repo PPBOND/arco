@@ -1,5 +1,7 @@
 # Arco acceptance
 
+> This is a historical test record. For the native Windows desktop, see the [CPUI evidence](evidence/windows-cpui/native-050/README.md) and [current verification instructions](../apps/windows-cpui/README.md#native-tests). Each result applies only to the implementation and build tested.
+
 Status as of November 26, 2026. **Pass** records a check run for the stated scope. **Fail** records a reproduced mismatch. **Unchecked** records coverage still needed. A core assertion covers the data sent to the UI. A screenshot or interaction check covers what the user sees.
 
 ## Observable behavior

@@ -1,35 +1,68 @@
-# Windows CPUI desktop
+# Native Windows desktop
 
-The Windows `arco-desktop` entry uses this native CPU-rendered UI and the existing Rust core's authenticated WebSocket. The remote browser keeps the original web client. See the [Windows review and test results](../../docs/evidence/windows-cpui/native-050/README.md) for the scope of the native checks.
-
-## Run the fixture
-
-On Windows x64, build the fixture as described below. From PowerShell 7 run `./apps/windows-cpui/start-demo.ps1`. Creating the disposable Codex fixture and running its deterministic replay agent requires Node 24 or newer. The native UI has no Node or WebView2 runtime dependency. The fixture creates its own home beneath the Windows temporary directory. A new launch of the script creates a fresh history.
-
-Open **Benchmark text** (3,000 messages), inspect the historical animated GIF, click through to **100%**, then close the image. Send `selection replay` to the fixture. Scroll up and select a previous sentence during the reply. **跳到最新** returns to the end marker. **Benchmark heavy** contains 30,000 messages; scroll to the beginning of the loaded page and choose **加载更早的消息** to load another page. A bare launch of the executable uses the ordinary Arco home, subject to the core's existing lock, settings and agent permissions.
+The shipping [arco-desktop entry](../desktop/src-tauri/src/lib.rs) calls [`arco_windows_cpui::run`](src/lib.rs). CPUI draws the window on the CPU. The [backend](src/backend.rs) talks to the embedded Rust core through an authenticated in-process connector. Paired browsers use the separate [web client](../web). Node.js is a development dependency for preparing assets and replaying test data.
 
 ## Build from source
 
-Run `node apps/windows-cpui/prepare-sdk.mjs` from the repository. It checks out DEEIX-AI/cpui at `4da1047e52188abc401ef2c61330541dffafb34a` and applies [the GIF patch](../../third_party/cpui/animated-gif.patch) and [the native-document patch](../../third_party/cpui/native-document.patch). It verifies the upstream commit and resulting tree `3cabd194c0f51ae60f7a53acb7bdfeeed16062de`. Preserve local SDK edits when verification fails.
+Run the following commands from the repository root on the build host. Use Git, Node.js 24, pnpm 10, Rust 1.99 or newer and the Windows GNU x64 toolchain. Prepare the browser bundle before Cargo embeds it for remote access.
 
-Use a Windows GNU toolchain with Rust 1.99 or newer. Prepare the original remote browser assets in `apps/web/dist` before compiling. Build the standalone fixture executable with `cargo build --locked --release --target x86_64-pc-windows-gnu --manifest-path apps/windows-cpui/Cargo.toml`, and the product entry with `cargo build --locked --release --target x86_64-pc-windows-gnu -p arco-desktop`. Build Windows test executables with `cargo test --locked --release --no-run --target x86_64-pc-windows-gnu --manifest-path apps/windows-cpui/Cargo.toml`, then run the affected cases on Windows. The native lockfile also pins the dependencies of the reused SDK combobox checks.
+```sh
+node apps/windows-cpui/prepare-sdk.mjs
+pnpm --dir apps/web install --frozen-lockfile
+pnpm --dir apps/web build
+cargo build --locked --release --target x86_64-pc-windows-gnu -p arco-desktop
+```
+
+The default product output is `target/x86_64-pc-windows-gnu/release/arco-desktop.exe`. Use this executable for startup, window, tray, SSH and installer checks. See [desktop packaging](../../docs/desktop.md#build).
+
+### SDK and product assets
+
+[prepare-sdk.mjs](prepare-sdk.mjs) checks out DEEIX-AI/cpui at `4da1047e52188abc401ef2c61330541dffafb34a` under `.orchestra/cpui-sdk`. It applies the [GIF patch](../../third_party/cpui/animated-gif.patch) and [native document patch](../../third_party/cpui/native-document.patch), then verifies tree `3cabd194c0f51ae60f7a53acb7bdfeeed16062de`. Preserve local edits on a mismatch. Keep reproducible changes in the tracked patches and pin, with the [license and notices](../../third_party/cpui/README.md).
+
+Normal builds consume the checked-in [product assets](assets/product.json). Changes to shared themes, translations or icons may require regeneration with [sync-assets.mjs](sync-assets.mjs). That script also expects unpacked icon and theme packages under `.orchestra/native-assets/`. Check its input paths before running it and review the resulting diff.
+
+## Native tests
+
+This directory has its own Cargo workspace and lockfile. Build the native library test harness separately from root workspace tests.
+
+```sh
+cargo test --locked --release --no-run --target x86_64-pc-windows-gnu --manifest-path apps/windows-cpui/Cargo.toml --lib
+```
+
+Use the test executable path printed by Cargo. On Windows, set `$testExe` to the path of that executable and use PowerShell 7 to list or filter cases.
+
+```powershell
+& $testExe --list
+& $testExe history_worker_limit_changes_at_six_available_cpus --test-threads=1
+& $testExe late_history_success_and_failure_cannot_replace_the_new_thread_state --test-threads=1
+```
+
+Check the number of tests that actually ran. For tests that export frames, set `ARCO_SNAPSHOT_DIR` to a fresh output directory. Inspect the images at the tested size. The [recorded native checks](../../docs/evidence/windows-cpui/native-050/README.md) apply only to their stated revision and fixtures.
+
+## Run the replay fixture
+
+Build the standalone executable on the build host using the native manifest.
+
+```sh
+cargo build --locked --release --target x86_64-pc-windows-gnu --manifest-path apps/windows-cpui/Cargo.toml
+```
+
+On Windows x64, pass the resulting executable to [start-demo.ps1](start-demo.ps1) from the repository root. Adjust the path if you copied it from another machine.
+
+```powershell
+./apps/windows-cpui/start-demo.ps1 -Executable ./apps/windows-cpui/target/x86_64-pc-windows-gnu/release/arco-windows-cpui.exe
+```
+
+The script creates a disposable Codex profile, workspace and Arco home in a fresh temporary directory. Launching the executable directly uses the ordinary home unless you supply your own environment.
+
+1. Open **Benchmark text** with 3,000 messages. Check the animated GIF, open it at **100%** and close it.
+2. Send `selection replay`. Scroll up and select an earlier sentence during the reply. Check that the selection stays anchored. Use **跳到最新** to reach the end marker.
+3. Open **Benchmark heavy** with 30,000 messages. Scroll to the beginning of the loaded page and choose **加载更早的消息**. Verify that the reading position survives the prepend.
 
 ## Signed Windows updates
 
-The desktop checks the latest GitHub release for `latest.json` after startup.
-The installer URL must match the repository, tag and x64 filename. The desktop
-verifies the signed version and installer bytes against [the public key](updater.pub)
-before displaying the final restart confirmation. It cancels installation if the
-dialog is dismissed. The installer has a separate Windows code-signing status.
+The desktop checks the latest GitHub release for `latest.json`. The installer URL must match the repository, tag and x64 filename. The desktop verifies the signed version and installer bytes against [the public key](updater.pub) before displaying the final restart confirmation. Dismissing the dialog cancels installation. Windows Authenticode signing is a separate operation.
 
-A release maintainer signs the exact NSIS installer locally with the Tauri CLI
-using `signer sign --app-version <version> <installer>`. Publish the installer,
-detached signature and manifest together. The manifest uses the
-`windows-x86_64` platform with the absolute GitHub release asset URL and the
-detached signature string. Keep the private key out of source control and build
-hosts. For a fork, use your own updater key and repository URL.
+A release maintainer signs the final NSIS installer locally with the Tauri CLI using `signer sign --app-version <version> <installer>`. Publish the installer, detached signature and manifest together. The manifest uses the `windows-x86_64` platform with the absolute GitHub release asset URL and detached signature string. Keep the private key on the maintainer's local machine. Forks need their own updater key and repository URL.
 
-The ignored `signed_windows_release_matches_the_embedded_key_and_rejects_tampering`
-test takes `ARCO_SIGNED_RELEASE_DIR` pointing to the downloaded assets. It verifies
-the signature and version, then checks a one-byte change in memory. It never
-executes the installer.
+The ignored `signed_windows_release_matches_the_embedded_key_and_rejects_tampering` test reads downloaded assets from `ARCO_SIGNED_RELEASE_DIR`. It checks the signature, version and rejection of a one-byte change in memory without executing the installer.

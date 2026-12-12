@@ -5,7 +5,7 @@ Run the core benchmark with the previous release and the candidate on the same m
 From the repo root, pass the two Arco CLI executables and an optional path for the JSON report. Use Node.js 24 or later. On Windows, run from PowerShell 7.
 
 ```powershell
-node scripts/bench/core.mjs 'C:/builds/baseline/arco-cli.exe' 'C:/builds/candidate/arco-cli.exe' 'performance.json'
+node scripts/bench/core.mjs 'C:/builds/baseline/arco.exe' 'C:/builds/candidate/arco.exe' 'performance.json'
 ```
 
 For an index-only change, append `--index-only`. This retains both reversed
@@ -33,12 +33,27 @@ The script runs baseline then candidate, followed by candidate then baseline. It
 
 The report records each sample, each round, the executable hashes, and the machine details. RPC times end after JSON decoding. The JSON report also records UTF-8 response sizes and JSON parse times. Compare the median, P95, and maximum within each scenario. Treat the two cold-start samples as paired observations. Look at both rounds before attributing a small difference to the code.
 
-## Check the client where timing depends on it
+## Measure Windows interactions
 
-Run the headless history checks when changing pagination or streaming state.
+Launch both versions through the [shipping desktop entry](../apps/windows-cpui/README.md#build-from-source). Keep the CPU allowance, display scale, window size, font, theme, profile contents and scroll position comparable. Use separate disposable data roots. Record cold and warm runs separately.
+
+| Path | Record | Verify visually |
+| --- | --- | --- |
+| Launch and switch | Launch to usable window, click to first visible message and time until input responds | Correct title, latest page, no stale content after rapid switches |
+| Scroll and stream | Input to first movement, frame times and longest stall | Anchors survive older pages, selection and new text |
+| Window and workspace | Minimize, maximize, restore, open a large diff, resize a pane and stream terminal output | Stable clipping, readable text and correct focus |
+| Resources | CPU, working set, child processes and thread count across the process tree in matched idle and active intervals | Closing the app leaves no managed child running |
+
+The [history preparation pool](../apps/windows-cpui/src/history_load.rs) uses two workers below six available logical processors and three otherwise. Record process affinity on constrained Windows hosts. A pool size alone cannot establish the total number of threads.
+
+Keep raw samples and screenshots with the measured revision and scenario. Label offscreen frame timings, replay fixtures, core RPC samples and real window measurements separately. Repeat the affected cases and reuse prior evidence for unchanged paths.
+
+## Check browser history
+
+Run the browser history tests when changing pagination or streaming state in the web client.
 
 ```powershell
 node --test apps/web/scripts/thread-history.test.mjs
 ```
 
-For changes to viewport behavior, check the packaged WebView on the target platform. Measure click to first visible message, restore a scrolled position after a snapshot refresh, and check maximize, minimize, and restore. Core RPC times cover the server and transport. These interactions exercise layout, painting, and the native window.
+For browser viewport changes, verify the affected page at desktop and phone widths. Check the visible result after a snapshot refresh and a reconnect. Core RPC timings stop before client layout and paint.

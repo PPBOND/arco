@@ -1,74 +1,48 @@
-# Desktop shell (`apps/desktop`)
+# Desktop entry points
 
-The Windows entry point runs the [native CPUI desktop](../apps/windows-cpui/README.md)
-and the Rust core in one process. The desktop talks to the core over the local
-authenticated connection. Paired browsers load the separate web client.
-Tauri tooling packages the Windows executable in an NSIS installer.
+The [desktop launcher](../apps/desktop/src-tauri/src/main.rs) starts `arco-desktop`. On Windows it handles SSH password requests before handing normal startup to the [native CPUI desktop](../apps/windows-cpui/README.md). The window, tray and Rust core run in one process. The default connector uses authenticated in-memory channels. The core also serves the browser client for paired devices.
 
-The macOS and Linux shells use a Tauri 2 window that opens the URL served by
-the core. On those platforms, `frontend/` supplies the temporary startup page.
+On macOS and Linux, a Tauri 2 window opens the URL served by the core. On those platforms, `apps/desktop/frontend/` supplies the temporary startup page. On Windows, Tauri tooling prepares the NSIS installer.
 
 ## Run in development
 
-Run `cargo run -p arco-desktop` from the workspace root to start the
-embedded core and the desktop window. To point the shell at an existing
-development server, set `ARCO_DESKTOP_URL`:
+Follow the [checkout instructions](../CONTRIBUTING.md#prepare-a-checkout) first. For a native host build, `cargo run --locked -p arco-desktop` starts the embedded core and window. For a cross-build, transfer the [Windows executable](../apps/windows-cpui/README.md#build-from-source) to the target machine.
 
-```sh
-ARCO_DESKTOP_URL=http://127.0.0.1:8080 cargo run -p arco-desktop
-```
+Run with a disposable `ARCO_HOME` for testing. Use the default connection to reproduce ordinary startup. To diagnose transport differences on Windows, `CPUI_DIAGNOSTIC_TRANSPORT=websocket` routes the embedded client through the loopback server. Unset it before measuring normal desktop behavior.
 
-With the embedded core, turn on **Keep running when the window closes** under
-**Settings → General → Running in the background**. The setting takes effect immediately and is saved
-as `closeToTray` in the Arco data directory's `config.json`. **Start at sign-in**
-next to it registers a login entry for the current user that launches the binary
-with `--autostart` (Windows `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`,
-macOS `~/Library/LaunchAgents/Arco.plist`, Linux `~/.config/autostart/Arco.desktop`;
-the entry is named `Arco`, which the Windows uninstaller also removes). Such a launch
-creates the window hidden, so Arco waits in the tray. The switch reads the system's
-entry each time, so removing it in Task Manager or System Settings shows up as off.
-The tray's **Open Arco** action restores the window, and **Quit** stops the core
-and exits the application. On macOS, opening Arco again from the Dock also
-restores its window while the core continues running. The window closes
-normally in development URL mode.
+To attach to a separately running development core, set `ARCO_DESKTOP_URL` to its full local launch URL, including the `#token=…` fragment printed by `arco serve`. Keep that value private. Clear the variable to restore embedded operation.
 
-Useful knobs while developing:
+## Window and tray
 
-- `CARGO_TARGET_DIR=target/desktop` keeps this heavy dependency tree out of
-  the default `target/` dir.
-- Second launch of the binary focuses the existing window (single instance).
-- `--new-instance`, `ARCO_MULTI_INSTANCE=1`, or a different executable name
-  allows a separate window. Use a different `ARCO_HOME` for each embedded core.
-- Links outside the core's origin open in the system browser.
+With an embedded core, **Keep running when the window closes** in **Settings → General** takes effect immediately. The core saves it as `closeToTray` in `config.json`. The tray's **Open Arco** action restores the window. **Quit** stops the core and exits. On macOS, selecting Arco in the Dock also restores its window.
+
+**Start at sign-in** registers the current user's login entry with `--autostart`. The application starts in the tray with its window hidden. The switch reads the current system entry so that a change in the OS is reflected in Settings.
+
+| Platform | Login entry |
+| --- | --- |
+| Windows | `Arco` under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`. The uninstaller removes this entry. |
+| macOS | `~/Library/LaunchAgents/Arco.plist` |
+| Linux | `~/.config/autostart/Arco.desktop` |
+
+A second launch normally focuses the existing window. Use `--new-instance`, `ARCO_MULTI_INSTANCE=1` or a distinct executable name for a separate window. Each embedded core needs a separate `ARCO_HOME` because the core holds an exclusive lock.
 
 ## Build
 
-From `apps/desktop` (the Tauri CLI finds `src-tauri/` automatically):
-
-```sh
-pnpm dlx @tauri-apps/cli build
-```
-
-or `cargo build --release -p arco-desktop` for just the binary without
-bundling. Bundle targets come from the per-platform config files
-(`tauri.windows.conf.json`, `tauri.macos.conf.json`, `tauri.linux.conf.json`):
-NSIS on Windows, `.app` + `.dmg` on macOS, AppImage + deb on Linux.
-
 ### Windows
 
-Prepare the pinned CPUI SDK and the remote web assets as described in the
-[Windows build guide](../apps/windows-cpui/README.md). The Windows installer
-skips WebView2 setup. Run the installer for the current user or run the x64
-desktop executable directly.
+Follow the [Windows build guide](../apps/windows-cpui/README.md#build-from-source) for the pinned CPUI SDK, embedded browser assets and x64 GNU product build. Use the [Windows bundle configuration](../apps/desktop/src-tauri/tauri.windows.conf.json) for NSIS. It includes CPUI and font licenses and the installer hooks. Check both the standalone executable and the installed application.
+
+### Other desktop platforms
+
+Prepare the browser assets with `pnpm --dir apps/web build` from the root. Run `pnpm dlx @tauri-apps/cli build` from `apps/desktop` to bundle for the host. Use `cargo build --locked --release -p arco-desktop` at the root for the executable alone.
 
 ### macOS
 
-- `xcode-select --install` for the toolchain; nothing else is needed.
-- Output: `bundle/macos/Arco.app` and `bundle/dmg/Arco_*.dmg`.
+Install the command line tools with `xcode-select --install`. Bundle outputs include `bundle/macos/Arco.app` and `bundle/dmg/Arco_*.dmg`.
 
 ### Linux
 
-Debian/Ubuntu packages needed before building:
+On Debian or Ubuntu, install the desktop dependencies before building.
 
 ```sh
 sudo apt update
@@ -79,28 +53,28 @@ sudo apt install -y \
   patchelf
 ```
 
-`patchelf` is used by the AppImage bundler; `fuse`/`libfuse2` is needed to run
+The AppImage bundler uses `patchelf`. Install `fuse` or `libfuse2` to run
 the resulting AppImage on distros without FUSE 3.
 
-The Linux release workflow builds on Ubuntu 24.04 and launches the resulting AppImage before uploading it. To check the native window, Python ACP handshake, default file opener, and listener shutdown, run:
+The Linux release workflow launches the resulting AppImage before uploading it. This smoke test checks the window, Python ACP handshake, default file opener and listener shutdown.
 
 ```sh
 APPIMAGE_EXTRACT_AND_RUN=1 xvfb-run -a node .github/scripts/smoke-appimage.mjs path/to/Arco.AppImage
 ```
 
-## GitHub release
+## Release checklist
 
-After pushing a version tag, start the release workflow from `main` with
-`gh workflow run release.yml --ref main -f tag=<tag>`. It checks out that tag
-for verification and packaging. The platform jobs reuse dependency caches
-across releases. The workflow attaches the installers only after verification
-and every package job pass, then leaves the release as a draft for publication.
-Before publishing, fill in the draft's **What's changed** section: Settings →
-About shows it, without the download table, when the update is offered.
+1. Confirm the destination repository, approved platforms and release revision. Choose a new version. Keep the root and native Cargo manifests, both lockfiles, `apps/web/package.json` and `apps/desktop/src-tauri/tauri.conf.json` in sync. Match the tag, binary and installer to that version.
+2. Run `node scripts/check-native-options.mjs` after Codex or Claude Code updates and before a release. Review newly exposed options. Run the affected tests and compare [release performance](performance.md) under matching conditions.
+3. Verify installation, upgrade and rollback on Windows, including settings, session access, tray behavior and shutdown. Keep existing data recoverable. Record the exact build, checksums and test scope.
+4. Follow [signed Windows updates](../apps/windows-cpui/README.md#signed-windows-updates). Sign the final installer on the maintainer's local machine. Keep the private key off build hosts and CI. Verify the manifest, detached signature and installer together, including cancellation before restart.
+5. Publish only approved artifacts. Write the release title and notes in Simplified Chinese. Check the public asset URLs and verify the downloaded bytes. Keep private logs, signing material and machine-specific paths out of public assets.
+
+The [multi-platform workflow](../.github/workflows/release.yml) has its own build matrix and signing options. Inspect its targets and SDK setup before dispatch. The Windows signing steps above use the maintainer's local key.
 
 ## Icons
 
-`apps/desktop/icon.svg` is the source. Regenerate the set after changing it:
+Run these commands from `apps/desktop` after changing `icon.svg`.
 
 ```sh
 pnpm dlx @resvg/resvg-js-cli --fit-width 1024 icon.svg icon.png

@@ -1,58 +1,45 @@
-# Arco design & anti-bloat guide
+# Designing the Arco interface
 
-Arco is a thin, calm, transparent window over native coding agents. Features are easy to add one by one; coherence is lost one shortcut at a time. Read this before adding a feature, control, or setting.
+The first things a reader should see are the active conversation, the latest answer and anything that needs a decision. A user must be able to switch agents, review a change or answer an approval without losing their place.
 
-## Decision hierarchy
+Start with the [product rules](../AGENTS.md) and inspect the surrounding surface in the target client. Windows uses [CPUI](../apps/windows-cpui/src). Paired browsers use [React](../apps/web/src). Keep actions, wording and permission semantics consistent while respecting each platform's input and layout conventions.
 
-When two goals pull in opposite directions, resolve them in this strict order:
+## Conversation and navigation
 
-1. **Arco's product philosophy (`AGENTS.md`):** zero injection, zero footprint (strict read-only on other tools' stores; no silent workspace files), native runtimes only, no orphans, light in both runtime and scope, capability-driven equality across agents, and progressive disclosure. Nothing overrides this.
-2. **T3 Code as the concrete UI/UX baseline:** for how controls look, where buttons live, how layouts respond to width, and how settings are grouped, follow T3 Code rather than inventing ad-hoc patterns.
-3. **The specific feature request:** fit it cleanly into (1) and (2). If it cannot fit cleanly, stop and propose a simpler shape before writing code.
+- Keep the project hierarchy legible. Indent sessions under their project, align icons to the text and distinguish the active row from hover and keyboard focus. Show project and file names in labels. Offer full paths through explicit inspection or copy actions.
+- Keep the header stable when titles are long. Truncate within the title's own bounds so actions stay visible. Clip scrolling messages to the viewport between header and composer. Avoid repeating visible text in hover hints.
+- Use a readable text measure and consistent paragraph spacing. Align user bubbles and their actions together. Preserve line breaks, lists, code, tables, formulas and mixed CJK and Latin text. A wide code block must not narrow the next paragraph.
+- Show the newest messages on open. Loading earlier pages must preserve the first visible content and its offset. Follow new output only while the reader is at the end. Place the return-to-latest action near the bottom of the conversation, above the composer.
+- Keep reasoning, tool output, related sessions and raw logs inspectable on demand. Make pending approvals and recoverable errors visible where the user can act on them.
 
-## Scope guardrails & priority
+## Composer and approvals
 
-- **Core experience always wins over side features.** Polishing conversation flow, composer ergonomics, approval interactions, history reliability, and agent stability always takes priority over adding peripheral features.
-- **Explicit non-goals:** Arco does not become a code editor, built-in terminal emulator, embedded browser, or multi-agent workflow/schedule orchestrator. Keep editing and shell work delegated to the user's external tools.
-- **T3 Code is a UI reference, not a feature checklist.** T3 Code ships 25+ settings pages and harness features (scheduled tasks, workflows, secrets, cloud, labs, MCP). Adopt its visual restraint and layout grammar; reject its harness scope creep.
+Use the agent's advertised capabilities and confirmed values. Keep access controls together, model choices near their reasoning and speed options, and send or stop easy to reach. Reserve space for essential actions before measuring variable labels. At narrow widths, shorten labels or move secondary actions into a menu. Keep their accessible names and current values available.
 
-## Using the T3 Code reference
+Planning describes how an agent works. Sandbox scope and approval policy describe what it can do. If the protocol exposes independent choices, preserve them independently. If it exposes a single mode, show only valid combinations. Leaving a planning mode must never silently enable automatic approval.
 
-A read-only checkout lives at `.orchestra/ref/t3code` during development (not shipped in the repository). Check it before designing UI changes:
+A settings change should update the relevant control in place. Preserve unsent text, attachments, focus and the visible conversation if it fails. Prevent Enter from sending while an IME composition is active. Verify commit, cancellation, multiline input and keyboard navigation through open menus.
 
-- Layout, shell, and sidebar: `.orchestra/ref/t3code/apps/web/src/components/sidebar/` and `AppSidebarLayout.tsx`
-- Chat timeline, composer, and option pickers: `.orchestra/ref/t3code/apps/web/src/components/chat/` and `components/permissions/`
-- Settings grouping and rows: `.orchestra/ref/t3code/apps/web/src/components/settings/` and `routes/_chat.settings.*.tsx`
-- Diffs, previews, and UI primitives: `.orchestra/ref/t3code/apps/web/src/components/diffs/` and `components/ui/`
+## Files, Git and SSH
 
-### What to adopt vs. what to reject
+- When opening a workspace split, start the conversation at half its previously visible content width, subject to minimum pane sizes. Respect a user-adjusted divider. Restore the reading position on close and use a compact view when two usable panes no longer fit.
+- Give file selection a quiet theme-aware background with legible icons, labels and focus indicators. Preserve the file, revision, diff side and selected line range when attaching a review note. Show a stale note honestly after the source changes.
+- Keep Windows SSH sessions independent. A terminal with focus owns its keyboard input. Switching sessions, resizing the panel or closing a tab must leave other connections and the chat draft intact.
 
-- **Adopt:** visual restraint, spacing, typography, component ergonomics, muted treatment of secondary/danger indicators, responsive collapse behavior, clear domain grouping in Settings.
-- **Reject:** anything tied to T3 Code's agent harness role — prompt or MCP injection, bundled orchestration workflows, scheduled tasks/cloud harness tabs, Electron/Node weight, agent-specific UI favoritism, or copying T3 Code's name, trademarks, and icons.
-- **Arco-only features** (cross-agent history, parent/child session links, raw wire log, offline voice, private remote pairing) must reuse T3 Code's visual grammar and progressive-disclosure layering instead of inventing a new style.
+## Visual language and settings
 
-## Anti-bloat rules by surface
+Reuse theme tokens, icon shapes, typography and spacing from adjacent controls. Use clear surface boundaries without backdrop blur. Pair color with text or an icon for destructive choices, warnings and connection state. Keep focus visible on both light and dark surfaces.
 
-### Primary chat & composer
+Prefer a sensible default. Place a new setting with the feature it affects and keep related settings together. Put installed agents first and make other supported agents discoverable. Use the existing Arco component as the primary reference. T3 Code can inform spacing and interaction patterns when a reference is available. Preserve [third-party notices](../apps/web/THIRD_PARTY_NOTICES.md) and avoid copying branding.
 
-- The conversation canvas belongs to user intent, pending human actions, and final answers. Secondary details (reasoning, tool logs, diffs, raw wire traffic, child threads) stay collapsed or in on-demand drawers by default.
-- The composer footer has a strict visual budget. Keep option slots in a fixed order across all agents (`agent -> model -> thinking -> permissions/mode -> overflow`) so muscle memory never breaks when switching agents.
-- Every control added to the composer must degrade gracefully at narrow widths (wrap, truncate labels cleanly, or fold into an overflow menu) and never overlap neighboring buttons.
+## Review a rendered change
 
-### Settings information architecture
+| Exercise | Look for |
+| --- | --- |
+| Empty, loading, populated, failed and retry states | No blank dead ends, stale controls or unexpected layout jumps |
+| Narrow, normal, split, maximized and restored windows | Stable alignment, hit targets, menus and scroll anchors |
+| Light and dark themes, scaled displays and fractional font sizes such as 15.5 px | Text contrast, baselines, line wrapping, clipping and focus rings |
+| Mouse, keyboard, touch where supported, Chinese IME and selection across blocks | Correct focus, composition, copy and dismissal behavior |
+| Long history, rapid switches, streaming and large diffs | Responsive input, bounded work per frame and no cross-session updates |
 
-- **Prefer defaults over switches.** Before adding a setting, ask whether a better default eliminates the need for a toggle.
-- **Never treat "General" as a junk drawer.** Group settings by clear user domain (`General`, `Threads`, `Appearance`, `Notifications`, `Agents`, `Voice`, `Remote`, `About`).
-- **Split proactively:** when a sub-domain grows past ~2 related controls (for example notifications/badges/sounds) or a section grows beyond ~6 rows, give it its own section rather than stacking unrelated rows together.
-- **Scale agent lists cleanly:** when many agents are supported, highlight installed/enabled agents first and fold uninstalled agents behind an expandable section.
-
-### Whole-app sanity check (before implementing)
-
-Before adding a feature, control, or setting, verify all four:
-
-1. Does it respect Arco's product rules without expanding scope into an IDE, terminal, or agent harness?
-2. How does T3 Code place and style the closest equivalent? If Arco differs, is the reason justified by Arco's philosophy?
-3. Does the whole surrounding screen still feel calm and balanced after the change, or should adjacent items be regrouped/simplified at the same time?
-4. Could this be done with less UI, fewer states, or a cleaner default?
-
-When a surface accumulates friction from several small additions, schedule a dedicated **subtraction / cleanup pass** (no new features — only regrouping, simplifying controls, and aligning with T3 Code).
+Use matching content and dimensions for before-and-after screenshots. Check a real window for OS input and lifecycle behavior. Follow the [performance guide](performance.md) for timing and process measurements.

@@ -1,5 +1,7 @@
 # Workspace file and Git review
 
+> The reference comparison and implementation plan below describe the original browser client. For current Windows work, start with [the native workspace](../apps/windows-cpui/src/workspace.rs) and the [Windows verification steps](#windows-release-entry-point).
+
 ## Reference checkout
 
 Paths in the following table are relative to `src/renderer/src/` in Kettu.
@@ -43,7 +45,7 @@ filters on the review path. Keep source files and the index read-only.
 The existing workspace methods run through [RPC dispatch](../crates/arco-core/src/server/rpc.rs#L403).
 If the review needs new wire types, record the contract with the workflow
 owner and update the Rust types, generated TypeScript bindings, client mapping,
-and API docs together. [Arco's coding rules](../AGENTS.md#layout) govern
+and API docs together. [Arco's verification rules](../AGENTS.md#verify-the-changed-behavior) govern
 `arco-proto` changes.
 
 ## Acceptance cases
@@ -85,20 +87,10 @@ and API docs together. [Arco's coding rules](../AGENTS.md#layout) govern
 
 ## Windows release entry point
 
-The existing release workflow builds `apps/web` with the frozen pnpm lockfile
-before Cargo embeds `apps/web/dist`. The desktop package is `arco-desktop`.
-The native Windows release uses the x64 MSVC target, Tauri CLI 2.12.6, and an
-NSIS bundle. The separate CLI package is `arco-cli`. See
-[release.yml](../.github/workflows/release.yml#L102), [desktop build](desktop.md#build),
-and [asset embedding](../crates/arco-core/build.rs#L3).
+Build the shipping `arco-desktop` target using the [Windows guide](../apps/windows-cpui/README.md#build-from-source). The core embeds the remote browser assets. CPUI renders the desktop file tree, previews and Git panes.
 
-For the Linux-to-Windows release step, select and recheck a host under the
-current `remote-vm` skill. Build the web assets on that host before compiling
-the desktop release. A candidate for the existing Windows ABI is
-`cargo xwin build --locked --release -p arco-desktop --target x86_64-pc-windows-msvc`.
-Check the Windows SDK, resource linker, and native C dependencies on the
-chosen host. Retrieve the desktop executable, then launch it on Windows
-with WebView2 and a separate `ARCO_HOME`. Verify the embedded UI, real file
-and diff entry points, and note reopening. Report the actual SSH alias,
-selection reason, artifact path, and smoke results. No remote build ran
-during this source review.
+Run the product executable on Windows with a disposable `ARCO_HOME`. Test both a plain folder and a Git worktree. Open a file, navigate to a search hit, switch between the old and new sides of a diff, attach a note to a line range and reopen the file. Check the note after a restart and after the source changes. Include a large diff and verify that the conversation keeps its scroll position when the pane closes.
+
+Record the product revision, window size, display scaling, input sizes and [interaction timings](performance.md). Test the paired browser separately when changing a shared RPC or browser behavior.
+
+The original review covered source only.

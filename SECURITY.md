@@ -2,28 +2,25 @@
 
 ## What Arco can access
 
-Arco is a local process. It starts the coding-agent CLIs installed on your
-machine (Claude Code, Codex, Kiro, Antigravity, Devin, and custom ACP agents) as
-child processes with your own permissions, and it serves the UI on `127.0.0.1`.
-Everything Arco stores goes under `~/.arco` (`ARCO_HOME` overrides it);
-the agents' own session stores are opened read-only. Arco never silently writes
-hidden config into project workspaces — only explicit, user-triggered actions
-touch a workspace.
+Arco launches installed coding-agent CLIs as child processes with your permissions. On Windows the CPUI window connects to the embedded core in memory. The core serves the browser client on loopback by default.
 
-Arco never sees agent credentials: sign-in happens inside each agent's own
-flow. Remote access is off until the user turns it on, and goes through one of:
-the user's own Tailscale network (`tailscale serve`), a reverse proxy the user
-runs, or the local network. Only local network access adds a listener: it binds
+Arco keeps its application files under `~/.arco`, configurable with `ARCO_HOME`. It opens agents' session stores read-only. Explicit actions such as creating a folder or Git worktree can change a project. Arco never silently adds project configuration.
+
+Agents handle their own sign-in. Arco does not collect their login credentials. Windows SSH passwords are stored in Windows Credential Manager only when you choose to remember them. They are excluded from preferences.
+
+Remote access is off by default. Users can enable their own Tailscale network
+(`tailscale serve`), a self-managed reverse proxy or local network access.
+Only local network access adds a listener. It binds
 the computer's private IPv4 address (never `0.0.0.0` or a public address),
 serves plain HTTP, and is meant for trusted networks only. Requests on that
 listener are never treated as local, whatever their `Host` header says, and a
 device paired there is accepted only there, because its session crossed the
-network unencrypted. Every request requires the local token or a paired-device
-bearer session token (`Authorization: Bearer` on HTTP and `app.hello` on
-WebSocket; Arco sets no cookies). Remote access turns itself back on at launch
-only when the user enabled **Resume remote access at launch** and it was on when
-Arco last quit; local network access resumes only at the address it was turned
-on at.
+network unencrypted. Protected HTTP requests use a bearer token. RPC clients
+supply a session in `app.hello`. Arco sets no authentication cookies.
+
+Arco restores remote access only if it was active at shutdown and the user enabled
+**Resume remote access at launch**. Local network access resumes only at its
+previous address.
 
 Voice input stays on the machine unless the user sets a transcription or
 cleanup endpoint under Settings → Voice; Arco then sends the recording or the
@@ -38,10 +35,10 @@ and redirects from them are not followed.
   session tokens (plaintext paired tokens are never stored), per-device UI
   preferences, thread/project overlays, cached agent options, and rate-limit
   snapshots.
-- **`index-v6.db`**: SQLite + FTS5 index of thread summaries, parent/child link
-  evidence, and searchable message text. Disposable; deleting it rebuilds from
-  the agents' native stores. Previous `index.db` files are not opened, migrated,
-  or removed by this generation.
+- **`index-v7.db`** contains summaries, link evidence, cached thread options
+  and searchable message text. Treat the database and its SQLite sidecar files
+  as private. Arco rebuilds search data from the original stores and leaves
+  earlier index generations untouched.
 - **`raw/<sha256(thread_id)>.jsonl`**: wire log (`spawn`, `sent`, `received`,
   `stderr`) for sessions attached in Arco:
   - Kept in a 4 MiB per-session ring buffer in memory; oldest entries are

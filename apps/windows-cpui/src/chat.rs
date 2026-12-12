@@ -279,19 +279,27 @@ struct RowState {
     lit: bool,
 }
 
-/// One model: the agent's mark, the name with a check when chosen, one line saying what it is
-/// for, then its meters. The chosen model keeps a light fill, and the row under the pointer or
-/// the keyboard a full one. Up and Down move between the models as between menu items.
-fn model_row(
+enum PickerEntry<'a> {
+    Model(&'a str),
+    Access,
+}
+
+fn picker_row(
     ui: &mut Ui<'_>,
     look: &PickerLook,
     mark: &cpui::Bitmap,
     choice: &arco_proto::ConfigChoice,
-    description: &str,
+    entry: PickerEntry<'_>,
     checked: bool,
 ) -> RowState {
     let name = &choice.name;
-    let (title, _) = name_parts(name);
+    let (title, description) = match entry {
+        PickerEntry::Model(summary) => (name_parts(name).0, summary),
+        PickerEntry::Access => (
+            name.as_str(),
+            choice.description.as_deref().unwrap_or_default().trim(),
+        ),
+    };
     let font = cpui::Font::ui(ui.theme().text_size(13.)).weight(cpui::FontWeight::MEDIUM);
     // The 20-pixel mark and the 10-pixel gap after it, the check with its gap, and the meters.
     let check = if checked { 18. } else { 0. };
@@ -343,11 +351,14 @@ fn model_row(
                             }
                         });
                         if !description.is_empty() {
-                            ui.text(description)
+                            let body = ui
+                                .text(description)
                                 .text_size(12.)
                                 .text_color(look.secondary)
-                                .w(text)
-                                .truncate();
+                                .w(text);
+                            if matches!(entry, PickerEntry::Model(_)) {
+                                body.truncate();
+                            }
                         }
                     });
                     if look.meters {
@@ -764,7 +775,7 @@ fn effort_control(
     changed.then_some(value)
 }
 
-/// A two-way option, such as a fast speed tier or planning, as a switch beside `icon`, named after
+/// A speed tier as a switch beside `icon`, named after
 /// the choice at `on`. Returns the choice made this frame.
 fn switch_row(
     ui: &mut Ui<'_>,
@@ -819,44 +830,62 @@ fn switch_row(
     changed.then(|| if enabled { &on.value } else { &off.value }.clone())
 }
 
-/// One control for how much the agent may do on its own, the same for every agent. It shows the
-/// level of the option `shown` names, with that level's icon, in red where safeguards are off.
-/// Its panel lists each mode the agent has under its name, every level with its icon and what it
-/// allows; a mode with planning among two choices is a switch. Returns the choice made this frame
-/// and whether the panel closed.
 fn access_control(
     ui: &mut Ui<'_>,
     options: &[arco_proto::ConfigOption],
     access: &[usize],
+    plan: Option<composer_style::Plan<'_>>,
     shown: usize,
     room: f32,
-) -> Option<((String, String), bool)> {
+) -> (Option<(String, String)>, f32) {
     let palette = assets::current_palette();
     let red = assets::color(&palette["errorForeground"]);
     let option = &options[shown];
-    let current = composer_style::current(option);
+    let shared_plan = plan.is_some_and(|p| p.index == shown && p.active);
+    let current = composer_style::current(option).filter(|_| !shared_plan);
     let danger = current.is_some_and(|choice| choice.danger);
-    let label = composer_style::label(option).to_owned();
-    let natural = composer_style::width(ui, &label, 200.);
-    let width = natural.min(room.max(28.));
+    let label = if shared_plan {
+        assets::t("settings.permissions")
+    } else {
+        composer_style::label(option)
+    };
+    let natural = composer_style::width(ui, label, 200.);
     let mut theme = ui.theme();
     if danger {
         theme.foreground = red;
         theme.muted_foreground = red;
     }
-    let icon = cpui::IconSource::from(&assets::icon_color_at(
+    let icon = assets::icon_color_at(
         ui,
         current.map_or("hand", composer_style::level_icon),
         false,
         theme.muted_foreground,
         16.,
-    ));
-    // Only a caption cut short repeats itself in a tooltip.
-    let tooltip = (width < natural).then_some(label.as_str());
+    );
     let trigger = ui.with_theme(theme, |ui| {
-        composer_style::trigger(ui, &label, icon, width, tooltip)
+        if room < 72. {
+            ui.with_theme(composer_style::controls(ui), |ui| {
+                ui.button(label)
+                    .icon(&icon)
+                    .icon_only()
+                    .small()
+                    .ghost()
+                    .tooltip(label)
+                    .response()
+            })
+        } else {
+            composer_style::trigger(
+                ui,
+                label,
+                &icon,
+                natural.min(room),
+                (room < natural).then_some(label),
+            )
+        }
     });
-    let panel = 340_f32.min(ui.window_size().0 - 32.).max(200.);
+    let (window_width, window_height) = ui.window_size();
+    let panel = 384_f32.min((window_width - 24.).max(160.));
+    let max_height = (window_height - 180.).clamp(128., 440.);
     let muted = ui.theme().muted_foreground;
     let line = ui.theme().foreground;
     let look = PickerLook {
@@ -867,7 +896,7 @@ fn access_control(
         accent: assets::color(&palette["primary"]),
         bar: line.alpha(0.28),
         bar_off: line.alpha(0.08),
-        row: panel - 2. * (4. + 8.),
+        row: panel - 2. * (4. + 8.) - 4.,
         meters: false,
     };
     let mut picked = None;
@@ -876,41 +905,53 @@ fn access_control(
         .w(panel)
         .compact()
         .children(|ui| {
-            for (group, &index) in access.iter().enumerate() {
-                if group > 0 {
-                    ui.separator();
-                }
-                let option = &options[index];
-                ui.column().w_fill().p(4).children(|ui| {
-                    if let Some((off, on)) = composer_style::switch_parts(option) {
-                        if let Some(value) = switch_row(ui, &look, option, "list-todo", off, on) {
-                            picked = Some((index, value, false));
+            ui.scroll()
+                .w_fill()
+                .max_h(max_height)
+                .gap(0)
+                .children(|ui| {
+                    for (group, &index) in access.iter().enumerate() {
+                        if group > 0 {
+                            ui.separator();
                         }
-                        return;
-                    }
-                    picker_head(ui, &look, &option.name);
-                    for choice in &option.choices {
-                        // Where safeguards are off the icon and name turn red; what the level
-                        // allows stays grey.
-                        let mut row = look;
-                        if choice.danger {
-                            row.strong = red;
-                        }
-                        let tint = if choice.danger { red } else { look.secondary };
-                        let icon = composer_style::level_icon(choice);
-                        let mark = assets::icon_color_at(ui, icon, false, tint, 16.);
-                        let description = choice.description.as_deref().unwrap_or_default();
-                        let checked = choice.value == option.current_value;
-                        if model_row(ui, &row, &mark, choice, description, checked).chosen {
-                            picked = (!checked).then(|| (index, choice.value.clone(), true));
-                            ui.close_popover();
-                        }
+                        let option = &options[index];
+                        ui.column().w_fill().p(4).children(|ui| {
+                            if access.len() > 1 {
+                                picker_head(ui, &look, &option.name);
+                            }
+                            for choice in &option.choices {
+                                if plan
+                                    .is_some_and(|p| p.index == index && p.on.value == choice.value)
+                                {
+                                    continue;
+                                }
+                                let mut row = look;
+                                if choice.danger {
+                                    row.strong = red;
+                                }
+                                let tint = if choice.danger { red } else { look.secondary };
+                                let mark = assets::icon_color_at(
+                                    ui,
+                                    composer_style::level_icon(choice),
+                                    false,
+                                    tint,
+                                    16.,
+                                );
+                                let checked = choice.value == option.current_value;
+                                if picker_row(ui, &row, &mark, choice, PickerEntry::Access, checked)
+                                    .chosen
+                                {
+                                    if !checked {
+                                        picked = Some((option.id.clone(), choice.value.clone()));
+                                    }
+                                    ui.close_popover();
+                                }
+                            }
+                        });
                     }
                 });
-            }
         });
-    let (index, value, closed) = picked?;
-    Some(((options[index].id.clone(), value), closed))
+    (picked, if room < 72. { 28. } else { natural.min(room) })
 }
 
 /// The picker's last line: the model under the pointer or the keyboard, else the chosen one, with
@@ -1663,9 +1704,6 @@ impl Conversation {
                                 });
                                 let show_send = !running || has_content;
                                 let chip = self.model_chip_text(&selected);
-                                let room = (ui.available_width() * 0.42).clamp(96., 240.);
-                                let chip_width =
-                                    chip.as_ref().map_or(0., |chip| chip.width(ui, room) + 6.);
                                 // A transcription names its stage only in a wide card.
                                 #[cfg(windows)]
                                 let voice_status = ui.available_width() >= 600.;
@@ -1675,16 +1713,28 @@ impl Conversation {
                                 let voice_width = 28.;
                                 // Voice and the send options are 28-pixel small buttons, stop and
                                 // send are 32; each after the first follows a 6-pixel gap.
-                                let actions_width = chip_width
-                                    + voice_width
+                                let action_buttons = voice_width
                                     + if running { 38. } else { 0. }
                                     + if show_send {
                                         38. + if can_steer { 34. } else { 0. }
                                     } else {
                                         0.
                                     };
+                                let available = ui.available_width();
+                                let chip_width = chip.as_ref().map_or(0., |chip| {
+                                    let mut room = (available * 0.42).clamp(96., 240.);
+                                    // Keep add, access and planning on one line before expanding the model.
+                                    let spare =
+                                        available - action_buttons - 12. - (3. * 28. + 2. * 2.);
+                                    if spare < room
+                                        && composer_style::plan(&self.product.options).is_some()
+                                    {
+                                        room = room.min(spare.floor().max(96.));
+                                    }
+                                    chip.width(ui, room) + 6.
+                                });
                                 let available =
-                                    (ui.available_width() - actions_width - 6.).max(28.);
+                                    (available - chip_width - action_buttons - 6.).max(28.);
                                 // The send button is 32 pixels and the controls 28, so the 2 below
                                 // keeps their middles on one line.
                                 ui.row()
@@ -1967,12 +2017,18 @@ impl Conversation {
         };
         // The model takes what the icon, the effort, the chevron, their gaps and padding leave.
         let (model_width, effort_width) = chip.text_widths(ui);
-        let effort_room = if effort_width > 0. {
+        let effort = chip
+            .effort
+            .as_deref()
+            .filter(|_| width >= 50. + model_width.min(52.) + 6. + effort_width);
+        let effort_room = if effort.is_some() {
             effort_width + 6.
         } else {
             0.
         };
-        let model_width = model_width.min((width - 50. - effort_room).max(0.));
+        let text_room = (width - 50. - effort_room).max(0.);
+        let shortened = model_width > text_room || effort != chip.effort.as_deref();
+        let model_width = model_width.min(text_room);
         ui.row().w(width).children(|ui| {
             trigger = Some(ui.action_row(&label, None, |ui, response| {
                 let background = if response.hovered() {
@@ -1996,7 +2052,7 @@ impl Conversation {
                             .text_color(foreground)
                             .w(model_width)
                             .truncate();
-                        if let Some(effort) = &chip.effort {
+                        if let Some(effort) = effort {
                             ui.text(effort)
                                 .text_size(13.)
                                 .text_color(muted)
@@ -2009,6 +2065,9 @@ impl Conversation {
         let Some(trigger) = trigger else {
             return;
         };
+        if shortened {
+            ui.tooltip(&trigger, &label);
+        }
         let parts = composer_style::chip(&self.product.options);
         let options = std::mem::take(&mut self.product.options);
         let search_key = "composer-model".to_owned();
@@ -2089,12 +2148,12 @@ impl Conversation {
                                             Some(&description),
                                         );
                                         let checked = Some(at) == current;
-                                        let row = model_row(
+                                        let row = picker_row(
                                             ui,
                                             &look,
                                             &mark,
                                             choice,
-                                            &description,
+                                            PickerEntry::Model(&description),
                                             checked,
                                         );
                                         if row.chosen {
@@ -2307,25 +2366,30 @@ impl Conversation {
             self.load_options(false);
         }
     }
-    /// The controls between the add button and the model: one access control for every mode the
-    /// agent has, then a menu of whatever neither it nor the model control shows.
     fn option_controls(&mut self, ui: &mut Ui<'_>, budget: f32) {
         let options = std::mem::take(&mut self.product.options);
         let chip = composer_style::chip(&options);
-        let access = composer_style::access(&options);
+        let plan = composer_style::plan(&options);
+        let access = composer_style::access(&options, plan);
         let rest: Vec<usize> = (0..options.len())
-            .filter(|&index| !chip.contains(index) && !access.contains(&index))
+            .filter(|&index| {
+                !chip.contains(index) && options[index].category != arco_proto::ConfigCategory::Mode
+            })
             .collect();
         let mut changed = None;
-        let mut focus = false;
-        if let Some(shown) = composer_style::access_shown(&options, &access) {
-            let more = if rest.is_empty() { 0. } else { 30. };
-            if let Some((change, closed)) =
-                access_control(ui, &options, &access, shown, budget - more)
-            {
-                changed = Some(change);
-                focus = closed;
-            }
+        let room = budget - if rest.is_empty() { 0. } else { 30. };
+        let shown = composer_style::access_shown(&options, &access);
+        let mut reserve = 0.;
+        if let Some(index) = shown {
+            let available = room - if plan.is_some() { 30. } else { 0. };
+            let (change, used) = access_control(ui, &options, &access, plan, index, available);
+            changed = change;
+            reserve = used + 2.;
+        }
+        if let Some(plan) = plan
+            && composer_style::plan_toggle(ui, plan, room - reserve)
+        {
+            changed = Some((options[plan.index].id.clone(), plan.target().value.clone()));
         }
         if !rest.is_empty() {
             let icon = assets::icon_color_at(
@@ -2364,7 +2428,6 @@ impl Conversation {
                                     .clicked()
                                 {
                                     changed = Some((option.id.clone(), choice.value.clone()));
-                                    focus = true;
                                     ui.close_popover();
                                 }
                             }
@@ -2372,11 +2435,9 @@ impl Conversation {
                     });
                 });
         }
-        if focus {
-            self.product.focus_composer = true;
-        }
         self.product.options = options;
         if let Some((id, value)) = changed {
+            self.product.focus_composer = true;
             self.change_option(&id, &value);
         }
     }

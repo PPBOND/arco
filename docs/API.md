@@ -4,8 +4,12 @@ Types are defined in `crates/arco-proto` and generated for TypeScript into `apps
 
 ## Transport
 
+The Windows desktop normally uses [DesktopConnector](../crates/arco-core/src/server.rs). It creates a process-local session and exchanges RPC messages with the core through in-memory channels. The client still sends `app.hello` and uses the same request IDs, events and authorization checks as the network transport.
+
+Browsers, clients attached to an external core and the Windows diagnostic WebSocket mode use these HTTP endpoints.
+
 - `GET /api/health` -> `{ "ok": true, "version": "..." }` (no auth).
-- `POST /api/auth/local` `{ "token": "..." }` -> `AuthSession`. Loopback only; used by the desktop window and by `arco serve`'s printed link, which carry the local token in the URL fragment (`/#token=...`); the page removes it from the address bar.
+- `POST /api/auth/local` `{ "token": "..." }` -> `AuthSession`. Loopback clients exchange the launch token from the URL fragment (`/#token=...`) for a session. The browser removes the fragment from its address bar.
 - `POST /api/auth/pair` `{ "code": "...", "deviceName": "...", "proposedSession": "..." }` -> `AuthSession` for a new or recovered device. `proposedSession` is optional. Clients that supply it must use cryptographically random 16-byte and 32-byte values for the ID and secret, respectively, written as lowercase hexadecimal and separated by a dot. Keep it private like any session credential. Clients that omit it receive a server-generated session.
 - `GET /api/auth/session` with `Authorization: Bearer <session>` -> `200 { "authenticated": true, "remoteClient": bool }` or `401`.
 - `GET /api/ws` -> WebSocket, JSON text frames:
@@ -13,7 +17,7 @@ Types are defined in `crates/arco-proto` and generated for TypeScript into `apps
   - response `{ "id": 1, "result": { ... } }` or `{ "id": 1, "error": { "code": "not_found", "message": "..." } }`
   - event `{ "event": "thread.event", "data": { ... } }`
 
-**No cookies.** The client presents its `session` string in `app.hello` on the WebSocket and as a bearer token on HTTP. Local sessions use `sessionStorage`. When the user keeps **Remember this browser** selected during HTTPS pairing, the web client uses origin-scoped `localStorage` so a new tab can reconnect. A temporary pairing uses `sessionStorage`. Both modes can fall back to memory if browser storage is unavailable. The client drops a rejected credential after HTTP `401`. A WebSocket must complete a valid `app.hello` within a few seconds, and every other method is refused until then. `Origin` and `Host` are still checked on every request and upgrade.
+**No cookies.** The client presents its `session` string in `app.hello` on the WebSocket and as a bearer token on HTTP. Local browser sessions use `sessionStorage`. When the user keeps **Remember this browser** selected during HTTPS pairing, the web client uses origin-scoped `localStorage` so a new tab can reconnect. A temporary pairing uses `sessionStorage`. Both modes can fall back to memory if browser storage is unavailable. The client drops a rejected credential after HTTP `401`. A WebSocket must complete a valid `app.hello` within a few seconds, and every other method is refused until then. `Origin` and `Host` are still checked on every request and upgrade.
 
 The web client gives each authentication request 15 seconds, including reading the response body. The local retry action keeps the launch token available across temporary errors. The pairing form keeps the code, device name and proposed session after a timeout. The first successful pairing consumes the code. Repeating the same proposal can recover that device while its session is valid, and a different proposal still needs a valid unused code. The host persists the device ID and a hash of its secret.
 
@@ -90,7 +94,7 @@ Clients may pass `deferTerminalOutput: true` to `threads.open` and `threads.item
 | `app.installUpdate` | `UpdateInstallParams` | `UpdateInstallResult` | Desktop local client only. Fails with `background_work` if sessions or background work are active unless `force` is `true`. Installs a signed desktop update with `update.progress` events and restarts, or opens the release page. |
 | `settings.get` | `Empty` | `Settings` | |
 | `settings.update` | `SettingsUpdateParams` | `Settings` | Desktop client only. |
-| `prefs.get` | `Empty` | `Prefs` | UI preferences of the calling device, stored by the core so they survive a WebView without persistent storage. |
+| `prefs.get` | `Empty` | `Prefs` | Returns the calling device's UI preferences. The core persists these across client restarts. |
 | `prefs.set` | `Prefs` | `Empty` | |
 | `remote.status` | `Empty` | `RemoteStatus` | A remote client sees its own device. Only local clients see the pending pairing expiry. |
 | `remote.set` | `RemoteSetParams` | `RemoteStatus` | Local client only. Enable with exactly one of `tailscaleServe: true`, `externalUrl` set to an HTTPS origin, or `lan: true` (plain HTTP on the private LAN address, reported as `lanUrl`). Disable with `enabled: false`. The last method started this way is kept in `state.json` for `remoteResume`. |

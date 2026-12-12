@@ -81,7 +81,9 @@ pub(super) struct Chip {
 
 impl Chip {
     pub(super) fn contains(&self, index: usize) -> bool {
-        self.model == Some(index) || self.effort == Some(index) || self.settings.contains(&index)
+        self.model == Some(index)
+            || self.effort == Some(index)
+            || self.settings.binary_search(&index).is_ok()
     }
 }
 
@@ -113,10 +115,78 @@ pub(super) fn chip(options: &[ConfigOption]) -> Chip {
 /// mode of its own.
 const PLAN: &str = "plan";
 
-/// The options the access control shows: every mode an agent has, such as a permission mode, a
-/// sandbox, an approval policy or a collaboration mode. Sandboxes and permission profiles come
-/// first, then approval policies, then the rest, each in the agent's order.
-pub(super) fn access(options: &[ConfigOption]) -> Vec<usize> {
+/// Only offer a shortcut when the provider names both a safe return value and a plan.
+/// A shared mode (e.g. Plan, Accept edits, Turbo) remains one option on the wire.
+#[derive(Clone, Copy)]
+pub(super) struct Plan<'a> {
+    pub index: usize,
+    pub on: &'a ConfigChoice,
+    pub off: &'a ConfigChoice,
+    pub active: bool,
+}
+
+impl<'a> Plan<'a> {
+    pub(super) fn target(self) -> &'a ConfigChoice {
+        if self.active { self.off } else { self.on }
+    }
+}
+
+pub(super) fn plan(options: &[ConfigOption]) -> Option<Plan<'_>> {
+    let mut candidates = options.iter().enumerate().filter_map(|(index, option)| {
+        if option.category != ConfigCategory::Mode {
+            return None;
+        }
+        let safe = |value: &str| {
+            option
+                .choices
+                .iter()
+                .find(|choice| !choice.danger && choice.value.eq_ignore_ascii_case(value))
+        };
+        let on = safe(PLAN)?;
+        let off = safe("default")?;
+        let active = current(option)?.value == on.value;
+        Some(Plan {
+            index,
+            on,
+            off,
+            active,
+        })
+    });
+    let candidate = candidates.next()?;
+    candidates.next().is_none().then_some(candidate)
+}
+
+pub(super) fn plan_toggle(ui: &mut Ui<'_>, plan: Plan<'_>, room: f32) -> bool {
+    let mut theme = trigger_theme(ui);
+    let accent = assets::color(&assets::current_palette()["primary"]);
+    theme.foreground = accent;
+    theme.secondary = accent.alpha(if theme.is_dark() { 0.22 } else { 0.12 });
+    let name = &plan.on.name;
+    let show_label = plan.active && width(ui, name, f32::MAX) <= room;
+    let color = if plan.active {
+        accent
+    } else {
+        theme.muted_foreground
+    };
+    let icon = assets::icon_color_at(ui, "list-todo", false, color, ICON_SIZE);
+    let mut active = plan.active;
+    ui.with_theme(theme, |ui| {
+        let mut toggle = ui.toggle(&mut active, name).icon(&icon).small();
+        if !show_label {
+            toggle = toggle.icon_only();
+        }
+        if plan.active {
+            toggle
+                .tooltip(format!("{} → {}", assets::t("item.plan"), plan.off.name))
+                .changed()
+        } else {
+            toggle.tooltip(assets::t("item.plan")).changed()
+        }
+    })
+}
+
+/// Group modes by capability, leaving a dedicated planning switch out of the menu.
+pub(super) fn access(options: &[ConfigOption], plan: Option<Plan<'_>>) -> Vec<usize> {
     let rank = |option: &ConfigOption| {
         let id = option.id.to_ascii_lowercase();
         if id.contains("sandbox") || id.contains("permission") {
@@ -128,7 +198,10 @@ pub(super) fn access(options: &[ConfigOption]) -> Vec<usize> {
         }
     };
     let mut modes: Vec<usize> = (0..options.len())
-        .filter(|&index| options[index].category == ConfigCategory::Mode)
+        .filter(|&index| {
+            options[index].category == ConfigCategory::Mode
+                && !plan.is_some_and(|p| p.index == index && options[index].choices.len() == 2)
+        })
         .collect();
     modes.sort_by_key(|&index| rank(&options[index]));
     modes
@@ -141,18 +214,13 @@ pub(super) fn current(option: &ConfigOption) -> Option<&ConfigChoice> {
         .find(|choice| choice.value == option.current_value)
 }
 
-/// Which access option names the control: planning when it is on, else one that relaxes
-/// safeguards, else the first.
+/// Dangerous choices must remain visible even during planning.
 pub(super) fn access_shown(options: &[ConfigOption], access: &[usize]) -> Option<usize> {
-    let planning = access
+    access
         .iter()
         .copied()
-        .find(|&index| options[index].current_value.eq_ignore_ascii_case(PLAN));
-    let danger = access
-        .iter()
-        .copied()
-        .find(|&index| current(&options[index]).is_some_and(|choice| choice.danger));
-    planning.or(danger).or(access.first().copied())
+        .find(|&index| current(&options[index]).is_some_and(|choice| choice.danger))
+        .or_else(|| access.first().copied())
 }
 
 /// The icon of an access level, the same for every agent: a raised hand where the agent asks
@@ -170,18 +238,9 @@ pub(super) fn level_icon(choice: &ConfigChoice) -> &'static str {
     }
 }
 
-/// The off and on choices of an option shown as a switch: a mode with planning among its two
-/// choices, or a two-way speed whose second choice is the faster.
 pub(super) fn switch_parts(option: &ConfigOption) -> Option<(usize, usize)> {
-    if option.choices.len() != 2 {
+    if option.category != ConfigCategory::Other || option.choices.len() != 2 {
         return None;
-    }
-    let plan = option
-        .choices
-        .iter()
-        .position(|choice| choice.value.eq_ignore_ascii_case(PLAN));
-    if option.category == ConfigCategory::Mode {
-        return plan.map(|on| (1 - on, on));
     }
     let speed = [&option.id, &option.name]
         .iter()
@@ -733,7 +792,7 @@ mod tests {
     }
 
     #[test]
-    fn every_mode_joins_one_access_control_named_by_planning_then_danger() {
+    fn planning_is_independent_of_access_and_requires_a_safe_default() {
         let option = |id: &str, category, value: &str, danger| ConfigOption {
             id: id.into(),
             name: id.into(),
@@ -758,13 +817,18 @@ mod tests {
             option("model", ConfigCategory::Model, "m", false),
             option("sandbox", ConfigCategory::Mode, "workspace-write", false),
         ];
-        let modes = access(&options);
+        let modes = access(&options, plan(&options));
         assert_eq!(modes, [4, 2, 0]);
         assert_eq!(access_shown(&options, &modes), Some(2), "danger names it");
         options[0].current_value = "plan".into();
         options[0].choices[1].value = "plan".into();
-        assert_eq!(access_shown(&options, &modes), Some(0), "planning names it");
-        assert_eq!(switch_parts(&options[0]), Some((0, 1)));
+        let planning = plan(&options).unwrap();
+        assert_eq!(planning.index, 0);
+        assert_eq!(planning.target().value, "default");
+        let modes = access(&options, Some(planning));
+        assert_eq!(modes, [4, 2]);
+        assert_eq!(access_shown(&options, &modes), Some(2));
+        assert_eq!(switch_parts(&options[0]), None);
         assert_eq!(switch_parts(&options[1]), Some((0, 1)));
         assert_eq!(switch_parts(&options[2]), None);
         let chip = chip(&options);
@@ -775,5 +839,18 @@ mod tests {
         assert_eq!(level_icon(&options[4].choices[1]), "pencil");
         assert_eq!(level_icon(&options[0].choices[1]), "list-todo");
         assert_eq!(level_icon(&options[0].choices[0]), "hand");
+        let mut mode = options[0].clone();
+        mode.choices[0].danger = true;
+        assert!(plan(std::slice::from_ref(&mode)).is_none());
+        mode.choices[0].danger = false;
+        mode.choices[0].value = "auto".into();
+        assert!(plan(std::slice::from_ref(&mode)).is_none());
+        mode.choices[0].value = "default".into();
+        mode.current_value = "unknown".into();
+        assert!(plan(std::slice::from_ref(&mode)).is_none());
+        mode.current_value = "default".into();
+        assert!(plan(&[mode.clone(), mode.clone()]).is_none());
+        mode.category = ConfigCategory::Other;
+        assert!(plan(&[mode]).is_none());
     }
 }

@@ -757,7 +757,7 @@ fn access_options(app: &mut Conversation, modes: serde_json::Value) {
 }
 
 #[test]
-fn every_agent_gets_one_access_control_and_its_speed_only_in_the_model_picker() {
+fn planning_is_separate_from_access_and_speed_stays_in_the_model_picker() {
     let level = |value: &str, name: &str, danger: bool| json!({"value":value,"name":name,"description":format!("What {name} allows"),"group":null,"danger":danger});
     // A permission mode with planning among its levels, as Claude Code reports it.
     let (mut app, _commands) = fixture(false, "zh");
@@ -778,13 +778,8 @@ fn every_agent_gets_one_access_control_and_its_speed_only_in_the_model_picker() 
     assert!(!has(&d, Role::Button, t("composer.moreOptions")));
     d.click(Role::Button, "Bypass permissions");
     settle(&mut d);
-    for name in [
-        "Default",
-        "Accept edits",
-        "Plan",
-        "Auto",
-        "Bypass permissions",
-    ] {
+    assert!(!has(&d, Role::ListBoxOption, "Plan"));
+    for name in ["Default", "Accept edits", "Auto", "Bypass permissions"] {
         let row = d.node(Role::ListBoxOption, name).bounds().unwrap();
         assert!(
             row.height() >= 43.5,
@@ -843,21 +838,154 @@ fn every_agent_gets_one_access_control_and_its_speed_only_in_the_model_picker() 
     ] {
         assert!(has(&d, Role::ListBoxOption, name), "{name}");
     }
-    save(&mut d, "access-sandbox-approval-plan");
-    d.click(Role::Switch, "Plan");
-    settle(&mut d);
-    assert_eq!(d.app.0.product.options[3].current_value, "plan");
-    assert!(
-        has(&d, Role::Switch, "Plan"),
-        "turning planning on keeps the panel open"
-    );
+    save(&mut d, "access-sandbox-approval");
+    assert!(!has(&d, Role::Switch, "Plan"));
+    assert!(!has(&d, Role::ListBoxOption, "Plan"));
     d.key(Key::Escape);
     settle(&mut d);
-    assert!(has(&d, Role::Button, "Plan"), "planning names the control");
+    d.click(Role::Button, "Plan");
+    settle(&mut d);
+    assert_eq!(d.app.0.product.options[3].current_value, "plan");
+    assert!(has(&d, Role::Button, "Full access"));
+    assert_eq!(
+        d.node(Role::Button, "Plan").toggled(),
+        Some(cpui::accesskit::Toggled::True)
+    );
+    assert_eq!(d.app.0.product.options[4].current_value, "never");
+    assert_eq!(
+        d.app.0.product.options[5].current_value,
+        "danger-full-access"
+    );
+    save(&mut d, "access-codex-plan");
+    d.click(Role::Button, "Plan");
+    settle(&mut d);
+    assert_eq!(d.app.0.product.options[3].current_value, "default");
+    assert_eq!(d.app.0.product.options[4].current_value, "never");
+    assert_eq!(
+        d.app.0.product.options[5].current_value,
+        "danger-full-access"
+    );
     d.click(Role::Button, "GPT-6.1-Sol High");
     settle(&mut d);
     for tier in ["Standard", "Fast", "Ultrafast"] {
         assert!(has(&d, Role::RadioButton, tier), "{tier}");
     }
     save(&mut d, "access-model-speed-tiers");
+}
+
+fn shared_mode_fixture(dark: bool, value: &str) -> (Conversation, UnboundedReceiver<Command>) {
+    let (mut app, commands) = fixture(dark, "zh");
+    app.product.agent = "antigravity".into();
+    app.product.agents[0].id = app.product.agent.clone();
+    app.product.agents[0].name = "Antigravity".into();
+    app.product.prefs["chatFontSize"] = json!(15.5);
+    access_options(
+        &mut app,
+        json!([{
+            "id":"mode", "name":"Mode", "category":"mode", "currentValue":value,
+            "choices":[
+                {"value":"default","name":"Default","description":"Ask before edits and commands, per your permission settings."},
+                {"value":"accept-edits","name":"Accept edits","description":"Approve file edits in the workspace without asking. Ask before running commands."},
+                {"value":"plan","name":"Plan","description":"Plan carefully before executing a task."},
+                {"value":"turbo","name":"Turbo","description":"Auto-approve permission requests in default mode; questions still prompt.","danger":true}
+            ]
+        }]),
+    );
+    app.product.options[0].choices[0].name = "Gemini 4 Neon".into();
+    (app, commands)
+}
+
+#[test]
+fn shared_planning_mode_wraps_access_details_and_never_restores_turbo() {
+    use cpui::accesskit::Toggled;
+    for (dark, width) in [(false, 1024.), (true, 550.), (false, 390.)] {
+        let (app, _commands) = shared_mode_fixture(dark, "default");
+        let mut d = driver(app, width, 720.);
+        let plan = d.node(Role::Button, "Plan").bounds().unwrap();
+        let mode = d.node(Role::Button, "Default").bounds().unwrap();
+        let chip = d.node(Role::Button, "Gemini 4 Neon High").bounds().unwrap();
+        assert!(
+            mode.x1 <= plan.x0
+                && plan.x1 <= chip.x0
+                && (mode.y0 - plan.y0).abs() < 1.
+                && (plan.y0 - chip.y0).abs() < 1.,
+            "{width}: {mode:?} {plan:?} {chip:?}"
+        );
+        assert_eq!(d.node(Role::Button, "Plan").toggled(), Some(Toggled::False));
+        let send = d.node(Role::Button, t("composer.send")).bounds().unwrap();
+        assert!(chip.x1 < send.x0 && send.x1 <= f64::from(width));
+        d.click(Role::Button, "Default");
+        settle(&mut d);
+        assert!(!has(&d, Role::ListBoxOption, "Plan"));
+        let mut bottom = 0.;
+        for name in ["Default", "Accept edits", "Turbo"] {
+            let row = d.node(Role::ListBoxOption, name).bounds().unwrap();
+            assert!(
+                row.x0 >= 0. && row.x1 <= width as f64 + 1. && row.y0 >= bottom - 1.,
+                "{width} {name} {row:?}"
+            );
+            if name != "Default" {
+                assert!(row.height() > 48., "wrap {name}: {row:?}");
+            }
+            bottom = row.y1;
+        }
+        save(&mut d, &format!("agy-access-{width}"));
+        d.click(Role::ListBoxOption, "Turbo");
+        settle(&mut d);
+        assert!(has(&d, Role::Button, "Turbo"));
+        d.click(Role::Button, "Plan");
+        settle(&mut d);
+        assert_eq!(d.app.0.product.options[2].current_value, "plan");
+        assert!(!has(&d, Role::Button, "Turbo"));
+        assert!(has(&d, Role::Button, t("settings.permissions")));
+        assert_eq!(d.node(Role::Button, "Plan").toggled(), Some(Toggled::True));
+        let on = d.node(Role::Button, "Plan").bounds().unwrap();
+        assert!(
+            on.x1 <= chip.x0 && on.y1 <= 720. && (on.y0 - chip.y0).abs() < 1.,
+            "{width}: {on:?} {chip:?}"
+        );
+        save(&mut d, &format!("agy-plan-{width}"));
+        d.click(Role::Button, "Plan");
+        settle(&mut d);
+        assert_eq!(d.app.0.product.options[2].current_value, "default");
+        d.click(Role::Button, "Plan");
+        settle(&mut d);
+        d.click(Role::Button, t("settings.permissions"));
+        settle(&mut d);
+        d.click(Role::ListBoxOption, "Accept edits");
+        settle(&mut d);
+        assert_eq!(d.app.0.product.options[2].current_value, "accept-edits");
+        assert_eq!(d.node(Role::Button, "Plan").toggled(), Some(Toggled::False));
+    }
+}
+
+#[test]
+fn planning_changes_only_one_option_on_a_live_thread_and_reverts_on_rejection() {
+    let (mut app, mut commands) = shared_mode_fixture(false, "accept-edits");
+    let thread:arco_proto::ThreadSummary=serde_json::from_value(json!({"id":"antigravity:open","nativeId":"open","agentId":"antigravity","title":"Open","cwd":CWD,"source":"cli","status":"idle","updatedAt":0,"live":true,"resumable":true,"childCount":0,"archived":false})).unwrap();
+    app.selected = thread.id.clone();
+    app.upsert(vec![thread.clone()]);
+    app.product.thread = Some(thread);
+    app.product.new_thread_open = false;
+    let mut d = driver(app, 1024., 720.);
+    rpcs(&mut commands);
+    d.click(Role::Button, "Plan");
+    settle(&mut d);
+    let edits = rpcs(&mut commands);
+    let [(id, "threads.setOption", params)] = edits.as_slice() else {
+        panic!("unexpected requests: {edits:?}")
+    };
+    assert_eq!(
+        params,
+        &json!({"threadId":"antigravity:open","optionId":"mode","value":"plan"})
+    );
+    d.app
+        .0
+        .reject_reply(*id, "unsupported".into(), "Mode unavailable".into());
+    settle(&mut d);
+    assert!(has(&d, Role::Button, "Accept edits"));
+    assert_eq!(
+        d.node(Role::Button, "Plan").toggled(),
+        Some(cpui::accesskit::Toggled::False)
+    );
 }

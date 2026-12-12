@@ -1,68 +1,65 @@
-# Arco: instructions for coding agents
+# Working on Arco
 
-Arco is a lightweight, clean, unified entry point for native coding agents already installed on the user's machine (Claude Code, Codex, built-in ACP presets such as Antigravity, Devin, and Kiro, plus custom ACP commands). It starts the official, unmodified agent binaries, shows their sessions in one interface modelled on T3 Code, and stays out of the way. It is a thin client. It is never an agent harness.
+Arco brings conversations from installed coding agents into one desktop app. Each agent manages its own account, permissions and transcripts. Arco owns the interface, session lifecycle, search index and access for paired devices.
 
-Read `docs/ARCHITECTURE.md` before changing the core, `docs/API.md` before touching the UI protocol, and `docs/DESIGN.md` before adding features or changing the UI.
+**Windows renders natively in Rust with CPUI.** Start at [the desktop entry](apps/desktop/src-tauri/src/lib.rs), which exports `arco_windows_cpui::run`. The window and Rust core share a process. The default desktop connector carries authenticated RPC in memory. Paired browsers use the [React client](apps/web) over HTTP and WebSocket. The two clients share a protocol and have separate rendering code.
 
-## Product rules (never break these)
+## Find the right layer
 
-1. **Zero injection.** What the user typed is what the agent receives. Never add system prompts, developer instructions, skills, MCP servers, tools, wrapper text, or replayed history. Model, mode, and thinking-level choices are passed only through the agent's own switches, and only when the user changed them. (Client-side input helpers like voice transcription or draft restore fill the composer visibly before sending.)
-2. **Zero footprint.** Arco writes its own state only under `~/.arco` (`ARCO_HOME` overrides it). Never create, modify, or delete anything under `~/.claude`, `~/.codex`, `~/.gemini`, `~/.agents`, Devin's config directories, or other tools' stores; open their SQLite files read-only and never checkpoint their WAL. Never silently write hidden files or config into a project workspace — only explicit, user-triggered standard workspace actions (such as creating a folder) may touch the workspace, leaving no Arco residue. (The agents themselves keep writing their own sessions and logs; that is native behaviour.)
-3. **Native runtimes only.** Launch the official agent binaries found on the machine. Never download an agent binary. Never read, copy, forward, or store credentials. Sign-in always happens inside the agent's own flow. (Optional client-side extras such as offline voice models live under `~/.arco`, stay zero-download by default, and are installed or removed only when requested by the user.)
-4. **No orphans.** Every managed child process dies when Arco exits (Windows Job Object; Unix process group and descendant watchdog). While running, warn and ask for confirmation before releasing a session or quitting if active background work is detected rather than silently killing it.
-5. **Light — in runtime and scope.** One Rust process, system WebView; no Node, Electron, or bundled browser at runtime. Idle agent processes are released and resumed on demand. Stay light in product scope too: Arco is a thin client for conversation, approvals, history, read-only diff inspection, and private remote access — never a built-in IDE, code editor, terminal emulator, or multi-agent workflow orchestrator. Hand editing and terminal work off to external tools.
-6. **Capability-driven, not privileged.** The UI skeleton, slot order, and interaction rules treat every agent equally — no agent gets artificial restrictions or proprietary favoritism. When an agent's native protocol exposes a useful capability (rate limits, mid-turn steering, fork, multi-dimensional permissions), surface it through unified capability slots rather than hiding native value or building bespoke one-off UIs.
-7. **Progressive disclosure.** The primary interface surfaces only user intent, items needing human action, and final answers. Intermediate reasoning, tool logs, code diffs, linked child sessions, internal or automated sessions, and raw protocol traffic stay collapsed or inside on-demand drawers by default — nothing is hidden from inspection, and nothing competes with the conversation.
+| Change | Start here | Check alongside it |
+| --- | --- | --- |
+| Window, input, tray, updates | [Native desktop](apps/windows-cpui/src) · `lib.rs`, `shell.rs`, `native_updater.rs` | [Desktop lifecycle](docs/desktop.md), single instance, quit and recovery |
+| Chat, composer, files, settings | [Native UI](apps/windows-cpui/src) · `chat.rs`, `composer_style.rs`, `workspace.rs`, `settings.rs` | [Design guide](docs/DESIGN.md), adjacent controls and keyboard focus |
+| Opening a thread or streaming a reply | [Client transport](apps/windows-cpui/src/backend.rs) → [history loading](apps/windows-cpui/src/history_load.rs) → [timeline](apps/windows-cpui/src/timeline.rs) | Delayed replies, page boundaries, reconnect and selection |
+| Session lifecycle, discovery, search | [Core](crates/arco-core/src) · `sessions.rs`, `registry.rs`, `history.rs`, `storage.rs` | [Architecture](docs/ARCHITECTURE.md), [CLI](crates/arco-cli) and account isolation |
+| Agent capabilities or history formats | [Agent API](crates/arco-agent-api), `arco-agent-*` adapters and `arco-store-*` readers | [Agent notes](docs/agents) and [fixtures](crates/arco-core/tests/fixtures) |
+| RPC, remote access, browser UI | [Protocol](crates/arco-proto), [server](crates/arco-core/src/server.rs), [browser UI](apps/web/src) | [API](docs/API.md), [security policy](SECURITY.md) and both clients |
+| Windows SSH | [Session UI](apps/windows-cpui/src/ssh.rs) and [ConPTY](crates/arco-ssh-terminal) | Separate sessions, resize, paste, disconnect and child cleanup |
 
-## Design & anti-bloat discipline
+Read the linked guide before changing its layer. Trace one real interaction from input to the owning state and back to the visible result. Fix a shared rule once in its owner. Keep protocol translation in adapters, authorization in the core and presentation in each client. Preserve Arco's focus on conversations, review and remote access. Leave general-purpose editing and workflow orchestration to dedicated tools.
 
-Every feature or UI change must protect the whole product from incremental bloat and drift. See `docs/DESIGN.md` for details.
+## Preserve user intent and data
 
-- **Decision hierarchy:** (1) the 7 product rules above, then (2) T3 Code as the concrete UI/UX reference (read-only checkout at `.orchestra/ref/t3code` when available), then (3) the specific feature request.
-- **Check T3 Code before designing UI:** For layout, button placement, controls, interaction hierarchy, and settings grouping, inspect `.orchestra/ref/t3code` first and follow its structure by default. Never copy anything from T3 Code that breaks Arco's product rules (prompt/MCP injection, heavy Electron/Node runtime, agent-specific privilege, bloated harness-only tabs) and never copy its name, trademark, or logos.
-- **No dumping into existing buckets:** Never lazily append controls into the composer bar or the "General" settings section. Prefer sensible defaults over new toggles; split a dedicated settings section once a sub-domain has more than ~2 related settings or a section feels crowded.
-- **Guard the whole, not just the diff:** Before implementing, check whether the change makes the surrounding surface awkward or inconsistent across agents, and tidy the affected structure instead of stacking patches. If a user request risks bloating or drifting Arco away from its philosophy, speak up plainly and propose a cleaner alternative before coding.
-- **Single state authority, no whack-a-mole flags:** Keep shared state rules (such as live/idle/offline, archived, unread, or notification eligibility) in one canonical helper rather than scattering ad-hoc boolean checks across components, and put per-agent differences into capability or preset metadata rather than branching on specific agent IDs in shared UI or core logic. Cover the full state matrix in tests when changing state transitions.
-- **Test defaults and neighbors on UI changes:** Beyond testing the new input or state, verify default values (including decimals like `15.5px`), empty states, narrow widths, and adjacent controls in real rendered views so one fix does not clip or break another.
+- **Send exactly what the user submits.** Never inject instructions, tools, skills, MCP servers, wrappers or previous messages. Show restored drafts and voice transcripts in the composer before sending. Pass explicit choices through supported native options. Never replay an unconfirmed send on reconnect.
+- **Use installed runtimes.** Launch the configured agent binary. Leave installation, sign-in and agent credentials to the agent. Download optional voice models only on request. Never extract, copy or forward agent credentials. Keep remembered SSH passwords in Windows Credential Manager and out of preferences and logs.
+- **Respect the source of each session.** Keep the originating account and data directory through discovery, open and resume. Open foreign stores read-only. Never checkpoint another application's SQLite WAL, repair its files or create configuration there. Keep Arco state under `~/.arco` or `ARCO_HOME`. Only explicit workspace actions may change project files or create worktrees.
+- **Enforce access in the core.** Keep remote access opt-in. Check the caller, operation and resolved project path on every protected request. Preserve local-only actions even when clients hide the control. Exclude tokens, prompts, private paths and raw logs from public reports.
+- **Protect work in progress.** Keep approvals, queued prompts, running turns and background descendants alive. Preserve unread results during cache eviction. Confirm disruptive release, quit or update actions when work remains. Clean up owned process trees through Windows Job Objects or the Unix process-group watchdog.
 
-## Layout
+## Keep the interface responsive
 
-- `crates/arco-proto`: wire contract (Rust types, TypeScript bindings generated by `cargo test -p arco-proto`). Owned by the orchestrator: workers must not edit it silently, and must propose a contract change rather than hardcoding UI workarounds when a clean fix requires protocol support.
-- `crates/arco-core`: agent adapters, session manager, history readers, linking, index, HTTP/WebSocket server.
-- `crates/arco-cli`: the `arco` binary (`arco serve`, `arco probe`, ...).
-- `apps/web`: React UI (Vite, Tailwind 4, Base UI). Built output is embedded in the core.
-- `apps/desktop`: Tauri 2 shell.
-- `docs/`: architecture, API, protocol notes per agent.
+- Use agent capabilities to populate common controls. Respect whether planning and access are independent options or values of one mode. Never silently grant broader access. A failed option change must restore the last confirmed value and leave the conversation usable.
+- Open the newest page first. Load older pages on demand and preserve the viewport anchor, selection and draft. Check thread identity and request generation before applying delayed results. Keep errors and retries scoped to the affected operation.
+- Keep blocking I/O, indexing and expensive parsing off the UI thread. Bound queues, caches and worker counts. Check total process-tree threads on constrained machines. Reuse measured layouts and render visible rows. Evaluate the cost of a whole stream or scroll through history. Repeated full scans, sorts or copies per item can make a linear task quadratic.
+- Keep conversation, pending actions and answers prominent. Put tool traces, child sessions and review details one action away. Follow the [layout and interaction checks](docs/DESIGN.md) for narrow windows, scaling and long labels.
 
-## Commands
+## Verify the changed behavior
 
-- Rust: `cargo fmt --all`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`.
-- Web: `pnpm --dir apps/web install`, `pnpm --dir apps/web typecheck`, `pnpm --dir apps/web build`, `pnpm --dir apps/web dev`.
-- Performance: before a release, compare the previous release CLI and the candidate CLI on the same host and retain the JSON report. See [Compare release performance](docs/performance.md).
-- Native settings: `node scripts/check-native-options.mjs` after Codex or Claude Code updates and before a release. It reads their schema, help and model list without sending a prompt, and fails on any setting Arco has not decided on.
-- On this Windows machine cargo lives in `~/.cargo/bin`; add it to `PATH` if the shell does not have it.
+Work from the repository root. Use PowerShell 7 on Windows. Honor the configured build host and target. For Windows cross-builds, compile on the designated host and execute the resulting binaries on Windows.
 
-## Conventions
+**The root Cargo workspace excludes `apps/windows-cpui`.** Its tests and lockfile are separate. Run `node apps/windows-cpui/prepare-sdk.mjs` before resolving desktop dependencies. Follow the [Windows build guide](apps/windows-cpui/README.md) for the product executable, test binaries and replay fixture.
 
-- English in code, comments, docs and commit messages. Non-English only in localized READMEs (`docs/readme/`) and UI translations (`apps/web/src/i18n/`).
-- Promptly clean up unused build artifacts when doing so will not disrupt development. Keep active builds and binaries in use.
-- No comments unless the code cannot show why.
-- Handle errors at real boundaries; do not wrap every line.
-- New dependencies: add with `cargo add` / `pnpm add`, prefer versions published more than 7 days ago, keep the tree small. The core must stay light.
-- Commits: small, imperative subject line, no AI attribution. Push to `origin/main` only in the primary session when authorized by the owner; never create tags, publish GitHub Releases, or add remotes unless explicitly asked. Delegated workers never commit or push.
-- Tests that need a live agent are `#[ignore]` and are run on purpose, never in the default test run. Default tests use the fake agents in `crates/arco-core/tests/fixtures`.
+| Scope | Focused verification |
+| --- | --- |
+| Core or adapter | Run the affected package and case with `cargo test --locked -p <package> <filter>`. Enable the features the behavior needs. Add a regression case using a fake agent. |
+| Wire contract | Edit Rust types first. Run `cargo test --locked -p arco-proto`, review generated files under `apps/web/src/api/bindings`, update [the method catalogue](docs/API.md) and exercise both clients. |
+| Windows UI | Run affected native tests and inspect rendered frames. Use `arco-desktop.exe` for startup, OS input, tray and installer checks. A fixture run covers only its simulated scenarios. |
+| Browser or shared assets | Run `pnpm --dir apps/web check:i18n`, `typecheck` and `build` with the same directory flag. Inspect the affected browser flow. Rebuild browser assets before compiling a core that embeds them. |
+| Performance | Reuse a comparable baseline. Match hardware, process affinity, data, build profile and window scale. Keep raw samples and separate RPC timing from visible response. See [performance checks](docs/performance.md). |
+| Documentation | Check relative links and commands against tracked paths and manifests. Review the final diff with `git diff --check`. |
 
-## Live agents on the development machine
+Use the [contribution guide](CONTRIBUTING.md) for broader checks. Report what ran, the build and environment, the result and any remaining gaps. Distinguish compilation, simulated tests and real interaction.
 
-- Binaries are found the way the app finds them (`arco agents` shows the paths). Override with `ARCO_ACP_DEVIN` and the settings file when a test needs a specific binary.
-- Live tests spend the owner's quota. Keep prompts tiny (for example: reply with one word), use the cheapest model, and do not loop.
-- Subscriptions have small quotas: at most a handful of short live prompts per task.
-- `devin acp` must be started with `--process-model in-process` in tests so no daemon is left behind. It needs the ACP `authenticate` call (`devin-browser`) in every new process; that opens a browser tab and completes by itself.
-- Never run agents with permission-bypass flags against anything but a scratch directory under `.orchestra/`.
+## Test safely
 
-## When you are called non-interactively by the orchestrator
+Use a disposable home and workspace. Isolate `HOME`, `USERPROFILE`, `ARCO_HOME` and agent-specific roots such as `CODEX_HOME`. Never use a real session store as a writable fixture.
 
-- Do not read, update, commit or push `~/ai-memory`; the orchestrator keeps the records.
-- Do not call other agent CLIs as helpers. Starting them to test Arco's adapters is the job; delegating your work to them is not.
-- Stay inside the task. If a clean root-cause fix needs a `arco-proto` or cross-layer change outside your scope, stop and propose it rather than shipping a local special-case workaround.
-- Finish with a short report: what changed, what you ran and its result, what you could not verify, open questions.
+Live CLI tests are opt-in and marked `#[ignore]`. Check detection with `arco agents` in a CLI build with the relevant features enabled. The ACP live tests accept `ARCO_ACP_DEVIN` and `ARCO_ACP_AGY` to select a specific executable. Live prompts spend subscription quota. Use the cheapest suitable model and at most a handful of tiny prompts without retry loops. Confine any permission-bypass test to a disposable directory under `.orchestra/`. For Devin ACP tests, use `--process-model in-process` and authenticate with `devin-browser` for each new process.
+
+## Submit and release
+
+- Write code, comments, engineering docs and commit subjects in English. Keep the main README and release notes in Simplified Chinese. Preserve localized READMEs and UI translations.
+- Explain non-obvious constraints in comments. Handle errors at boundaries. Use `cargo add` or `pnpm add` for new dependencies, prefer versions at least a week old and review lockfile changes.
+- Keep changes focused. Preserve other work, in-use artifacts and SDK edits. Clean up temporary build outputs you created when no longer needed. Never commit local SDK trees, profiles, secrets or private evidence. Use small imperative commits without AI attribution.
+- **Delegated workers** stay within their assigned scope and propose shared contract changes to the coordinating session first. Workers must never access `~/ai-memory`, delegate to agent CLIs, commit, push or publish. Report changed files, tests and unresolved risks.
+- Only the coordinating session may push with authorization. Verify the repository and branch first. Adding remotes, tagging and publishing releases require explicit authorization. Follow the [release checklist](docs/desktop.md#release-checklist) and keep the updater signing key on the maintainer's local machine.
