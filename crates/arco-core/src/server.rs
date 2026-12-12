@@ -533,9 +533,9 @@ fn supersede_open(
     ))
 }
 
-/// Answers like [`rpc::dispatch`], but hands the in-process desktop the two history results it
-/// renders as values, so the largest replies never become JSON.
-async fn dispatch_local(
+/// Keep history pages typed through dispatch. The native connection consumes
+/// them directly and the web socket serializes the envelope and page together.
+async fn dispatch_reply(
     state: &HttpState,
     client: &auth::Client,
     connection: &mut rpc::Connection,
@@ -563,7 +563,6 @@ async fn dispatch_local(
 
 async fn websocket(mut socket: Socket, state: Arc<HttpState>, host: RequestHost) {
     const MAX_REQUESTS: usize = 32;
-    let local = matches!(socket, Socket::Local { .. });
     let mut connection = rpc::Connection::default();
     let mut stopping = state.stopping.clone();
     if *stopping.borrow() {
@@ -648,11 +647,7 @@ async fn websocket(mut socket: Socket, state: Arc<HttpState>, host: RequestHost)
                             let task = requests.spawn(async move {
                                 let mut request_connection = rpc::Connection::default();
                                 request_connection.hello = true;
-                                let reply = if local {
-                                    dispatch_local(&state, &client, &mut request_connection, request).await
-                                } else {
-                                    DesktopReply::Json(JsonReply(rpc::dispatch(&state, &client, &mut request_connection, request).await))
-                                };
+                                let reply = dispatch_reply(&state, &client, &mut request_connection, request).await;
                                 (reply.id(), DesktopFrame::Reply(reply), request_connection, opened)
                             });
                             active_requests.insert(task.id());

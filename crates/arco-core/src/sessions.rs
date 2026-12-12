@@ -17,14 +17,80 @@ use tokio::sync::{Mutex as AsyncMutex, mpsc};
 use crate::{Core, bad_request, internal, live_index, not_found, now, page_limit};
 
 const DORMANT_THREADS: usize = 64;
+pub(crate) const INLINE_OUTPUT_BYTES: usize = 8 * 1024;
+
+/// Keep the source intact for later expansion. In particular, never clone a large
+/// terminal string into a page only to discard it at the transport boundary.
+pub(crate) fn page_item(item: &Item) -> Item {
+    let ItemKind::ToolCall(tool) = &item.kind else {
+        return item.clone();
+    };
+    if !matches!(
+        tool.status,
+        ToolStatus::Completed | ToolStatus::Failed | ToolStatus::Cancelled
+    ) || !tool
+        .content
+        .iter()
+        .any(|b| matches!(b,ToolContent::Terminal{output,..} if output.len()>INLINE_OUTPUT_BYTES))
+    {
+        return item.clone();
+    }
+    let content = tool
+        .content
+        .iter()
+        .map(|block| match block {
+            ToolContent::Terminal {
+                command,
+                cwd,
+                output,
+                exit_code,
+                ..
+            } if output.len() > INLINE_OUTPUT_BYTES => ToolContent::Terminal {
+                command: command.clone(),
+                cwd: cwd.clone(),
+                output: String::new(),
+                output_deferred: Some(true),
+                exit_code: *exit_code,
+            },
+            other => other.clone(),
+        })
+        .collect();
+    Item {
+        id: item.id.clone(),
+        ordinal: item.ordinal,
+        turn_id: item.turn_id.clone(),
+        ts: item.ts,
+        kind: ItemKind::ToolCall(ToolCall {
+            call_id: tool.call_id.clone(),
+            kind: tool.kind,
+            name: tool.name.clone(),
+            title: tool.title.clone(),
+            status: tool.status,
+            input: tool.input.clone(),
+            output: tool.output.clone(),
+            content,
+            locations: tool.locations.clone(),
+            child_thread_ids: tool.child_thread_ids.clone(),
+        }),
+    }
+}
+
 /// A dormant thread unused for this long is dropped; reopening it reads its history again.
 const DORMANT_IDLE: Duration = Duration::from_secs(90);
 const DORMANT_BYTES: usize = 16 << 20;
-const ITEM_OVERHEAD_BYTES: usize = 128;
+// Account separately for the allocated item slots and the ID index.
+const INDEX_ENTRY_BYTES: usize = std::mem::size_of::<(String, usize)>() + 1;
 const RETAINED_EVENTS: usize = 256;
 const RETAINED_SENDS: usize = 256;
 const INDEX_TEXT_IDLE: Duration = Duration::from_millis(500);
 static NEXT_FAILURE: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn is_active_summary(thread: &ThreadSummary) -> bool {
+    matches!(
+        thread.status,
+        ThreadStatus::Running | ThreadStatus::AwaitingInput
+    ) || (thread.status == ThreadStatus::Error && thread.unseen_failure_id.is_some())
+}
 
 #[derive(Default)]
 pub(crate) struct Sessions(Mutex<HashMap<String, Arc<Thread>>>);
@@ -64,7 +130,9 @@ struct Timeline {
     options: Vec<ConfigOption>,
     commands: Vec<SlashCommand>,
     usage: ThreadUsage,
-    items: Vec<Item>,
+    // Forking needs a stable fallback until the agent returns its own history.
+    // Share the whole vector only for that interval; entries remain contiguous.
+    items: Arc<Vec<Item>>,
     paged_history: bool,
     by_id: HashMap<String, usize>,
     seq: u64,
@@ -166,6 +234,18 @@ impl Sessions {
         self.0.lock().unwrap().values().cloned().collect()
     }
 
+    /// The index writer may still be committing a start, resume or failure.
+    /// Select candidates from current state, then check visibility in the catalog.
+    pub(crate) fn active_ids(&self) -> Vec<String> {
+        self.snapshot()
+            .into_iter()
+            .filter_map(|actor| {
+                let state = actor.state.lock().unwrap();
+                is_active_summary(&state.summary).then(|| state.summary.id.clone())
+            })
+            .collect()
+    }
+
     pub(crate) fn has_live(&self, agent_id: &str) -> bool {
         self.0.lock().unwrap().values().any(|thread| {
             let state = thread.state.lock().unwrap();
@@ -202,15 +282,24 @@ impl Core {
         id: &str,
         limit: Option<u32>,
     ) -> Result<(ThreadOpenResult, Arc<Thread>)> {
+        self.open_with_output(id, limit, false).await
+    }
+
+    pub(crate) async fn open_with_output(
+        self: &Arc<Self>,
+        id: &str,
+        limit: Option<u32>,
+        defer: bool,
+    ) -> Result<(ThreadOpenResult, Arc<Thread>)> {
         self.check_thread_visible(id)?;
-        let (mut snapshot, thread) = if let Some(paged) = self.open_paged(id, limit).await? {
+        let (mut snapshot, thread) = if let Some(paged) = self.open_paged(id, limit, defer).await? {
             paged
         } else {
             let thread = self.thread(id).await.inspect_err(|error| {
                 self.home
                     .log(&format!("Opening {id} failed ({:?}): {error}", error.code));
             })?;
-            (thread.snapshot(limit), thread)
+            (thread.snapshot_with_page(limit, None, defer), thread)
         };
         if !snapshot.thread.live {
             let (cached, _) = self.cached_thread_options(&snapshot.thread);
@@ -225,6 +314,7 @@ impl Core {
         self: &Arc<Self>,
         id: &str,
         limit: Option<u32>,
+        defer: bool,
     ) -> Result<Option<(ThreadOpenResult, Arc<Thread>)>> {
         if !cfg!(feature = "codex")
             || !id
@@ -252,7 +342,7 @@ impl Core {
             summary
         };
         let Some(page) = self
-            .read_history_page(&summary, u64::MAX, page_limit(limit, 200, 2000))
+            .read_history_page(&summary, u64::MAX, page_limit(limit, 200, 2000), defer)
             .await
         else {
             return Ok(None);
@@ -293,13 +383,17 @@ impl Core {
             }
             thread
         };
-        Ok(Some((thread.snapshot_with_page(limit, Some(page)), thread)))
+        Ok(Some((
+            thread.snapshot_with_page(limit, Some(page), defer),
+            thread,
+        )))
     }
 
     pub(crate) async fn thread_page(
         self: &Arc<Self>,
         params: ThreadItemsParams,
     ) -> Result<ThreadItemsResult> {
+        let defer = params.defer_terminal_output == Some(true);
         self.check_thread_visible(&params.thread_id)?;
         if let Some(thread) = self.sessions.get(&params.thread_id) {
             if let Some(page) = thread
@@ -307,6 +401,7 @@ impl Core {
                     params.before,
                     page_limit(params.limit, 200, 2000),
                     params.snapshot_seq,
+                    defer,
                 )
                 .await?
             {
@@ -317,6 +412,7 @@ impl Core {
             params.before,
             params.limit,
             params.snapshot_seq,
+            defer,
         )
     }
 
@@ -573,16 +669,16 @@ impl Core {
             }
         } else {
             let cut = params.turn_id.as_deref();
-            for item in source_items {
+            for item in source_items.iter() {
                 let stop = cut.is_some_and(|target| {
                     matches!(item.kind, ItemKind::TurnEnd { .. })
                         && item.turn_id.as_deref() == Some(target)
                 });
                 state.item(ItemDraft {
-                    id: item.id,
+                    id: item.id.clone(),
                     ts: item.ts,
-                    turn_id: item.turn_id,
-                    kind: item.kind,
+                    turn_id: item.turn_id.clone(),
+                    kind: item.kind.clone(),
                 });
                 if stop {
                     break;
@@ -830,7 +926,7 @@ impl Thread {
         let Timeline {
             items, children, ..
         } = &mut *state;
-        let updated: Vec<_> = items
+        let updated: Vec<_> = Arc::make_mut(items)
             .iter_mut()
             .filter_map(|item| {
                 let ItemKind::ToolCall(call) = &mut item.kind else {
@@ -853,13 +949,14 @@ impl Thread {
     }
 
     pub(crate) fn snapshot(&self, limit: Option<u32>) -> ThreadOpenResult {
-        self.snapshot_with_page(limit, None)
+        self.snapshot_with_page(limit, None, false)
     }
 
     fn snapshot_with_page(
         &self,
         limit: Option<u32>,
         stored: Option<ThreadItemsResult>,
+        defer: bool,
     ) -> ThreadOpenResult {
         let mut state = self.state.lock().unwrap();
         state.last_access = Instant::now();
@@ -870,7 +967,7 @@ impl Thread {
                 }
                 page
             }
-            None => state.page(state.items.len(), limit),
+            None => state.page(state.items.len(), limit, defer),
         };
         ThreadOpenResult {
             thread: self.core().overlay(state.summary.clone()),
@@ -889,6 +986,7 @@ impl Thread {
         before: u64,
         limit: usize,
         snapshot_seq: Option<u64>,
+        defer: bool,
     ) -> Result<Option<ThreadItemsResult>> {
         let summary = {
             let mut state = self.state.lock().unwrap();
@@ -899,7 +997,11 @@ impl Thread {
             state.last_access = Instant::now();
             state.summary.clone()
         };
-        let Some(mut page) = self.core().read_history_page(&summary, before, limit).await else {
+        let Some(mut page) = self
+            .core()
+            .read_history_page(&summary, before, limit, defer)
+            .await
+        else {
             return Ok(None);
         };
         let state = self.state.lock().unwrap();
@@ -947,6 +1049,7 @@ impl Thread {
         before: u64,
         limit: Option<u32>,
         snapshot_seq: Option<u64>,
+        defer: bool,
     ) -> Result<ThreadItemsResult> {
         let mut state = self.state.lock().unwrap();
         state.check_history_seq(snapshot_seq)?;
@@ -954,6 +1057,7 @@ impl Thread {
         Ok(state.page(
             state.items.partition_point(|item| item.ordinal < before),
             limit,
+            defer,
         ))
     }
 
@@ -2119,6 +2223,23 @@ impl MessageSearch {
         if !self.verbatim_in_json || memchr::memmem::find(raw.as_bytes(), b"\\u").is_some() {
             return true;
         }
+        // Reject the common ASCII miss without lowercasing or copying the
+        // entire JSON string. Kelvin sign and dotted I need Unicode folding.
+        if self.ascii && self.finder.needle().len() <= 32 {
+            let needle = self.finder.needle();
+            let bytes = raw.as_bytes();
+            if (needle.contains(&b'k') && raw.contains('\u{212a}'))
+                || (needle.contains(&b'i') && raw.contains('\u{130}'))
+            {
+                return true;
+            }
+            let first = needle[0];
+            return memchr::memchr2_iter(first, first.to_ascii_uppercase(), bytes).any(|start| {
+                bytes
+                    .get(start..start + needle.len())
+                    .is_some_and(|s| s.eq_ignore_ascii_case(needle))
+            });
+        }
         if !self.fold(raw) {
             return true;
         }
@@ -2142,6 +2263,16 @@ impl MessageSearch {
         true
     }
 
+    #[cfg(feature = "codex")]
+    pub(crate) fn find_folded(
+        &self,
+        id: &str,
+        ordinal: u64,
+        text: &str,
+    ) -> Option<ThreadFindMatch> {
+        let count = self.finder.find_iter(text.as_bytes()).count();
+        Self::result(id, ordinal, count)
+    }
     pub(crate) fn find(&mut self, id: &str, ordinal: u64, text: &str) -> Option<ThreadFindMatch> {
         let count = if text.is_ascii() {
             if !self.ascii {
@@ -2164,6 +2295,10 @@ impl MessageSearch {
                 .find_iter(text.to_lowercase().as_bytes())
                 .count()
         };
+        Self::result(id, ordinal, count)
+    }
+
+    fn result(id: &str, ordinal: u64, count: usize) -> Option<ThreadFindMatch> {
         (count > 0).then(|| ThreadFindMatch {
             item_id: id.to_owned(),
             ordinal,
@@ -2257,7 +2392,7 @@ impl Timeline {
             options: Vec::new(),
             commands: Vec::new(),
             usage: ThreadUsage::default(),
-            items: Vec::new(),
+            items: Arc::default(),
             paged_history: false,
             by_id: HashMap::new(),
             seq: 0,
@@ -2286,10 +2421,14 @@ impl Timeline {
         }
     }
 
-    fn page(&self, end: usize, limit: Option<u32>) -> ThreadItemsResult {
+    fn page(&self, end: usize, limit: Option<u32>, defer: bool) -> ThreadItemsResult {
         let start = end.saturating_sub(page_limit(limit, 200, 2000));
         ThreadItemsResult {
-            items: self.items[start..end].to_vec(),
+            items: if defer {
+                self.items[start..end].iter().map(page_item).collect()
+            } else {
+                self.items[start..end].to_vec()
+            },
             has_more: start > 0,
         }
     }
@@ -2339,9 +2478,8 @@ impl Timeline {
             || self.summary.unseen_failure_id.is_some()
     }
 
-    /// Approximate memory: the JSON length of every item and retained event, plus a fixed cost
-    /// per item for its struct and index entry. Every change emits an event or adds an item, so
-    /// the estimate is recomputed only after `seq` or the item count moves.
+    /// Count retained allocations, including spare capacity, without serializing
+    /// message bodies or command logs under the session registry lock.
     fn retained_bytes(&mut self) -> usize {
         let stamp = (self.seq, self.items.len());
         if let Some((_, bytes)) = self
@@ -2350,14 +2488,38 @@ impl Timeline {
         {
             return bytes;
         }
-        let items: usize = self
-            .items
-            .iter()
-            .map(|item| ITEM_OVERHEAD_BYTES + json_len(item))
-            .sum();
-        let events: usize = self.events.iter().map(|event| json_len(&**event)).sum();
-        self.size_cache = Some((stamp, items + events));
-        items + events
+        let mut bytes =
+            self.items.capacity() * size_of::<Item>() + self.by_id.capacity() * INDEX_ENTRY_BYTES;
+        for item in self.items.iter() {
+            bytes += item_heap(item) + item.id.len();
+            if bytes > DORMANT_BYTES {
+                break;
+            }
+        }
+        for event in &self.events {
+            if bytes > DORMANT_BYTES {
+                break;
+            }
+            bytes += size_of::<ServerEvent>()
+                + match event.as_ref() {
+                    ServerEvent::Thread {
+                        thread_id, event, ..
+                    } => {
+                        thread_id.capacity()
+                            + match event {
+                                ThreadEvent::ItemAdded { item }
+                                | ThreadEvent::ItemUpdated { item } => item_heap(item),
+                                ThreadEvent::TextDelta { item_id, delta } => {
+                                    item_id.capacity() + delta.capacity()
+                                }
+                                other => json_len(other),
+                            }
+                    }
+                    other => json_len(other),
+                };
+        }
+        self.size_cache = Some((stamp, bytes));
+        bytes
     }
 
     fn set_children(&mut self, children: Vec<(String, ThreadParent)>) {
@@ -2380,9 +2542,14 @@ impl Timeline {
     }
 
     fn clear_items(&mut self) {
+        self.size_cache = None;
         self.index_source += 1;
         self.index_pending.reset_items();
-        self.items.clear();
+        if let Some(items) = Arc::get_mut(&mut self.items) {
+            items.clear();
+        } else {
+            self.items = Arc::default();
+        }
         self.by_id.clear();
         self.pending.clear();
         self.native_children.clear();
@@ -2686,7 +2853,7 @@ impl Timeline {
     }
 
     fn load_items(&mut self, drafts: Vec<ItemDraft>) {
-        self.items.reserve(drafts.len());
+        Arc::make_mut(&mut self.items).reserve(drafts.len());
         self.by_id.reserve(drafts.len());
         for draft in drafts {
             self.apply_item(draft, false, false);
@@ -2754,16 +2921,16 @@ impl Timeline {
             self.index_pending.item(index, true);
         }
         if index == next {
-            self.items.push(item);
+            Arc::make_mut(&mut self.items).push(item);
         } else {
-            self.items[index] = item;
+            Arc::make_mut(&mut self.items)[index] = item;
         }
         event
     }
 
     fn delta(&mut self, item_id: String, delta: String) -> Option<ThreadEvent> {
         let index = *self.by_id.get(&item_id)?;
-        match &mut self.items[index].kind {
+        match &mut Arc::make_mut(&mut self.items)[index].kind {
             ItemKind::AgentMessage { text, .. } => {
                 let previous_size = text.len().max(32).ilog2();
                 text.push_str(&delta);
@@ -2861,7 +3028,7 @@ impl Timeline {
     }
 
     fn resolve(&mut self, id: &str, resolution: RequestResolution) -> Option<ThreadEvent> {
-        let item = &mut self.items[self.pending.remove(id)?];
+        let item = &mut Arc::make_mut(&mut self.items)[self.pending.remove(id)?];
         if let ItemKind::Request(request) = &mut item.kind {
             request.resolution = Some(resolution);
         }
@@ -2940,6 +3107,88 @@ impl Timeline {
         core.index_requested.notify_one();
         core.publish_thread_change(self.summary.clone());
     }
+}
+
+/// A budget estimate, not an allocator census. Keep the serialized-size
+/// fallback for infrequent structured metadata, never for large terminal blocks.
+pub(crate) fn item_heap(item: &Item) -> usize {
+    let optional = |s: &Option<String>| s.as_ref().map_or(0, String::capacity);
+    let fields = item.id.capacity() + optional(&item.turn_id);
+    fields
+        + match &item.kind {
+            ItemKind::AgentMessage { text, .. } | ItemKind::Reasoning { text, .. } => {
+                text.capacity()
+            }
+            ItemKind::UserMessage { content } => {
+                content.capacity() * size_of::<ContentBlock>()
+                    + content
+                        .iter()
+                        .map(|part| match part {
+                            ContentBlock::Text { text } => text.capacity(),
+                            ContentBlock::Image {
+                                mime_type,
+                                data,
+                                uri,
+                            } => mime_type.capacity() + optional(data) + optional(uri),
+                            ContentBlock::File { path, name } => path.capacity() + optional(name),
+                        })
+                        .sum::<usize>()
+            }
+            ItemKind::ToolCall(call) => {
+                let metadata = |v: &Option<serde_json::Value>| {
+                    v.as_ref().map_or(0, |v| match v {
+                        serde_json::Value::String(s) => s.capacity(),
+                        _ => json_len(v),
+                    })
+                };
+                call.call_id.capacity()
+                    + optional(&call.name)
+                    + call.title.capacity()
+                    + metadata(&call.input)
+                    + metadata(&call.output)
+                    + call.child_thread_ids.capacity() * size_of::<String>()
+                    + call
+                        .child_thread_ids
+                        .iter()
+                        .map(String::capacity)
+                        .sum::<usize>()
+                    + call.locations.capacity() * size_of::<ToolLocation>()
+                    + call
+                        .locations
+                        .iter()
+                        .map(|l| l.path.capacity())
+                        .sum::<usize>()
+                    + call.content.capacity() * size_of::<ToolContent>()
+                    + call
+                        .content
+                        .iter()
+                        .map(|block| match block {
+                            ToolContent::Text { text } => text.capacity(),
+                            ToolContent::Terminal {
+                                command,
+                                cwd,
+                                output,
+                                ..
+                            } => optional(command) + optional(cwd) + output.capacity(),
+                            ToolContent::Diff {
+                                path,
+                                old_text,
+                                new_text,
+                                unified,
+                            } => {
+                                path.capacity()
+                                    + optional(old_text)
+                                    + optional(new_text)
+                                    + optional(unified)
+                            }
+                            ToolContent::Image { mime_type, data } => {
+                                mime_type.capacity() + data.capacity()
+                            }
+                        })
+                        .sum::<usize>()
+            }
+            other => json_len(other),
+        }
 }
 
 fn json_len(value: &impl serde::Serialize) -> usize {
@@ -3473,6 +3722,145 @@ mod tests {
             index_writer: Mutex::new(live_index::Cache::default()),
             raw_generation: Mutex::new(0),
         })
+    }
+
+    #[tokio::test]
+    async fn active_list_observes_an_unflushed_failure_and_its_acknowledgment() {
+        let root = tempfile::tempdir().unwrap();
+        let home = crate::home::Home::open(root.path().join(".arco"), root.path().into()).unwrap();
+        let core = Core::new(home, crate::registry::Registry::default());
+        let mut summary = new_summary("codex", "active", "active".into(), None);
+        summary.live = true;
+        summary.status = ThreadStatus::Idle;
+        core.store.attached(&summary, &summary.title).unwrap();
+        let mut state = Timeline::new(summary);
+        state.summary.status = ThreadStatus::Error;
+        state.summary.unseen_failure_id = Some("failed".into());
+        let actor = core.sessions.insert(Arc::new(Thread::new(&core, state)));
+        let list = core.active_threads().unwrap();
+        assert_eq!(list.threads.len(), 1);
+        assert_eq!(list.threads[0].unseen_failure_id.as_deref(), Some("failed"));
+        actor.acknowledge_failure("failed");
+        assert!(core.active_threads().unwrap().threads.is_empty());
+    }
+
+    #[test]
+    fn json_filter_never_drops_an_actual_case_folded_match() {
+        for (text, query) in [
+            ("MiXeD", "mixed"),
+            ("Key", "key"),
+            ("İ", "i"),
+            ("A/B", "a/b"),
+            ("Quote \"", "\""),
+            ("中文 É", "é"),
+            ("123", "2"),
+            ("line\nbreak", "line\n"),
+            (
+                "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            ),
+        ] {
+            let mut search = MessageSearch::new(query).unwrap();
+            assert!(search.find("a", 1, text).is_some());
+            assert!(search.may_match_json(&serde_json::to_string(text).unwrap()));
+        }
+        assert!(
+            MessageSearch::new("key")
+                .unwrap()
+                .may_match_json(r#""\u006bey""#)
+        );
+    }
+
+    #[test]
+    fn fork_snapshot_keeps_its_original_tail_across_delta_and_reload() {
+        let actor = dormant("fork", 10, Instant::now());
+        let mut state = actor.state.lock().unwrap();
+        let snapshot = state.items.clone();
+        state.delta("message".into(), "next".into()).unwrap();
+        assert_ne!(state.items[0], snapshot[0]);
+        let updated = state.items.clone();
+        state.clear_items();
+        assert!(state.items.is_empty());
+        assert_eq!(message_text(&snapshot[0].kind).unwrap(), "xxxxxxxxxx");
+        assert_eq!(message_text(&updated[0].kind).unwrap(), "xxxxxxxxxxnext");
+    }
+
+    #[test]
+    fn deferred_pages_keep_the_source_and_all_other_blocks() {
+        let mut state = Timeline::new(new_summary("codex", "id", "test".into(), None));
+        let terminal = |n| ToolContent::Terminal {
+            command: Some("task".into()),
+            cwd: None,
+            output: "z".repeat(n),
+            output_deferred: None,
+            exit_code: Some(0),
+        };
+        let mut call = ToolCall {
+            call_id: "tool".into(),
+            kind: ToolKind::Execute,
+            name: None,
+            title: "task".into(),
+            status: ToolStatus::Completed,
+            input: None,
+            output: None,
+            content: vec![
+                terminal(8192),
+                terminal(8193),
+                ToolContent::Text {
+                    text: "keep".into(),
+                },
+            ],
+            locations: Vec::new(),
+            child_thread_ids: Vec::new(),
+        };
+        for status in [
+            ToolStatus::Completed,
+            ToolStatus::Failed,
+            ToolStatus::Cancelled,
+            ToolStatus::InProgress,
+            ToolStatus::Pending,
+        ] {
+            call.status = status;
+            let original = Item {
+                id: "id".into(),
+                ordinal: 1,
+                turn_id: None,
+                ts: None,
+                kind: ItemKind::ToolCall(call.clone()),
+            };
+            state.items = Arc::new(vec![original.clone()]);
+            let mut expected = original.clone();
+            if matches!(
+                status,
+                ToolStatus::Completed | ToolStatus::Failed | ToolStatus::Cancelled
+            ) {
+                let ItemKind::ToolCall(t) = &mut expected.kind else {
+                    unreachable!()
+                };
+                let ToolContent::Terminal {
+                    output,
+                    output_deferred,
+                    ..
+                } = &mut t.content[1]
+                else {
+                    unreachable!()
+                };
+                *output = String::new();
+                *output_deferred = Some(true);
+            }
+            assert_eq!(state.page(1, None, true).items, [expected]);
+            assert_eq!(state.page(1, None, false).items, [original]);
+        }
+    }
+
+    #[test]
+    fn retained_size_tracks_capacity_and_same_length_reloads() {
+        let actor = dormant("s", 10, Instant::now());
+        let mut state = actor.state.lock().unwrap();
+        let before = state.retained_bytes();
+        state.clear_items();
+        state.load_items(vec![assistant("message", None, &"a".repeat(50000))]);
+        assert!(state.retained_bytes() > before + 49000);
     }
 
     fn keyed(threads: Vec<Arc<Thread>>) -> HashMap<String, Arc<Thread>> {

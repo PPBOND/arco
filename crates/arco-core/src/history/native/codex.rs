@@ -1,13 +1,13 @@
 use std::{borrow::Cow, collections::HashSet, io::Read};
 
-use rusqlite::{Connection, OptionalExtension, Row};
-use serde_json::json;
 use arco_agent_api::{ItemDraft, Transcript, codex_internal_source, codex_web_source};
 use arco_proto::{
     ContentBlock, Item, ItemKind, StopReason, ThreadUsage, TokenUsage, ToolCall, ToolContent,
     ToolKind, ToolStatus, rpc::ThreadItemsResult,
 };
 use arco_store_antigravity::sqlite::open_readonly_cancellable;
+use rusqlite::{Connection, OptionalExtension, Row};
+use serde_json::json;
 
 use super::*;
 use crate::history::record_mark;
@@ -602,78 +602,15 @@ pub(in crate::history) fn fallback(
     projection_error.map_or(Ok(None), Err)
 }
 
-/// The Codex history database reader kept between pages while the user scrolls back, so a page
-/// neither lists `~/.codex` nor reopens SQLite. Only a WAL-mode reader is kept: an immutable one
-/// assumes the file never changes, which stops holding as soon as Codex writes again.
-struct PageReader {
-    root: PathBuf,
-    path: PathBuf,
-    conn: Connection,
-    used: std::time::Instant,
-}
-
-impl PageReader {
-    /// Codex removes the WAL when its last connection closes; a reader opened against the old one
-    /// is then dropped rather than trusted.
-    fn wal_present(&self) -> bool {
-        let mut wal = self.path.clone().into_os_string();
-        wal.push("-wal");
-        Path::new(&wal).is_file()
-    }
-}
-
-static PAGE_READER: std::sync::Mutex<Option<PageReader>> = std::sync::Mutex::new(None);
-const PAGE_READER_IDLE: std::time::Duration = std::time::Duration::from_secs(5);
-
-fn page_reader(root: &Path) -> Result<Option<PageReader>> {
-    let kept = PAGE_READER.lock().unwrap().take();
-    if let Some(reader) = kept.filter(|reader| {
-        reader.root == root && reader.used.elapsed() < PAGE_READER_IDLE && reader.wal_present()
-    }) {
-        return Ok(Some(reader));
-    }
-    let Some(path) = databases(root)?.history else {
-        return Ok(None);
-    };
-    let conn = open_readonly(&path).map_err(internal)?;
-    Ok(Some(PageReader {
-        root: root.to_owned(),
-        path,
-        conn,
-        used: std::time::Instant::now(),
-    }))
-}
-
-fn keep_page_reader(mut reader: PageReader) {
-    let wal = reader
-        .conn
-        .query_row("PRAGMA journal_mode", [], |row| row.get::<_, String>(0))
-        .is_ok_and(|mode| mode.eq_ignore_ascii_case("wal"));
-    if wal && reader.wal_present() {
-        reader.used = std::time::Instant::now();
-        *PAGE_READER.lock().unwrap() = Some(reader);
-    }
-}
-
-pub(in crate::history) fn projection_page(
-    root: &Path,
-    id: &str,
-    before: u64,
-    limit: usize,
-) -> Result<Option<ThreadItemsResult>> {
-    let Some(reader) = page_reader(root)? else {
-        return Ok(None);
-    };
-    let page = read_projection_page(&reader.conn, id, before, limit)?;
-    keep_page_reader(reader);
-    Ok(Some(page))
-}
+mod cache;
+pub(crate) use cache::ProjectionCache;
 
 fn read_projection_page(
     conn: &Connection,
     id: &str,
     before: u64,
     limit: usize,
+    defer: bool,
 ) -> Result<ThreadItemsResult> {
     let mut stmt = conn
         .prepare_cached(
@@ -692,7 +629,7 @@ fn read_projection_page(
     let mut has_more = false;
     while let Some(row) = rows.next().map_err(internal)? {
         arco_agent_api::blocking::check()?;
-        let Some(draft) = projection_item(row)? else {
+        let Some(draft) = projection_item(row, defer)? else {
             continue;
         };
         if items.len() == limit {
@@ -720,78 +657,6 @@ struct SearchHeader<'a> {
     id: Cow<'a, str>,
     #[serde(borrow, default)]
     text: Cow<'a, str>,
-}
-
-pub(in crate::history) fn projection_find(
-    root: &Path,
-    id: &str,
-    query: &str,
-) -> Result<Option<arco_proto::rpc::ThreadFindResult>> {
-    use crate::sessions::{MessageSearch, message_text};
-
-    let Some(path) = databases(root)?.history else {
-        return Ok(None);
-    };
-    let mut matches = Vec::new();
-    if let Some(mut search) = MessageSearch::new(query) {
-        let conn = open_readonly(&path).map_err(internal)?;
-        // Codex records each item's type in its own column. Reading only messages leaves tool
-        // payloads, often most of a thread's bytes, unread; rows without a type yet are checked
-        // below as before.
-        let typed = conn
-            .query_row(
-                "SELECT 1 FROM pragma_table_info('thread_items') WHERE name='item_type'",
-                [],
-                |_| Ok(()),
-            )
-            .optional()
-            .map_err(internal)?
-            .is_some();
-        let mut stmt = conn
-            .prepare(if typed {
-                "SELECT item_json, rollout_ordinal FROM thread_items
-             WHERE thread_id=?1 AND rollout_ordinal >= 0
-                   AND item_type IN ('agentMessage', 'userMessage', '')
-             ORDER BY rollout_ordinal"
-            } else {
-                "SELECT item_json, rollout_ordinal FROM thread_items
-             WHERE thread_id=?1 AND rollout_ordinal >= 0
-             ORDER BY rollout_ordinal"
-            })
-            .map_err(internal)?;
-        let mut rows = stmt.query([id]).map_err(internal)?;
-        while let Some(row) = rows.next().map_err(internal)? {
-            arco_agent_api::blocking::check()?;
-            let raw = row
-                .get_ref(0)
-                .and_then(|value| Ok(value.as_str()?))
-                .map_err(internal)?;
-            if !search.may_match_json(raw) {
-                continue;
-            }
-            // Tool payloads can be much larger than a message. The header skips them
-            // without allocating their contents or making SQLite parse the same JSON.
-            let ordinal =
-                u64::try_from(row.get::<_, i64>(1).map_err(internal)?).map_err(internal)? + 1;
-            let found = match serde_json::from_str::<SearchHeader<'_>>(raw) {
-                Ok(header) if header.kind == "agentMessage" && !header.id.trim().is_empty() => {
-                    search.find(&header.id, ordinal, &header.text)
-                }
-                Ok(header) if header.kind != "userMessage" => None,
-                _ => serde_json::from_str(raw)
-                    .ok()
-                    .and_then(|item| projected_item(item, None, None, false))
-                    .and_then(|item| {
-                        let text = message_text(&item.kind)?;
-                        search.find(&item.id, ordinal, &text)
-                    }),
-            };
-            if let Some(found) = found {
-                matches.push(found);
-            }
-        }
-    }
-    Ok(Some(arco_proto::rpc::ThreadFindResult { matches }))
 }
 
 fn state_rollout(root: &Path, id: &str, profile: bool) -> Result<Option<PathBuf>> {
@@ -1147,7 +1012,7 @@ fn read_projection(conn: &Connection, id: &str) -> Result<Transcript> {
     let mut items = Vec::new();
     while let Some(row) = rows.next().map_err(internal)? {
         arco_agent_api::blocking::check()?;
-        if let Some(item) = projection_item(row)? {
+        if let Some(item) = projection_item(row, false)? {
             items.push(item);
         }
     }
@@ -1157,23 +1022,111 @@ fn read_projection(conn: &Connection, id: &str) -> Result<Transcript> {
     })
 }
 
-fn projection_item(row: &Row<'_>) -> Result<Option<ItemDraft>> {
+/// Inspect a large command without materializing its escaped log. Unknown shapes,
+/// ambiguous lengths, whitespace-only values and unfinished commands take the normal path.
+#[derive(serde::Deserialize)]
+struct OutputProbe<'a> {
+    #[serde(flatten)]
+    fields: serde_json::Map<String, Value>,
+    #[serde(rename = "aggregatedOutput", borrow)]
+    output: &'a serde_json::value::RawValue,
+}
+
+fn command_summary(raw: &str) -> Option<Value> {
+    use crate::sessions::INLINE_OUTPUT_BYTES;
+    if raw.len() <= INLINE_OUTPUT_BYTES {
+        return None;
+    }
+    let probe = serde_json::from_str::<OutputProbe<'_>>(raw).ok()?;
+    let fields = Value::Object(probe.fields);
+    if fields["type"] != "commandExecution"
+        || matches!(
+            fields["status"].as_str(),
+            Some("inProgress" | "in_progress")
+        )
+    {
+        return None;
+    }
+    let token = probe.output.get();
+    let body = token.strip_prefix('"')?.strip_suffix('"')?;
+    // Each ordinary escape removes one byte. Counting even escaped backslashes
+    // is a lower bound, so a short decoded value can never be deferred here.
+    if body.len() <= INLINE_OUTPUT_BYTES
+        || body.contains("\\u")
+        || body.len() - memchr::memchr_iter(b'\\', body.as_bytes()).count() <= INLINE_OUTPUT_BYTES
+        || body.trim_start().chars().next().is_none_or(|ch| ch == '\\')
+    {
+        return None;
+    }
+    Some(fields)
+}
+
+fn projection_item(row: &Row<'_>, defer: bool) -> Result<Option<ItemDraft>> {
     let raw = row
         .get_ref(0)
         .and_then(|value| Ok(value.as_str()?))
         .map_err(internal)?;
-    let Ok(mut raw) = serde_json::from_str::<Value>(raw) else {
+    // Most rows are plain answers. Avoid a dynamic map and its field-name
+    // allocations. The common decoder below still handles every other shape.
+    if raw.len() < crate::sessions::INLINE_OUTPUT_BYTES && raw.contains("\"agentMessage\"") {
+        if let Ok(header) = serde_json::from_str::<SearchHeader<'_>>(raw) {
+            if header.kind == "agentMessage"
+                && !header.id.trim().is_empty()
+                && !header.text.trim().is_empty()
+            {
+                return Ok(Some(ItemDraft {
+                    id: header.id.into_owned(),
+                    ts: row.get(2).map_err(internal)?,
+                    turn_id: row.get(1).map_err(internal)?,
+                    kind: ItemKind::AgentMessage {
+                        text: header.text.into_owned(),
+                        streaming: false,
+                    },
+                }));
+            }
+        }
+    }
+    let summary = defer.then(|| command_summary(raw)).flatten();
+    let omitted = summary.is_some();
+    let Some(mut raw) = summary.or_else(|| serde_json::from_str::<Value>(raw).ok()) else {
         return Ok(None);
     };
     if let Some(completed) = row.get::<_, Option<i64>>(3).map_err(internal)? {
         raw["completedAtMs"] = json!(completed);
     }
-    Ok(projected_item(
+    let mut draft = projected_item(
         raw,
         row.get(2).map_err(internal)?,
         row.get(1).map_err(internal)?,
         true,
-    ))
+    );
+    if let Some(ItemDraft {
+        kind: ItemKind::ToolCall(tool),
+        ..
+    }) = &mut draft
+    {
+        if defer
+            && matches!(
+                tool.status,
+                ToolStatus::Completed | ToolStatus::Failed | ToolStatus::Cancelled
+            )
+        {
+            for block in &mut tool.content {
+                if let ToolContent::Terminal {
+                    output,
+                    output_deferred,
+                    ..
+                } = block
+                {
+                    if omitted || output.len() > crate::sessions::INLINE_OUTPUT_BYTES {
+                        *output = String::new();
+                        *output_deferred = Some(true);
+                    }
+                }
+            }
+        }
+    }
+    Ok(draft)
 }
 
 fn take_text(raw: &mut Value, key: &str) -> Option<String> {
@@ -1593,7 +1546,11 @@ mod tests {
         token.scope(|| {
             token.cancel();
             assert!(databases(root.path()).is_err());
-            assert!(projection_find(root.path(), "missing", "test").is_err());
+            assert!(
+                ProjectionCache::default()
+                    .find(root.path(), "missing", "test")
+                    .is_err()
+            );
         });
     }
 
@@ -1861,6 +1818,57 @@ mod tests {
     }
 
     #[test]
+    fn projected_output_respects_decoded_bytes_status_and_expansion() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE thread_items(thread_id TEXT,rollout_ordinal INTEGER,item_json TEXT,turn_id TEXT,started_at_ms INTEGER,created_at_ms INTEGER,completed_at_ms INTEGER)").unwrap();
+        for (status, text, expected) in [
+            ("completed", "x".repeat(8192), false),
+            ("completed", "x".repeat(8193), true),
+            ("failed", "一".repeat(2800), true),
+            ("inProgress", "x".repeat(9000), false),
+            ("completed", "\\n".repeat(3500), false),
+            ("completed", "\n".repeat(9000), false),
+            ("completed", "x\n".repeat(5000), true),
+            ("completed", "x\n".repeat(4000), false),
+        ] {
+            let raw=json!({"id":"tool","type":"commandExecution","status":status,"aggregatedOutput":text,"command":"test","exitCode":0}).to_string();
+            conn.execute("DELETE FROM thread_items", []).unwrap();
+            conn.execute(
+                "INSERT INTO thread_items VALUES ('s',5,?1,'t',NULL,123,456)",
+                [&raw],
+            )
+            .unwrap();
+            let page = read_projection_page(&conn, "s", u64::MAX, 1, true).unwrap();
+            let full = read_projection_page(&conn, "s", u64::MAX, 1, false).unwrap();
+            let ItemKind::ToolCall(tool) = &page.items[0].kind else {
+                panic!()
+            };
+            let ToolContent::Terminal {
+                output_deferred,
+                output,
+                ..
+            } = &tool.content[0]
+            else {
+                panic!()
+            };
+            assert_eq!(*output_deferred, expected.then_some(true));
+            assert_eq!(
+                output,
+                if expected || text.trim().is_empty() {
+                    ""
+                } else {
+                    &text
+                }
+            );
+            assert_eq!(tool.input.as_ref().unwrap()["completedAtMs"], 456);
+            assert_eq!(page.items[0], crate::sessions::page_item(&full.items[0]));
+            if expected {
+                assert!(command_summary(&raw).is_some());
+            }
+        }
+    }
+
+    #[test]
     fn projection_pages_keep_sparse_ordinals_and_skip_unsupported_items() {
         let root = tempfile::tempdir().unwrap();
         let conn = Connection::open(root.path().join("thread_history_1.sqlite")).unwrap();
@@ -1888,7 +1896,8 @@ mod tests {
             )
             .unwrap();
         }
-        let page = projection_page(root.path(), "session", u64::MAX, 2)
+        let page = ProjectionCache::default()
+            .page(root.path(), "session", u64::MAX, 2, false)
             .unwrap()
             .unwrap();
         assert_eq!(
@@ -1899,7 +1908,8 @@ mod tests {
             [10, 11]
         );
         assert!(page.has_more);
-        let previous = projection_page(root.path(), "session", page.items[0].ordinal, 2)
+        let previous = ProjectionCache::default()
+            .page(root.path(), "session", page.items[0].ordinal, 2, false)
             .unwrap()
             .unwrap();
         assert_eq!(previous.items[0].ordinal, 4);
@@ -1926,7 +1936,8 @@ mod tests {
             )
             .unwrap();
         }
-        let page = projection_page(root.path(), "session", u64::MAX, 2)
+        let page = ProjectionCache::default()
+            .page(root.path(), "session", u64::MAX, 2, false)
             .unwrap()
             .unwrap();
         let ItemKind::UserMessage { content } = &page.items[0].kind else {
@@ -1936,13 +1947,15 @@ mod tests {
             matches!(&content[1], ContentBlock::Image { mime_type, data: Some(data), uri: None }
             if mime_type == "image/png" && data == "aW1hZ2U=")
         );
-        let visit = projection_find(root.path(), "session", "answer\näö")
+        let visit = ProjectionCache::default()
+            .find(root.path(), "session", "answer\näö")
             .unwrap()
             .unwrap();
         assert_eq!(visit.matches.len(), 1);
         assert_eq!(visit.matches[0].item_id, "user");
         assert_eq!(visit.matches[0].ordinal, 22);
-        let visit = projection_find(root.path(), "session", "Äö")
+        let visit = ProjectionCache::default()
+            .find(root.path(), "session", "Äö")
             .unwrap()
             .unwrap();
         assert_eq!(visit.matches.len(), 2);
@@ -1978,8 +1991,10 @@ mod tests {
             )
             .unwrap();
         }
+        let cache = ProjectionCache::default();
         let ordinals = |query: &str| {
-            projection_find(root.path(), "session", query)
+            cache
+                .find(root.path(), "session", query)
                 .unwrap()
                 .unwrap()
                 .matches

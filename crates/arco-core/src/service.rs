@@ -70,6 +70,8 @@ pub struct Core {
     pub(crate) history_edits: tokio::sync::RwLock<()>,
     #[cfg(feature = "codex")]
     pub(crate) history_reads: Arc<tokio::sync::Semaphore>,
+    #[cfg(feature = "codex")]
+    pub(crate) projections: Arc<crate::history::ProjectionCache>,
     git_context: review::ContextCache,
     git: Arc<git::Caches>,
     #[cfg(feature = "codex")]
@@ -173,6 +175,8 @@ impl Core {
             history_edits: tokio::sync::RwLock::default(),
             #[cfg(feature = "codex")]
             history_reads: Arc::new(tokio::sync::Semaphore::new(2)),
+            #[cfg(feature = "codex")]
+            projections: Arc::default(),
             git_context: review::ContextCache::default(),
             git: Arc::default(),
             #[cfg(feature = "codex")]
@@ -796,6 +800,8 @@ impl Core {
             tokio::time::sleep(Duration::from_secs(5)).await;
             let minutes = self.home.settings().idle_release_minutes;
             let idle = (minutes != 0).then(|| Duration::from_secs(u64::from(minutes) * 60));
+            #[cfg(feature = "codex")]
+            self.projections.expire();
             self.sessions
                 .maintenance(idle, &self.unread_completed())
                 .await;
@@ -2035,18 +2041,14 @@ impl Core {
     }
 
     pub(crate) fn active_threads(&self) -> Result<ThreadsListResult> {
+        let ids = self.sessions.active_ids();
         let threads = self
             .store
-            .active_roots()?
+            .lookup_catalog(&ids)?
             .into_iter()
-            .filter(|thread| !self.thread_deleted(&thread.id))
+            .filter(|thread| thread.parent.is_none() && !self.thread_deleted(&thread.id))
             .map(|thread| self.overlay_with_live(thread))
-            .filter(|thread| {
-                matches!(
-                    thread.status,
-                    ThreadStatus::Running | ThreadStatus::AwaitingInput
-                ) || (thread.status == ThreadStatus::Error && thread.unseen_failure_id.is_some())
-            })
+            .filter(crate::sessions::is_active_summary)
             .collect();
         Ok(ThreadsListResult {
             threads,

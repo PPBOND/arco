@@ -5,9 +5,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use serde_json::Value;
 use arco_agent_api::{Result, SessionRecord};
 use arco_proto::ThreadSource;
+use serde_json::Value;
 
 use super::{Fingerprint, file_mark, modified_ms};
 use crate::internal;
@@ -398,10 +398,9 @@ fn claude_record(path: &Path, id: String) -> Result<Option<SessionRecord>> {
 }
 
 #[cfg(feature = "codex")]
-pub(super) use codex::{
-    fallback as codex_fallback, projection_find as codex_projection_find,
-    projection_page as codex_projection_page, usage as codex_usage,
-};
+pub(crate) use codex::ProjectionCache;
+#[cfg(feature = "codex")]
+pub(super) use codex::{fallback as codex_fallback, usage as codex_usage};
 
 #[cfg(feature = "codex")]
 mod codex;

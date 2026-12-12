@@ -5,7 +5,7 @@ use std::{
 };
 
 use arco_agent_api::{AgentError, Result};
-use arco_proto::{Item, ItemKind, PROTOCOL_VERSION, ToolContent, ToolStatus, rpc::*};
+use arco_proto::{PROTOCOL_VERSION, rpc::*};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, value::RawValue};
 use tokio::sync::watch;
@@ -181,10 +181,13 @@ pub(super) async fn open_thread(
     params: Value,
 ) -> Result<ThreadOpenResult> {
     let params: ThreadOpenParams = parse(params)?;
-    let (mut snapshot, thread) = core.open(&params.thread_id, params.limit).await?;
-    if params.defer_terminal_output == Some(true) {
-        defer_terminal_output(&mut snapshot.items);
-    }
+    let (snapshot, thread) = core
+        .open_with_output(
+            &params.thread_id,
+            params.limit,
+            params.defer_terminal_output == Some(true),
+        )
+        .await?;
     connection.subscribe(params.thread_id, thread, snapshot.seq);
     Ok(snapshot)
 }
@@ -195,12 +198,7 @@ pub(super) async fn thread_items(
     params: Value,
 ) -> Result<ThreadItemsResult> {
     let params: ThreadItemsParams = parse(params)?;
-    let defer = params.defer_terminal_output == Some(true);
-    let mut page = core.thread_page(params).await?;
-    if defer {
-        defer_terminal_output(&mut page.items);
-    }
-    Ok(page)
+    core.thread_page(params).await
 }
 
 async fn call(
@@ -835,34 +833,6 @@ fn voice_model_params_allow_legacy_and_targeted_requests() {
     }
     let params = parse::<VoiceModelParams>(json!({"modelId": "qwen3-asr"})).unwrap();
     assert_eq!(params.model_id.as_deref(), Some("qwen3-asr"));
-}
-
-fn defer_terminal_output(items: &mut [Item]) {
-    const INLINE_OUTPUT_BYTES: usize = 8 * 1024;
-    for item in items {
-        let ItemKind::ToolCall(tool) = &mut item.kind else {
-            continue;
-        };
-        if !matches!(
-            tool.status,
-            ToolStatus::Completed | ToolStatus::Failed | ToolStatus::Cancelled
-        ) {
-            continue;
-        }
-        for block in &mut tool.content {
-            if let ToolContent::Terminal {
-                output,
-                output_deferred,
-                ..
-            } = block
-            {
-                if output.len() > INLINE_OUTPUT_BYTES {
-                    *output = String::new();
-                    *output_deferred = Some(true);
-                }
-            }
-        }
-    }
 }
 
 fn output(value: impl Serialize) -> Result<Box<RawValue>> {

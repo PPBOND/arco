@@ -506,21 +506,6 @@ impl Index {
         )
     }
 
-    pub fn active_roots(&self) -> Result<Vec<ThreadSummary>> {
-        let conn = self.0.lock().unwrap();
-        let mut stmt = conn
-            .prepare_cached(&format!(
-                "SELECT json_set(a.summary,'$.archived',json(iif(t.archived,'true','false'))), l.data, (SELECT count(*) FROM links WHERE parent=t.id), t.internal
-                 FROM attached a CROSS JOIN threads t ON t.id=a.id LEFT JOIN links l ON l.child=t.id
-                 WHERE l.parent IS NULL AND {VISIBLE_HISTORY}
-                   AND (a.summary->>'status' IN ('running','awaiting_input')
-                        OR (a.summary->>'status'='error' AND a.summary->>'unseenFailureId' IS NOT NULL))
-                 ORDER BY t.updated DESC,t.id"
-            ))
-            .map_err(internal)?;
-        collect(&mut stmt, [], row_summary)
-    }
-
     pub fn sync_deepseek_archive(&self, archived: &HashSet<String>) -> Result<Vec<ThreadSummary>> {
         let mut conn = self.0.lock().unwrap();
         cancellable_transaction(&mut conn, |tx| {
@@ -901,18 +886,26 @@ impl Index {
         };
         // Title rows weigh three times a message; a fresh thread weighs up to twice an old one,
         // halfway there after RECENCY_MS; an archived thread weighs half as much.
+        // Negative rowids are titles. Reduce to one title and one body row per
+        // thread before looking up message IDs. SQLite takes the bare row_id
+        // from the row supplying the sole min() in each group. The snippet
+        // can come from the title even when the jump target is a body hit.
         let mut stmt = conn
             .prepare_cached(&format!(
                 "WITH overlay AS MATERIALIZED (SELECT key, value FROM json_each(?2)),
                 hits AS MATERIALIZED (
                 SELECT messages.thread, messages.rowid AS row_id,
-                    bm25(messages, 0.0, 3.0, 1.0) AS score, i.item
-                FROM messages LEFT JOIN message_items i ON i.row_id=messages.rowid
-                WHERE messages MATCH ?1
-             ), best AS (SELECT thread, min(score) AS score, row_id FROM hits GROUP BY thread),
-             targets AS (SELECT thread, item, min(score) FROM hits WHERE item IS NOT NULL GROUP BY thread)
+                    bm25(messages, 0.0, 3.0, 1.0) AS score
+                FROM messages WHERE messages MATCH ?1
+             ), winners AS (
+                SELECT thread, row_id, min(score) AS score FROM hits GROUP BY thread, row_id>0
+             ), best AS (
+                SELECT thread, row_id, min(score) AS score,
+                       sum(row_id) FILTER (WHERE row_id>0) AS body_id
+                FROM winners GROUP BY thread
+             )
              SELECT {summary}, best.row_id, targets.item FROM best JOIN threads t ON t.id=best.thread
-             LEFT JOIN targets ON targets.thread=best.thread
+             LEFT JOIN message_items targets ON targets.row_id=best.body_id
              LEFT JOIN links l ON l.child=t.id
              LEFT JOIN overlay o ON o.key=t.id
              WHERE (?3 IS NULL OR t.agent=?3) AND (?4 IS NULL OR l.parent=?4)

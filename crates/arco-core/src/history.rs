@@ -31,7 +31,7 @@ use crate::{
 
 mod native;
 #[cfg(feature = "codex")]
-pub(crate) use native::thread_home;
+pub(crate) use native::{ProjectionCache, thread_home};
 
 #[cfg(all(
     test,
@@ -1325,15 +1325,17 @@ impl Core {
         summary: &ThreadSummary,
         before: u64,
         limit: usize,
+        defer: bool,
     ) -> Option<ThreadItemsResult> {
         #[cfg(feature = "codex")]
         {
             let (root, _) = self.history_projection(summary).await?;
             let id = summary.native_id.clone();
+            let cache = self.projections.clone();
             blocking_history(
                 self.history_reads.clone(),
                 job("page", &summary.agent_id, Some(&summary.id)),
-                move || native::codex_projection_page(&root, &id, before, limit),
+                move || cache.page(&root, &id, before, limit, defer),
             )
             .await
             .ok()
@@ -1341,7 +1343,7 @@ impl Core {
         }
         #[cfg(not(feature = "codex"))]
         {
-            let _ = (summary, before, limit);
+            let _ = (summary, before, limit, defer);
             None
         }
     }
@@ -1356,10 +1358,11 @@ impl Core {
             let (root, _) = self.history_projection(summary).await?;
             let id = summary.native_id.clone();
             let query = query.to_owned();
+            let cache = self.projections.clone();
             blocking_history(
                 self.history_reads.clone(),
                 job("find", &summary.agent_id, Some(&summary.id)),
-                move || native::codex_projection_find(&root, &id, &query),
+                move || cache.find(&root, &id, &query),
             )
             .await
             .ok()
@@ -2729,7 +2732,10 @@ mod tests {
             let (owner, cached) = core.codex_location(&thread).await.unwrap().unwrap();
             assert_eq!(owner, root.path().join(text));
             assert_eq!(cached, Some(Vec::new()));
-            let page = core.read_history_page(&thread, u64::MAX, 1).await.unwrap();
+            let page = core
+                .read_history_page(&thread, u64::MAX, 1, false)
+                .await
+                .unwrap();
             assert_eq!(page.items[0].id, text);
             let hits = core.find_history_projection(&thread, text).await.unwrap();
             assert_eq!(hits.matches.len(), 1);

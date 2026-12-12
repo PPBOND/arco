@@ -29,3 +29,10 @@ opt-level = 2
 
 [profile.release.package.cpui-render]
 opt-level = 2
+
+# History projection, search and wire encoding dominate large response pages.
+[profile.release.package.arco-core]
+opt-level = 2
+
+[profile.release.package.serde_json]
+opt-level = 2
