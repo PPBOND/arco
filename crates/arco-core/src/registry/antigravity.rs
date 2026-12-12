@@ -174,6 +174,15 @@ impl Agent for Antigravity {
         self.acp.prepare_options_on_cache_miss()
     }
 
+    async fn warm_draft(
+        &self,
+        cwd: Option<&Path>,
+        native_id: Option<&str>,
+        options: &BTreeMap<String, String>,
+    ) -> Result<()> {
+        self.acp.warm_draft(cwd, native_id, options).await
+    }
+
     async fn options(
         &self,
         cwd: Option<&Path>,

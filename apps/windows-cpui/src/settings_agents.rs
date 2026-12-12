@@ -8,10 +8,10 @@ use std::path::PathBuf;
 
 const PICK_CODEX_HOME: &str = "settings-codex-folder";
 
-struct ProfileChoice {
-    id: String,
-    name: String,
-    home: PathBuf,
+pub(crate) struct ProfileChoice {
+    pub id: String,
+    pub name: String,
+    pub home: PathBuf,
 }
 
 #[derive(Default)]
@@ -23,9 +23,11 @@ pub(crate) struct CodexProfiles {
 impl CodexProfiles {
     // Directory aliases and the current account must be resolved off the render thread.
     fn scan(&mut self, ui: &Ui<'_>, settings: &Value, picked: Option<PathBuf>) {
-        let Ok(settings) = serde_json::from_value::<arco_proto::rpc::Settings>(settings.clone())
-        else {
-            return;
+        // Only launch settings affect profile discovery. An unrelated preference
+        // should never prevent an account from appearing in the picker.
+        let settings = arco_proto::rpc::Settings {
+            agents: serde_json::from_value(settings["agents"].clone()).unwrap_or_default(),
+            ..Default::default()
         };
         let (send, receive) = std::sync::mpsc::sync_channel(1);
         let wake = ui.waker();
@@ -204,10 +206,15 @@ pub(crate) fn limit_reset(reset: Option<i64>, now: i64) -> String {
     }
 }
 impl Conversation {
-    fn codex_profile_picker(&mut self, ui: &mut Ui<'_>) {
-        let picked = ui
-            .file_dialog_result(PICK_CODEX_HOME)
-            .and_then(|paths| paths.first().cloned());
+    pub(crate) fn discover_codex_profiles(&mut self, ui: &Ui<'_>, picked: Option<PathBuf>) {
+        if self
+            .product
+            .app_info
+            .as_ref()
+            .is_some_and(|info| info.remote_client)
+        {
+            return;
+        }
         let state = &mut self.product.codex_profiles;
         if picked.is_some() || (state.loading.is_none() && state.choices.is_none()) {
             state.scan(ui, &self.product.settings, picked);
@@ -228,8 +235,32 @@ impl Conversation {
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
+    }
+
+    pub(crate) fn available_codex_profiles(&self) -> impl Iterator<Item = &ProfileChoice> {
+        self.product
+            .codex_profiles
+            .choices
+            .iter()
+            .flatten()
+            .filter(|choice| {
+                !self
+                    .product
+                    .app_info
+                    .as_ref()
+                    .is_some_and(|info| info.remote_client)
+                    && self.product.settings["agents"][&choice.id].is_null()
+                    && !self.product.agents.iter().any(|a| a.id == choice.id)
+            })
+    }
+
+    fn codex_profile_picker(&mut self, ui: &mut Ui<'_>) {
+        let picked = ui
+            .file_dialog_result(PICK_CODEX_HOME)
+            .and_then(|paths| paths.first().cloned());
+        self.discover_codex_profiles(ui, picked);
         let mut add = None;
-        let agents = &self.product.settings["agents"];
+        let state = &self.product.codex_profiles;
         divider(ui);
         ui.column().w_fill().px(16).py(10).gap(8).children(|ui| {
             ui.row().w_fill().gap(8).items_center().children(|ui| {
@@ -248,12 +279,7 @@ impl Conversation {
                     ui.show_file_dialog(PICK_CODEX_HOME, cpui::FileDialog::open_folder());
                 }
             });
-            for choice in state
-                .choices
-                .iter()
-                .flatten()
-                .filter(|c| agents[&c.id].is_null())
-            {
+            for choice in self.available_codex_profiles() {
                 ui.key(&choice.id, |ui| {
                     ui.row().w_fill().gap(8).items_center().children(|ui| {
                         assets::project_folder(ui, 18.);

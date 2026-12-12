@@ -1147,6 +1147,18 @@ async fn antigravity_turbo_mode() {
     let mut spec = SpawnSpec::new(env::current_exe().unwrap());
     spec.args = vec!["--agent".into(), "antigravity-turbo".into()];
     let agent = AcpAgent::new("antigravity", "Antigravity", spec);
+    let selected = BTreeMap::new();
+    agent.warm_draft(None, None, &selected).await.unwrap();
+    assert!(agent.runtime_running());
+    let connection = agent.wire_log().await.unwrap();
+    agent.warm_draft(None, None, &selected).await.unwrap();
+    assert!(connection.snapshot().iter().all(|row| {
+        !row.text.contains("session/new") && !row.text.contains("session/prompt")
+    }));
+    assert!(std::sync::Arc::ptr_eq(
+        &connection,
+        &agent.wire_log().await.unwrap()
+    ));
     let prepared = agent.prepare_options(None, &BTreeMap::new()).await.unwrap();
     let mode = prepared
         .options

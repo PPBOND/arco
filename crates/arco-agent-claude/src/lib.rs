@@ -5,6 +5,7 @@ use std::{
     io,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, Weak},
+    time::{Duration, Instant},
 };
 
 use arco_agent_api::{
@@ -23,10 +24,32 @@ mod session;
 
 use session::{ClaudeSession, LaunchMode};
 
+const DRAFT_TTL: Duration = Duration::from_secs(60);
+type ReadySession = (
+    Arc<ClaudeSession>,
+    tokio::sync::mpsc::UnboundedReceiver<arco_agent_api::SessionEvent>,
+);
+
+// Claude has one process per conversation. A send may claim the in-flight handshake,
+// but only for the same working directory and the exact launch options.
+struct Prepared {
+    created: Instant,
+    cwd: PathBuf,
+    options: BTreeMap<String, String>,
+    ready: tokio::sync::oneshot::Receiver<ReadySession>,
+}
+
+impl Prepared {
+    fn matches(&self, cwd: &Path, options: &BTreeMap<String, String>) -> bool {
+        self.created.elapsed() < DRAFT_TTL && self.cwd == cwd && &self.options == options
+    }
+}
+
 pub struct ClaudeAgent {
     spec: Option<SpawnSpec>,
     projects: PathBuf,
     sessions: Mutex<Vec<Weak<ClaudeSession>>>,
+    prepared: Mutex<Option<Prepared>>,
     history: Arc<history::Cache>,
 }
 
@@ -52,6 +75,7 @@ impl Default for ClaudeAgent {
             spec: executable.map(SpawnSpec::new),
             projects: config.map(|dir| dir.join("projects")).unwrap_or_default(),
             sessions: Mutex::default(),
+            prepared: Mutex::default(),
             history: Arc::default(),
         }
     }
@@ -67,6 +91,7 @@ impl ClaudeAgent {
             spec,
             projects: projects.into(),
             sessions: Mutex::default(),
+            prepared: Mutex::default(),
             history: Arc::default(),
         }
     }
@@ -367,10 +392,58 @@ impl Agent for ClaudeAgent {
         disk(move || history::read(&root, &id, &history::Cache::disabled()).map(Some)).await
     }
 
-    async fn start(&self, req: StartRequest, sink: EventSink) -> Result<Arc<dyn Session>> {
+    async fn warm_draft(
+        &self,
+        cwd: Option<&Path>,
+        native_id: Option<&str>,
+        options: &BTreeMap<String, String>,
+    ) -> Result<()> {
+        let Some(cwd) = cwd.filter(|_| native_id.is_none()) else {
+            return Ok(());
+        };
+        let (send, ready) = tokio::sync::oneshot::channel();
+        {
+            let mut slot = self.prepared.lock().unwrap();
+            if slot.as_ref().is_some_and(|p| p.matches(cwd, options)) {
+                return Ok(());
+            }
+            *slot = Some(Prepared {
+                created: Instant::now(),
+                cwd: cwd.to_owned(),
+                options: options.clone(),
+                ready,
+            });
+        }
+        let (sink, events) = tokio::sync::mpsc::unbounded_channel();
         let session = self
-            .launch(uuid()?, Some(req.cwd), LaunchMode::New, req.options, sink)
+            .launch(
+                uuid()?,
+                Some(cwd.to_owned()),
+                LaunchMode::New,
+                options.clone(),
+                sink,
+            )
             .await?;
+        // If the slot expired or was replaced, release the unclaimed process.
+        if let Err((session, _)) = send.send((session, events)) {
+            session.detach().await;
+        }
+        Ok(())
+    }
+
+    async fn start(&self, req: StartRequest, sink: EventSink) -> Result<Arc<dyn Session>> {
+        let prepared = self.prepared.lock().unwrap().take();
+        let ready = match prepared {
+            Some(p) if p.matches(&req.cwd, &req.options) => p.ready.await.ok(),
+            _ => None,
+        };
+        let session = if let Some((session, events)) = ready.filter(|(s, _)| !s.closed()) {
+            session.activate(sink, events);
+            session
+        } else {
+            self.launch(uuid()?, Some(req.cwd), LaunchMode::New, req.options, sink)
+                .await?
+        };
         if let Err(error) = session.send(req.content).await {
             session.detach().await;
             return Err(error);
@@ -444,7 +517,18 @@ impl Agent for ClaudeAgent {
             .await?)
     }
 
+    async fn maintain(&self) {
+        let mut slot = self.prepared.lock().unwrap();
+        if slot
+            .as_ref()
+            .is_some_and(|p| p.created.elapsed() >= DRAFT_TTL)
+        {
+            *slot = None;
+        }
+    }
+
     async fn shutdown(&self) {
+        self.prepared.lock().unwrap().take();
         let sessions = std::mem::take(&mut *self.sessions.lock().unwrap());
         for session in sessions.into_iter().filter_map(|session| session.upgrade()) {
             session.detach().await;

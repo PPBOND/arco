@@ -135,6 +135,8 @@ enum ExitAction {
 #[derive(Default)]
 struct Conversation {
     core: std::sync::Weak<arco_core::Core>,
+    core_runtime: Option<tokio::runtime::Handle>,
+    draft_warmup: Option<chat::DraftWarmup>,
     product: application::Product,
     workspace: workspace::Workspace,
     child: child::State,
@@ -586,7 +588,11 @@ impl Conversation {
                     self.status = message;
                 }
             }
-            Update::Core(core) => self.core = core,
+            Update::Core(core, runtime) => {
+                self.core = core;
+                self.core_runtime = Some(runtime);
+                self.draft_warmup = None;
+            }
             Update::Badge(count) => self.product.host_badge = count,
             Update::Language(language) => {
                 self.product.host_language = Some(assets::language(

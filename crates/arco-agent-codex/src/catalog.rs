@@ -34,7 +34,14 @@ impl Catalog {
         let permissions = pages(app, "permissionProfile/list", params.clone());
         let config = app.call("config/read", params);
         let (models, modes, permissions, config, requirements) = tokio::try_join!(
-            pages(app, "model/list", json!({})),
+            async {
+                let prepared = app.prepared_models.lock().await.take();
+                if let Some((_, list)) = prepared.filter(|(at, _)| at.elapsed() < super::MODEL_TTL)
+                {
+                    return Ok(list);
+                }
+                pages(app, "model/list", json!({})).await
+            },
             async { Ok(app.call("collaborationMode/list", json!({})).await.ok()) },
             async { Ok(permissions.await.unwrap_or_default()) },
             async { Ok(config.await.ok()) },

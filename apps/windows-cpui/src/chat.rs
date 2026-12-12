@@ -2,6 +2,84 @@ use crate::{Conversation, application::Pending, assets};
 use arco_proto::{ContentBlock, Question, RequestBody, RequestResolution, ThreadStatus};
 use cpui::{Key, Ui};
 use serde_json::json;
+use std::time::{Duration, Instant};
+
+pub(crate) struct DraftWarmup {
+    generation: u64,
+    agent: String,
+    cwd: String,
+    options: std::collections::BTreeMap<String, String>,
+    at: Instant,
+}
+
+impl Conversation {
+    /// Start only the runtime the user is composing for, never every installed agent.
+    fn warm_typed_draft(&mut self) {
+        let (Some(runtime), Some(core)) = (&self.core_runtime, self.core.upgrade()) else {
+            return;
+        };
+        let Some(agent) = self.composer_agent() else {
+            return;
+        };
+        let thread = self.product.thread.as_ref();
+        if !self.product.connected
+            || self.opening
+            || self.selecting_codex()
+            || self.wants_new_worktree()
+            || self.product.pending_sends.contains(&self.selected)
+            || self.product.recovery.contains_key(&self.selected)
+            || !agent.installed
+            || agent.error.is_some()
+            || agent.auth.state == arco_proto::AuthState::Required
+            || thread.is_some_and(|t| t.live || !t.resumable || t.id != self.selected)
+            || !matches!(agent.id.as_str(), "claude" | "antigravity" | "codex")
+                && !arco_core::registry::is_codex_profile(&agent.id)
+        {
+            return;
+        }
+        let cwd = thread
+            .and_then(|t| t.cwd.as_ref())
+            .unwrap_or(&self.product.cwd);
+        // A new scratch directory is only known after Send. Never resume a saved Claude
+        // session or start inside a worktree that has not yet been created.
+        if agent.id == "claude"
+            && (thread.is_some() || cwd.is_empty() || self.product.new_options.loading())
+        {
+            return;
+        }
+        let options = if agent.id == "claude" {
+            self.product.new_options.submitted(&self.product.options)
+        } else {
+            Default::default()
+        };
+        if self.draft_warmup.as_ref().is_some_and(|last| {
+            last.generation == self.generation
+                && last.agent == agent.id
+                && last.cwd == *cwd
+                && last.options == options
+                && last.at.elapsed() < Duration::from_secs(30)
+        }) {
+            return;
+        }
+        let id = agent.id.clone();
+        let native = thread.map(|t| t.native_id.clone());
+        let cwd = cwd.clone();
+        self.draft_warmup = Some(DraftWarmup {
+            generation: self.generation,
+            agent: id.clone(),
+            cwd: cwd.clone(),
+            options: options.clone(),
+            at: Instant::now(),
+        });
+        runtime.spawn(async move {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(10),
+                core.warm_draft(&id, &cwd, native.as_deref(), &options),
+            )
+            .await;
+        });
+    }
+}
 
 #[path = "composer_style.rs"]
 mod composer_style;
@@ -1929,6 +2007,10 @@ impl Conversation {
                                     if creating {
                                         composer_style::busy(ui, assets::t("worktree.creating"));
                                     } else if show_send
+                                        && self.product.pending_sends.contains(&selected)
+                                    {
+                                        composer_style::busy(ui, &format!("{label}…"));
+                                    } else if show_send
                                         && composer_style::send(
                                             ui,
                                             label,
@@ -2003,6 +2085,14 @@ impl Conversation {
         self.product
             .attachments
             .restore_view(&selected, attachments, remove_attachment.is_some());
+        if draft_changed
+            && !send
+            && !creating
+            && !draft.trim().is_empty()
+            && selected == self.selected
+        {
+            self.warm_typed_draft();
+        }
         self.drafts.insert(selected.clone(), draft);
         if draft_changed {
             self.mark_draft(&selected);
@@ -2376,6 +2466,8 @@ impl Conversation {
     /// A new conversation's agent in the tray, as its icon and name; the list of agents opens
     /// above it.
     pub(crate) fn agent_picker(&mut self, ui: &mut Ui<'_>) {
+        self.discover_codex_profiles(ui, None);
+        let switching = self.selecting_codex();
         let agents: Vec<_> = self.product.usable_agents().cloned().collect();
         let Some(current) = agents
             .iter()
@@ -2387,7 +2479,11 @@ impl Conversation {
         let muted = ui.theme().muted_foreground;
         let hover = assets::color(&assets::current_palette()["accent"]);
         let size = ui.theme().text_size(13.);
-        let name = current.name.clone();
+        let name = if switching {
+            assets::t("common.loading").to_owned()
+        } else {
+            current.name.clone()
+        };
         let text = ui.font_system().measure(cpui::Font::ui(size), &name).ceil() + 1.;
         // px-2, the 16-pixel icon and a 6-pixel gap.
         let width = (8. + 16. + 6. + text + 8.).min(220.);
@@ -2423,7 +2519,11 @@ impl Conversation {
         let Some(trigger) = trigger else {
             return;
         };
+        if switching {
+            return;
+        }
         let mut next = None;
+        let mut enable = None;
         ui.popover(&trigger)
             .side(cpui::Side::Top)
             .align(cpui::Align::Start)
@@ -2444,16 +2544,43 @@ impl Conversation {
                         next = Some(agent.id.clone());
                         ui.close_popover();
                     }
+                    if agent.id == "codex" {
+                        // Offer discovered homes here too, before they have been registered.
+                        for profile in self.available_codex_profiles() {
+                            if ui
+                                .menu_item(&profile.name)
+                                .icon(&icon)
+                                .description(assets::t("settings.enabled"))
+                                .tooltip(profile.home.to_string_lossy())
+                                .clicked()
+                            {
+                                enable = Some((profile.id.clone(), profile.home.clone()));
+                                ui.close_popover();
+                            }
+                        }
+                    }
                 }
             });
-        if let Some(next) = next.filter(|next| *next != self.product.agent) {
-            #[cfg(windows)]
-            self.cancel_voice();
-            self.product.agent = next;
-            self.product.focus_composer = true;
-            self.pref("lastAgent", json!(self.product.agent));
-            self.load_options(false);
+        if let Some((profile, home)) = enable {
+            self.rpc(
+                "settings.update",
+                json!({"patch":{"agents":{(&profile):{"enabled":true,"env":{"CODEX_HOME":home}}}}}),
+                Pending::EnableCodex {
+                    profile,
+                    generation: self.generation,
+                },
+            );
+        } else if let Some(next) = next.filter(|next| *next != self.product.agent) {
+            self.select_new_agent(next);
         }
+    }
+    pub(crate) fn select_new_agent(&mut self, next: String) {
+        #[cfg(windows)]
+        self.cancel_voice();
+        self.product.agent = next;
+        self.product.focus_composer = true;
+        self.pref("lastAgent", json!(self.product.agent));
+        self.load_options(false);
     }
     fn option_controls(&mut self, ui: &mut Ui<'_>, budget: f32) {
         let options = std::mem::take(&mut self.product.options);

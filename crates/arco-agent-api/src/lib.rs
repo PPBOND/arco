@@ -4,13 +4,13 @@ use std::{
     sync::Arc,
 };
 
-use tokio::sync::mpsc;
 use arco_proto::{
     AgentInfo, ConfigCategory, ConfigOption, ContentBlock, HistoryEditCapabilities, ItemKind,
     MentionTarget, RequestResolution, SlashCommand, ThreadSource, ThreadStatus, ThreadUsage,
     ToolStatus,
     rpc::{AuthenticateResult, ErrorCode, RewindFilesResult, RpcError},
 };
+use tokio::sync::mpsc;
 
 pub use async_trait::async_trait;
 pub use wirelog::WireLog;
@@ -374,6 +374,16 @@ pub trait Agent: Send + Sync + 'static {
     }
     /// Start the shared runtime without creating a session or requesting a turn.
     async fn warm_runtime(&self) -> Result<()> {
+        Ok(())
+    }
+    /// Overlap startup with active typing. No prompt, attachment or turn is available here.
+    /// A native id denotes a saved thread, which must not be resumed speculatively.
+    async fn warm_draft(
+        &self,
+        _cwd: Option<&Path>,
+        _native_id: Option<&str>,
+        _options: &BTreeMap<String, String>,
+    ) -> Result<()> {
         Ok(())
     }
     /// Whether the agent's own process is running, so a protocol call needs no launch.

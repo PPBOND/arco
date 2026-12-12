@@ -1344,6 +1344,32 @@ impl Core {
         agent.warm_runtime().await
     }
 
+    /// Embedded desktop only. This hint carries no message content and never recovers
+    /// authentication, creates a scratch directory, or retries a turn.
+    pub async fn warm_draft(
+        &self,
+        agent_id: &str,
+        cwd: &str,
+        native_id: Option<&str>,
+        options: &BTreeMap<String, String>,
+    ) -> Result<()> {
+        self.check_agent_enabled(agent_id)?;
+        let registry = self.registry();
+        let agent = registry.get(agent_id)?;
+        let dir = if cwd.trim().is_empty() {
+            None
+        } else {
+            let path = PathBuf::from(cwd);
+            Some(
+                tokio::task::spawn_blocking(move || files::directory(&path))
+                    .await
+                    .map_err(internal)??,
+            )
+        };
+        let _guard = registry.enter(agent_id, true).await?;
+        agent.warm_draft(dir.as_deref(), native_id, options).await
+    }
+
     pub(crate) async fn agent_options(
         &self,
         params: AgentOptionsParams,

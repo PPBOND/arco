@@ -71,6 +71,14 @@ pub enum Pending {
         started: u64,
     },
     Option(OptionChange),
+    EnableCodex {
+        profile: String,
+        generation: u64,
+    },
+    SelectCodex {
+        profile: String,
+        generation: u64,
+    },
     Data(&'static str, u64, u64),
     InlineImage(crate::inline_images::Key),
     Blame {
@@ -1183,10 +1191,21 @@ impl Conversation {
             self.load_options(false);
         }
     }
-    pub(crate) fn new_agent_can_send(&self) -> bool {
-        self.product.usable_agents().any(|agent| {
-            agent.id == self.product.agent && agent.auth.state != arco_proto::AuthState::Required
+    pub(crate) fn selecting_codex(&self) -> bool {
+        self.product.pending.values().any(|pending| {
+            matches!(
+                pending,
+                Pending::EnableCodex { generation, .. } | Pending::SelectCodex { generation, .. }
+                    if *generation == self.generation
+            )
         })
+    }
+    pub(crate) fn new_agent_can_send(&self) -> bool {
+        !self.selecting_codex()
+            && self.product.usable_agents().any(|agent| {
+                agent.id == self.product.agent
+                    && agent.auth.state != arco_proto::AuthState::Required
+            })
     }
     fn new_permission_cwd(&self) -> String {
         if self.product.cwd.is_empty() {
@@ -1439,6 +1458,59 @@ impl Conversation {
                 revision,
                 started,
             } => self.receive_page(scope, revision, started, value),
+            Pending::EnableCodex {
+                profile,
+                generation,
+            } => {
+                self.fetch("settings.get", json!({}), "settings");
+                self.rpc(
+                    "agents.list",
+                    json!({}),
+                    Pending::SelectCodex {
+                        profile,
+                        generation,
+                    },
+                );
+            }
+            Pending::SelectCodex {
+                profile,
+                generation,
+            } => {
+                if generation != self.generation || !self.selected.is_empty() {
+                    return;
+                }
+                let info = serde_json::from_value::<Vec<AgentInfo>>(value["agents"].clone())
+                    .ok()
+                    .and_then(|agents| agents.into_iter().find(|a| a.id == profile));
+                let Some(info) = info else {
+                    self.report(format!("Codex · {}", assets::t("composer.unavailable")));
+                    return;
+                };
+                if let Some(entry) = self.product.agents.iter_mut().find(|a| a.id == profile) {
+                    *entry = info;
+                } else {
+                    self.product.agents.push(info);
+                }
+                self.product.sidebar_dirty = true;
+                if self
+                    .product
+                    .usable_agents()
+                    .any(|agent| agent.id == profile)
+                {
+                    self.select_new_agent(profile);
+                } else {
+                    let error = self
+                        .product
+                        .agents
+                        .iter()
+                        .find(|a| a.id == profile)
+                        .and_then(|a| a.error.clone())
+                        .unwrap_or_else(|| {
+                            format!("Codex · {}", assets::t("composer.unavailable"))
+                        });
+                    self.report(error);
+                }
+            }
             Pending::Option(change) => {
                 let key = (change.thread.clone(), change.option.id.clone());
                 if self.product.option_edits.get(&key) != Some(&id) {

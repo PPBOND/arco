@@ -222,7 +222,7 @@ pub enum Update {
     Connected(arco_proto::rpc::AppInfo),
     Disconnected(String),
     ThreadFailed(u64, String, String),
-    Core(std::sync::Weak<Core>),
+    Core(std::sync::Weak<Core>, tokio::runtime::Handle),
     Badge(u32),
     Language(Option<String>),
     Notify(arco_proto::rpc::NotifyParams),
@@ -495,7 +495,12 @@ async fn run(
     let core_started = Instant::now();
     let handle = crate::core_host::start().await?;
     trace_lifecycle(trace, "core-started", Some(core_started));
-    mailbox.post(Update::Core(handle.embedded_core)).await;
+    mailbox
+        .post(Update::Core(
+            handle.embedded_core,
+            tokio::runtime::Handle::current(),
+        ))
+        .await;
     let url = handle.url;
     let diagnostic_websocket =
         std::env::var("CPUI_DIAGNOSTIC_TRANSPORT").as_deref() == Ok("websocket");

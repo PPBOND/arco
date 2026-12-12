@@ -122,6 +122,48 @@ async fn test() {
         crashing_info.error
     );
 
+    // Two typing notifications must share one handshake with the actual send.
+    let ready = temp.path().join("warm-session-id");
+    fs::write(&ready, "").unwrap();
+    let options = BTreeMap::new();
+    agent.warm_draft(Some(temp.path()), Some(ID), &options).await.unwrap();
+    assert_eq!(fs::read_to_string(&ready).unwrap(), "", "no speculative resume");
+    let alternate = tempfile::tempdir().unwrap();
+    let other = alternate.path().to_path_buf();
+    // The first initialize fails before any prompt. A real send can still start normally.
+    let fail = other.join("warm-session-id");
+    fs::write(&fail, "reject").unwrap();
+    assert!(agent.warm_draft(Some(&other), None, &options).await.is_err());
+    let (sink, _events) = unbounded_channel();
+    let cold = std::time::Instant::now();
+    let retry = agent.start(StartRequest {
+        cwd: other.clone(), content: vec![text(PROMPT)], options: options.clone(),
+    }, sink).await.unwrap();
+    println!("Fake Claude cold send after failed initialization {:?}", cold.elapsed());
+    assert_eq!(retry.native_id(), fs::read_to_string(&fail).unwrap());
+    retry.detach().await;
+    agent.warm_draft(Some(&other), None, &options).await.unwrap();
+    agent.warm_draft(Some(temp.path()), None, &options).await.unwrap();
+    assert_ne!(fs::read_to_string(&ready).unwrap(), fs::read_to_string(&fail).unwrap());
+    let effort = BTreeMap::from([("effort".into(), "low".into())]);
+    agent.warm_draft(Some(temp.path()), None, &effort).await.unwrap();
+    let with_effort = fs::read_to_string(&ready).unwrap();
+    let started = std::time::Instant::now();
+    agent
+        .warm_draft(Some(temp.path()), None, &options)
+        .await
+        .unwrap();
+    let initialization = started.elapsed();
+    let reserved = fs::read_to_string(&ready).unwrap();
+    assert!(!reserved.is_empty());
+    assert_ne!(reserved, with_effort, "a changed option must use a new session");
+    agent
+        .warm_draft(Some(temp.path()), None, &options)
+        .await
+        .unwrap();
+    assert_eq!(fs::read_to_string(&ready).unwrap(), reserved);
+    fs::remove_file(&ready).unwrap();
+    let started = std::time::Instant::now();
     let (sink, mut receiver) = unbounded_channel();
     let session = agent
         .start(
@@ -140,6 +182,11 @@ async fn test() {
         )
         .await
         .unwrap();
+    assert_eq!(session.native_id(), reserved);
+    println!(
+        "Fake Claude initialization {initialization:?}, prepared send {:?}",
+        started.elapsed()
+    );
     let mut streaming = Vec::new();
     let mut reasoning = Vec::new();
     let mut prompt_id = None;
@@ -653,6 +700,15 @@ fn fake(args: &[String]) {
                 let response = match req["subtype"].as_str().unwrap() {
                     "initialize" => {
                         assert_eq!(req, &json!({"subtype":"initialize"}));
+                        if let Ok(previous) = fs::read_to_string("warm-session-id") {
+                            fs::write("warm-session-id", &args[PREFIX.len() + 1]).unwrap();
+                            if previous == "reject" {
+                                emit(json!({"type":"control_response","response":{
+                                    "subtype":"error","request_id":row["request_id"],"error":"simulated failure"
+                                }}));
+                                return;
+                            }
+                        }
                         json!({
                             "models":[
                                 {"value":"haiku","displayName":"Haiku","supportedEffortLevels":["low"],"defaultEffortLevel":"low"},

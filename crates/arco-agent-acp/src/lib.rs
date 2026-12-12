@@ -695,6 +695,19 @@ impl Agent for AcpAgent {
         self.id == "antigravity"
     }
 
+    async fn warm_draft(
+        &self,
+        cwd: Option<&Path>,
+        _native_id: Option<&str>,
+        _options: &BTreeMap<String, String>,
+    ) -> Result<()> {
+        // session/new writes an empty database. Only negotiate the shared connection.
+        if self.id == "antigravity" && !self.runtime_running() {
+            self.runtime(cwd).await?;
+        }
+        Ok(())
+    }
+
     async fn options_without_session(&self, cwd: Option<&Path>) -> Result<AgentOptions> {
         if self.id != "kiro" {
             return Ok(AgentOptions::default());

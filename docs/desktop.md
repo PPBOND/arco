@@ -12,6 +12,16 @@ Run with a disposable `ARCO_HOME` for testing. Use the default connection to rep
 
 To attach to a separately running development core, set `ARCO_DESKTOP_URL` to its full local launch URL, including the `#token=…` fragment printed by `arco serve`. Keep that value private. Clear the variable to restore embedded operation.
 
+## First message on Windows
+
+The embedded desktop overlaps agent startup with typing a nonempty draft. The hint includes the active agent, the working directory, a saved thread ID when relevant and Claude launch choices. It contains no prompt or attachment. The desktop limits repeated hints for the same target to one per 30 seconds and bounds preparation to 10 seconds. The send button shows progress while the request is outstanding. Existing draft persistence, delivery receipts and recovery still govern submission.
+
+- Codex starts the app server for the correct profile and prefetches a single model list for up to 30 seconds. Permission profiles, requirements and project configuration are read again at use.
+- Antigravity initializes the ACP connection. This hint never requests a new session.
+- Claude Code can prepare one unsent process for a new conversation in a known directory. A send can claim the pending handshake for up to 60 seconds if the working directory and all selected options match. Saved conversations, new worktrees and scratch directories wait for explicit submission. Unclaimed processes expire during maintenance.
+
+The adapters fall back to the usual launch path if preparation is unavailable. A send failure never triggers a second send through this mechanism. Run the three adapter fixtures and the native first-send test in a disposable environment to check the handoff without live prompts.
+
 ## Window and tray
 
 With an embedded core, **Keep running when the window closes** in **Settings → General** takes effect immediately. The core saves it as `closeToTray` in `config.json`. The tray's **Open Arco** action restores the window. **Quit** stops the core and exits. On macOS, selecting Arco in the Dock also restores its window.

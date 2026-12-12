@@ -280,6 +280,28 @@ impl Agent for CodexAgent {
         self.app().await.map(drop)
     }
 
+    async fn warm_draft(
+        &self,
+        _cwd: Option<&Path>,
+        native_id: Option<&str>,
+        _options: &BTreeMap<String, String>,
+    ) -> Result<()> {
+        let app = match native_id {
+            Some(id) => self.app_for(id).await?,
+            None => self.app().await?,
+        };
+        // Only prefetch the model list. Read permissions and project settings at send time.
+        let mut models = app.prepared_models.lock().await;
+        if models
+            .as_ref()
+            .is_none_or(|(at, _)| at.elapsed() >= MODEL_TTL)
+        {
+            let list = catalog::pages(&app, "model/list", json!({})).await?;
+            *models = Some((std::time::Instant::now(), list));
+        }
+        Ok(())
+    }
+
     async fn options(
         &self,
         cwd: Option<&Path>,
@@ -543,7 +565,10 @@ struct AppState {
     limits_revision: u64,
 }
 
+const MODEL_TTL: Duration = Duration::from_secs(30);
+
 struct App {
+    prepared_models: AsyncMutex<Option<(std::time::Instant, Vec<Value>)>>,
     peer: Peer,
     version: OnceLock<String>,
     state: Mutex<AppState>,
@@ -712,6 +737,7 @@ impl App {
         let (peer, incoming) = Peer::new_ordered(process, stdout, Version::Bare);
         let app = Arc::new(Self {
             peer,
+            prepared_models: AsyncMutex::default(),
             version: OnceLock::new(),
             state: Mutex::default(),
         });

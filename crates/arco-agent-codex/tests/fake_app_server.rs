@@ -42,6 +42,7 @@ fn app_server() {
     let mut saved_resume_refused = false;
     let mut cwd = Value::Null;
     let mut first_catalog = (scenario.as_deref() == Some("warm-parallel")).then(Vec::new);
+    let mut model_lists = 0;
     for line in io::stdin().lock().lines() {
         let message: Value = serde_json::from_str(&line.unwrap()).unwrap();
         assert!(message.get("jsonrpc").is_none());
@@ -134,6 +135,10 @@ fn app_server() {
                 json!({"data": [model]})
             }
             "model/list" => {
+                model_lists += 1;
+                if scenario.as_deref() == Some("warm-parallel") {
+                    assert!(model_lists <= 2, "a ready draft already has the second catalog");
+                }
                 json!({"data": [fake_model("fixture", true, "low")], "nextCursor": "next-model"})
             }
             "collaborationMode/list" => {
@@ -763,6 +768,10 @@ async fn test_warm_and_parallel_catalog() {
         .expect("Codex catalog reads should overlap")
         .unwrap();
     assert!(catalog.options.iter().any(|option| option.id == "model" && option.choices.len() == 2));
+    agent.warm_draft(None, None, &selected).await.unwrap();
+    agent.warm_draft(None, None, &selected).await.unwrap();
+    let next = agent.options(None, &selected).await.unwrap();
+    assert_eq!(next.options, catalog.options);
     agent.shutdown().await;
 }
 

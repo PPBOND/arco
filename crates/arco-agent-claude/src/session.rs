@@ -28,7 +28,7 @@ const ENABLE_CHECKPOINTING: &str = "CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING";
 pub(crate) struct ClaudeSession {
     id: String,
     process: Process,
-    sink: EventSink,
+    sink: Mutex<EventSink>,
     state: Mutex<State>,
     writes: AsyncMutex<()>,
 }
@@ -181,7 +181,7 @@ impl ClaudeSession {
         let session = Arc::new(Self {
             id,
             process,
-            sink,
+            sink: Mutex::new(sink),
             state: Mutex::new(state),
             writes: AsyncMutex::new(()),
         });
@@ -515,8 +515,25 @@ impl ClaudeSession {
         }
     }
 
+    pub fn closed(&self) -> bool {
+        self.state.lock().unwrap().closed
+    }
+
+    pub fn activate(
+        &self,
+        sink: EventSink,
+        mut buffered: tokio::sync::mpsc::UnboundedReceiver<SessionEvent>,
+    ) {
+        let mut current = self.sink.lock().unwrap();
+        // Preserve initialize events in order before new output can reach the real thread.
+        while let Ok(event) = buffered.try_recv() {
+            let _ = sink.send(event);
+        }
+        *current = sink;
+    }
+
     fn emit(&self, event: SessionEvent) {
-        let _ = self.sink.send(event);
+        let _ = self.sink.lock().unwrap().send(event);
     }
 }
 

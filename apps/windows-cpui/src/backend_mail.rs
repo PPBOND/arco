@@ -86,7 +86,7 @@ fn weight(update: &Update) -> usize {
         }
         Update::Failed(msg) | Update::Disconnected(msg) | Update::Stopped(msg) => msg.len(),
         Update::Language(lang) => lang.as_ref().map_or(0, String::len),
-        Update::Badge(_) | Update::Core(_) => 0,
+        Update::Badge(_) | Update::Core(..) => 0,
         Update::Deltas(run) => run.text.len(),
     };
     bytes
