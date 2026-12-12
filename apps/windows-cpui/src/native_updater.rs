@@ -27,7 +27,10 @@ type Publish = Arc<dyn Fn(ServerEvent) + Send + Sync>;
 type Ready = Arc<dyn Fn(Installer, bool) -> std::result::Result<(), String> + Send + Sync>;
 const MAX_MANIFEST: usize = 1024 * 1024;
 const MAX_INSTALLER: u64 = 512 * 1024 * 1024;
-const PUBKEY: Option<&str> = option_env!("ARCO_UPDATER_PUBKEY");
+const PUBKEY: Option<&str> = match option_env!("ARCO_UPDATER_PUBKEY") {
+    Some(key) => Some(key),
+    None => Some(include_str!("../updater.pub")),
+};
 
 fn failure(error: impl std::fmt::Display) -> AgentError {
     AgentError::new(ErrorCode::Internal, error.to_string())
@@ -597,10 +600,11 @@ mod tests {
             .is_ok()
         );
         for url in [
-            "http://github.com/PPBOND/verre/releases/download/v0.5.34/Arco-0.5.34-windows-x64-setup.exe",
+            "http://github.com/PPBOND/arco/releases/download/v0.5.34/Arco-0.5.34-windows-x64-setup.exe",
+            "https://github.com/PPBOND/verre/releases/download/v0.5.34/Arco-0.5.34-windows-x64-setup.exe",
             "https://example.com/Arco-0.5.34-windows-x64-setup.exe",
-            "https://github.com/PPBOND/verre/releases/download/v0.5.33/Arco-0.5.33-windows-x64-setup.exe",
-            "https://github.com/PPBOND/verre/releases/download/v0.5.34/installer.exe",
+            "https://github.com/PPBOND/arco/releases/download/v0.5.33/Arco-0.5.33-windows-x64-setup.exe",
+            "https://github.com/PPBOND/arco/releases/download/v0.5.34/installer.exe",
         ] {
             assert!(validate_url(url, "0.5.34").is_err());
         }
@@ -618,6 +622,37 @@ mod tests {
             .is_err()
         );
         assert!(signed_version("timestamp:1\tfile:installer.exe", "0.5.34").is_err());
+    }
+    #[test]
+    #[ignore = "requires the signed Windows release directory"]
+    fn signed_windows_release_matches_the_embedded_key_and_rejects_tampering() {
+        let dir = PathBuf::from(std::env::var_os("ARCO_SIGNED_RELEASE_DIR").unwrap());
+        let manifest: Manifest =
+            serde_json::from_slice(&fs::read(dir.join("latest.json")).unwrap()).unwrap();
+        let version = env!("CARGO_PKG_VERSION");
+        assert_eq!(normalize_version(&manifest.version), version);
+        let platform = &manifest.platforms["windows-x86_64"];
+        validate_url(&platform.url, version).unwrap();
+        let name = platform.url.rsplit('/').next().unwrap();
+        let detached = fs::read_to_string(dir.join(format!("{name}.sig"))).unwrap();
+        assert_eq!(detached.trim(), platform.signature);
+        let signature = decode_signature(&platform.signature).unwrap();
+        signed_version(signature.trusted_comment(), version).unwrap();
+        assert!(signed_version(signature.trusted_comment(), "99.99.99").is_err());
+        let key = decode_key(PUBKEY.unwrap()).unwrap();
+        let mut bytes = fs::read(dir.join(name)).unwrap();
+        assert!(bytes.starts_with(b"MZ"));
+        let verifies = |bytes: &[u8]| {
+            let mut verifier = key.verify_stream(&signature).unwrap();
+            for chunk in bytes.chunks(65536) {
+                verifier.update(chunk);
+            }
+            verifier.finalize().is_ok()
+        };
+        assert!(verifies(&bytes));
+        let index = bytes.len() / 2;
+        bytes[index] ^= 1;
+        assert!(!verifies(&bytes));
     }
     #[test]
     fn installation_lock_is_released_when_the_owned_operation_ends() {

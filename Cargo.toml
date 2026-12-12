@@ -4,10 +4,10 @@ members = ["crates/*", "apps/desktop/src-tauri"]
 exclude = ["apps/windows-cpui", ".orchestra/cpui-sdk/crates/*"]
 
 [workspace.package]
-version = "0.5.50"
+version = "0.5.51"
 edition = "2021"
 license = "MIT"
-repository = "https://github.com/PPBOND/verre"
+repository = "https://github.com/PPBOND/arco"
 rust-version = "1.88"
 
 [workspace.dependencies]

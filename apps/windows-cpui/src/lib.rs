@@ -2288,16 +2288,20 @@ impl App for Conversation {
                 if let Some(previous) = self.product.pending_update.replace(installer) {
                     previous.cancel();
                 }
-                if self.native_has_work() {
-                    shell::Shell::show(app);
-                    self.product.confirm = Some((
-                        "native-update",
-                        serde_json::json!({}),
-                        assets::t("update.activeWorkTitle").into(),
-                    ));
+                shell::Shell::show(app);
+            }
+            if self.product.pending_update.is_some() && self.product.confirm.is_none() {
+                let active = self.native_has_work();
+                let title = if active {
+                    "update.activeWorkTitle"
                 } else {
-                    self.prepare_native_update();
-                }
+                    "update.installRestart"
+                };
+                self.product.confirm = Some((
+                    "native-update",
+                    serde_json::json!({"active": active}),
+                    assets::text(&self.product.prefs, title).into(),
+                ));
             }
             if let Some(installer) = launch_update {
                 shell::Shell::show(app);

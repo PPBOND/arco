@@ -2706,7 +2706,14 @@ impl Conversation {
                             ui.waker().wake();
                         }
                         #[cfg(windows)]
-                        "native-update" => self.prepare_native_update(),
+                        "native-update" => {
+                            // If work started while the dialog was open, show the stop-work warning first.
+                            if params["active"] == true || !self.native_has_work() {
+                                self.prepare_native_update();
+                            } else {
+                                ui.waker().wake();
+                            }
+                        }
                         _ => self.action(method, params),
                     }
                     ui.close_dialog("confirm-action");

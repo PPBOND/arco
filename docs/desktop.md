@@ -1,10 +1,12 @@
 # Desktop shell (`apps/desktop`)
 
-A Tauri 2 application named Arco (`io.github.eveningstudy.arco`). The shell owns the
-window, the tray icon and single-instance behaviour; the Arco core serves the
-UI over `http://127.0.0.1:<port>` and the window loads that URL. There is no
-JavaScript frontend of its own — `frontend/` is only a placeholder page shown
-before the core URL is known or when the core fails to start.
+The Windows entry point runs the [native CPUI desktop](../apps/windows-cpui/README.md)
+and the Rust core in one process. The desktop talks to the core over the local
+authenticated connection. Paired browsers load the separate web client.
+Tauri tooling packages the Windows executable in an NSIS installer.
+
+The macOS and Linux shells use a Tauri 2 window that opens the URL served by
+the core. On those platforms, `frontend/` supplies the temporary startup page.
 
 ## Run in development
 
@@ -54,9 +56,10 @@ NSIS on Windows, `.app` + `.dmg` on macOS, AppImage + deb on Linux.
 
 ### Windows
 
-- MSVC toolchain (`rustup target add x86_64-pc-windows-msvc`) and the WebView2
-  runtime (present on Windows 11; the NSIS installer bootstraps it).
-- Output: `src-tauri/target/desktop/release/bundle/nsis/Arco_*.exe`.
+Prepare the pinned CPUI SDK and the remote web assets as described in the
+[Windows build guide](../apps/windows-cpui/README.md). The Windows installer
+skips WebView2 setup. Run the installer for the current user or run the x64
+desktop executable directly.
 
 ### macOS
 
