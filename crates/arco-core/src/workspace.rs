@@ -7,14 +7,14 @@ use std::{
     time::Duration,
 };
 
-use base64::{engine::general_purpose::STANDARD, Engine as _};
-use tokio::io::{AsyncRead, AsyncReadExt};
 use arco_agent_api::Result;
 use arco_proto::rpc::{
     CreateWorktreeResult, FilePreviewContent, GitBranchesResult, GitDiffResult, GitFileChange,
     GitStatusResult, OpenExternalParams, OpenTarget, WorkspaceFileResult, WorktreeInfo,
     WorktreesResult,
 };
+use base64::{engine::general_purpose::STANDARD, Engine as _};
+use tokio::io::{AsyncRead, AsyncReadExt};
 
 use crate::{bad_request, files, internal, not_found};
 
@@ -380,7 +380,13 @@ impl Repository {
         // Older Windows Git lacks -z. Windows paths cannot contain line breaks.
         let (args, separator): (&[&str], u8) = if cfg!(windows) {
             (
-                &["-c", "core.quotepath=false", "worktree", "list", "--porcelain"],
+                &[
+                    "-c",
+                    "core.quotepath=false",
+                    "worktree",
+                    "list",
+                    "--porcelain",
+                ],
                 b'\n',
             )
         } else {
@@ -733,9 +739,15 @@ pub(crate) fn read_file(
 
     let extension = file_extension(&target);
     let image = image_format(&extension);
-    let limit = if image.is_some() { IMAGE_LIMIT } else { TEXT_LIMIT };
+    let limit = if image.is_some() {
+        IMAGE_LIMIT
+    } else {
+        TEXT_LIMIT
+    };
     let mut data = Vec::new();
-    file.take(limit as u64 + 1).read_to_end(&mut data).map_err(internal)?;
+    file.take(limit as u64 + 1)
+        .read_to_end(&mut data)
+        .map_err(internal)?;
     let size_bytes = metadata.len().max(data.len() as u64);
     let content = if let Some(format) = image {
         image_content(&data, size_bytes, format)
@@ -750,12 +762,17 @@ pub(crate) fn read_file(
         _ => (raw.into(), resolved.to_string_lossy().into_owned()),
     };
     let review = review::file_snapshot(&content);
-    Ok(WorkspaceFileResult { path, resolved_path, size_bytes, content, review })
+    Ok(WorkspaceFileResult {
+        path,
+        resolved_path,
+        size_bytes,
+        content,
+        review,
+    })
 }
 
 fn file_extension(path: &Path) -> String {
-    path
-        .extension()
+    path.extension()
         .and_then(|ext| ext.to_str())
         .unwrap_or_default()
         .to_ascii_lowercase()
@@ -773,16 +790,25 @@ fn image_format(extension: &str) -> Option<ImageFormat> {
     }
 }
 
-fn image_content(data: &[u8], size_bytes: u64, (mime_type, magic): ImageFormat) -> FilePreviewContent {
+fn image_content(
+    data: &[u8],
+    size_bytes: u64,
+    (mime_type, magic): ImageFormat,
+) -> FilePreviewContent {
     if size_bytes > IMAGE_LIMIT as u64 {
         return unsupported("Image exceeds 4 MB preview limit");
     }
-    if data.starts_with(magic) && match mime_type {
-        "image/webp" => data.get(8..12) == Some(b"WEBP"),
-        "image/gif" => data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a"),
-        _ => true,
-    } {
-        FilePreviewContent::Image { mime_type: mime_type.into(), base64: STANDARD.encode(data) }
+    if data.starts_with(magic)
+        && match mime_type {
+            "image/webp" => data.get(8..12) == Some(b"WEBP"),
+            "image/gif" => data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a"),
+            _ => true,
+        }
+    {
+        FilePreviewContent::Image {
+            mime_type: mime_type.into(),
+            base64: STANDARD.encode(data),
+        }
     } else {
         unsupported("Binary file cannot be previewed")
     }
@@ -791,7 +817,8 @@ fn image_content(data: &[u8], size_bytes: u64, (mime_type, magic): ImageFormat) 
 pub(crate) fn read_inline_image(cwd: &Path, raw: &str) -> Result<FilePreviewContent> {
     let cwd = files::display_path(cwd.to_owned());
     let path = relative_path(raw)?;
-    let format = image_format(&file_extension(&path)).ok_or_else(|| bad_request("Expected a raster image"))?;
+    let format = image_format(&file_extension(&path))
+        .ok_or_else(|| bad_request("Expected a raster image"))?;
     let target = cwd.join(path);
     check_preview_target(&target, Some(&cwd))?;
     let file = open_inline_image(&target).map_err(internal)?;
@@ -803,22 +830,34 @@ pub(crate) fn read_inline_image(cwd: &Path, raw: &str) -> Result<FilePreviewCont
         return Ok(unsupported("Image exceeds 4 MB preview limit"));
     }
     let mut data = Vec::new();
-    file.take(IMAGE_LIMIT as u64 + 1).read_to_end(&mut data).map_err(internal)?;
+    file.take(IMAGE_LIMIT as u64 + 1)
+        .read_to_end(&mut data)
+        .map_err(internal)?;
     Ok(image_content(&data, data.len() as u64, format))
 }
 
 #[cfg(windows)]
 fn open_inline_image(path: &Path) -> io::Result<fs::File> {
-    use std::os::windows::{ffi::OsStrExt, fs::{MetadataExt, OpenOptionsExt}};
+    use std::os::windows::{
+        ffi::OsStrExt,
+        fs::{MetadataExt, OpenOptionsExt},
+    };
     use windows_sys::Win32::Storage::FileSystem::{
-        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-        FILE_SHARE_READ, GetDriveTypeW,
+        GetDriveTypeW, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
     };
 
-    let denied = || io::Error::new(io::ErrorKind::PermissionDenied, "Image preview requires a local path without links");
+    let denied = || {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Image preview requires a local path without links",
+        )
+    };
     let mut components = path.components();
     let mut prefix = match components.next() {
-        Some(Component::Prefix(prefix)) if matches!(prefix.kind(), std::path::Prefix::Disk(_)) => PathBuf::from(prefix.as_os_str()),
+        Some(Component::Prefix(prefix)) if matches!(prefix.kind(), std::path::Prefix::Disk(_)) => {
+            PathBuf::from(prefix.as_os_str())
+        }
         _ => return Err(denied()),
     };
     if !matches!(components.next(), Some(Component::RootDir)) {
@@ -828,11 +867,16 @@ fn open_inline_image(path: &Path) -> io::Result<fs::File> {
     let wide: Vec<_> = prefix.as_os_str().encode_wide().chain([0]).collect();
     const DRIVE_FIXED: u32 = 3;
     const DRIVE_RAMDISK: u32 = 6;
-    if !matches!(unsafe { GetDriveTypeW(wide.as_ptr()) }, DRIVE_FIXED | DRIVE_RAMDISK) {
+    if !matches!(
+        unsafe { GetDriveTypeW(wide.as_ptr()) },
+        DRIVE_FIXED | DRIVE_RAMDISK
+    ) {
         return Err(denied());
     }
     let mut options = fs::OpenOptions::new();
-    options.read(true).share_mode(FILE_SHARE_READ)
+    options
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS);
     // Keep verified parents open without write or delete sharing while descending.
     let mut parents = vec![options.open(&prefix)?];
@@ -853,14 +897,29 @@ fn open_inline_image(path: &Path) -> io::Result<fs::File> {
 
 #[cfg(unix)]
 fn open_inline_image(path: &Path) -> io::Result<fs::File> {
-    use std::os::{fd::{AsRawFd, FromRawFd}, unix::ffi::OsStrExt};
+    use std::os::{
+        fd::{AsRawFd, FromRawFd},
+        unix::ffi::OsStrExt,
+    };
 
     let mut parent = fs::File::open("/")?;
-    let mut parts = path.components().filter(|part| matches!(part, Component::Normal(_))).peekable();
+    let mut parts = path
+        .components()
+        .filter(|part| matches!(part, Component::Normal(_)))
+        .peekable();
     while let Some(part) = parts.next() {
         let name = std::ffi::CString::new(part.as_os_str().as_bytes())?;
-        let directory = if parts.peek().is_some() { libc::O_DIRECTORY } else { 0 };
-        let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK | libc::O_NOCTTY | directory;
+        let directory = if parts.peek().is_some() {
+            libc::O_DIRECTORY
+        } else {
+            0
+        };
+        let flags = libc::O_RDONLY
+            | libc::O_NOFOLLOW
+            | libc::O_CLOEXEC
+            | libc::O_NONBLOCK
+            | libc::O_NOCTTY
+            | directory;
         let fd = unsafe { libc::openat(parent.as_raw_fd(), name.as_ptr(), flags) };
         if fd < 0 {
             return Err(io::Error::last_os_error());
@@ -1819,7 +1878,10 @@ mod tests {
     fn inline_preview_requires_a_workspace_raster_file() {
         let root = tempfile::tempdir().unwrap();
         fs::write(root.path().join("diagram.png"), b"\x89PNG\r\n\x1a\ndata").unwrap();
-        assert!(matches!(read_inline_image(root.path(), "diagram.png").unwrap(), FilePreviewContent::Image { .. }));
+        assert!(matches!(
+            read_inline_image(root.path(), "diagram.png").unwrap(),
+            FilePreviewContent::Image { .. }
+        ));
         assert!(read_inline_image(root.path(), "../diagram.png").is_err());
         assert!(read_inline_image(root.path(), "document.svg").is_err());
 

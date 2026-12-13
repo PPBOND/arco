@@ -7,14 +7,14 @@ use std::{
     time::Duration,
 };
 
-use serde_json::{json, Value};
-use tokio::sync::mpsc;
 use arco_agent_api::{process::SpawnSpec, Agent, SessionEvent, StartRequest};
 use arco_agent_codex::CodexAgent;
 use arco_proto::{
     AuthState, ContentBlock, ItemKind, RateLimit, RequestBody, RequestResolution, StopReason,
     ThreadSource, ThreadStatus, ToolContent, ToolKind, ToolStatus,
 };
+use serde_json::{json, Value};
+use tokio::sync::mpsc;
 
 fn main() {
     if env::args().nth(1).as_deref() == Some("app-server") {
@@ -137,7 +137,10 @@ fn app_server() {
             "model/list" => {
                 model_lists += 1;
                 if scenario.as_deref() == Some("warm-parallel") {
-                    assert!(model_lists <= 2, "a ready draft already has the second catalog");
+                    assert!(
+                        model_lists <= 2,
+                        "a ready draft already has the second catalog"
+                    );
                 }
                 json!({"data": [fake_model("fixture", true, "low")], "nextCursor": "next-model"})
             }
@@ -414,8 +417,11 @@ fn app_server() {
         if let Some(replies) = first_catalog.as_mut().filter(|_| {
             matches!(
                 method,
-                "model/list" | "collaborationMode/list" | "permissionProfile/list" |
-                "config/read" | "configRequirements/read"
+                "model/list"
+                    | "collaborationMode/list"
+                    | "permissionProfile/list"
+                    | "config/read"
+                    | "configRequirements/read"
             )
         }) {
             replies.push(response);
@@ -444,8 +450,10 @@ fn text(text: &str) -> ContentBlock {
 }
 
 async fn test_adapter() {
-    test_warm_and_parallel_catalog().await;
-    test_info_rate_limits().await;
+    if !env::args().any(|arg| arg == "managed-steer") {
+        test_warm_and_parallel_catalog().await;
+        test_info_rate_limits().await;
+    }
     let agent = CodexAgent::new(Some(env::current_exe().unwrap()));
     let info = agent.info().await;
     assert_eq!(info.version.as_deref(), Some("0.169.0"));
@@ -586,6 +594,24 @@ async fn test_adapter() {
         .await
         .unwrap();
     third.detach().await;
+    let (sink, _) = mpsc::unbounded_channel();
+    let req = StartRequest {
+        cwd: PathBuf::from("scratch"),
+        options: [
+            ("model".into(), "alternative".into()),
+            ("permissions".into(), ":danger-full-access".into()),
+            ("approvalPolicy".into(), "never".into()),
+            ("effort".into(), "high".into()),
+            ("serviceTier".into(), "priority".into()),
+        ]
+        .into(),
+        content: vec![text("must never reach turn/start")],
+    };
+    let refused = arco_agent_api::SINGLE_SUBMISSION
+        .scope((), agent.start(req, sink))
+        .await;
+    assert!(matches!(refused,Err(e) if e.code==arco_proto::rpc::ErrorCode::BadRequest));
+    println!("Conflicting Codex start model rejected");
     let mut deltas = Vec::new();
     let request = loop {
         match recv(&mut events).await {
@@ -678,6 +704,15 @@ async fn test_adapter() {
     assert!(options
         .iter()
         .any(|option| option.id == "effort" && option.current_value == "high"));
+    let blocked = arco_agent_api::SINGLE_SUBMISSION
+        .scope(
+            (),
+            first.send(vec![text("never merge this managed prompt")]),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(blocked.code, arco_proto::rpc::ErrorCode::Busy);
+    println!("Managed steering rejected before write");
     first.send(vec![text("steer exactly")]).await.unwrap();
     first.interrupt().await.unwrap();
     let mut merged_usage = false;
@@ -767,7 +802,10 @@ async fn test_warm_and_parallel_catalog() {
         .await
         .expect("Codex catalog reads should overlap")
         .unwrap();
-    assert!(catalog.options.iter().any(|option| option.id == "model" && option.choices.len() == 2));
+    assert!(catalog
+        .options
+        .iter()
+        .any(|option| option.id == "model" && option.choices.len() == 2));
     agent.warm_draft(None, None, &selected).await.unwrap();
     agent.warm_draft(None, None, &selected).await.unwrap();
     let next = agent.options(None, &selected).await.unwrap();

@@ -88,30 +88,14 @@ fn inline_images_wrap_as_one_run_and_invalidate_changed_pixels() {
     let (mut ctx, mut target, mut app) = page();
     ctx.frame(&mut target, &mut app);
     assert!(app.rect.h >= 30., "inline paragraph bounds: {:?}", app.rect);
-    let red = target
-        .snapshot()
-        .pixels
-        .iter()
-        .filter(|&&px| px & 0xffffff == 0xff0000)
-        .count();
+    let red = target.snapshot().pixels.iter().filter(|&&px| px & 0xffffff == 0xff0000).count();
     assert!(red >= 400, "inline raster should be drawn: {red}");
     app.image = bitmap(0, 255);
     ctx.frame(&mut target, &mut app);
     let snapshot = target.snapshot();
     assert_eq!(
-        snapshot
-            .pixels
-            .iter()
-            .filter(|&&px| px & 0xffffff == 0xff0000)
-            .count(),
+        snapshot.pixels.iter().filter(|&&px| px & 0xffffff == 0xff0000).count(),
         0
     );
-    assert!(
-        snapshot
-            .pixels
-            .iter()
-            .filter(|&&px| px & 0xffffff == 0x00ff00)
-            .count()
-            >= 400
-    );
+    assert!(snapshot.pixels.iter().filter(|&&px| px & 0xffffff == 0x00ff00).count() >= 400);
 }

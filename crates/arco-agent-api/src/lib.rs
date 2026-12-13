@@ -5,10 +5,10 @@ use std::{
 };
 
 use arco_proto::{
+    rpc::{AuthenticateResult, ErrorCode, RewindFilesResult, RpcError},
     AgentInfo, ConfigCategory, ConfigOption, ContentBlock, HistoryEditCapabilities, ItemKind,
     MentionTarget, RequestResolution, SlashCommand, ThreadSource, ThreadStatus, ThreadUsage,
     ToolStatus,
-    rpc::{AuthenticateResult, ErrorCode, RewindFilesResult, RpcError},
 };
 use tokio::sync::mpsc;
 
@@ -24,7 +24,158 @@ pub mod process;
 pub mod wirelog;
 
 pub type Result<T> = std::result::Result<T, AgentError>;
+tokio::task_local! {
+    /// Set only while Core is submitting a managed prompt. Native adapters must
+    /// capture this decision before handing a response to a background task.
+    pub static SINGLE_SUBMISSION: ();
+    pub static SUBMISSION_TRACE: std::sync::Arc<SubmissionTrace>;
+    pub static REVIEWED_ACCESS: Vec<String>;
+    pub static SUBMISSION_REPLY: tokio::sync::mpsc::UnboundedSender<SubmissionReply>;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubmissionReply {
+    Received,
+    Rejected,
+    Unknown,
+}
+
+/// These signals are scoped to one managed dispatch. Uninstrumented transports
+/// leave both flags unset and retain conservative unknown-delivery handling.
+#[derive(Default)]
+pub struct SubmissionTrace {
+    prepared: std::sync::atomic::AtomicBool,
+    writing: std::sync::atomic::AtomicBool,
+    pub turn: std::sync::OnceLock<String>,
+    pub target: std::sync::OnceLock<WriteTarget>,
+    pub restore_failed: std::sync::atomic::AtomicBool,
+    pub reservation: std::sync::OnceLock<Arc<std::sync::atomic::AtomicU8>>,
+    pub adapter_started: std::sync::OnceLock<std::time::Instant>,
+    pub first_write: std::sync::OnceLock<std::time::Duration>,
+}
+impl SubmissionTrace {
+    pub fn before_write(&self) -> bool {
+        self.prepared.load(std::sync::atomic::Ordering::Acquire)
+            && !self.writing.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct WriteTarget {
+    pub agent: String,
+    pub account: Option<String>,
+    pub model: String,
+    pub access: Option<Vec<String>>,
+}
+
+impl WriteTarget {
+    pub fn verify(&self, session: &dyn Session) -> Result<()> {
+        let options = session.current_options().unwrap_or_default();
+        let model = options
+            .iter()
+            .find(|o| o.category == ConfigCategory::Model)
+            .map(|o| o.current_value.as_str())
+            .unwrap_or("unknown");
+        if model != self.model
+            || self
+                .access
+                .as_ref()
+                .is_some_and(|expected| owned_access(options) != *expected)
+        {
+            return Err(AgentError::new(ErrorCode::BadRequest,"Live model or access differs from the approved destination. Select the model again."));
+        }
+        Ok(())
+    }
+}
+
+/// Final guard before reserving a local user item or writing any prompt.
+/// 3 is a committed reservation, 4 is a provider write, 5 a winning cancellation.
+pub fn claim_prompt(session: &dyn Session) -> Result<()> {
+    SUBMISSION_TRACE
+        .try_with(|trace| {
+            if let Some(target) = trace.target.get() {
+                target.verify(session)?;
+            }
+            if let Some(gate) = trace.reservation.get() {
+                gate.compare_exchange(
+                    3,
+                    4,
+                    std::sync::atomic::Ordering::AcqRel,
+                    std::sync::atomic::Ordering::Acquire,
+                )
+                .map_err(|_| {
+                    AgentError::new(ErrorCode::Busy, "Takeover cancelled before sending")
+                })?;
+            }
+            Ok(())
+        })
+        .unwrap_or(Ok(()))
+}
+
+pub fn preparing_prompt() {
+    let _ =
+        SUBMISSION_TRACE.try_with(|t| t.prepared.store(true, std::sync::atomic::Ordering::Release));
+}
+pub fn writing_prompt(turn: Option<&str>) {
+    let _ = SUBMISSION_TRACE.try_with(|t| {
+        if let Some(start) = t.adapter_started.get() {
+            t.first_write.get_or_init(|| start.elapsed());
+        }
+        t.writing.store(true, std::sync::atomic::Ordering::Release);
+        if let Some(id) = turn {
+            let _ = t.turn.set(id.to_owned());
+        }
+    });
+}
+
 pub type EventSink = mpsc::UnboundedSender<SessionEvent>;
+
+pub fn reviewed_access(options: &[arco_proto::ConfigOption]) -> Vec<String> {
+    owned_access(options.to_vec())
+}
+
+fn owned_access(mut options: Vec<arco_proto::ConfigOption>) -> Vec<String> {
+    normalize_option_danger(&mut options);
+    let mut result: Vec<_> = options
+        .iter()
+        .filter(|o| {
+            o.category == ConfigCategory::Mode
+                || ["sandbox", "approval", "permission", "access", "bypass"]
+                    .iter()
+                    .any(|key| o.id.to_ascii_lowercase().contains(key))
+                || o.choices.iter().any(|c| c.danger)
+        })
+        .map(|o| {
+            let danger = o
+                .choices
+                .iter()
+                .any(|c| c.value == o.current_value && c.danger);
+            format!(
+                "{}={}{}",
+                o.id,
+                o.current_value,
+                if danger { " (elevated)" } else { "" }
+            )
+        })
+        .collect();
+    result.sort();
+    result
+}
+
+pub fn verify_reviewed_access(session: &dyn Session) -> Result<()> {
+    REVIEWED_ACCESS
+        .try_with(|expected| {
+            let options = session.current_options().unwrap_or_default();
+            if &owned_access(options) == expected {
+                Ok(())
+            } else {
+                Err(AgentError::new(
+                    ErrorCode::BadRequest,
+                    "Target permissions changed. Review them again.",
+                ))
+            }
+        })
+        .unwrap_or(Ok(()))
+}
 
 pub fn normalize_option_danger(options: &mut [ConfigOption]) {
     for option in options {
@@ -227,6 +378,13 @@ impl From<AgentError> for RpcError {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum SessionEvent {
+    /// Process-local cumulative provider counters differenced by the adapter.
+    /// Sent before the matching turn end, never forwarded to the browser.
+    TurnBreakdown {
+        prompt: String,
+        turn: String,
+        models: BTreeMap<String, arco_proto::TokenUsage>,
+    },
     /// Upsert by id. The core assigns ordinals.
     Item(ItemDraft),
     /// The native runtime confirmed the end item for a live turn.
@@ -355,6 +513,19 @@ pub struct SessionWatch {
 
 #[async_trait]
 pub trait Agent: Send + Sync + 'static {
+    /// Validate the explicitly approved blocks before a model or session change.
+    /// A provider must opt in and preserve the order of the supplied text blocks.
+    fn validate_takeover(
+        &self,
+        _content: &[ContentBlock],
+        _cwd: &Path,
+        _images: bool,
+    ) -> Result<()> {
+        Err(AgentError::new(
+            ErrorCode::BadRequest,
+            "Agent does not support conversation takeover",
+        ))
+    }
     fn id(&self) -> &str;
     /// Fast non-spawning binary check used to seed UI state before `info()` probes finish.
     fn snapshot(&self) -> Option<AgentInfo> {

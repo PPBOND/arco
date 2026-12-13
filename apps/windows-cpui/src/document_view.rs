@@ -41,10 +41,18 @@ pub(crate) fn markup_with_line<R>(
         .pt(layout.before.unwrap_or(0.))
         .children(|ui| {
             ui.row().w_fill().gap(0).items_stretch().children(|ui| {
+                // Keep a readable text column even inside deeply quoted lists.
+                let available = ui.available_width();
+                let budget = (available - 6. * size).max(0.);
+                let mut indent = 0.;
                 let mut markers = layout.markers.iter().peekable();
                 for (index, entry) in layout.path.iter().enumerate() {
                     match entry {
                         Indent::Quote { .. } => {
+                            if indent + 14.8 > budget {
+                                break;
+                            }
+                            indent += 14.8;
                             ui.column()
                                 .w(2)
                                 .mt(if index < layout.continuing {
@@ -58,6 +66,10 @@ pub(crate) fn markup_with_line<R>(
                         }
                         Indent::List { ordered, .. } => {
                             let width = size * if *ordered { 1.8667 } else { 1.7333 };
+                            if indent + width > budget {
+                                break;
+                            }
+                            indent += width;
                             let marker = markers.next_if(|marker| marker.path == index);
                             ui.column()
                                 .w(width)
@@ -82,6 +94,7 @@ pub(crate) fn markup_with_line<R>(
                 }
                 ui.column()
                     .w_fill()
+                    .max_w((available - indent).max(1.))
                     .pt(layout.inner_before)
                     .children(|ui| match quoted {
                         true => ui.with_theme(quiet, draw),
@@ -276,6 +289,22 @@ mod tests {
         }
         d
     }
+    #[test]
+    fn numbered_document_rows_stay_readable_in_light_dark_and_narrow_views() {
+        let source = "073 h1 4 快照与空间回收\n074 h2 4.1 快照构建与增量合并\n075 p 第一版设计依赖后台分片合并，第二版在 Vault 中引入 `SnapshotBuilder`，通过重读只读快照与切点前增量生成新快照，不阻塞在线写入。\n076 img 图 B08　按时间轴从右向左看，后台快照构建与前台写入并行。\n077.00 table 改动点 | 第一版设计 | 第二版设计\n077.01 table 整理触发方式 | 环形缓冲区 | 增量达到配置上限后开始合并\n077.02 table 一致性数据源 | 读取旧快照 | 重读快照并合并切点前的增量\n077.03 table 发布时机 | 直接替换 | 校验通过后再更新 `offset`\n078 h3 切点选择与原子发布\n079 p 复制完成后发布新快照。若提交失败，保留旧索引并记录原因。\n\n- 先校验文件和元数据\n- 再回收已标记为 `retired` 的文件";
+        for (width, dark) in [(800., false), (780., true), (420., false)] {
+            let d = render(fixture(source, 14., dark), width, 1.25, 1.);
+            crate::render_tests::save(
+                &d.r,
+                &format!("reading-{}-{width}", if dark { "dark" } else { "light" }),
+            );
+            assert!(d.app.rows.len() >= 12);
+            for pair in d.app.rows.windows(2) {
+                assert!(pair[1].1.y >= pair[0].1.y + pair[0].1.h - 1., "{:?}", pair);
+            }
+        }
+    }
+
     fn near(actual: f64, expected: f64) {
         assert!(
             (actual - expected).abs() < 0.65,

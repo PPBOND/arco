@@ -19,6 +19,31 @@ fn remote_url(status: &Value) -> Option<&str> {
 /// Width of every select and number field in a settings row, so that their edges line up.
 pub(crate) const CONTROL_WIDTH: f32 = 160.;
 
+// Route, localization key, and the glyph shared by navigation and detail.
+const CATEGORIES: [(&str, &str, &str, u32); 8] = [
+    ("general", "settings.general", "settings", 0x687687),
+    ("threads", "settings.threads", "message-square", 0x16a464),
+    ("appearance", "settings.appearance", "palette", 0x7561df),
+    ("notifications", "settings.notifications", "bell", 0xe34655),
+    ("agents", "settings.agents", "bot", 0x237ce6),
+    ("voice", "settings.voice", "mic", 0xe18127),
+    ("remote", "settings.remote", "broadcast", 0x1594a8),
+    ("about", "settings.about", "info", 0x64758d),
+];
+
+// The content column survives category switches. Measure it once, before
+// entering the per-page key, so a newly opened page need not do a second
+// layout pass just to discover the same width for each group.
+thread_local! {
+    static FORM_WIDTH: std::cell::Cell<Option<f32>> = const { std::cell::Cell::new(None) };
+}
+
+fn content_width(ui: &mut Ui<'_>, inset: f32) -> f32 {
+    FORM_WIDTH
+        .get()
+        .map_or_else(|| ui.available_width(), |w| (w - inset).max(1.))
+}
+
 /// A card of setting rows. Each card keeps 16 px below it, so stacked cards and the titles
 /// between them share one rhythm without the page adding its own gaps.
 fn group(ui: &mut Ui<'_>, content: impl FnOnce(&mut Ui<'_>)) {
@@ -29,10 +54,7 @@ fn group(ui: &mut Ui<'_>, content: impl FnOnce(&mut Ui<'_>)) {
         .p(1)
         .mb(16)
         .rounded(12)
-        .clip_children()
-        .border(1, theme.border.alpha(0.6))
-        .bg(theme.surface.alpha(0.4))
-        .shadow(1, 1, theme.shadow.alpha(0.05))
+        .bg(theme.surface)
         .children(content);
 }
 
@@ -48,7 +70,18 @@ fn danger_outline(ui: &mut Ui<'_>, text: &str) -> bool {
 
 /// A read-only value at the end of a row, as the original's muted monospace span.
 fn value_text(ui: &mut Ui<'_>, text: &str) {
-    ui.text(text).mono().text_size(12.).muted().selectable();
+    let room = content_width(ui, 34.);
+    ui.column()
+        .max_w(if room >= 480. { room * 0.55 } else { room })
+        .children(|ui| {
+            ui.text(text)
+                .mono()
+                .text_size(12.)
+                .muted()
+                .w_fill()
+                .text_align(cpui::Align::End)
+                .selectable();
+        });
 }
 
 /// Width of a small form or confirmation dialog, the original's `max-w-md`.
@@ -65,44 +98,57 @@ pub(crate) fn dialog_footer<R>(ui: &mut Ui<'_>, buttons: impl FnOnce(&mut Ui<'_>
         .children(buttons)
 }
 
-/// The line between rows of a card: lighter than the card's own border, as in the original.
+/// A full-width divider for popovers, inset to align with the labels in a settings card.
 pub(crate) fn divider(ui: &mut Ui<'_>) {
-    let color = ui.theme().border.alpha(0.5);
+    let color = ui.theme().border.alpha(0.65);
     ui.column().w_fill().h(1).bg(color).children(|_| {});
+}
+fn row_divider(ui: &mut Ui<'_>) {
+    let color = ui.theme().surface.mix(ui.theme().border, 0.69);
+    ui.column().w_fill().mx(16).h(1).bg(color).children(|_| {});
 }
 
 /// The heading of a settings page, with an optional action at its end.
-fn section_title(ui: &mut Ui<'_>, title: &str, action: impl FnOnce(&mut Ui<'_>)) {
+fn section_title(
+    ui: &mut Ui<'_>,
+    title: &str,
+    icon: &str,
+    tint: u32,
+    action: impl FnOnce(&mut Ui<'_>),
+) {
     ui.row()
         .w_fill()
-        .min_h(28)
-        .pb(12)
+        .min_h(32)
+        .pb(16)
         .gap(12)
+        .flex_wrap()
         .items_center()
         .children(|ui| {
+            let badge = assets::settings_icon(ui, icon, tint, 34.);
+            ui.image(&badge).size(34, 34);
             ui.text(title)
                 .font_semibold()
-                .text_size(16.)
-                .line_height(24)
+                .text_size(22.)
+                .line_height(28)
                 .w_fill();
-            let theme = control_theme(ui);
+            let mut theme = control_theme(ui);
+            theme.foreground = theme.accent.mix(theme.foreground, 0.2);
             ui.with_theme(theme, action);
         });
 }
 
-/// The muted heading above a card. `first` drops the space that separates it from a card above.
+/// The section heading above a card. `first` drops the space that separates it from a card above.
 fn sub_title(ui: &mut Ui<'_>, title: &str, first: bool) {
     ui.column()
         .w_fill()
-        .pt(if first { 0. } else { 8. })
+        .pt(if first { 0. } else { 4. })
+        .pl(4)
         .pb(8)
         .children(|ui| {
-            let muted = ui.theme().muted_foreground;
             ui.text(title)
-                .text_size(14.)
-                .line_height(20)
-                .font_medium()
-                .text_color(muted)
+                .text_size(13.)
+                .line_height(19)
+                .font_semibold()
                 .w_fill();
         });
 }
@@ -145,12 +191,47 @@ pub(crate) fn segmented_theme(ui: &Ui<'_>) -> cpui::Theme {
     theme
 }
 
+/// A compact native segmented control, with an opaque selected surface.
+fn choice_theme(ui: &Ui<'_>) -> cpui::Theme {
+    let mut t = ui.theme();
+    let dark = t.is_dark();
+    let ink = t.foreground;
+    t.muted = t.surface.mix(ink, if dark { 0.09 } else { 0.082 });
+    t.muted_foreground = t.muted_foreground.mix(ink, 0.18);
+    t.surface = if dark {
+        t.surface.mix(ink, 0.235)
+    } else {
+        t.surface
+    };
+    t.foreground = if dark { ink } else { t.accent.mix(ink, 0.24) };
+    t.font_size = 12.5;
+    t.font_size_sm = 12.5;
+    t.control_height = 30.;
+    t.control_height_sm = 30.;
+    t.radius = 9.;
+    t.radius_sm = 7.;
+    t.shadow = t.shadow.alpha(0.);
+    t
+}
+
+/// Short choices line up in a common control column. Let a long translation
+/// grow the column, and collapse the minimum for small windows.
+fn choice_strip(ui: &mut Ui<'_>, control: impl FnOnce(&mut Ui<'_>) -> bool) -> bool {
+    let width = ui.available_width().clamp(0., 192.);
+    let theme = choice_theme(ui);
+    ui.column()
+        .min_w(width)
+        .children(|ui| ui.with_theme(theme, control))
+}
+
 fn control_theme(ui: &Ui<'_>) -> cpui::Theme {
     let mut theme = ui.theme();
     let narrow = ui.window_size().0 < 640.;
-    theme.font_size = if narrow { 16. } else { 14. };
+    theme.font_size = if narrow { 14. } else { 13. };
     theme.font_size_sm = theme.font_size;
     theme.control_height_sm = if narrow { 32. } else { 28. };
+    theme.radius_sm = 7.;
+    theme.border_strong = theme.border_strong.mix(theme.border, 0.35);
     theme
 }
 
@@ -158,7 +239,7 @@ fn toggle(ui: &mut Ui<'_>, value: &mut bool, label: impl std::fmt::Display) -> b
     let (width, height) = if ui.window_size().0 < 640. {
         (38., 22.)
     } else {
-        (30., 18.)
+        (34., 20.)
     };
     ui.switch(value, "")
         .size(width, height)
@@ -166,51 +247,81 @@ fn toggle(ui: &mut Ui<'_>, value: &mut bool, label: impl std::fmt::Display) -> b
         .changed()
 }
 
-fn row(
-    ui: &mut Ui<'_>,
-    prefs: &Value,
-    label: &str,
-    hint: Option<&str>,
-    control: impl FnOnce(&mut Ui<'_>),
-) {
-    labelled_row(ui, prefs, label, hint, false, control);
+fn caption(key: &str) -> String {
+    assets::localized(key).to_owned()
 }
 
-/// A row whose switch stays beside its text at any width: a 30 px switch never needs a line.
-fn switch_row(
-    ui: &mut Ui<'_>,
-    prefs: &Value,
-    label: &str,
-    hint: Option<&str>,
-    value: &mut bool,
-) -> bool {
+fn row(ui: &mut Ui<'_>, label: &str, hint: Option<&str>, control: impl FnOnce(&mut Ui<'_>)) {
+    labelled_row(ui, label, hint, false, control);
+}
+
+/// A row whose switch stays beside its text at any width: the switch never needs a line of its own.
+fn switch_row(ui: &mut Ui<'_>, label: &str, hint: Option<&str>, value: &mut bool) -> bool {
     let mut changed = false;
-    labelled_row(ui, prefs, label, hint, true, |ui| {
-        changed = toggle(ui, value, assets::text(prefs, label));
+    labelled_row(ui, label, hint, true, |ui| {
+        changed = toggle(ui, value, assets::localized(label));
     });
     changed
 }
 
+// Small, monochrome row glyphs distinguish controls without competing with
+// the colored category badge. Custom rows supply their own leading content.
+fn setting_glyph(key: &str) -> Option<&'static str> {
+    Some(match key {
+        "settings.language" | "voice.language" => "globe",
+        "settings.externalEditor" => "code",
+        "settings.idleRelease" | "settings.activityWindow" => "history",
+        "settings.keepRunning" | "settings.notificationsBackgroundOnly" => "layers",
+        "settings.launchAtLogin" => "zap",
+        "settings.runningSend" => "arrow-up",
+        "settings.composerShowLimits" => "sliders-horizontal",
+        "settings.composerShowContext" => "brain",
+        "settings.sidebarOrder" => "panel-left-open",
+        "settings.hideDisabledHistory" => "archive",
+        "settings.bypassMemory" => "lock",
+        "settings.theme" => "palette",
+        "settings.paperGrain" => "file-text",
+        "ssh.background" => "square-terminal",
+        "native.uiZoom" => "zoom-in",
+        "settings.fontStyle" | "settings.fontScale" | "settings.chatWidth" => "align-left",
+        "settings.codeFont" | "settings.codeWrap" => "code",
+        "settings.interfaceFont" => "paintbrush",
+        "settings.notificationsMode" | "settings.notificationsBadge" => "bell",
+        "settings.notificationsBadgeScope" => "list-filter",
+        "settings.notificationsBadgeClear" => "rotate-ccw",
+        "settings.notificationsOnComplete" => "circle-check",
+        "settings.notificationsOnError" => "triangle-alert",
+        "settings.notificationsOnInput" => "message-square-text",
+        "settings.tailscale" | "settings.lan" => "broadcast",
+        "settings.version" => "info",
+        "settings.dataDir" => "folder",
+        "settings.host" => "monitor",
+        "settings.protocol" => "server",
+        _ => return None,
+    })
+}
+
 fn labelled_row(
     ui: &mut Ui<'_>,
-    prefs: &Value,
     label: &str,
     hint: Option<&str>,
     inline: bool,
     control: impl FnOnce(&mut Ui<'_>),
 ) {
     let hint = hint
-        .map(|key| (key, assets::text(prefs, key)))
+        .map(|key| (key, assets::localized(key)))
         .filter(|(key, text)| text != key)
         .map(|(_, text)| text);
-    let label = assets::text(prefs, label);
+    let glyph = setting_glyph(label);
+    let label = assets::localized(label);
     row_layout(
         ui,
         inline,
+        glyph,
         |ui| {
             ui.text(label).font_medium().line_height(20).w_fill();
         },
-        hint.as_deref(),
+        hint,
         control,
     );
 }
@@ -238,18 +349,21 @@ fn row_with(
     hint: Option<&str>,
     control: impl FnOnce(&mut Ui<'_>),
 ) {
-    row_layout(ui, false, label, hint, control);
+    row_layout(ui, false, None, label, hint, control);
 }
 
 /// [`row_with`], where an `inline` control keeps its place beside the text at any width.
 fn row_layout(
     ui: &mut Ui<'_>,
     inline: bool,
+    glyph: Option<&str>,
     label: impl FnOnce(&mut Ui<'_>),
     hint: Option<&str>,
     control: impl FnOnce(&mut Ui<'_>),
 ) {
-    let narrow = !inline && ui.available_width() < 512.;
+    let width = content_width(ui, 2.);
+    let narrow = !inline && width < 512. * ui.theme().text_scale;
+    let glyph = glyph.filter(|_| width >= 390.);
     let body = if narrow {
         ui.column()
     } else {
@@ -257,19 +371,31 @@ fn row_layout(
     };
     body.w_fill()
         .px(16)
-        .py(12)
-        .gap(if narrow { 12. } else { 32. })
+        .py(11)
+        .gap(if narrow { 8. } else { 18. })
         .children(|ui| {
-            ui.column().w_fill().gap(2).children(|ui| {
-                label(ui);
-                if let Some(hint) = hint {
-                    ui.text(hint)
-                        .text_size(12.)
-                        .line_height(16)
-                        .muted()
-                        .w_fill();
-                }
-            });
+            ui.column()
+                .w_fill()
+                .pl(if glyph.is_some() { 27. } else { 0. })
+                .gap(2)
+                .children(|ui| {
+                    if let Some(name) = glyph {
+                        let theme = ui.theme();
+                        let ink = theme.muted_foreground.mix(theme.accent, 0.32);
+                        let icon = assets::icon_color_at(ui, name, false, ink, 17.);
+                        ui.column().absolute().left(0).top(1.5).children(|ui| {
+                            ui.image(&icon).size(17, 17);
+                        });
+                    }
+                    label(ui);
+                    if let Some(hint) = hint {
+                        ui.text(hint)
+                            .text_size(12.)
+                            .line_height(16)
+                            .muted()
+                            .w_fill();
+                    }
+                });
             let theme = control_theme(ui);
             if narrow {
                 ui.row()
@@ -448,168 +574,235 @@ mod tests {
 }
 impl Conversation {
     pub(crate) fn settings_ui(&mut self, ui: &mut Ui<'_>) {
-        let current = self
-            .product
-            .settings_page
-            .clone()
-            .unwrap_or_else(|| "general".into());
-        let prefs = self.product.prefs.clone();
-        let gutter = if ui.window_size().0 < 640. { 12. } else { 20. };
-        ui.row()
-            .w_fill()
-            .h(48)
-            .pl(gutter - 6.)
-            .pr(crate::chrome::CAPTION_WIDTH)
-            .gap(4)
-            .items_center()
-            .drag_window()
-            .children(|ui| {
-                if assets::button(ui, "arrow-left", assets::text(&prefs, "git.back")) {
-                    self.product.settings_page = None;
-                }
-                ui.text(assets::text(&prefs, "settings.title"))
-                    .font_medium()
-                    .w_fill();
-            });
+        let category = CATEGORIES
+            .iter()
+            .find(|item| Some(item.0) == self.product.settings_page.as_deref())
+            .unwrap_or(&CATEGORIES[0]);
+        let current = category.0;
+
+        let theme = ui.theme();
+        let width = ui.available_width();
+        let compact = width < 720.;
+        let gutter = if width < 500. { 14. } else { 26. };
+        let nav_width = (width * 0.21).clamp(192., 228.);
+        let rail = assets::color(&assets::current_palette()["sidebar"])
+            .mix(theme.accent, if theme.is_dark() { 0.035 } else { 0.028 });
+        let base = if theme.is_dark() {
+            theme.background
+        } else {
+            theme.surface.mix(theme.foreground, 0.043)
+        };
+        let line = theme.border.alpha(0.75);
         self.status_toast(ui);
-        let horizontal = ui.window_size().0 < 768.;
-        let body = if horizontal { ui.column() } else { ui.row() };
-        body.fill().gap(0).children(|ui| {
-            let nav = if horizontal {
-                ui.scroll()
-                    .flex_row()
-                    .w_fill()
-                    .h(40)
-                    .px(gutter)
-                    .gap(4)
-                    .scrollbar(cpui::Scrollbar::Never)
+        let body = if compact { ui.column() } else { ui.row() };
+        body.fill().gap(0).bg(base).children(|ui| {
+            let nav = if compact {
+                ui.column().w_fill()
             } else {
-                ui.column().w(208).h_fill().px(12).gap(4)
+                ui.column().w(nav_width).h_fill()
             };
-            nav.children(|ui| {
-                let mut theme = ui.theme();
-                theme.row_height = 32.;
-                theme.spacing = 10.;
-                theme.muted = assets::color(&assets::current_palette()["accent"]);
-                ui.with_theme(theme, |ui| {
-                    for (page, icon) in [
-                        ("general", "settings"),
-                        ("threads", "message-square"),
-                        ("appearance", "palette"),
-                        ("notifications", "bell"),
-                        ("agents", "bot"),
-                        ("voice", "mic"),
-                        ("remote", "broadcast"),
-                        ("about", "info"),
-                    ] {
-                        let label = assets::text(&prefs, &format!("settings.{page}"));
-                        let mut selected = current.as_str();
-                        let icon = assets::icon(ui, icon, false);
-                        ui.column()
-                            .w(if horizontal {
-                                cpui::Sizing::Fit
-                            } else {
-                                cpui::Sizing::FILL
-                            })
-                            .children(|ui| {
-                                let response = ui
-                                    .sidebar_item(&mut selected, page, label)
-                                    .icon(&icon)
-                                    .response();
-                                if response.clicked() || response.changed() {
-                                    self.product.settings_page = Some(page.into());
-                                    match page {
-                                        "remote" => {
-                                            self.fetch("remote.status", json!({}), "remote")
-                                        }
-                                        "voice" => self.fetch("voice.status", json!({}), "voice"),
-                                        "general" => self.product.autostart = None,
-                                        _ => {}
-                                    }
-                                }
-                            });
-                    }
-                });
-            });
-            ui.scroll().fill().children(|ui| {
-                ui.column()
+            nav.bg(rail).gap(0).children(|ui| {
+                ui.row()
                     .w_fill()
-                    .max_w(672)
-                    .self_center()
-                    .px(gutter)
-                    .pb(64)
-                    .gap(0)
+                    .h(50)
+                    .pl(12)
+                    .pr(if compact {
+                        crate::chrome::CAPTION_WIDTH
+                    } else {
+                        8.
+                    })
+                    .gap(6)
+                    .items_center()
+                    .drag_window()
                     .children(|ui| {
-                        let title = assets::text(&prefs, &format!("settings.{current}"));
-                        let mut test = false;
-                        let mut refresh = false;
-                        let read_only = self
-                            .product
-                            .app_info
-                            .as_ref()
-                            .is_some_and(|info| info.remote_client);
-                        section_title(ui, &title, |ui| match current.as_str() {
-                            "notifications" => {
-                                let icon = assets::icon_color_at(
-                                    ui,
-                                    "bell",
-                                    false,
-                                    ui.theme().foreground,
-                                    14.,
-                                );
-                                test = ui
-                                    .button(assets::text(&prefs, "settings.notificationsTest"))
-                                    .icon(&icon)
-                                    .icon_size(14.)
-                                    .outline()
-                                    .small()
-                                    .clicked();
-                            }
-                            "agents" => {
-                                let icon = assets::icon_color_at(
-                                    ui,
-                                    "refresh-cw",
-                                    false,
-                                    ui.theme().foreground,
-                                    14.,
-                                );
-                                refresh = ui
-                                    .button(assets::text(&prefs, "settings.refreshAgents"))
-                                    .icon(&icon)
-                                    .icon_size(14.)
-                                    .outline()
-                                    .small()
-                                    .disabled(read_only)
-                                    .clicked();
-                            }
-                            _ => {}
-                        });
-                        if test {
-                            self.test_alert(ui);
+                        if assets::button(ui, "arrow-left", assets::t("git.back")) {
+                            self.product.settings_page = None;
                         }
-                        if refresh {
-                            self.product.codex_profiles = Default::default();
-                            self.fetch("agents.refresh", json!({}), "agents");
-                        }
-                        match current.as_str() {
-                            "general" => self.general_settings(ui),
-                            "threads" => self.thread_settings(ui),
-                            "appearance" => self.appearance_settings(ui),
-                            "notifications" => self.notification_settings(ui),
-                            "agents" => self.agent_settings(ui),
-                            "voice" => self.voice_settings(ui),
-                            "remote" => self.remote_settings(ui),
-                            "about" => self.about_settings(ui),
-                            _ => {}
-                        }
+                        ui.text(assets::t("settings.title"))
+                            .font_semibold()
+                            .text_size(16.)
+                            .w_fill()
+                            .truncate();
                     });
+                if compact {
+                    let columns = if width < 432. { 2 } else { 4 };
+                    ui.grid_cols(columns)
+                        .w_fill()
+                        .px(10)
+                        .pb(8)
+                        .gap(3)
+                        .children(|ui| {
+                            self.settings_navigation(ui, current, true);
+                        });
+                } else {
+                    ui.scroll()
+                        .fill()
+                        .px(12)
+                        .pt(8)
+                        .pb(16)
+                        .gap(3)
+                        .children(|ui| {
+                            self.settings_navigation(ui, current, false);
+                        });
+                }
+            });
+            if compact {
+                ui.column().w_fill().h(1).bg(line).children(|_| {});
+            } else {
+                ui.column().w(1).h_fill().bg(line).children(|_| {});
+            }
+            ui.column().fill().gap(0).children(|ui| {
+                if !compact {
+                    ui.row().w_fill().h(32).drag_window().children(|_| {});
+                }
+                let room = ui.available_width().min(756.) - gutter * 2.;
+                let previous = FORM_WIDTH.replace(Some(room));
+                // Each page owns its scroll offset and focusable controls.
+                ui.key(current, |ui| {
+                    ui.scroll().fill().children(|ui| {
+                        ui.column()
+                            .w_fill()
+                            .max_w(756)
+                            .self_center()
+                            .px(gutter)
+                            .pt(if compact { 16. } else { 10. })
+                            .pb(48)
+                            .gap(0)
+                            .children(|ui| self.settings_detail(ui, current));
+                    });
+                });
+                FORM_WIDTH.set(previous);
             });
         });
     }
+
+    fn settings_navigation(&mut self, ui: &mut Ui<'_>, current: &str, compact: bool) {
+        let mut theme = ui.theme();
+        theme.row_height = if compact { 32. } else { 36. };
+        theme.radius_sm = 9.;
+        theme.spacing = if compact { 6. } else { 10. };
+        if compact {
+            theme.font_size = 13.;
+        }
+        let accent = theme.accent;
+        let hover =
+            assets::color(&assets::current_palette()["sidebar"]).mix(theme.foreground, 0.12);
+        let changed_page = ui.local_mut("visible-page", String::new, |last| {
+            let changed = last != current;
+            if changed {
+                current.clone_into(last);
+            }
+            changed
+        });
+        for &(page, key, icon, tint) in &CATEGORIES {
+            if !compact && matches!(page, "agents" | "about") {
+                ui.column().w_fill().px(10).py(8).children(|ui| {
+                    ui.column().w_fill().h(1).bg(theme.border).children(|_| {});
+                });
+            }
+            let active = current == page;
+            let mut item = theme;
+            item.muted = if active {
+                theme
+                    .background
+                    .mix(accent, if theme.is_dark() { 0.33 } else { 0.14 })
+            } else {
+                hover
+            };
+            if active && !theme.is_dark() {
+                item.foreground = accent.mix(theme.foreground, 0.26);
+            }
+            let label = assets::t(key);
+            let icon = assets::settings_icon(ui, icon, tint, item.font_size + 2.);
+            let mut selected = current;
+            let response = ui.column().w_fill().children(|ui| {
+                ui.with_theme(item, |ui| {
+                    ui.sidebar_item(&mut selected, page, &label)
+                        .icon(&icon)
+                        .response()
+                })
+            });
+            if !compact && ((active && changed_page) || response.changed()) {
+                ui.scroll_into_view(&response);
+            }
+            if compact {
+                let font = cpui::Font::ui(item.font_size * item.text_scale);
+                let room = response.rect().w - item.spacing * 4. - item.font_size - 2.;
+                assets::tooltip_if_clipped(ui, &response, &label, font, room);
+            }
+            if response.changed() || response.clicked() {
+                self.product.settings_page = Some(page.into());
+                match page {
+                    "remote" => self.fetch("remote.status", json!({}), "remote"),
+                    "voice" => self.fetch("voice.status", json!({}), "voice"),
+                    "general" => self.product.autostart = None,
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn settings_detail(&mut self, ui: &mut Ui<'_>, current: &str) {
+        let &(_, key, icon, tint) = CATEGORIES
+            .iter()
+            .find(|item| item.0 == current)
+            .unwrap_or(&CATEGORIES[0]);
+        let title = assets::t(key);
+        let mut test = false;
+        let mut refresh = false;
+        let read_only = self
+            .product
+            .app_info
+            .as_ref()
+            .is_some_and(|info| info.remote_client);
+        section_title(ui, title, icon, tint, |ui| match current {
+            "notifications" => {
+                let icon = assets::icon_color_at(ui, "bell", false, ui.theme().foreground, 14.);
+                test = ui
+                    .button(assets::t("settings.notificationsTest"))
+                    .icon(&icon)
+                    .icon_size(14.)
+                    .outline()
+                    .small()
+                    .clicked();
+            }
+            "agents" => {
+                let icon =
+                    assets::icon_color_at(ui, "refresh-cw", false, ui.theme().foreground, 14.);
+                refresh = ui
+                    .button(assets::t("settings.refreshAgents"))
+                    .icon(&icon)
+                    .icon_size(14.)
+                    .outline()
+                    .small()
+                    .disabled(read_only)
+                    .clicked();
+            }
+            _ => {}
+        });
+        if test {
+            self.test_alert(ui);
+        }
+        if refresh {
+            self.product.codex_profiles = Default::default();
+            self.fetch("agents.refresh", json!({}), "agents");
+        }
+        match current {
+            "general" => self.general_settings(ui),
+            "threads" => self.thread_settings(ui),
+            "appearance" => self.appearance_settings(ui),
+            "notifications" => self.notification_settings(ui),
+            "agents" => self.agent_settings(ui),
+            "voice" => self.voice_settings(ui),
+            "remote" => self.remote_settings(ui),
+            "about" => self.about_settings(ui),
+            _ => {}
+        }
+    }
     fn bool_pref(&mut self, ui: &mut Ui<'_>, key: &str, label: &str, default: bool) {
         let mut value = self.product.prefs[key].as_bool().unwrap_or(default);
-        let prefs = self.product.prefs.clone();
-        if switch_row(ui, &prefs, label, Some(&format!("{label}Hint")), &mut value) {
+
+        if switch_row(ui, label, Some(&format!("{label}Hint")), &mut value) {
             self.pref(key, json!(value));
         }
     }
@@ -626,26 +819,26 @@ impl Conversation {
             .filter(|value| choices.iter().any(|(id, _)| id == value))
             .unwrap_or(default)
             .to_owned();
-        let prefs = self.product.prefs.clone();
+
         let choices: Vec<_> = choices
             .iter()
             .map(|(id, name)| {
                 (
                     id.to_string(),
                     if assets::product()["locales"]["en"].get(*name).is_some() {
-                        assets::text(&prefs, name)
+                        caption(name)
                     } else {
                         name.to_string()
                     },
                 )
             })
             .collect();
-        row(ui, &prefs, label, Some(&format!("{label}Hint")), |ui| {
+        row(ui, label, Some(&format!("{label}Hint")), |ui| {
             if ui
                 .select(&mut value, &choices)
                 .small()
                 .w(CONTROL_WIDTH)
-                .aria_label(assets::text(&prefs, label))
+                .aria_label(caption(label))
                 .changed()
             {
                 self.pref(key, json!(value));
@@ -660,19 +853,19 @@ impl Conversation {
         default: &str,
         choices: &[(&str, &str)],
     ) {
-        let prefs = self.product.prefs.clone();
-        let mut value = prefs[key]
-            .as_str()
-            .filter(|value| choices.iter().any(|(id, _)| id == value))
-            .unwrap_or(default)
-            .to_owned();
-        row(ui, &prefs, label, Some(&format!("{label}Hint")), |ui| {
-            if ui.with_theme(segmented_theme(ui), |ui| {
+        let mut value = choices
+            .iter()
+            .find(|(id, _)| self.product.prefs[key].as_str() == Some(*id))
+            .map_or(default, |c| c.0);
+        row(ui, label, Some(&format!("{label}Hint")), |ui| {
+            if choice_strip(ui, |ui| {
                 ui.segmented(&mut value)
-                    .aria_label(assets::text(&prefs, label))
+                    .w_fill()
+                    .inset(2.)
+                    .aria_label(caption(label))
                     .children(|group| {
                         for (id, name) in choices {
-                            group.item((*id).to_owned(), assets::text(&prefs, name));
+                            group.item(*id, assets::localized(name));
                         }
                     })
             }) {
@@ -681,8 +874,7 @@ impl Conversation {
         });
     }
     fn font_size_control(&mut self, ui: &mut Ui<'_>) {
-        let prefs = self.product.prefs.clone();
-        let mut size = assets::chat_size(&prefs) as f64;
+        let mut size = assets::chat_size(&self.product.prefs) as f64;
         let mut scale = if (size - 13.).abs() < 0.05 {
             "compact"
         } else if (size - 14.).abs() < 0.05 {
@@ -694,22 +886,20 @@ impl Conversation {
         } else {
             ""
         };
-        row(ui, &prefs, "settings.fontScale", None, |ui| {
+        row(ui, "settings.fontScale", None, |ui| {
             ui.row()
                 .gap(8)
                 .flex_wrap()
                 .justify_end()
                 .items_center()
                 .children(|ui| {
-                    if ui.with_theme(segmented_theme(ui), |ui| {
+                    if ui.with_theme(choice_theme(ui), |ui| {
                         ui.segmented(&mut scale)
-                            .aria_label(assets::text(&prefs, "settings.fontScale"))
+                            .inset(2.)
+                            .aria_label(assets::t("settings.fontScale"))
                             .children(|group| {
                                 for id in ["compact", "default", "large", "xlarge"] {
-                                    group.item(
-                                        id,
-                                        assets::text(&prefs, &format!("settings.fontScale.{id}")),
-                                    );
+                                    group.item(id, caption(&format!("settings.fontScale.{id}")));
                                 }
                             })
                     }) {
@@ -724,7 +914,7 @@ impl Conversation {
                             .decimals(1)
                             .small()
                             .w(52)
-                            .aria_label(assets::text(&prefs, "settings.fontScale"))
+                            .aria_label(assets::t("settings.fontScale"))
                             .changed()
                     }) {
                         self.pref("chatFontSize", json!(size));
@@ -735,9 +925,9 @@ impl Conversation {
     }
     fn ui_zoom_control(&mut self, ui: &mut Ui<'_>) {
         let mut value = self.product.prefs["uiZoom"].as_f64().unwrap_or(1.);
-        let prefs = self.product.prefs.clone();
-        let label = assets::text(&prefs, "native.uiZoom");
-        row(ui, &prefs, "native.uiZoom", None, |ui| {
+
+        let label = assets::t("native.uiZoom");
+        row(ui, "native.uiZoom", None, |ui| {
             if number_control(ui, &mut value, 0.8..=1.5, Some((0.05, 2)), &label) {
                 self.pref("uiZoom", json!(value));
             }
@@ -746,8 +936,8 @@ impl Conversation {
     /// Preset spans as in the original, and a day count once "Custom" is chosen.
     fn activity_window(&mut self, ui: &mut Ui<'_>) {
         const PRESETS: [u64; 4] = [7, 14, 30, 0];
-        let prefs = self.product.prefs.clone();
-        let mut days = crate::sidebar::model::activity_days(&prefs) as u64;
+
+        let mut days = crate::sidebar::model::activity_days(&self.product.prefs) as u64;
         let custom =
             self.product.fields.contains_key("activity:custom") || !PRESETS.contains(&days);
         let mut choice = if custom {
@@ -755,10 +945,9 @@ impl Conversation {
         } else {
             days.to_string()
         };
-        let label = assets::text(&prefs, "settings.activityWindow");
+        let label = assets::t("settings.activityWindow");
         row(
             ui,
-            &prefs,
             "settings.activityWindow",
             Some("settings.activityWindowHint"),
             |ui| {
@@ -771,7 +960,7 @@ impl Conversation {
                         if custom {
                             let mut theme = ui.theme();
                             theme.spacing = 8.;
-                            let days_label = assets::text(&prefs, "settings.activityCustomDays");
+                            let days_label = assets::t("settings.activityCustomDays");
                             if ui.with_theme(theme, |ui| {
                                 ui.number_input(&mut days, 1..=3650)
                                     .small()
@@ -781,26 +970,27 @@ impl Conversation {
                             }) {
                                 self.pref("sidebarActivityDays", json!(days));
                             }
-                            ui.text(assets::text(&prefs, "settings.activityDaysUnit"))
+                            ui.text(assets::t("settings.activityDaysUnit"))
                                 .text_size(12.)
                                 .muted();
                         }
-                        if ui.with_theme(segmented_theme(ui), |ui| {
+                        if ui.with_theme(choice_theme(ui), |ui| {
                             ui.segmented(&mut choice)
+                                .inset(2.)
                                 .aria_label(&label)
                                 .children(|group| {
                                     for days in PRESETS {
                                         let name = if days == 0 {
-                                            assets::text(&prefs, "settings.activityAll")
+                                            assets::t("settings.activityAll").to_owned()
                                         } else {
-                                            assets::text(&prefs, "settings.activityDays")
+                                            assets::t("settings.activityDays")
                                                 .replace("{n}", &days.to_string())
                                         };
                                         group.item(days.to_string(), name);
                                     }
                                     group.item(
                                         "custom".to_owned(),
-                                        assets::text(&prefs, "settings.activityCustom"),
+                                        assets::t("settings.activityCustom"),
                                     );
                                 })
                         }) {
@@ -819,8 +1009,8 @@ impl Conversation {
     }
     fn bool_setting(&mut self, ui: &mut Ui<'_>, key: &str, label: &str) {
         let mut value = self.product.settings[key].as_bool().unwrap_or(false);
-        let prefs = self.product.prefs.clone();
-        if switch_row(ui, &prefs, label, Some(&format!("{label}Hint")), &mut value) {
+
+        if switch_row(ui, label, Some(&format!("{label}Hint")), &mut value) {
             self.setting(key, json!(value));
         }
     }
@@ -843,16 +1033,14 @@ impl Conversation {
                     ("fr", "Français"),
                 ],
             );
-        });
-        group(ui, |ui| {
-            let prefs = self.product.prefs.clone();
+            row_divider(ui);
+
             let mut editor = self.product.settings["externalEditor"]
                 .as_str()
                 .unwrap_or("auto")
                 .to_string();
             row(
                 ui,
-                &prefs,
                 "settings.externalEditor",
                 Some("settings.externalEditorHint"),
                 |ui| {
@@ -860,46 +1048,45 @@ impl Conversation {
                         .select(
                             &mut editor,
                             &[
-                                ("auto".into(), assets::text(&prefs, "settings.editor.auto")),
-                                ("code".into(), assets::text(&prefs, "settings.editor.code")),
+                                ("auto".into(), assets::t("settings.editor.auto").to_owned()),
+                                ("code".into(), assets::t("settings.editor.code").to_owned()),
                                 (
                                     "cursor".into(),
-                                    assets::text(&prefs, "settings.editor.cursor"),
+                                    assets::t("settings.editor.cursor").to_owned(),
                                 ),
-                                ("zed".into(), assets::text(&prefs, "settings.editor.zed")),
+                                ("zed".into(), assets::t("settings.editor.zed").to_owned()),
                                 (
                                     "system".into(),
-                                    assets::text(&prefs, "settings.editor.system"),
+                                    assets::t("settings.editor.system").to_owned(),
                                 ),
                             ],
                         )
                         .small()
                         .w(CONTROL_WIDTH)
-                        .aria_label(assets::text(&prefs, "settings.externalEditor"))
+                        .aria_label(assets::t("settings.externalEditor"))
                         .changed()
                     {
                         self.setting("externalEditor", json!(editor));
                     }
                 },
             );
-            divider(ui);
+            row_divider(ui);
             let mut minutes = self.product.settings["idleReleaseMinutes"]
                 .as_u64()
                 .unwrap_or(30) as u32;
             row(
                 ui,
-                &prefs,
                 "settings.idleRelease",
                 Some("settings.idleReleaseHint"),
                 |ui| {
-                    let label = assets::text(&prefs, "settings.idleRelease");
+                    let label = assets::t("settings.idleRelease");
                     if number_control(ui, &mut minutes, 0..=1440, None, &label) {
                         self.setting("idleReleaseMinutes", json!(minutes));
                     }
                 },
             );
         });
-        sub_title(ui, &assets::t("settings.background"), false);
+        sub_title(ui, assets::t("settings.background"), false);
         group(ui, |ui| {
             #[cfg(windows)]
             {
@@ -911,15 +1098,15 @@ impl Conversation {
                         enabled
                     }
                 };
-                let prefs = self.product.prefs.clone();
+
                 let hint = Some("settings.launchAtLoginHint");
-                if switch_row(ui, &prefs, "settings.launchAtLogin", hint, &mut enabled) {
+                if switch_row(ui, "settings.launchAtLogin", hint, &mut enabled) {
                     match crate::autostart::set_enabled(enabled) {
                         Ok(now) => self.product.autostart = Some(now),
                         Err(error) => self.report(error),
                     }
                 }
-                divider(ui);
+                row_divider(ui);
             }
             self.bool_setting(ui, "closeToTray", "settings.keepRunning");
         });
@@ -934,33 +1121,33 @@ impl Conversation {
                 &[("queue", "composer.queue"), ("steer", "composer.steer")],
             );
         });
-        sub_title(ui, &assets::t("settings.usageLimits"), false);
+        sub_title(ui, assets::t("settings.usageLimits"), false);
         group(ui, |ui| {
-            let prefs = self.product.prefs.clone();
-            let mut mode = if prefs["composerShowLimits"] == false {
+            let mut mode = if self.product.prefs["composerShowLimits"] == false {
                 "off"
-            } else if prefs["usageDisplay"] == "used" {
+            } else if self.product.prefs["usageDisplay"] == "used" {
                 "used"
             } else {
                 "remaining"
             };
             row(
                 ui,
-                &prefs,
                 "settings.composerShowLimits",
                 Some("settings.composerShowLimitsHint"),
                 |ui| {
-                    if ui.with_theme(segmented_theme(ui), |ui| {
+                    if choice_strip(ui, |ui| {
                         ui.segmented(&mut mode)
-                            .aria_label(assets::text(&prefs, "settings.composerShowLimits"))
+                            .w_fill()
+                            .inset(2.)
+                            .aria_label(assets::t("settings.composerShowLimits"))
                             .children(|group| {
                                 for id in ["off", "remaining", "used"] {
                                     group.item(
                                         id,
-                                        assets::text(
-                                            &prefs,
-                                            &format!("settings.usageDisplay.{id}"),
-                                        ),
+                                        caption(&format!("settings.usageDisplay.{id}"))
+                                            .trim_end_matches('%')
+                                            .trim_end()
+                                            .to_owned(),
                                     );
                                 }
                             })
@@ -972,7 +1159,7 @@ impl Conversation {
                     }
                 },
             );
-            divider(ui);
+            row_divider(ui);
             self.bool_pref(
                 ui,
                 "composerShowContext",
@@ -980,7 +1167,7 @@ impl Conversation {
                 true,
             );
         });
-        sub_title(ui, &assets::t("settings.sidebarHistory"), false);
+        sub_title(ui, assets::t("settings.sidebarHistory"), false);
         group(ui, |ui| {
             self.segmented_pref(
                 ui,
@@ -992,9 +1179,9 @@ impl Conversation {
                     ("quickChats", "settings.sidebarOrder.quickChats"),
                 ],
             );
-            divider(ui);
+            row_divider(ui);
             self.activity_window(ui);
-            divider(ui);
+            row_divider(ui);
             self.bool_pref(
                 ui,
                 "hideDisabledAgentHistory",
@@ -1002,7 +1189,7 @@ impl Conversation {
                 true,
             );
         });
-        sub_title(ui, &assets::t("settings.permissions"), false);
+        sub_title(ui, assets::t("settings.permissions"), false);
         group(ui, |ui| {
             self.segmented_pref(
                 ui,
@@ -1021,7 +1208,7 @@ impl Conversation {
             self.appearance_mode(ui);
             #[cfg(windows)]
             {
-                divider(ui);
+                row_divider(ui);
                 self.ssh_background_setting(ui);
             }
         });
@@ -1029,7 +1216,7 @@ impl Conversation {
         group(ui, |ui| {
             self.bool_pref(ui, "paperGrain", "settings.paperGrain", false);
         });
-        sub_title(ui, &assets::t("settings.readingLayout"), false);
+        sub_title(ui, assets::t("settings.readingLayout"), false);
         group(ui, |ui| {
             self.segmented_pref(
                 ui,
@@ -1042,9 +1229,9 @@ impl Conversation {
                     ("mono", "settings.font.mono"),
                 ],
             );
-            divider(ui);
+            row_divider(ui);
             self.font_size_control(ui);
-            divider(ui);
+            row_divider(ui);
             self.segmented_pref(
                 ui,
                 "chatWidth",
@@ -1056,10 +1243,10 @@ impl Conversation {
                     ("full", "settings.chatWidth.full"),
                 ],
             );
-            divider(ui);
+            row_divider(ui);
             self.ui_zoom_control(ui);
         });
-        sub_title(ui, &assets::t("settings.typographyCode"), false);
+        sub_title(ui, assets::t("settings.typographyCode"), false);
         group(ui, |ui| {
             #[cfg(windows)]
             {
@@ -1069,16 +1256,16 @@ impl Conversation {
                     ("fontSans", "settings.interfaceFont"),
                     ("fontMono", "settings.codeFont"),
                 ] {
-                    let prefs = self.product.prefs.clone();
-                    row(ui, &prefs, label, Some(&format!("{label}Hint")), |ui| {
+                    row(ui, label, Some(&format!("{label}Hint")), |ui| {
                         ui.column().gap(4).items_end().children(|ui| {
-                            if let Some(value) = picker.control(ui, &prefs, key, key == "fontMono")
+                            if let Some(value) =
+                                picker.control(ui, &self.product.prefs, key, key == "fontMono")
                             {
                                 self.pref(key, json!(value));
                             }
                         });
                     });
-                    divider(ui);
+                    row_divider(ui);
                 }
                 self.product.font_picker = picker;
             }
@@ -1118,11 +1305,10 @@ impl Conversation {
     }
     #[cfg(windows)]
     fn ssh_background_setting(&mut self, ui: &mut Ui<'_>) {
-        let prefs = self.product.prefs.clone();
-        let background = crate::appearance::ssh_background(&prefs);
+        let background = crate::appearance::ssh_background(&self.product.prefs);
         let mut color = cpui::Color::hex(background);
         // The picker shows the hex code and edits it in its panel, so no second field repeats it.
-        row(ui, &prefs, "ssh.background", None, |ui| {
+        row(ui, "ssh.background", None, |ui| {
             ui.row()
                 .gap(8)
                 .flex_wrap()
@@ -1131,16 +1317,16 @@ impl Conversation {
                 .children(|ui| {
                     if ui
                         .color_picker(&mut color)
-                        .aria_label(assets::text(&prefs, "ssh.background"))
+                        .aria_label(assets::t("ssh.background"))
                         .changed()
                     {
                         self.pref("sshBackground", json!(crate::colors::string(color)));
                     }
                     if ui
-                        .button(assets::text(&prefs, "ssh.followTheme"))
+                        .button(assets::t("ssh.followTheme"))
                         .small()
                         .outline()
-                        .disabled(prefs["sshBackground"].is_null())
+                        .disabled(self.product.prefs["sshBackground"].is_null())
                         .clicked()
                     {
                         self.pref("sshBackground", Value::Null);
@@ -1152,7 +1338,7 @@ impl Conversation {
         let mut value =
             serde_json::to_value(crate::notices::resolved(&self.product.settings)).unwrap();
         let before = value.clone();
-        let prefs = self.product.prefs.clone();
+
         ui.column().w_fill().gap(0).children(|ui| {
             group(ui, |ui| {
                 let mut mode = value["mode"]
@@ -1164,13 +1350,12 @@ impl Conversation {
                     .map(|mode| {
                         (
                             mode.to_owned(),
-                            assets::text(&prefs, &format!("settings.notificationsMode.{mode}")),
+                            caption(&format!("settings.notificationsMode.{mode}")),
                         )
                     })
                     .collect();
                 row(
                     ui,
-                    &prefs,
                     "settings.notificationsMode",
                     Some("settings.notificationsHint"),
                     |ui| {
@@ -1178,7 +1363,7 @@ impl Conversation {
                             .select(&mut mode, &modes)
                             .small()
                             .w(160)
-                            .aria_label(assets::text(&prefs, "settings.notificationsMode"))
+                            .aria_label(assets::t("settings.notificationsMode"))
                             .changed()
                         {
                             value["mode"] = json!(mode);
@@ -1186,21 +1371,17 @@ impl Conversation {
                     },
                 );
                 if value["mode"] != "off" {
-                    divider(ui);
+                    row_divider(ui);
                     let mut enabled = value["backgroundOnly"].as_bool().unwrap_or(true);
                     let label = "settings.notificationsBackgroundOnly";
                     let hint = Some("settings.notificationsBackgroundOnlyHint");
-                    if switch_row(ui, &prefs, label, hint, &mut enabled) {
+                    if switch_row(ui, label, hint, &mut enabled) {
                         value["backgroundOnly"] = json!(enabled);
                     }
                 }
             });
             if value["mode"] != "off" {
-                sub_title(
-                    ui,
-                    &assets::text(&prefs, "settings.notificationsEvents"),
-                    false,
-                );
+                sub_title(ui, assets::t("settings.notificationsEvents"), false);
                 group(ui, |ui| {
                     for (i, (key, label)) in [
                         ("onComplete", "settings.notificationsOnComplete"),
@@ -1211,25 +1392,21 @@ impl Conversation {
                     .enumerate()
                     {
                         if i > 0 {
-                            divider(ui);
+                            row_divider(ui);
                         }
                         let mut enabled = value[key].as_bool().unwrap_or(true);
-                        if switch_row(ui, &prefs, label, None, &mut enabled) {
+                        if switch_row(ui, label, None, &mut enabled) {
                             value[key] = json!(enabled);
                         }
                     }
                 });
             }
-            sub_title(
-                ui,
-                &assets::text(&prefs, "settings.notificationsBadgeGroup"),
-                false,
-            );
+            sub_title(ui, assets::t("settings.notificationsBadgeGroup"), false);
             group(ui, |ui| {
                 let label = "settings.notificationsBadge";
                 let mut enabled = value["badgeEnabled"].as_bool().unwrap_or(true);
                 let hint = Some("settings.notificationsBadgeHint");
-                if switch_row(ui, &prefs, label, hint, &mut enabled) {
+                if switch_row(ui, label, hint, &mut enabled) {
                     value["badgeEnabled"] = json!(enabled);
                 }
                 if !enabled {
@@ -1247,17 +1424,19 @@ impl Conversation {
                         ["on_thread_open", "on_window_focus"],
                     ),
                 ] {
-                    divider(ui);
+                    row_divider(ui);
                     let mut selected = value[key].as_str().unwrap_or(choices[0]).to_owned();
-                    row(ui, &prefs, label, None, |ui| {
-                        if ui.with_theme(segmented_theme(ui), |ui| {
+                    row(ui, label, None, |ui| {
+                        if choice_strip(ui, |ui| {
                             ui.segmented(&mut selected)
-                                .aria_label(assets::text(&prefs, label))
+                                .w_fill()
+                                .inset(2.)
+                                .aria_label(caption(label))
                                 .children(|group| {
                                     for choice in choices {
                                         group.item(
                                             choice.to_owned(),
-                                            assets::text(&prefs, &format!("{label}.{choice}")),
+                                            caption(&format!("{label}.{choice}")),
                                         );
                                     }
                                 })
@@ -1295,14 +1474,14 @@ impl Conversation {
                 .any(|p| matches!(p, crate::application::Pending::VoiceModel { .. }));
         #[cfg(not(windows))]
         let installing = status["installing"] == true;
-        let prefs = self.product.prefs.clone();
-        sub_title(ui, &assets::text(&prefs, "voice.models"), true);
+
+        sub_title(ui, assets::t("voice.models"), true);
         group(ui, |ui| {
             if status["mode"] == "endpoint" {
                 row_with(
                     ui,
                     |ui| {
-                        ui.text(assets::text(&prefs, "voice.endpointActive"))
+                        ui.text(assets::t("voice.endpointActive"))
                             .muted()
                             .line_height(20)
                             .w_fill();
@@ -1310,23 +1489,23 @@ impl Conversation {
                     None,
                     |_| {},
                 );
-                divider(ui);
+                row_divider(ui);
             }
             let models = status["models"].as_array().cloned().unwrap_or_default();
             for (index, model) in models.iter().enumerate() {
                 if index > 0 {
-                    divider(ui);
+                    row_divider(ui);
                 }
                 let id = model["id"].as_str().unwrap_or("");
                 let installed = model["installed"] == true;
                 let active = model["active"] == true;
-                let name = assets::text(&prefs, &format!("voice.model.{id}"));
+                let name = caption(&format!("voice.model.{id}"));
                 let name = if name.starts_with("voice.model.") {
                     model["name"].as_str().unwrap_or("").to_owned()
                 } else {
                     name
                 };
-                let description = assets::text(&prefs, &format!("voice.model.{id}.desc"));
+                let description = caption(&format!("voice.model.{id}.desc"));
                 let description = if description.starts_with("voice.model.") {
                     model["description"].as_str().unwrap_or("").to_owned()
                 } else {
@@ -1340,19 +1519,18 @@ impl Conversation {
                 .as_u64()
                 .unwrap_or(0);
                 let size = format!("{} MB", ((bytes + 524288) / 1048576).max(1));
-                let size = assets::text(
-                    &prefs,
-                    if installed {
-                        "voice.diskUsage"
-                    } else {
-                        "voice.downloadSize"
-                    },
-                )
+                let size = caption(if installed {
+                    "voice.diskUsage"
+                } else {
+                    "voice.downloadSize"
+                })
                 .replace("{size}", &size);
                 let hint = format!("{description} · {size}");
                 ui.key(id, |ui| {
-                    row_with(
+                    row_layout(
                         ui,
+                        false,
+                        Some("mic"),
                         |ui| {
                             ui.row()
                                 .w_fill()
@@ -1360,17 +1538,18 @@ impl Conversation {
                                 .flex_wrap()
                                 .items_center()
                                 .children(|ui| {
-                                    ui.text(&name).font_medium().line_height(20);
-                                    let badge = assets::text(
-                                        &prefs,
-                                        if active && installed {
-                                            "voice.active"
-                                        } else if installed {
-                                            "voice.installed"
-                                        } else {
-                                            "voice.notInstalled"
-                                        },
-                                    );
+                                    ui.text(&name)
+                                        .font_medium()
+                                        .line_height(20)
+                                        .truncate()
+                                        .tooltip(&name);
+                                    let badge = caption(if active && installed {
+                                        "voice.active"
+                                    } else if installed {
+                                        "voice.installed"
+                                    } else {
+                                        "voice.notInstalled"
+                                    });
                                     let badge = ui.badge(badge);
                                     if active && installed {
                                         badge.success();
@@ -1383,7 +1562,7 @@ impl Conversation {
                                 if installed {
                                     if !active
                                         && ui
-                                            .button(assets::text(&prefs, "voice.use"))
+                                            .button(assets::t("voice.use"))
                                             .outline()
                                             .small()
                                             .disabled(installing)
@@ -1393,14 +1572,14 @@ impl Conversation {
                                     }
                                     #[cfg(windows)]
                                     if ui.row().disabled(installing).children(|ui| {
-                                        danger_outline(ui, &assets::text(&prefs, "voice.uninstall"))
+                                        danger_outline(ui, assets::t("voice.uninstall"))
                                     }) {
                                         self.voice_model(id, false);
                                     }
                                 } else {
                                     #[cfg(windows)]
                                     if ui
-                                        .button(assets::text(&prefs, "voice.download"))
+                                        .button(assets::t("voice.download"))
                                         .outline()
                                         .small()
                                         .disabled(installing || status["supported"] != true)
@@ -1419,7 +1598,7 @@ impl Conversation {
                 let progress = &self.voice.progress;
                 let done = progress["downloadedBytes"].as_u64().unwrap_or(0);
                 let total = progress["totalBytes"].as_u64().unwrap_or(0);
-                divider(ui);
+                row_divider(ui);
                 ui.column().w_fill().px(16).py(12).gap(6).children(|ui| {
                     if total > 0 {
                         ui.progress((done as f64 / total as f64).clamp(0., 1.))
@@ -1427,7 +1606,7 @@ impl Conversation {
                     }
                     ui.text(format!(
                         "{} · {} / {} MB",
-                        assets::text(&prefs, "voice.installing"),
+                        assets::t("voice.installing"),
                         done / 1048576,
                         total / 1048576
                     ))
@@ -1445,7 +1624,7 @@ impl Conversation {
                 .into_iter()
                 .flatten()
             {
-                divider(ui);
+                row_divider(ui);
                 ui.column().w_fill().px(16).py(10).children(|ui| {
                     ui.text(error)
                         .text_size(12.)
@@ -1456,33 +1635,30 @@ impl Conversation {
                 });
             }
         });
-        sub_title(ui, &assets::text(&prefs, "voice.recognition"), false);
+        sub_title(ui, assets::t("voice.recognition"), false);
         group(ui, |ui| {
             if status["languageHint"] == true {
                 let mut language = voice["language"].as_str().unwrap_or("").to_owned();
                 let languages = [
-                    (
-                        "".to_owned(),
-                        assets::text(&prefs, "voice.languageAuto").to_owned(),
-                    ),
+                    ("".to_owned(), assets::t("voice.languageAuto").to_owned()),
                     ("zh".into(), "中文".into()),
                     ("en".into(), "English".into()),
                     ("ja".into(), "日本語".into()),
                     ("ko".into(), "한국어".into()),
                     ("yue".into(), "粵語".into()),
                 ];
-                row(ui, &prefs, "voice.language", None, |ui| {
+                row(ui, "voice.language", None, |ui| {
                     if ui
                         .select(&mut language, &languages)
                         .small()
                         .w(CONTROL_WIDTH)
-                        .aria_label(assets::text(&prefs, "voice.language"))
+                        .aria_label(assets::t("voice.language"))
                         .changed()
                     {
                         voice["language"] = voice_optional(&language, false).unwrap();
                     }
                 });
-                divider(ui);
+                row_divider(ui);
             }
             for (index, (key, label, default)) in [
                 ("developerTerms", "voice.developerTerms", true),
@@ -1492,17 +1668,17 @@ impl Conversation {
             .enumerate()
             {
                 if index > 0 {
-                    divider(ui);
+                    row_divider(ui);
                 }
                 let mut value = voice[key].as_bool().unwrap_or(default);
-                if switch_row(ui, &prefs, label, Some(&format!("{label}Hint")), &mut value) {
+                if switch_row(ui, label, Some(&format!("{label}Hint")), &mut value) {
                     voice[key] = json!(value);
                 }
             }
         });
-        sub_title(ui, &assets::text(&prefs, "voice.terms"), false);
+        sub_title(ui, assets::t("voice.terms"), false);
         group(ui, |ui| {
-            let hint = assets::text(&prefs, "voice.termsHint");
+            let hint = assets::t("voice.termsHint");
             field(ui, None, Some(&hint), |ui| {
                 let terms = self
                     .product
@@ -1526,7 +1702,7 @@ impl Conversation {
                     .max_rows(8)
                     .w_fill()
                     .placeholder("Tailscale\n克劳德 = Claude")
-                    .aria_label(assets::text(&prefs, "voice.terms"))
+                    .aria_label(assets::t("voice.terms"))
                     .response();
                 if response.lost_focus() {
                     match voice_terms(terms) {
@@ -1553,21 +1729,21 @@ impl Conversation {
                 ],
             ),
         ] {
-            sub_title(ui, &assets::text(&prefs, heading), false);
+            sub_title(ui, &caption(heading), false);
             group(ui, |ui| {
                 for (index, (key, label, multiline)) in fields.into_iter().enumerate() {
                     if index > 0 {
-                        divider(ui);
+                        row_divider(ui);
                     }
-                    let name = assets::text(&prefs, label);
+                    let name = caption(label);
                     let hint_key = format!("voice.{key}Hint");
-                    let hint = assets::text(&prefs, &hint_key);
+                    let hint = caption(&hint_key);
                     let hint = (hint != hint_key).then_some(hint);
                     let placeholder = match key {
                         "cleanupUrl" => "http://127.0.0.1:11434/v1/chat/completions".to_owned(),
                         "cleanupModel" => "qwen2.5:3b".to_owned(),
                         "cleanupInstructions" => {
-                            assets::text(&prefs, "voice.cleanupInstructionsPlaceholder")
+                            assets::t("voice.cleanupInstructionsPlaceholder").to_owned()
                         }
                         "endpointUrl" => "http://127.0.0.1:8080/v1/audio/transcriptions".to_owned(),
                         _ => "whisper-1".to_owned(),
@@ -1604,7 +1780,6 @@ impl Conversation {
         }
     }
     fn remote_settings(&mut self, ui: &mut Ui<'_>) {
-        let prefs = self.product.prefs.clone();
         let remote = self.product.remote.clone();
         let address = remote_url(&remote).map(str::to_owned);
         let read_only = self
@@ -1616,7 +1791,7 @@ impl Conversation {
         if !read_only {
             group(ui, |ui| {
                 if let Some(address) = &address {
-                    let label = assets::text(&prefs, "settings.remoteActive");
+                    let label = assets::t("settings.remoteActive");
                     row_with(
                         ui,
                         |ui| {
@@ -1631,7 +1806,7 @@ impl Conversation {
                             if remote["lanUrl"].is_string() {
                                 let warning =
                                     assets::color(&assets::current_palette()["warningForeground"]);
-                                ui.text(assets::text(&prefs, "settings.lanActiveHint"))
+                                ui.text(assets::t("settings.lanActiveHint"))
                                     .text_size(12.)
                                     .line_height(16)
                                     .text_color(warning)
@@ -1641,7 +1816,7 @@ impl Conversation {
                         None,
                         |ui| {
                             if ui
-                                .button(assets::text(&prefs, "settings.remoteStop"))
+                                .button(assets::t("settings.remoteStop"))
                                 .outline()
                                 .small()
                                 .clicked()
@@ -1655,12 +1830,11 @@ impl Conversation {
                 } else {
                     row(
                         ui,
-                        &prefs,
                         "settings.tailscale",
                         Some("settings.remoteEnableHint"),
                         |ui| {
                             if ui
-                                .button(assets::text(&prefs, "settings.tailscaleServe"))
+                                .button(assets::t("settings.tailscaleServe"))
                                 .outline()
                                 .small()
                                 .clicked()
@@ -1669,10 +1843,10 @@ impl Conversation {
                             }
                         },
                     );
-                    divider(ui);
-                    row(ui, &prefs, "settings.lan", Some("settings.lanHint"), |ui| {
+                    row_divider(ui);
+                    row(ui, "settings.lan", Some("settings.lanHint"), |ui| {
                         if ui
-                            .button(assets::text(&prefs, "settings.remoteStart"))
+                            .button(assets::t("settings.remoteStart"))
                             .outline()
                             .small()
                             .clicked()
@@ -1680,10 +1854,10 @@ impl Conversation {
                             request = Some(json!({"enabled":true,"lan":true}));
                         }
                     });
-                    divider(ui);
-                    let name = assets::text(&prefs, "settings.remoteProxy");
+                    row_divider(ui);
+                    let name = assets::t("settings.remoteProxy");
                     let port = remote["port"].as_u64().unwrap_or(4180);
-                    let hint = assets::text(&prefs, "settings.remoteProxyTarget")
+                    let hint = assets::t("settings.remoteProxyTarget")
                         .replace("{target}", &format!("http://127.0.0.1:{port}"));
                     field(ui, Some(&name), Some(&hint), |ui| {
                         let proxy = self
@@ -1695,11 +1869,11 @@ impl Conversation {
                             let submitted = ui
                                 .text_input(proxy)
                                 .placeholder("https://arco.example.com")
-                                .aria_label(assets::text(&prefs, "settings.remoteProxyUrl"))
+                                .aria_label(assets::t("settings.remoteProxyUrl"))
                                 .w_fill()
                                 .submitted();
                             let start = ui
-                                .button(assets::text(&prefs, "settings.remoteStart"))
+                                .button(assets::t("settings.remoteStart"))
                                 .outline()
                                 .small()
                                 .disabled(proxy.trim().is_empty())
@@ -1715,8 +1889,7 @@ impl Conversation {
                 self.bool_setting(ui, "remoteResume", "settings.remoteResume");
                 if let Some(error) = remote["resumeError"].as_str().filter(|e| !e.is_empty()) {
                     let color = assets::color(&assets::current_palette()["errorForeground"]);
-                    let text = assets::text(&prefs, "settings.remoteResumeFailed")
-                        .replace("{error}", error);
+                    let text = assets::t("settings.remoteResumeFailed").replace("{error}", error);
                     ui.column().w_fill().px(16).pb(12).children(|ui| {
                         ui.text(text)
                             .text_size(12.)
@@ -1732,7 +1905,7 @@ impl Conversation {
             self.fetch("remote.set", params, "remote");
         }
         if !read_only && address.is_some() {
-            sub_title(ui, &assets::text(&prefs, "settings.pairDevice"), false);
+            sub_title(ui, assets::t("settings.pairDevice"), false);
             let pairing = live_pairing(&self.product.pairing, &remote, unix_millis());
             if let Some(expires) = pairing["expiresAt"].as_i64() {
                 let left = expires.saturating_sub(unix_millis()).max(0) as u64;
@@ -1752,7 +1925,7 @@ impl Conversation {
                                 .line_height(36)
                                 .selectable();
                         } else {
-                            ui.text(assets::text(&prefs, "settings.pairDevice"))
+                            ui.text(assets::t("settings.pairDevice"))
                                 .font_medium()
                                 .line_height(20)
                                 .w_fill();
@@ -1763,7 +1936,7 @@ impl Conversation {
                         ui.row().gap(8).items_center().children(|ui| {
                             if let Some(url) = pairing["url"].as_str()
                                 && ui
-                                    .button(assets::text(&prefs, "settings.remoteCopyLink"))
+                                    .button(assets::t("settings.remoteCopyLink"))
                                     .outline()
                                     .small()
                                     .clicked()
@@ -1771,14 +1944,11 @@ impl Conversation {
                                 ui.copy_text(url);
                             }
                             pair = ui
-                                .button(assets::text(
-                                    &prefs,
-                                    if code.is_some() {
-                                        "settings.newCode"
-                                    } else {
-                                        "settings.pairDevice"
-                                    },
-                                ))
+                                .button(caption(if code.is_some() {
+                                    "settings.newCode"
+                                } else {
+                                    "settings.pairDevice"
+                                }))
                                 .outline()
                                 .small()
                                 .clicked();
@@ -1790,7 +1960,7 @@ impl Conversation {
                 self.fetch("remote.createPairing", json!({}), "pairing");
             }
         }
-        sub_title(ui, &assets::text(&prefs, "settings.devices"), false);
+        sub_title(ui, assets::t("settings.devices"), false);
         let devices = remote["devices"].as_array().cloned().unwrap_or_default();
         let mut revoke = None;
         group(ui, |ui| {
@@ -1798,7 +1968,7 @@ impl Conversation {
                 row_with(
                     ui,
                     |ui| {
-                        ui.text(assets::text(&prefs, "settings.noDevices"))
+                        ui.text(assets::t("settings.noDevices"))
                             .muted()
                             .line_height(20)
                             .w_fill();
@@ -1809,18 +1979,20 @@ impl Conversation {
             }
             for (index, device) in devices.iter().enumerate() {
                 if index > 0 {
-                    divider(ui);
+                    row_divider(ui);
                 }
                 let name = device["name"].as_str().unwrap_or("").to_owned();
                 ui.key(device["id"].as_str().unwrap_or(""), |ui| {
-                    row_with(
+                    row_layout(
                         ui,
+                        false,
+                        Some("monitor"),
                         |ui| {
                             ui.text(&name).font_medium().line_height(20).w_fill();
                         },
                         None,
                         |ui| {
-                            if danger_outline(ui, &assets::text(&prefs, "settings.revoke")) {
+                            if danger_outline(ui, assets::t("settings.revoke")) {
                                 revoke = Some((device["id"].clone(), name.clone()));
                             }
                         },
@@ -1832,12 +2004,11 @@ impl Conversation {
             self.product.confirm = Some((
                 "remote.revokeDevice",
                 json!({"deviceId":id}),
-                format!("{} · {name}", assets::text(&prefs, "settings.revoke")),
+                format!("{} · {name}", assets::t("settings.revoke")),
             ));
         }
     }
     fn about_settings(&mut self, ui: &mut Ui<'_>) {
-        let prefs = self.product.prefs.clone();
         let checking =
             self.product.pending.values().any(|pending| {
                 matches!(pending, crate::application::Pending::Data("update", _, _))
@@ -1857,17 +2028,29 @@ impl Conversation {
         let available = update["available"] == true;
         let auto = update["canAutoInstall"] == true;
         let latest = update["latestVersion"].as_str().unwrap_or("");
-        let status = update_status(&update, &prefs, busy);
+        let status = update_status(&update, &self.product.prefs, busy);
         let app = self.product.app_info.clone();
         group(ui, |ui| {
-            row(ui, &prefs, "settings.version", None, |ui| {
-                value_text(
-                    ui,
-                    app.as_ref().map(|app| app.version.as_str()).unwrap_or("—"),
-                );
-            });
-            divider(ui);
-            let title = assets::text(&prefs, "update.title");
+            ui.row()
+                .w_fill()
+                .px(16)
+                .py(16)
+                .gap(12)
+                .items_center()
+                .children(|ui| {
+                    assets::arco_mark(ui, 32.);
+                    ui.text("Arco").text_size(19.).font_semibold().w_fill();
+                    let version = app
+                        .as_ref()
+                        .map(|app| app.version.as_str())
+                        .unwrap_or(env!("CARGO_PKG_VERSION"));
+                    ui.text(format!("{}  {version}", assets::t("settings.version")))
+                        .text_sm()
+                        .muted()
+                        .selectable();
+                });
+            row_divider(ui);
+            let title = assets::t("update.title");
             row_with(
                 ui,
                 |ui| {
@@ -1885,14 +2068,11 @@ impl Conversation {
                                 ui.spinner().size(14);
                             }
                             if ui
-                                .button(assets::text(
-                                    &prefs,
-                                    if checking {
-                                        "update.checking"
-                                    } else {
-                                        "update.check"
-                                    },
-                                ))
+                                .button(caption(if checking {
+                                    "update.checking"
+                                } else {
+                                    "update.check"
+                                }))
                                 .outline()
                                 .small()
                                 .disabled(checking || busy)
@@ -1903,14 +2083,11 @@ impl Conversation {
                             if available
                                 && !app.as_ref().is_some_and(|app| app.remote_client)
                                 && ui
-                                    .button(assets::text(
-                                        &prefs,
-                                        if auto {
-                                            "update.installRestart"
-                                        } else {
-                                            "update.downloadPage"
-                                        },
-                                    ))
+                                    .button(caption(if auto {
+                                        "update.installRestart"
+                                    } else {
+                                        "update.downloadPage"
+                                    }))
                                     .primary()
                                     .small()
                                     .disabled(busy)
@@ -1932,11 +2109,11 @@ impl Conversation {
                 }
             }
             if available && (update["notes"].is_string() || update["releaseUrl"].is_string()) {
-                divider(ui);
+                row_divider(ui);
                 ui.column().w_fill().px(16).py(12).gap(8).children(|ui| {
                     ui.row().w_fill().gap(12).items_center().children(|ui| {
                         ui.text(
-                            assets::text(&prefs, "update.whatsNew")
+                            assets::t("update.whatsNew")
                                 .replace("{version}", &format!("v{latest}")),
                         )
                         .font_medium()
@@ -1947,7 +2124,7 @@ impl Conversation {
                         theme.font_size_sm = 12.;
                         if let Some(url) = update["releaseUrl"].as_str()
                             && ui.with_theme(theme, |ui| {
-                                ui.button(assets::text(&prefs, "update.viewRelease"))
+                                ui.button(assets::t("update.viewRelease"))
                                     .ghost()
                                     .small()
                                     .clicked()
@@ -1963,9 +2140,10 @@ impl Conversation {
                     }
                 });
             }
-            if let Some(app) = &app {
-                divider(ui);
-                row(ui, &prefs, "settings.dataDir", None, |ui| {
+        });
+        if let Some(app) = &app {
+            group(ui, |ui| {
+                row(ui, "settings.dataDir", None, |ui| {
                     ui.text(&app.data_dir)
                         .mono()
                         .text_size(12.)
@@ -1975,16 +2153,16 @@ impl Conversation {
                         .w_fill()
                         .tooltip(&app.data_dir);
                 });
-                divider(ui);
-                row(ui, &prefs, "settings.host", None, |ui| {
+                row_divider(ui);
+                row(ui, "settings.host", None, |ui| {
                     value_text(ui, &format!("{} · {}", app.hostname, app.platform));
                 });
-                divider(ui);
-                row(ui, &prefs, "settings.protocol", None, |ui| {
+                row_divider(ui);
+                row(ui, "settings.protocol", None, |ui| {
                     value_text(ui, &format!("v{}", app.protocol_version));
                 });
-            }
-        });
+            });
+        }
     }
 }
 

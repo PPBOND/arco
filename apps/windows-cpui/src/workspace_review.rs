@@ -89,20 +89,25 @@ impl Conversation {
         lines: &[String],
     ) {
         ui.context_menu(target).children(|ui| {
-            if ui
-                .menu_item(assets::t("git.traceLine").replace("{line}", &line.to_string()))
-                .clicked()
-            {
+            if assets::context_action(
+                ui,
+                "history",
+                assets::t("git.traceLine").replace("{line}", &line.to_string()),
+                true,
+                false,
+            ) {
                 self.trace_source_line(line);
             }
             let selection = ui
                 .document_selection(("source", generation))
                 .map(|(range, _)| range);
-            if ui
-                .menu_item(assets::t("common.copy"))
-                .disabled(selection.is_none())
-                .clicked()
-                && let Some(range) = selection
+            if assets::context_action(
+                ui,
+                "copy",
+                assets::t("common.copy"),
+                selection.is_some(),
+                false,
+            ) && let Some(range) = selection
             {
                 ui.copy_text(crate::code_view::copy(
                     lines.iter().map(String::as_str),

@@ -60,6 +60,7 @@ pub struct Workspace {
     refresh_pending: bool,
     pub(crate) files: files::Browser,
     pub open: bool,
+    pub(crate) markdown_chat_width: Option<f32>,
     pub(crate) sheet_opened: bool,
     pub revision: u64,
     pub detail_revision: u64,
@@ -79,6 +80,7 @@ pub struct Workspace {
     // A split pane reports the whole panel as available, so the tree or history
     // pane sizes its rows from the width the divider gives it.
     tree_width: Option<f32>,
+    preview_width: Option<f32>,
     // Web PreviewPanel shows a file's history in place of its contents; this is the
     // file whose history is shown, so another file or a commit leaves it.
     preview_history: Option<String>,
@@ -152,6 +154,9 @@ impl Workspace {
             .iter()
             .find(|(slug, _)| *slug == anchor)
             .map(|&(_, row)| row)
+    }
+    pub(crate) fn markdown_open(&self) -> bool {
+        self.preview_open() && self.file["content"]["language"] == "markdown"
     }
     fn preview_open(&self) -> bool {
         self.tab == "files" && matches!(self.detail, Detail::File { .. })
@@ -1253,7 +1258,10 @@ impl Conversation {
             && !self.file_history_open()
             && !matches!(self.workspace.tab.as_str(), "history" | "graph");
         if !self.workspace.error.is_empty() && !read_failed {
-            ui.text(&self.workspace.error).text_sm().selectable();
+            ui.text(&self.workspace.error)
+                .text_sm()
+                .w_fill()
+                .selectable();
         }
         self.workspace_body(ui);
     }
@@ -1372,6 +1380,7 @@ impl Conversation {
     fn workspace_body(&mut self, ui: &mut Ui<'_>) {
         let history = matches!(self.workspace.tab.as_str(), "history" | "graph");
         self.workspace.tree_width = None;
+        self.workspace.preview_width = None;
         if history && self.workspace.detail.commit_id().is_none() {
             self.git_history_ui(ui);
             return;
@@ -1408,6 +1417,9 @@ impl Conversation {
             .clamp(120., (width - 241.).max(120.));
         let mut side = before;
         self.workspace.tree_width = Some(if history { width - before - 1. } else { before });
+        if self.workspace.preview_open() {
+            self.workspace.preview_width = Some(width - before - 1.);
+        }
         let (_, divider) = ui
             .resizable(&mut side)
             .size_second()
@@ -1543,14 +1555,18 @@ impl Conversation {
                     .tree_width
                     .map_or(available, |w| w.min(available));
                 let titled = pane - 16. - 16. - 8. - caption >= 48.;
+                let show_folder = pane >= caption + 36.;
                 ui.row()
                     .w_fill()
                     .h(48)
                     .pl(16)
-                    .pr(caption)
+                    .pr(caption.min((pane - 16.).max(0.)))
                     .gap(8)
                     .items_center()
                     .children(|ui| {
+                        if !show_folder {
+                            return;
+                        }
                         let muted = ui.theme().muted_foreground;
                         let folder = assets::icon_color_at(ui, "folder", false, muted, 16.);
                         ui.image(&folder).size(16, 16);
@@ -1894,15 +1910,21 @@ impl Conversation {
         self.workspace.detail == (Detail::File { blame: false })
             && self.workspace.preview_history.as_ref() == Some(&self.workspace.path)
     }
-    // Web PreviewPanel header: `h-12 gap-2 ps-4 pe-2` with back, the name and
-    // size, history, blame, the markdown view switch, reveal, editor and copy
-    // path; below 340px only the view switch stays and the rest folds into the
-    // ellipsis menu. Close shuts the drawer.
+    // Use the width assigned by the file split. Window controls can extend past
+    // a narrow file tree into the document toolbar.
     fn preview_header(&mut self, ui: &mut Ui<'_>) {
-        let wide = ui.available_width() - 24. >= 340.;
+        let tree = self.workspace.tree_width.unwrap_or(0.);
+        let caption = (self.workspace.caption - tree).max(0.);
+        let room = self
+            .workspace
+            .preview_width
+            .unwrap_or_else(|| ui.available_width())
+            - caption;
         let repo = self.workspace.repo_file_path().is_some();
         let text = self.workspace.file["content"]["kind"] == "text";
         let markdown = self.workspace.file["content"]["language"] == "markdown";
+        let wide = room >= 554. && !markdown;
+        let show_size = room >= 420.;
         let blame = self.workspace.detail == (Detail::File { blame: true });
         let history = self.file_history_open();
         let can_blame = repo && text && self.workspace.file["review"].is_object();
@@ -1917,33 +1939,40 @@ impl Conversation {
         ui.row()
             .w_fill()
             .h(48)
-            .pl(16)
-            .pr(8)
-            .gap(8)
+            .pl(8)
+            .pr(6. + caption)
+            .gap(4)
             .items_center()
             .children(|ui| {
                 if assets::button(ui, "arrow-left", assets::t("files.back")) {
                     self.back_detail();
                     return;
                 }
+                let bytes = self.workspace.file["sizeBytes"].as_u64().map(format_bytes);
+                let tooltip = match &bytes {
+                    Some(size) if !show_size => format!("{full} · {size}"),
+                    _ => full.clone(),
+                };
                 ui.text(&name)
-                    .text_size(14.)
+                    .text_size(13.)
                     .font_weight(cpui::FontWeight::MEDIUM)
+                    .w_fill()
                     .truncate()
-                    .tooltip(&full);
-                if wide && let Some(size) = self.workspace.file["sizeBytes"].as_u64() {
+                    .tooltip(&tooltip);
+                if show_size && let Some(size) = bytes {
                     let badge = ui.theme().muted;
+                    let font = cpui::Font::ui(ui.theme().text_size(11.));
+                    let width = ui.font_system().measure(font, &size).ceil() + 14.;
                     ui.row()
+                        .w(width)
                         .px(6)
                         .py(2)
                         .rounded(6)
-                        .layout_priority(1.)
                         .bg(badge)
                         .children(|ui| {
-                            ui.text(format_bytes(size)).text_size(11.).muted();
+                            ui.text(&size).text_size(11.).muted().truncate();
                         });
                 }
-                ui.spacer();
                 if wide && repo && assets::button(ui, "history", assets::t("git.fileHistory")) {
                     self.toggle_file_history();
                 }
@@ -1983,19 +2012,47 @@ impl Conversation {
                         .small()
                         .response();
                     ui.dropdown_menu(&more).children(|ui| {
-                        if repo && ui.menu_item(assets::t("git.fileHistory")).clicked() {
+                        let action_0 = assets::icon(ui, "history", false);
+                        let action_1 = assets::icon(ui, "git-commit-horizontal", false);
+                        let action_2 = assets::icon(ui, "folder-open", false);
+                        let action_3 = assets::icon(ui, "code", false);
+                        let action_4 = assets::icon(ui, "copy", false);
+                        if repo
+                            && ui
+                                .menu_item(assets::t("git.fileHistory"))
+                                .icon(&action_0)
+                                .clicked()
+                        {
                             self.toggle_file_history();
                         }
-                        if can_blame && ui.menu_item(assets::t("git.blame")).clicked() {
+                        if can_blame
+                            && ui
+                                .menu_item(assets::t("git.blame"))
+                                .icon(&action_1)
+                                .clicked()
+                        {
                             self.toggle_blame();
                         }
-                        if ui.menu_item(assets::t("open.reveal")).clicked() {
+                        if ui
+                            .menu_item(assets::t("open.reveal"))
+                            .icon(&action_2)
+                            .clicked()
+                        {
                             self.open_external(&cwd, &full, "folder");
                         }
-                        if editable && ui.menu_item(assets::t("open.editor")).clicked() {
+                        if editable
+                            && ui
+                                .menu_item(assets::t("open.editor"))
+                                .icon(&action_3)
+                                .clicked()
+                        {
                             self.open_external(&cwd, &full, "editor");
                         }
-                        if ui.menu_item(assets::t("open.copyFilePath")).clicked() {
+                        if ui
+                            .menu_item(assets::t("open.copyFilePath"))
+                            .icon(&action_4)
+                            .clicked()
+                        {
                             ui.copy_text(&full);
                         }
                     });
@@ -2087,7 +2144,7 @@ impl Conversation {
                             });
                         let accent = assets::color(&assets::current_palette()["accent"]);
                         ui.column()
-                            .w_fill()
+                            .w(cpui::Sizing::Percent(1.))
                             .px(20)
                             .pt(top)
                             .pb(bottom)
@@ -2280,6 +2337,13 @@ impl Conversation {
         let mut visible = None::<(usize, usize)>;
         let info = assets::color(&assets::current_palette()["info"]);
         ui.with_theme(code_theme, |ui| {
+            // Reserve the gutter once for all visible rows. A single path or
+            // minified line can otherwise override the virtual row's width.
+            let text_width = if wrap {
+                cpui::Sizing::Fixed((ui.available_width() - gutter).max(1.))
+            } else {
+                cpui::Sizing::FILL
+            };
             let list = crate::code_view::preview_scrollbar(ui.list(lines.len()).fill());
             let list = if wrap {
                 list.estimated_row_height_px(pitch)
@@ -2350,13 +2414,13 @@ impl Conversation {
                         let text =
                             ui.selection_block(("source", generation), [i as u64, 0, 0], |ui| {
                                 if let Some(runs) = highlighted.get(i, &lines[i]) {
-                                    crate::code_view::paint_response(ui, runs)
+                                    crate::code_view::paint(ui, runs, text_width)
                                 } else {
                                     ui.text(&lines[i])
                                         .mono()
                                         .text_sm()
                                         .line_height(20.)
-                                        .w_fill()
+                                        .w(text_width)
                                         .selectable()
                                         .response()
                                 }
@@ -2667,6 +2731,11 @@ impl Conversation {
             .unwrap_or("")
             .to_owned();
         ui.with_theme(code_theme, |ui| {
+        let text_width = if wrap {
+            cpui::Sizing::Fixed((ui.available_width() - 2. * number_width - 16. - 2.).max(1.))
+        } else {
+            cpui::Sizing::FILL
+        };
         let list=crate::code_view::preview_scrollbar(ui.list(rows.len()+1).estimated_row_height_px(pitch).fill());
         let list=match content_width {Some(width)=>list.content_width(width),None=>list};
         let list=list.show(|ui,i| {
@@ -2687,7 +2756,7 @@ impl Conversation {
                 "hunk"|"meta"=>{
                     // Web: `border-b border-border/60 px-2`.
                     let separator=ui.theme().border.alpha(0.6);
-                    ui.row().w_fill().min_h(pitch).px(8).items_start().children(|ui| {
+                    ui.column().w(cpui::Sizing::Percent(1.)).min_h(pitch).px(8).items_start().children(|ui| {
                         ui.selection_block(("diff",selection_generation),[i as u64,0,0],|ui| {
                             ui.text(text).mono().text_sm().line_height(20.).muted().w_fill().selectable();
                         });
@@ -2705,7 +2774,7 @@ impl Conversation {
                 ui.text(marker).mono().text_sm().line_height(20.).text_color(marker_color).w(16);
                 ui.selection_block(("diff",selection_generation),[i as u64,0,0],|ui| {
                     let runs = self.workspace.code.line(text,&language);
-                    crate::code_view::paint(ui,runs);
+                    crate::code_view::paint(ui, runs, text_width);
                 });
             });
             });
@@ -3719,7 +3788,7 @@ mod tests {
                 let mut positions = Vec::new();
                 for wrap in [true, false] {
                     let mut app = Conversation::default();
-                    let long = "中文 = value; ".repeat(20);
+                    let long = format!("中文 = value; {}", "abcdefghij".repeat(20));
                     app.product.prefs["codeWrap"] = json!(wrap);
                     if diff {
                         app.read_diff("file.rs".into(), None, None);
@@ -3759,7 +3828,13 @@ mod tests {
                     };
                     let marker = find(&d, "second marker");
                     positions.push(marker.y0);
-                    if !wrap {
+                    if wrap {
+                        let bounds = find(&d, &long);
+                        assert!(
+                            bounds.x1 <= 400.5,
+                            "wrapped line extends outside the preview: {bounds:?}"
+                        );
+                    } else {
                         assert!(
                             marker.y0 <= f64::from(20. * text_scale + 4.),
                             "unwrapped row must occupy one line: {marker:?}"
@@ -4053,6 +4128,9 @@ mod tests {
     }
     #[test]
     fn default_workspace_uses_visible_chat_width() {
+        assert_eq!(super::markdown_split(1100., 640., None), 480.);
+        assert_eq!(super::markdown_split(900., 368., None), 320.);
+        assert_eq!(super::markdown_split(900., 520., Some(408.)), 408.);
         assert_eq!(super::chat_width(1600., 736., None), 368.);
         assert_eq!(super::chat_width(700., 736., None), 350.);
         assert_eq!(super::chat_width(900., 736., Some(420.)), 420.);
@@ -4294,6 +4372,12 @@ mod tests {
             report.join("\n")
         );
     }
+}
+/// Reading Markdown temporarily borrows a quarter of the visible chat width.
+pub(crate) fn markdown_split(available: f32, ordinary: f32, manual: Option<f32>) -> f32 {
+    manual
+        .unwrap_or(ordinary * 0.75)
+        .clamp(320., (available - 341.).max(320.))
 }
 pub fn chat_width(available: f32, max: f32, saved: Option<f32>) -> f32 {
     saved

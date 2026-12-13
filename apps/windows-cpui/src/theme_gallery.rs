@@ -136,11 +136,12 @@ mod tests {
     }
 
     #[test]
-    fn gallery_uses_three_two_one_columns_and_keeps_header_and_modes_inside_at_zoom() {
+    fn gallery_balances_columns_and_keeps_header_and_modes_inside_at_zoom() {
         for (width, zoom, columns) in [
             (300., 1., 1),
             (480., 1., 2),
-            (700., 1., 3),
+            (600., 1., 2),
+            (700., 1., 4),
             (700., 1.5, 2),
             (420., 1.5, 1),
         ] {
@@ -343,14 +344,28 @@ impl MiniColors {
         let (w, h) = p.size();
         let sidebar = w * 0.28;
         let inner = (sidebar - 12.).max(0.);
-        p.rect(Rect::new(0., 0., w, h), self.background);
-        p.rect(Rect::new(0., 0., sidebar, h), self.sidebar);
+        // Paint the two panes with rounded outer corners. The canvas is not
+        // a clip mask, so rectangular fills would cover the card's corners.
+        p.rounded(Rect::new(0., 0., w, h), 9., self.background);
+        p.rounded(Rect::new(0., 0., sidebar, h), 9., self.sidebar);
+        p.rect(Rect::new(sidebar - 9., 0., 9., h), self.sidebar);
         p.rect(Rect::new(sidebar - 1., 0., 1., h), self.sidebar_border);
+        for i in 0..3 {
+            p.rounded(
+                Rect::new(7. + 6. * i as f32, 7., 3.5, 3.5),
+                1.75,
+                if i == 0 {
+                    self.primary
+                } else {
+                    self.sidebar_muted.alpha(0.48)
+                },
+            );
+        }
         for (y, width, height, color) in [
-            (8., inner * 0.7, 4., self.sidebar_foreground.alpha(0.75)),
-            (18., inner, 8., self.sidebar_active),
-            (32., inner * 0.55, 4., self.sidebar_muted.alpha(0.6)),
-            (42., inner * 0.62, 4., self.sidebar_muted.alpha(0.6)),
+            (18., inner, 9., self.sidebar_active),
+            (21., inner * 0.7, 3., self.sidebar_foreground.alpha(0.8)),
+            (34., inner * 0.78, 3., self.sidebar_muted.alpha(0.6)),
+            (42., inner * 0.53, 3., self.sidebar_muted.alpha(0.6)),
         ] {
             p.rounded(Rect::new(6., y, width, height), 2., color);
         }
@@ -432,22 +447,22 @@ fn action(ui: &mut Ui<'_>, key: &'static str, icon: &str, danger: bool) -> cpui:
 
 impl Conversation {
     pub(super) fn appearance_mode(&mut self, ui: &mut Ui<'_>) {
-        let prefs = self.product.prefs.clone();
-        let mut mode = prefs["theme"]
+        let mut mode = self.product.prefs["theme"]
             .as_str()
             .filter(|mode| matches!(*mode, "light" | "dark" | "system"))
             .unwrap_or("system")
             .to_owned();
-        super::row(ui, &prefs, "settings.theme", None, |ui| {
-            let theme = super::segmented_theme(ui);
-            let width = ui.available_width();
+        super::row(ui, "settings.theme", None, |ui| {
+            let theme = super::choice_theme(ui);
+            let width = super::content_width(ui, 34.);
             let icons = ["sun", "moon", "monitor"]
                 .map(|name| assets::icon_color_at(ui, name, false, theme.foreground, 14.));
             if ui.with_theme(theme, |ui| {
                 let control = ui
                     .segmented(&mut mode)
+                    .inset(2.)
                     .small()
-                    .aria_label(assets::text(&prefs, "settings.theme"));
+                    .aria_label(assets::t("settings.theme"));
                 let control = if width < 320. {
                     control.w_fill()
                 } else {
@@ -462,11 +477,9 @@ impl Conversation {
                     .into_iter()
                     .zip(&icons)
                     {
-                        let item = group
-                            .item(value.to_owned(), assets::text(&prefs, label))
-                            .icon(icon);
+                        let item = group.item(value.to_owned(), assets::t(label)).icon(icon);
                         if width < 280. {
-                            item.icon_only().tooltip(assets::text(&prefs, label));
+                            item.icon_only().tooltip(assets::t(label));
                         }
                     }
                 })
@@ -541,14 +554,14 @@ impl Conversation {
                     });
                 });
             let palette = assets::current_palette();
-            let border = ui.theme().border;
+            let border = ui.theme().border.alpha(0.8);
             ui.column()
                 .w_fill()
                 .gap(20)
                 .p(16)
                 .rounded(12)
                 .border(1, border)
-                .bg(assets::color(&palette["card"]).alpha(0.8))
+                .bg(assets::color(&palette["card"]))
                 .children(|ui| {
                     for category in ["paper", "t3"] {
                         let themes: Vec<_> = assets::product()["themes"]
@@ -581,11 +594,15 @@ impl Conversation {
     fn theme_gallery_group(&mut self, ui: &mut Ui<'_>, title: &str, themes: &[&Value]) {
         ui.column().w_fill().gap(8).children(|ui| {
             ui.text(assets::text(&self.product.prefs, title))
-                .text_size(12.)
+                .text_size(13.)
                 .font_medium()
                 .muted();
-            let width = ui.available_width();
-            let columns = if width >= 536. {
+            let width = super::content_width(ui, 32.);
+            // The four paper themes fit a single wide row or a balanced 2×2.
+            // Six classic themes use three columns on a desktop.
+            let columns = if themes.len() == 4 && width >= 628. {
+                4
+            } else if themes.len() != 4 && width >= 536. {
                 3
             } else if width >= 320. {
                 2
@@ -622,7 +639,7 @@ impl Conversation {
                 ui.column().w_fill().gap(6).children(|ui| {
                     ui.column()
                         .w_fill()
-                        .rounded(8)
+                        .rounded(10)
                         .border(1, border)
                         .when(selected || response.focused(), |container| {
                             container.ring(4, background)
@@ -639,8 +656,8 @@ impl Conversation {
                                     .border(2, ring)
                                     .children(|_| {});
                             }
-                            ui.canvas(Sizing::FILL, 72.)
-                                .rounded(7.)
+                            ui.canvas(Sizing::FILL, 76.)
+                                .rounded(9.)
                                 .pointer_events_none()
                                 .paint(|p| colors.paint(p));
                         });

@@ -101,13 +101,6 @@ const icons = Object.fromEntries(await Promise.all(iconNames.map(async name => {
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">${nodes.map(([tag, props]) => `<${tag} ${Object.entries(props).filter(([k]) => k !== 'key').map(([k, v]) => `${k}="${escape(v)}"`).join(' ')}/>`).join('')}</svg>`;
   return [name, svg];
 })));
-const markSource=await read('apps/web/src/components/ArcoMark.tsx');
-icons.arco=markSource.match(/<svg[^]*?<\/svg>/)[0]
-  .replace('<svg ','<svg xmlns="http://www.w3.org/2000/svg" ')
-  .replace(/aria-hidden className=\{cn\([^]*?\)\}/,'')
-  .replace('id={maskId}','id="arco-mask"').replace('mask={`url(#${maskId})`}','mask="url(#arco-mask)"')
-  .replace('fillOpacity=','fill-opacity=');
-assert(!/[{}]/.test(icons.arco));
 
 const agents = {};
 const agentSource = await read('apps/web/src/components/AgentIcon.tsx');

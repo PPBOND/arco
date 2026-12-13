@@ -2,8 +2,8 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     path::Path,
     sync::{
-        Arc, Mutex, Weak,
         atomic::{AtomicU64, Ordering},
+        Arc, Mutex, Weak,
     },
     time::{Duration, Instant},
 };
@@ -12,9 +12,9 @@ use arco_agent_api::{
     AgentError, ItemDraft, Result, Session, SessionEvent, StartRequest, Transcript,
 };
 use arco_proto::{rpc::*, *};
-use tokio::sync::{Mutex as AsyncMutex, mpsc};
+use tokio::sync::{mpsc, Mutex as AsyncMutex};
 
-use crate::{Core, bad_request, internal, live_index, not_found, now, page_limit};
+use crate::{bad_request, internal, live_index, not_found, now, page_limit, Core};
 
 const DORMANT_THREADS: usize = 64;
 pub(crate) const INLINE_OUTPUT_BYTES: usize = 8 * 1024;
@@ -75,6 +75,208 @@ pub(crate) fn page_item(item: &Item) -> Item {
     }
 }
 
+/// Only project data a handoff can use. Do not clone a terminal transcript, inline image
+/// or diff just to throw it away after taking the thread lock.
+fn handoff_item(item: &Item) -> Option<Item> {
+    let kind = match &item.kind {
+        ItemKind::UserMessage { content } => ItemKind::UserMessage {
+            content: content
+                .iter()
+                .map(|block| match block {
+                    ContentBlock::Image { mime_type, .. } => ContentBlock::Image {
+                        mime_type: mime_type.clone(),
+                        data: None,
+                        uri: None,
+                    },
+                    ContentBlock::File { .. } => ContentBlock::File {
+                        path: String::new(),
+                        name: None,
+                    },
+                    ContentBlock::Text { text } => ContentBlock::Text {
+                        text: bounded_history_text(text),
+                    },
+                })
+                .collect(),
+        },
+        ItemKind::AgentMessage {
+            text,
+            streaming: false,
+        } => ItemKind::AgentMessage {
+            text: bounded_history_text(text),
+            streaming: false,
+        },
+        ItemKind::ToolCall(t) => {
+            let mut failed = t.status == ToolStatus::Failed
+                || t.output
+                    .as_ref()
+                    .and_then(|v| v.get("exitCode").or_else(|| v.get("exit_code")))
+                    .and_then(|v| v.as_i64())
+                    .is_some_and(|n| n != 0);
+            failed |= t
+                .content
+                .iter()
+                .any(|c| matches!(c,ToolContent::Terminal{exit_code:Some(n),..} if *n!=0));
+            if !failed
+                && !matches!(
+                    t.kind,
+                    ToolKind::Execute | ToolKind::Edit | ToolKind::Move | ToolKind::Delete
+                )
+            {
+                return None;
+            }
+            let mut content = Vec::new();
+            for block in t.content.iter().rev().take(16) {
+                match block {
+                    ToolContent::Terminal {
+                        command,
+                        cwd: _,
+                        output,
+                        output_deferred,
+                        exit_code,
+                    } => {
+                        let (tail, partial) = if failed {
+                            bounded_output(output)
+                        } else {
+                            (String::new(), false)
+                        };
+                        content.push(ToolContent::Terminal {
+                            command: command.as_deref().map(|v| v.chars().take(4096).collect()),
+                            cwd: None,
+                            output: tail,
+                            output_deferred: if partial {
+                                Some(true)
+                            } else {
+                                *output_deferred
+                            },
+                            exit_code: *exit_code,
+                        });
+                    }
+                    ToolContent::Text { text } if failed => content.push(ToolContent::Text {
+                        text: bounded_output(text).0,
+                    }),
+                    _ => {}
+                }
+            }
+            content.reverse();
+            let input =
+                t.input.as_ref().and_then(|v| v["command"].as_str()).map(
+                    |c| serde_json::json!({"command":c.chars().take(4096).collect::<String>()}),
+                );
+            let output=t.output.as_ref().map(|v|serde_json::json!({
+                "exitCode":v.get("exitCode").or_else(||v.get("exit_code")).and_then(|n|n.as_i64()),
+                "error":v.get("error").or_else(||v.get("message")).unwrap_or(v).as_str().map(|e|bounded_output(e).0)
+            }));
+            ItemKind::ToolCall(ToolCall {
+                call_id: t.call_id.clone(),
+                kind: t.kind,
+                name: t.name.clone(),
+                title: t.title.chars().take(2048).collect(),
+                status: t.status,
+                input,
+                output,
+                content,
+                locations: t.locations.iter().take(8).cloned().collect(),
+                child_thread_ids: Vec::new(),
+            })
+        }
+        ItemKind::Plan { .. }
+        | ItemKind::Request(_)
+        | ItemKind::TurnEnd { .. }
+        | ItemKind::Notice { .. }
+            if item_heap(item) <= 65536 =>
+        {
+            item.kind.clone()
+        }
+        _ => return None,
+    };
+    Some(Item {
+        id: item.id.clone(),
+        ordinal: item.ordinal,
+        ts: item.ts,
+        turn_id: item.turn_id.clone(),
+        kind,
+    })
+}
+
+fn bounded_output(text: &str) -> (String, bool) {
+    (
+        crate::conversation::safe_log_tail(text, 4096),
+        text.len() > 4096,
+    )
+}
+
+fn bounded_history_text(text: &str) -> String {
+    if text.len() <= 65536 {
+        return text.to_owned();
+    }
+    // Keep the exact bytes until Core can compare the recorded prefix digest.
+    if arco_proto::conversation::has_header(text) && text.len() <= 1024 * 1024 {
+        return text.to_owned();
+    }
+    // A giant single-line historical message may still contain a goal at
+    // either end. Redact complete tokens before cutting the historical copy.
+    if text.len() > 1024 * 1024 {
+        return "[… oversized history omitted …]".into();
+    }
+    let clean = crate::conversation::redact(text);
+    let n = clean.len();
+    if n <= 65536 {
+        return clean.into_owned();
+    }
+    format!(
+        "{}\n[… oversized history omitted …]\n{}",
+        &clean[..clean.floor_char_boundary(32000)],
+        &clean[clean.ceil_char_boundary(n - 32000)..]
+    )
+}
+
+// Codex signals Received synchronously. Leave asynchronous ACP responses
+// with the existing listener, including its rejection notification path.
+fn take_ready_reply(
+    slot: &mut Option<tokio::sync::mpsc::UnboundedReceiver<arco_agent_api::SubmissionReply>>,
+    id: &str,
+) -> Option<Option<arco_agent_api::SubmissionReply>> {
+    let rx = slot.as_mut()?;
+    if !rx.is_closed() {
+        return None;
+    }
+    if !rx.is_empty()
+        && !id
+            .split_once(':')
+            .is_some_and(|(agent, _)| crate::history::is_codex(agent))
+    {
+        return None;
+    }
+    let reply = rx.try_recv().ok();
+    *slot = None;
+    Some(reply)
+}
+
+pub(crate) fn project_handoff(items: &[Item], limit: usize, early: bool) -> (Vec<Item>, bool) {
+    let start = items.len().saturating_sub(limit);
+    let mut out = Vec::new();
+    let mut left = if early { 1024 * 1024 } else { 128 * 1024 };
+    let mut partial = start > 0;
+    // Sample a bounded prefix only if directly addressable, then newest-first.
+    for i in (0..start.min(if early { 128 } else { 0 }))
+        .filter(|i| matches!(items[*i].kind, ItemKind::UserMessage { .. }))
+        .take(4)
+        .chain((start..items.len()).rev())
+    {
+        if let Some(item) = handoff_item(&items[i]) {
+            let size = item_heap(&item) + std::mem::size_of::<Item>();
+            if size > left {
+                partial = true;
+                continue;
+            }
+            left -= size;
+            out.push(item);
+        }
+    }
+    out.sort_by_key(|i| i.ordinal);
+    (out, partial)
+}
+
 /// A dormant thread unused for this long is dropped; reopening it reads its history again.
 const DORMANT_IDLE: Duration = Duration::from_secs(90);
 const DORMANT_BYTES: usize = 16 << 20;
@@ -96,7 +298,10 @@ pub(crate) fn is_active_summary(thread: &ThreadSummary) -> bool {
 pub(crate) struct Sessions(Mutex<HashMap<String, Arc<Thread>>>);
 
 pub(crate) struct Thread {
-    operations: AsyncMutex<()>,
+    pub(crate) operations: AsyncMutex<()>,
+    pub(crate) route_gate: tokio::sync::RwLock<()>,
+    pub(crate) reservation: Arc<std::sync::atomic::AtomicU8>,
+    pub(crate) cancel_route: tokio::sync::watch::Sender<u64>,
     state: Mutex<Timeline>,
     core: Weak<Core>,
     index_writer: Mutex<live_index::Cache>,
@@ -121,10 +326,14 @@ struct Timeline {
     status: ThreadStatus,
     pending: HashMap<String, usize>,
     queue: VecDeque<QueuedMessage>,
+    managed: bool,
+    queue_owners: HashMap<String, String>,
+    queue_ops: HashMap<String, i64>,
     steering_queue: Option<String>,
     /// A queued message could not be sent, or the session closed with messages queued. The queue
     /// then waits for the user's next send instead of sending on its own.
     queue_held: bool,
+    queue_stopped: bool,
     queue_seq: u64,
     accepted_sends: VecDeque<(String, String)>,
     options: Vec<ConfigOption>,
@@ -253,6 +462,14 @@ impl Sessions {
         })
     }
 
+    pub(crate) fn routing_busy(&self) -> bool {
+        self.snapshot().into_iter().any(|thread| {
+            thread.reservation.load(Ordering::Acquire) != 0
+                || thread.route_gate.try_write().is_err()
+                || thread.operations.try_lock().is_err()
+        })
+    }
+
     pub(crate) fn has_active_work(&self) -> bool {
         self.snapshot().into_iter().any(|thread| {
             let busy = thread.state.lock().unwrap().has_work();
@@ -308,6 +525,146 @@ impl Core {
         }
         arco_agent_api::normalize_option_danger(&mut snapshot.options);
         Ok((snapshot, thread))
+    }
+
+    /// Takeover preparation must not fall through to Agent::read or prepare_options.
+    /// An idle non-paged source must have been opened explicitly by the desktop.
+    pub(crate) async fn preview_owner(self: &Arc<Self>, id: &str) -> Result<Arc<Thread>> {
+        self.check_thread_visible(id)?;
+        if let Some(thread) = self.sessions.get(id) {
+            return Ok(thread);
+        }
+        self.open_paged(id, Some(1), true)
+            .await?
+            .map(|(_, t)| t)
+            .ok_or_else(|| bad_request("Open this conversation before switching models"))
+    }
+
+    pub(crate) async fn handoff_sample(
+        self: &Arc<Self>,
+        id: &str,
+        limit: usize,
+        early: bool,
+    ) -> Result<ThreadOpenResult> {
+        self.check_thread_visible(id)?;
+        let key = id.to_owned();
+        let core = self.clone();
+        let (mut snapshot, paged) = tokio::task::spawn_blocking(move || {
+            let (mut s, paged) = if let Some(thread) = core.sessions.get(&key) {
+                let state = thread.state.lock().unwrap();
+                let (items, has_more) = if limit == 0 {
+                    (
+                        state
+                            .items
+                            .iter()
+                            .rev()
+                            .take(8)
+                            .filter(|v| matches!(v.kind, ItemKind::TurnEnd { .. }))
+                            .cloned()
+                            .collect::<Vec<_>>()
+                            .into_iter()
+                            .rev()
+                            .collect(),
+                        state.items.len() > 8,
+                    )
+                } else {
+                    project_handoff(&state.items, limit, early)
+                };
+                (
+                    ThreadOpenResult {
+                        thread: core.overlay(state.summary.clone()),
+                        items,
+                        has_more,
+                        seq: state.seq,
+                        options: state.options.clone(),
+                        commands: vec![],
+                        usage: state.usage.clone(),
+                        queue: vec![],
+                    },
+                    state.paged_history,
+                )
+            } else {
+                let summary = core
+                    .store
+                    .get_catalog(&key)?
+                    .ok_or_else(|| bad_request("Member unavailable"))?;
+                (
+                    ThreadOpenResult {
+                        thread: core.overlay(summary),
+                        items: vec![],
+                        has_more: true,
+                        seq: 0,
+                        options: vec![],
+                        commands: vec![],
+                        usage: core.store.history_usage(&key)?.unwrap_or_default(),
+                        queue: vec![],
+                    },
+                    true,
+                )
+            };
+            if !s.thread.live {
+                s.options = core.cached_thread_options(&s.thread).0.options;
+            }
+            arco_agent_api::normalize_option_danger(&mut s.options);
+            Ok::<_, AgentError>((s, paged))
+        })
+        .await
+        .map_err(crate::internal)??;
+        // For a cold destination only the identity, reviewed options and occupancy are needed.
+        if paged && limit > 0 && crate::history::is_codex(&snapshot.thread.agent_id) {
+            let mut page = self
+                .read_history_page(&snapshot.thread, u64::MAX, limit, true)
+                .await
+                .ok_or_else(|| bad_request("Member history unavailable"))?;
+            if early && page.has_more {
+                if let Some(head) = self
+                    .read_history_page(&snapshot.thread, 129, 128, true)
+                    .await
+                {
+                    let first = page.items.first().map_or(u64::MAX, |item| item.ordinal);
+                    let mut items: Vec<_> = head
+                        .items
+                        .into_iter()
+                        .filter(|i| {
+                            i.ordinal < first && matches!(i.kind, ItemKind::UserMessage { .. })
+                        })
+                        .take(4)
+                        .collect();
+                    items.append(&mut page.items);
+                    page.items = items;
+                }
+            }
+            // Only expand a few specific failed rows, never the entire terminal history.
+            let mut remaining = 4;
+            for item in page.items.iter_mut().rev() {
+                if remaining == 0 {
+                    break;
+                }
+                let ItemKind::ToolCall(tool) = &item.kind else {
+                    continue;
+                };
+                if !tool.content.iter().any(|c|matches!(c,ToolContent::Terminal{output_deferred:Some(true),exit_code,..} if tool.status==ToolStatus::Failed || exit_code.is_some_and(|v|v!=0))){continue;}
+                remaining -= 1;
+                if let Some(raw) = self
+                    .read_history_page(&snapshot.thread, item.ordinal.saturating_add(1), 1, false)
+                    .await
+                {
+                    if let Some(full) = raw
+                        .items
+                        .first()
+                        .filter(|v| v.ordinal == item.ordinal && v.id == item.id)
+                    {
+                        if let Some(sample) = handoff_item(full) {
+                            *item = sample;
+                        }
+                    }
+                }
+            }
+            let (items, partial) = project_handoff(&page.items, limit, early);
+            snapshot.items = items;
+            snapshot.has_more = partial || page.has_more;
+        }
+        Ok(snapshot)
     }
 
     async fn open_paged(
@@ -502,12 +859,21 @@ impl Core {
         self: &Arc<Self>,
         params: ThreadStartParams,
     ) -> Result<(ThreadSummary, Arc<Thread>)> {
+        self.start_with_delivery(params, false).await
+    }
+
+    pub(crate) async fn start_with_delivery(
+        self: &Arc<Self>,
+        params: ThreadStartParams,
+        managed: bool,
+    ) -> Result<(ThreadSummary, Arc<Thread>)> {
         self.check_agent_enabled(&params.agent_id)?;
         let registry = self.registry();
         let agent = registry.get(&params.agent_id)?;
         let title: String = params
             .content
             .iter()
+            .skip(usize::from(managed && matches!(params.content.first(),Some(ContentBlock::Text{text}) if arco_proto::conversation::split_handoff(text).is_some())))
             .find_map(|block| match block {
                 ContentBlock::Text { text } if !text.trim().is_empty() => Some(
                     text.trim()
@@ -527,18 +893,22 @@ impl Core {
             crate::files::directory(Path::new(&params.cwd))?
         };
         let (sink, events) = mpsc::unbounded_channel();
-        let session = self
-            .user_agent_call_on(&registry, &params.agent_id, || {
-                agent.start(
-                    StartRequest {
-                        cwd: cwd.clone(),
-                        content: params.content.clone(),
-                        options: params.options.clone(),
-                    },
-                    sink.clone(),
-                )
-            })
-            .await?;
+        let start = || {
+            agent.start(
+                StartRequest {
+                    cwd: cwd.clone(),
+                    content: params.content.clone(),
+                    options: params.options.clone(),
+                },
+                sink.clone(),
+            )
+        };
+        let session = if managed {
+            self.submit_once(&registry, &params.agent_id, start).await?
+        } else {
+            self.user_agent_call_on(&registry, &params.agent_id, start)
+                .await?
+        };
         drop(sink);
         if session.native_id().is_empty() {
             session.detach().await;
@@ -573,6 +943,7 @@ impl Core {
         }
         let (cached, _) = self.cached_thread_options(&summary);
         let mut state = Timeline::new(summary.clone());
+        state.managed = managed;
         match session.current_options() {
             Some(options) => state.set_options(&options),
             None => state.show_options(&cached.options),
@@ -646,7 +1017,21 @@ impl Core {
         summary.model.clone_from(&source_summary.model);
         summary.live = true;
         summary.status = ThreadStatus::Idle;
-        self.remember_created_here(&summary.id);
+        if let Err(error) = self.home.change_state(|state| {
+            let parent = state
+                .threads
+                .get(&source_summary.id)
+                .and_then(|t| t.fork_origin.clone())
+                .unwrap_or_else(|| source_summary.id.clone());
+            let overlay = state.threads.entry(summary.id.clone()).or_default();
+            overlay.created_here = true;
+            overlay.fork_origin = Some(parent);
+        }) {
+            // The native fork is already real. Keep it attached, as on the 1.0 path,
+            // and surface that local metadata needs repair instead of creating a second fork.
+            self.home
+                .log(&format!("Could not save native fork metadata: {error}"));
+        }
         let native_items = self
             .read_history_items(&agent, &summary)
             .await
@@ -723,6 +1108,9 @@ impl Thread {
     fn new(core: &Arc<Core>, state: Timeline) -> Self {
         Self {
             operations: AsyncMutex::new(()),
+            route_gate: Default::default(),
+            reservation: Default::default(),
+            cancel_route: tokio::sync::watch::channel(0).0,
             state: Mutex::new(state),
             core: Arc::downgrade(core),
             index_writer: Mutex::new(live_index::Cache::default()),
@@ -753,6 +1141,16 @@ impl Thread {
         state.session.is_some() || state.history_reload_needed || state.index_pending.has_body()
     }
 
+    pub(crate) fn handoff_revision(&self) -> Option<(u64, u64, u64, u64, usize)> {
+        let state = self.state.lock().unwrap();
+        (!state.paged_history && !state.history_reload_needed).then_some((
+            state.generation,
+            state.seq,
+            state.index_source,
+            state.history_since,
+            state.items.len(),
+        ))
+    }
     pub(crate) fn history_reload_needed(&self) -> bool {
         self.state.lock().unwrap().history_reload_needed
     }
@@ -948,6 +1346,47 @@ impl Thread {
         }
     }
 
+    // Preserve the actual tail cursor independently of the filtered evidence.
+    pub(crate) fn meter_snapshot(&self, limit: usize, proof: bool) -> (ThreadOpenResult, u64) {
+        let state = self.state.lock().unwrap();
+        let tail = &state.items[state.items.len().saturating_sub(limit)..];
+        let first = tail.last().map_or(0, |i| i.ordinal.saturating_add(1));
+        let items = tail
+            .iter()
+            .filter(|i| {
+                matches!(i.kind, ItemKind::TurnEnd { .. })
+                    || (proof && matches!(i.kind, ItemKind::UserMessage { .. }))
+            })
+            .cloned()
+            .collect();
+        let mut thread = state.summary.clone();
+        if let Some(o) = state
+            .options
+            .iter()
+            .find(|o| o.category == arco_proto::ConfigCategory::Model)
+        {
+            thread.model = Some(o.current_value.clone());
+        }
+        let usage = ThreadUsage {
+            last_turn: state.usage.last_turn.clone(),
+            total: state.usage.total.clone(),
+            ..Default::default()
+        };
+        (
+            ThreadOpenResult {
+                thread,
+                items,
+                has_more: state.items.len() > limit,
+                seq: state.seq,
+                options: vec![],
+                commands: vec![],
+                queue: vec![],
+                usage,
+            },
+            first,
+        )
+    }
+
     pub(crate) fn snapshot(&self, limit: Option<u32>) -> ThreadOpenResult {
         self.snapshot_with_page(limit, None, false)
     }
@@ -1087,10 +1526,37 @@ impl Thread {
     ) {
         let thread = Arc::downgrade(self);
         tokio::spawn(async move {
+            let mut breakdown = None;
             while let Some(event) = events.recv().await {
                 let Some(thread) = thread.upgrade() else {
                     return;
                 };
+                if let SessionEvent::TurnBreakdown {
+                    turn,
+                    models,
+                    prompt,
+                } = event
+                {
+                    let id = {
+                        let state = thread.state.lock().unwrap();
+                        if state.generation != generation || state.session.is_none() {
+                            return;
+                        }
+                        state.summary.id.clone()
+                    };
+                    if let Some(core) = thread.core.upgrade() {
+                        breakdown = Some(tokio::spawn(async move {
+                            if core
+                                .record_provider_usage(id, turn, prompt, models)
+                                .await
+                                .is_err()
+                            {
+                                core.home.log("Provider usage incomplete for this turn");
+                            }
+                        }));
+                    }
+                    continue;
+                }
                 if event == SessionEvent::AuthRequired {
                     let id = {
                         let state = thread.state.lock().unwrap();
@@ -1104,8 +1570,36 @@ impl Thread {
                     }
                     continue;
                 }
+                let proof = match &event {
+                    SessionEvent::TurnConfirmed { end_item_id } => Some(end_item_id.clone()),
+                    _ => None,
+                };
                 if thread.core.upgrade().is_none() || !thread.handle(generation, event) {
                     return;
+                }
+                if let Some(end) = proof {
+                    if let Some(core) = thread.core.upgrade() {
+                        let managed = {
+                            let state = thread.state.lock().unwrap();
+                            core.managed_thread(&state.summary.id) || state.managed
+                        };
+                        if managed {
+                            let snapshot = thread.meter_snapshot(8, true).0;
+                            let actor = thread.clone();
+                            let preceding = breakdown.take();
+                            tokio::spawn(async move {
+                                if let Some(job) = preceding {
+                                    let _ = job.await;
+                                }
+                                // Wait for the receipt transaction, then let stop pass before I/O.
+                                drop(actor.operations.lock().await);
+                                if core.native_confirmation(snapshot, end).await.is_err() {
+                                    core.home
+                                        .log("Could not reconcile native turn confirmation");
+                                }
+                            });
+                        }
+                    }
                 }
                 if thread.ready_to_send() {
                     let thread = thread.clone();
@@ -1204,7 +1698,7 @@ impl Thread {
                 state.usage = usage;
                 None
             }
-            SessionEvent::AuthRequired => None,
+            SessionEvent::AuthRequired | SessionEvent::TurnBreakdown { .. } => None,
             SessionEvent::Closed { error } => {
                 state.index_pending.request_body();
                 let was_active =
@@ -1257,6 +1751,14 @@ impl Thread {
     }
 
     async fn attach(self: &Arc<Self>, change: Option<(&str, &str)>) -> Result<Arc<dyn Session>> {
+        self.attach_for(change, None).await
+    }
+
+    async fn attach_for(
+        self: &Arc<Self>,
+        change: Option<(&str, &str)>,
+        replacing: Option<&str>,
+    ) -> Result<Arc<dyn Session>> {
         let summary = {
             let state = self.state.lock().unwrap();
             if let Some(session) = &state.session {
@@ -1355,13 +1857,34 @@ impl Thread {
             _ => 2,
         });
         let mut restored = None;
+        let strict = core.managed_thread(&summary.id) && change.is_none();
         for (id, value) in choices {
+            // A deliberate replacement must still be possible when the old
+            // model has disappeared. Never relax restoration of other options.
+            if strict && replacing == Some(id.as_str()) {
+                continue;
+            }
+            let critical = strict
+                && (matches!(
+                    id.as_str(),
+                    "model" | "mode" | "permissions" | "approvalPolicy" | "sandbox"
+                ) || session.current_options().is_some_and(|values| {
+                    values
+                        .iter()
+                        .any(|o| o.id == id && o.category == arco_proto::ConfigCategory::Model)
+                }));
             let options = session.current_options();
             if !options.as_ref().is_some_and(|options| {
                 options.iter().any(|option| {
                     option.id == id && option.choices.iter().any(|choice| choice.value == value)
                 })
             }) {
+                if critical {
+                    session.detach().await;
+                    return Err(bad_request(
+                        "Saved model or access is unavailable. Select the destination again.",
+                    ));
+                }
                 core.home.log(&format!(
                     "Keeping unavailable saved option {id}={value} unapplied on {}",
                     summary.id
@@ -1374,8 +1897,27 @@ impl Thread {
                 })
                 .await
             {
-                Ok(options) => restored = Some(options),
+                Ok(options)
+                    if !critical
+                        || options
+                            .iter()
+                            .any(|o| o.id == id && o.current_value == value) =>
+                {
+                    restored = Some(options)
+                }
+                Ok(_) => {
+                    session.detach().await;
+                    return Err(bad_request(
+                        "The provider did not restore the approved settings.",
+                    ));
+                }
                 Err(error) => {
+                    if critical {
+                        session.detach().await;
+                        return Err(bad_request(
+                            "The approved model or access could not be restored. Nothing was sent.",
+                        ));
+                    }
                     core.home.log(&format!(
                         "Skipping unavailable saved option {id}={value} on {}: {error}",
                         summary.id
@@ -1424,6 +1966,22 @@ impl Thread {
         mode: Option<ThreadSendMode>,
         attempt: Option<(String, String)>,
     ) -> Result<bool> {
+        let _gate = self
+            .route_gate
+            .try_read()
+            .map_err(|_| crate::conversation::busy())?;
+        self.send_inner(content, mode, attempt, false).await
+    }
+
+    pub(crate) async fn send_inner(
+        self: &Arc<Self>,
+        content: Vec<ContentBlock>,
+        mode: Option<ThreadSendMode>,
+        attempt: Option<(String, String)>,
+        managed: bool,
+    ) -> Result<bool> {
+        let id = self.state.lock().unwrap().summary.id.clone();
+        let bound = !managed && self.core().membership_ready(&id).await;
         let _operation = self.operations.lock().await;
         {
             let state = self.state.lock().unwrap();
@@ -1436,6 +1994,119 @@ impl Thread {
             return Ok(false);
         }
         let core = self.core();
+        let mut receipt = None;
+        if managed {
+            // A takeover already has custody in its own transaction. It may
+            // dispatch immediately or fail, never fall back to the native queue.
+            {
+                let mut state = self.state.lock().unwrap();
+                if state.has_work() {
+                    return Err(crate::conversation::busy());
+                }
+                state.managed = true;
+            }
+            let session = self.attach(None).await?;
+            self.send_now(&core, session, content, true).await?;
+            self.state.lock().unwrap().record_send(attempt);
+            return Ok(true);
+        }
+        if bound {
+            {
+                let state = self.state.lock().unwrap();
+                if state.managed && state.queue_held {
+                    return Err(AgentError::new(
+                        ErrorCode::Busy,
+                        "Discard your held messages or continue on the desktop",
+                    ));
+                }
+                if state.managed && state.queue.len() >= 32 {
+                    return Err(crate::conversation::busy());
+                }
+            }
+            receipt = core
+                .admit_native(
+                    self.meter_snapshot(8, false),
+                    &content,
+                    attempt.as_ref(),
+                    false,
+                )
+                .await?;
+            self.state.lock().unwrap().managed = receipt.is_some();
+        }
+        let previous = self.state.lock().unwrap().queue_seq;
+        let mut reply = None;
+        let (receipt, trace) = match receipt {
+            Some((seq, expected)) => {
+                let trace = Arc::new(arco_agent_api::SubmissionTrace::default());
+                let _ = trace.target.set(expected);
+                (Some(seq), Some(trace))
+            }
+            None => (None, None),
+        };
+        let result = if let Some(trace) = &trace {
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            reply = Some(rx);
+            arco_agent_api::SUBMISSION_TRACE
+                .scope(
+                    trace.clone(),
+                    arco_agent_api::SUBMISSION_REPLY
+                        .scope(tx, self.dispatch_content(content, mode, attempt)),
+                )
+                .await
+        } else {
+            self.dispatch_content(content, mode, attempt).await
+        };
+        if let Some(seq) = receipt {
+            let queued = {
+                let mut state = self.state.lock().unwrap();
+                let id = format!("q:{}", state.queue_seq);
+                let queued = previous != state.queue_seq && state.queue.iter().any(|q| q.id == id);
+                if queued {
+                    state.queue_ops.insert(id, seq);
+                }
+                queued
+            };
+            let immediate = take_ready_reply(&mut reply, &id);
+            let settled = core
+                .settle_native(
+                    seq,
+                    &result,
+                    queued,
+                    trace.and_then(|t| t.turn.get().cloned()),
+                    Some((_operation, Arc::downgrade(self))),
+                    immediate,
+                )
+                .await;
+            let resume = queued && settled.is_ok();
+            match settled {
+                Ok(true) => {
+                    let mut state = self.state.lock().unwrap();
+                    let notice = state.notice_with_level(
+                        NoticeLevel::Warning,
+                        "Conversation token warning threshold reached".into(),
+                    );
+                    state.emit(&core, notice);
+                }
+                Ok(false) => {}
+                Err(_) => core.home.log("Managed receipt needs reconciliation"),
+            }
+            if resume {
+                self.send_queued().await;
+            }
+        }
+        if let Some(rx) = reply {
+            core.track_submission(rx, receipt, None);
+        }
+        result
+    }
+
+    async fn dispatch_content(
+        self: &Arc<Self>,
+        content: Vec<ContentBlock>,
+        mode: Option<ThreadSendMode>,
+        attempt: Option<(String, String)>,
+    ) -> Result<bool> {
+        let core = self.core();
         let agent_id = self.state.lock().unwrap().summary.agent_id.clone();
         let steer = !matches!(mode, Some(ThreadSendMode::Queue))
             && core
@@ -1447,13 +2118,20 @@ impl Thread {
             let mut state = self.state.lock().unwrap();
             let awaiting_input = !state.pending.is_empty();
             let active = state.active();
-            let can_steer = state.session.as_ref().is_some_and(|session| {
-                active && steer && session.can_send_during_turn(&content, awaiting_input)
-            });
-            let jump_queue = can_steer && matches!(mode, Some(ThreadSendMode::Steer));
+            let can_steer = !state.managed
+                && state.session.as_ref().is_some_and(|session| {
+                    active && steer && session.can_send_during_turn(&content, awaiting_input)
+                });
+            let jump_queue =
+                !state.managed && can_steer && matches!(mode, Some(ThreadSendMode::Steer));
             let behind_queue = !state.queue.is_empty() && !jump_queue;
             if state.session.is_some() && active && (behind_queue || !can_steer) {
                 state.enqueue(&core, content, attempt)?;
+                if state.managed && matches!(mode, Some(ThreadSendMode::Steer)) {
+                    let notice = state.notice_with_level(NoticeLevel::Info,
+                        "Queued for the next turn. Managed conversations cannot steer a running turn.".into());
+                    state.emit(&core, notice);
+                }
                 return Ok(true);
             }
             behind_queue
@@ -1464,10 +2142,12 @@ impl Thread {
                 .lock()
                 .unwrap()
                 .enqueue(&core, content, attempt)?;
-            self.drain_queue(&core).await;
+            if !self.state.lock().unwrap().managed {
+                self.drain_queue(&core).await;
+            }
             return Ok(true);
         }
-        self.send_now(&core, session, content).await?;
+        self.send_now(&core, session, content, false).await?;
         self.state.lock().unwrap().record_send(attempt);
         Ok(true)
     }
@@ -1477,21 +2157,48 @@ impl Thread {
         core: &Core,
         session: Arc<dyn Session>,
         content: Vec<ContentBlock>,
+        takeover: bool,
     ) -> Result<()> {
+        arco_agent_api::verify_reviewed_access(session.as_ref())?;
+        if let Ok(Some(expected)) =
+            arco_agent_api::SUBMISSION_TRACE.try_with(|t| t.target.get().cloned())
+        {
+            let (agent, native) = {
+                let s = self.state.lock().unwrap();
+                (s.summary.agent_id.clone(), s.summary.native_id.clone())
+            };
+            if expected.agent != agent
+                || session.native_id() != native
+                || core.target_account(&agent).flatten() != expected.account
+            {
+                return Err(bad_request(
+                    "The provider or account changed. Review the destination again.",
+                ));
+            }
+            expected.verify(session.as_ref())?;
+        }
         let (generation, was_active) = {
             let mut state = self.state.lock().unwrap();
             state.last_activity = Instant::now();
             let was_active = state.active();
+            if (takeover && state.has_work()) || (state.managed && was_active) {
+                return Err(crate::conversation::busy());
+            }
             state.status = ThreadStatus::Running;
             state.update_status();
             state.changed(core);
             (state.generation, was_active)
         };
         let agent_id = self.state.lock().unwrap().summary.agent_id.clone();
-        if let Err(error) = core
-            .user_agent_call(&agent_id, || session.send(content.clone()))
-            .await
-        {
+        let managed = self.state.lock().unwrap().managed;
+        let result = if managed {
+            core.submit_once(&core.registry(), &agent_id, || session.send(content))
+                .await
+        } else {
+            core.user_agent_call(&agent_id, || session.send(content.clone()))
+                .await
+        };
+        if let Err(error) = result {
             let agent_id = {
                 let mut state = self.state.lock().unwrap();
                 if generation == state.generation {
@@ -1526,7 +2233,7 @@ impl Thread {
     /// Sends the next queued message. The agent may have received a message whose delivery is
     /// unknown, so it leaves the queue and is never sent twice; after any other failure it goes
     /// back to the front and the queue is held until the user sends again.
-    async fn drain_queue(&self, core: &Core) {
+    async fn drain_queue(&self, core: &Arc<Core>) {
         let (session, queued) = {
             let mut state = self.state.lock().unwrap();
             if state.active() || state.queue_held {
@@ -1541,19 +2248,131 @@ impl Thread {
             state.emit_queue(core);
             (session, queued)
         };
-        let Err(error) = self.send_now(core, session, queued.content.clone()).await else {
+        let seq = self
+            .state
+            .lock()
+            .unwrap()
+            .queue_ops
+            .get(&queued.id)
+            .copied();
+        let trace = Arc::new(arco_agent_api::SubmissionTrace::default());
+        if let Some(seq) = seq {
+            if let Ok(Some(target)) = core
+                .queued_transition(seq, Some(self.meter_snapshot(16, false)))
+                .await
+            {
+                let _ = trace.target.set(target);
+            } else {
+                let _ = core.hold_queue(vec![seq], "admission").await;
+                let mut state = self.state.lock().unwrap();
+                state.queue.push_front(queued);
+                state.queue_held = true;
+                state.emit_queue(core);
+                return;
+            }
+        }
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let result = arco_agent_api::SUBMISSION_TRACE
+            .scope(
+                trace.clone(),
+                arco_agent_api::SUBMISSION_REPLY.scope(
+                    tx,
+                    self.send_now(core, session, queued.content.clone(), false),
+                ),
+            )
+            .await
+            .map(|_| true);
+        let mut reply = Some(rx);
+        if let Some(seq) = seq {
+            if result
+                .as_ref()
+                .is_err_and(|e| e.code != ErrorCode::DeliveryUnknown)
+            {
+                if core.hold_queue(vec![seq], "failed").await.is_err() {
+                    core.home.log("Failed entry requires recovery");
+                }
+            } else if core
+                .settle_native(seq, &result, false, trace.turn.get().cloned(), None, {
+                    let id = self.state.lock().unwrap().summary.id.clone();
+                    take_ready_reply(&mut reply, &id)
+                })
+                .await
+                .is_err()
+            {
+                core.home.log("Queue receipt requires reconciliation");
+            }
+        }
+        if let (Some(_), Some(rx)) = (seq, reply) {
+            core.track_submission(rx, seq, None);
+        }
+        let Err(error) = result else {
+            let mut state = self.state.lock().unwrap();
+            state.queue_ops.remove(&queued.id);
+            state.queue_owners.remove(&queued.id);
             return;
         };
         let mut state = self.state.lock().unwrap();
         if error.code != ErrorCode::DeliveryUnknown {
             state.queue.push_front(queued);
             state.emit_queue(core);
+        } else {
+            state.queue_ops.remove(&queued.id);
+            state.queue_owners.remove(&queued.id);
         }
         state.queue_held = !state.queue.is_empty();
     }
 
-    pub(crate) fn cancel_queued(&self, queue_id: &str) -> Result<bool> {
-        let mut state = self.state.lock().unwrap();
+    pub(crate) async fn cancel_queued(
+        &self,
+        queue_id: &str,
+        device: &str,
+        discard: bool,
+    ) -> Result<bool> {
+        // Native edit and cancel must be able to see steering_queue while
+        // the send holds operations. Test and remove under one state lock.
+        {
+            let mut state = self.state.lock().unwrap();
+            if !state.managed && !state.queue_ops.contains_key(queue_id) {
+                return self.remove_queue_entry(&mut state, queue_id, device, discard);
+            }
+        }
+        let _operation = self.operations.lock().await;
+        let (seq, removed) = {
+            let mut state = self.state.lock().unwrap();
+            let seq = state.queue_ops.get(queue_id).copied();
+            (
+                seq,
+                self.remove_queue_entry(&mut state, queue_id, device, discard)?,
+            )
+        };
+        if removed {
+            if let Some(seq) = seq {
+                self.core().queued_transition(seq, None).await?;
+            }
+        }
+        Ok(removed)
+    }
+
+    fn remove_queue_entry(
+        &self,
+        state: &mut Timeline,
+        queue_id: &str,
+        device: &str,
+        discard: bool,
+    ) -> Result<bool> {
+        if state.managed
+            && device != "local"
+            && !(discard && state.queue_stopped)
+            && state
+                .queue_owners
+                .get(queue_id)
+                .is_some_and(|owner| owner != device)
+        {
+            return Err(AgentError::new(
+                ErrorCode::Unauthorized,
+                "This queue entry belongs to another device",
+            ));
+        }
         if state.steering_queue.as_deref() == Some(queue_id) {
             return Err(AgentError::new(
                 ErrorCode::Busy,
@@ -1563,7 +2382,7 @@ impl Thread {
         Ok(state.remove_queued(&self.core(), queue_id))
     }
 
-    pub(crate) async fn steer_queued(&self, queue_id: &str) -> Result<()> {
+    pub(crate) async fn steer_queued(&self, queue_id: &str, _device: &str) -> Result<()> {
         let _operation = self.operations.lock().await;
         let core = self.core();
         let agent_id = self.state.lock().unwrap().summary.agent_id.clone();
@@ -1574,6 +2393,12 @@ impl Thread {
             .mid_turn_input;
         let (session, content) = {
             let mut state = self.state.lock().unwrap();
+            if state.managed {
+                return Err(AgentError::new(
+                    ErrorCode::Busy,
+                    "Managed prompts wait for a separate turn to preserve accounting",
+                ));
+            }
             let Some(entry) = state.queue.iter().find(|item| item.id == queue_id) else {
                 return Ok(());
             };
@@ -1592,17 +2417,214 @@ impl Thread {
             send
         };
         let _queued_steer = SteerQueueGuard(self);
-        self.send_now(&core, session, content).await?;
+        let seq = self.state.lock().unwrap().queue_ops.get(queue_id).copied();
+        if let Some(seq) = seq {
+            core.queued_transition(seq, Some(self.meter_snapshot(16, false)))
+                .await?;
+        }
+        let result = self
+            .send_now(&core, session, content, false)
+            .await
+            .map(|_| true);
+        if let Some(seq) = seq {
+            if core
+                .settle_native(seq, &result, false, None, None, None)
+                .await
+                .is_err()
+            {
+                core.home.log("Steer receipt requires reconciliation");
+            }
+        }
+        if let Err(error) = result {
+            let mut state = self.state.lock().unwrap();
+            if state.managed && error.code == ErrorCode::DeliveryUnknown {
+                state.queue_held = true;
+                state.queue_stopped = false;
+            }
+            return Err(error);
+        }
         self.state.lock().unwrap().remove_queued(&core, queue_id);
         Ok(())
     }
 
+    pub(crate) fn cancel_takeover(&self) -> bool {
+        let mut phase = self.reservation.load(Ordering::Acquire);
+        while matches!(phase, 1..=3) {
+            match self
+                .reservation
+                .compare_exchange(phase, 5, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => {
+                    phase = 5;
+                    break;
+                }
+                Err(seen) => phase = seen,
+            }
+        }
+        self.cancel_route.send_modify(|n| *n = n.wrapping_add(1));
+        phase == 5
+    }
+
+    pub(crate) fn recent_confirmation(&self, first: u64) -> Option<String> {
+        let state = self.state.lock().unwrap();
+        state
+            .items
+            .iter()
+            .rev()
+            .take(8)
+            .find(|i| i.ordinal >= first && state.confirmed_turn_ends.contains(&i.id))
+            .map(|i| i.id.clone())
+    }
+
+    pub(crate) fn notify_settle_failure(&self) {
+        let Some(core) = self.core.upgrade() else {
+            return;
+        };
+        let mut state = self.state.lock().unwrap();
+        let notice=state.notice_with_level(NoticeLevel::Warning,"The provider received this message but its local receipt needs review. Check Usage on the desktop before sending again.".into());
+        state.emit(&core, notice);
+    }
+
+    pub(crate) fn notify_budget_warning(&self) {
+        let core = self.core();
+        let mut state = self.state.lock().unwrap();
+        let notice = state.notice_with_level(
+            NoticeLevel::Warning,
+            "Conversation or model token warning threshold reached".into(),
+        );
+        state.emit(&core, notice);
+    }
+    pub(crate) fn notify_rejection(&self) {
+        let core = self.core();
+        let mut state = self.state.lock().unwrap();
+        let notice = state.notice(
+            "Provider rejected the prompt. Open Usage on the desktop to review the draft and choose a member."
+                .into(),
+        );
+        state.emit(&core, notice);
+    }
+
+    pub(crate) fn reset_management(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.managed = false;
+        state.queue_ops.clear();
+        state.queue_stopped = false;
+    }
+
+    pub(crate) fn queue_blocked(&self) -> bool {
+        self.state.lock().unwrap().queue_held
+    }
+
+    pub(crate) async fn resume_takeover(&self) -> Result<()> {
+        let _operation = self.operations.lock().await;
+        if self.reservation.load(Ordering::Acquire) != 2 {
+            return Err(crate::conversation::busy());
+        }
+        let core = self.core();
+        let seqs = {
+            let state = self.state.lock().unwrap();
+            state
+                .queue
+                .iter()
+                .map(|q| {
+                    state.queue_ops.get(&q.id).copied().ok_or_else(|| {
+                        bad_request("Return older native entries to drafts before switching")
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?
+        };
+        if !seqs.is_empty() {
+            core.hold_queue(seqs, "returned").await?;
+            self.state.lock().unwrap().clear_queue(&core);
+        }
+        self.reservation
+            .compare_exchange(2, 1, Ordering::AcqRel, Ordering::Acquire)
+            .map_err(|_| crate::conversation::busy())?;
+        Ok(())
+    }
+
+    pub(crate) async fn resume_stopped(self: &Arc<Self>) -> Result<()> {
+        let _operation = self.operations.lock().await;
+        if self.reservation.load(Ordering::Acquire) != 0 {
+            return Err(AgentError::new(
+                ErrorCode::Busy,
+                "Resume or cancel the takeover first",
+            ));
+        }
+        {
+            let state = self.state.lock().unwrap();
+            if !state.queue_held || state.queue.is_empty() {
+                return Err(bad_request("No held queue"));
+            }
+        }
+        self.attach(None).await?;
+        {
+            let mut state = self.state.lock().unwrap();
+            state.queue_stopped = false;
+            state.queue_held = false;
+        }
+        self.drain_queue(&self.core()).await;
+        if self.queue_blocked() {
+            return Err(AgentError::new(
+                ErrorCode::Busy,
+                "Queue remains held. Check budget and delivery status.",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn claim_route(&self) -> bool {
+        let Ok(_operation) = self.operations.try_lock() else {
+            return false;
+        };
+        self.route_ready()
+            && self
+                .reservation
+                .compare_exchange(1, 3, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+    }
+
+    pub(crate) fn route_ready(&self) -> bool {
+        let state = self.state.lock().unwrap();
+        !state.has_work()
+    }
+
     pub(crate) async fn interrupt(&self) -> Result<()> {
+        let held = self
+            .reservation
+            .compare_exchange(1, 2, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+            || self.reservation.load(Ordering::Acquire) == 2;
+        if !held {
+            self.cancel_takeover();
+        }
         let _operation = self.operations.lock().await;
         let core = self.core();
         let session = {
             let mut state = self.state.lock().unwrap();
-            state.clear_queue(&core);
+            if held {
+                let notice = state.notice_with_level(
+                    NoticeLevel::Warning,
+                    "Takeover paused. Resume or cancel it.".into(),
+                );
+                state.emit(&core, notice);
+            }
+            if state.managed || held {
+                if !state.queue.is_empty() && !state.queue_held {
+                    state.queue_stopped = true;
+                    state.queue_held = true;
+                    let notice = state.notice_with_level(
+                        NoticeLevel::Warning,
+                        "Stopped. Resume or discard held messages before sending again.".into(),
+                    );
+                    state.emit(&core, notice);
+                }
+                if !state.active() {
+                    return Ok(());
+                }
+            } else {
+                state.clear_queue(&core);
+            }
             state.session.clone()
         };
         if let Some(session) = session {
@@ -1615,7 +2637,49 @@ impl Thread {
         self: &Arc<Self>,
         params: ThreadSetOptionParams,
     ) -> Result<OptionsResult> {
+        let _gate = self
+            .route_gate
+            .try_read()
+            .map_err(|_| crate::conversation::busy())?;
+        let core = self.core();
+        let member = core.membership_ready(&params.thread_id).await;
         let _operation = self.operations.lock().await;
+        if member {
+            let snapshot = self.snapshot(Some(1));
+            if !snapshot.queue.is_empty()
+                && (params.option_id == "model"
+                    || snapshot.options.iter().any(|o| {
+                        o.id == params.option_id && o.category == arco_proto::ConfigCategory::Model
+                    }))
+            {
+                return Err(AgentError::new(
+                    ErrorCode::Busy,
+                    "Resolve queued input before changing models",
+                ));
+            }
+            core.admit_model_change(snapshot, &params).await?;
+        }
+        let id = params.thread_id.clone();
+        let updated = self.apply_option_locked(params).await?;
+        if member {
+            let agent = self.state.lock().unwrap().summary.agent_id.clone();
+            core.remember_explicit_settings(id, agent, &updated.options)
+                .await?;
+        }
+        Ok(updated)
+    }
+
+    pub(crate) async fn apply_option(
+        self: &Arc<Self>,
+        params: ThreadSetOptionParams,
+    ) -> Result<OptionsResult> {
+        let _operation = self.operations.lock().await;
+        self.apply_option_locked(params).await
+    }
+    async fn apply_option_locked(
+        self: &Arc<Self>,
+        params: ThreadSetOptionParams,
+    ) -> Result<OptionsResult> {
         let core = self.core();
         let (agent_id, live) = {
             let state = self.state.lock().unwrap();
@@ -1626,7 +2690,7 @@ impl Thread {
         if !agent.resume_option_requires_detach(&params.option_id)
             && (live || !agent.resume_option_at_launch(&params.option_id))
         {
-            let session = self.attach(None).await?;
+            let session = self.attach_for(None, Some(&params.option_id)).await?;
             let result = core
                 .user_agent_call_on(&registry, &agent_id, || {
                     session.set_option(&params.option_id, &params.value)
@@ -1733,6 +2797,15 @@ impl Thread {
 
     pub(crate) async fn detach(&self, force: bool) -> Result<()> {
         let _operation = self.operations.lock().await;
+        {
+            let state = self.state.lock().unwrap();
+            if !state.queue_ops.is_empty() || state.managed && !state.queue.is_empty() {
+                return Err(AgentError::new(
+                    ErrorCode::Busy,
+                    "Resolve queued messages before detaching the managed session",
+                ));
+            }
+        }
         let background = self.background_processes();
         if !force && background > 0 {
             return Err(AgentError::new(
@@ -1756,9 +2829,16 @@ impl Thread {
         before_turn_id: &str,
         last_seen_user_message_id: &str,
     ) -> Result<ThreadOpenResult> {
+        let _gate = self
+            .route_gate
+            .try_read()
+            .map_err(|_| crate::conversation::busy())?;
+        let core = self.core();
+        let id = self.state.lock().unwrap().summary.id.clone();
+        // The route gate keeps membership stable during this preflight.
+        let managed = core.membership_ready(&id).await;
         let _operation = self.operations.lock().await;
         let summary = self.state.lock().unwrap().editable_history()?;
-        let core = self.core();
         core.check_agent_enabled(&summary.agent_id)?;
         let registry = core.registry();
         let agent = registry.get(&summary.agent_id)?;
@@ -1791,6 +2871,9 @@ impl Thread {
                 .map_or(last_seen_user_message_id, String::as_str)
                 .to_owned()
         };
+        if managed {
+            core.invalidate_coverage(summary.id.clone()).await?;
+        }
         core.user_agent_call_on(&registry, &summary.agent_id, || {
             agent.rollback_conversation(
                 &summary.native_id,
@@ -1871,16 +2954,56 @@ impl Thread {
         if !core.agent_info(&agent_id).await?.capabilities.side_question {
             return Err(bad_request("Agent does not support side questions"));
         }
-        let session = {
+        let member = self.state.lock().unwrap().summary.id.clone();
+        let (session, seq) = {
+            let _gate = self
+                .route_gate
+                .try_read()
+                .map_err(|_| crate::conversation::busy())?;
+            let bound = core.membership_ready(&member).await;
             let _operation = self.operations.lock().await;
             let session = self.attach(None).await?;
+            let seq = if bound {
+                core.admit_native(
+                    self.meter_snapshot(8, false),
+                    &[ContentBlock::Text {
+                        text: question.into(),
+                    }],
+                    None,
+                    true,
+                )
+                .await?
+            } else {
+                None
+            };
             self.state.lock().unwrap().side_questions += 1;
-            session
+            (session, seq)
         };
         let _pending = SideQuestion(self);
         let registry = core.registry();
-        core.user_agent_call_on(&registry, &agent_id, || session.side_question(question))
-            .await
+        if let Some((seq, expected)) = seq {
+            let result = if expected.agent != agent_id
+                || expected.account != core.target_account(&agent_id).flatten()
+            {
+                Err(bad_request("Review the side question destination again."))
+            } else if let Err(error) = expected.verify(session.as_ref()) {
+                Err(error)
+            } else {
+                core.submit_once(&registry, &agent_id, || session.side_question(question))
+                    .await
+            };
+            if core
+                .settle_side(seq, result.as_ref().err().map(|e| e.code))
+                .await
+                .is_err()
+            {
+                core.home.log("Side usage requires reconciliation");
+            }
+            result
+        } else {
+            core.user_agent_call_on(&registry, &agent_id, || session.side_question(question))
+                .await
+        }
     }
 
     pub(crate) async fn rewind_files(
@@ -2385,8 +3508,12 @@ impl Timeline {
             raw_saved_at: None,
             pending: HashMap::new(),
             queue: VecDeque::new(),
+            managed: false,
+            queue_owners: HashMap::new(),
+            queue_ops: HashMap::new(),
             steering_queue: None,
             queue_held: false,
+            queue_stopped: false,
             queue_seq: 0,
             accepted_sends: VecDeque::new(),
             options: Vec::new(),
@@ -2952,8 +4079,11 @@ impl Timeline {
         let Some(index) = self.queue.iter().position(|entry| entry.id == queue_id) else {
             return false;
         };
+        self.queue_ops.remove(queue_id);
+        self.queue_owners.remove(queue_id);
         let _ = self.queue.remove(index);
         self.queue_held &= !self.queue.is_empty();
+        self.queue_stopped &= self.queue_held;
         self.emit_queue(core);
         true
     }
@@ -2972,6 +4102,9 @@ impl Timeline {
         }
         self.queue_seq += 1;
         let id = format!("q:{}", self.queue_seq);
+        if let Some((owner, _)) = &attempt {
+            self.queue_owners.insert(id.clone(), owner.clone());
+        }
         self.queue.push_back(QueuedMessage { id, content });
         self.queue_held = false;
         self.record_send(attempt);
@@ -2981,7 +4114,10 @@ impl Timeline {
 
     fn clear_queue(&mut self, core: &Core) {
         self.queue_held = false;
+        self.queue_stopped = false;
         if !self.queue.is_empty() {
+            self.queue_ops.clear();
+            self.queue_owners.clear();
             self.queue.clear();
             self.emit_queue(core);
         }
@@ -3237,7 +4373,7 @@ fn rollback_reload_error(error: AgentError) -> AgentError {
     )
 }
 
-fn new_summary(
+pub(crate) fn new_summary(
     agent_id: &str,
     native_id: &str,
     title: String,
@@ -3450,11 +4586,9 @@ mod tests {
         ]);
         assert_eq!(user_count(&state), 2);
         assert_eq!(events.len(), 2);
-        assert!(
-            events
-                .iter()
-                .all(|event| matches!(event, ThreadEvent::ItemUpdated { .. }))
-        );
+        assert!(events
+            .iter()
+            .all(|event| matches!(event, ThreadEvent::ItemUpdated { .. })));
         assert_eq!(state.items[0].id, "local-user:1");
         assert_eq!(state.items[0].turn_id.as_deref(), Some("turn-1"));
     }
@@ -3717,6 +4851,9 @@ mod tests {
         state.last_activity = used;
         Arc::new(Thread {
             operations: AsyncMutex::new(()),
+            route_gate: Default::default(),
+            reservation: Default::default(),
+            cancel_route: tokio::sync::watch::channel(0).0,
             state: Mutex::new(state),
             core: Weak::new(),
             index_writer: Mutex::new(live_index::Cache::default()),
@@ -3764,11 +4901,9 @@ mod tests {
             assert!(search.find("a", 1, text).is_some());
             assert!(search.may_match_json(&serde_json::to_string(text).unwrap()));
         }
-        assert!(
-            MessageSearch::new("key")
-                .unwrap()
-                .may_match_json(r#""\u006bey""#)
-        );
+        assert!(MessageSearch::new("key")
+            .unwrap()
+            .may_match_json(r#""\u006bey""#));
     }
 
     #[test]
@@ -4060,7 +5195,8 @@ mod tests {
     #[test]
     fn trim_never_drops_live_held_or_unsaved_threads() {
         let base = Instant::now();
-        let unsaved: [(&str, fn(&mut Timeline)); 8] = [
+        type UnsavedCase = (&'static str, fn(&mut Timeline));
+        let unsaved: [UnsavedCase; 8] = [
             ("live", |state| {
                 state.session = Some(Arc::new(QuietSession));
             }),
@@ -4165,13 +5301,11 @@ mod tests {
         assert!(!sessions.has_active_work());
         thread.state.lock().unwrap().side_questions = 1;
         assert!(sessions.has_active_work());
-        assert!(
-            !thread
-                .state
-                .lock()
-                .unwrap()
-                .can_release_idle(Duration::ZERO)
-        );
+        assert!(!thread
+            .state
+            .lock()
+            .unwrap()
+            .can_release_idle(Duration::ZERO));
     }
 
     struct RefusingSession;
@@ -4243,7 +5377,383 @@ mod tests {
         ) -> Result<Arc<dyn Session>> {
             unreachable!()
         }
+        async fn fork(
+            &self,
+            _: &str,
+            _: Option<&Path>,
+            _: Option<&str>,
+            _: arco_agent_api::EventSink,
+        ) -> Result<Arc<dyn Session>> {
+            Ok(Arc::new(QuietSession))
+        }
         async fn shutdown(&self) {}
+    }
+
+    #[tokio::test]
+    async fn native_fork_stays_attached_when_overlay_write_fails() {
+        let root = tempfile::tempdir().unwrap();
+        let home = crate::home::Home::open(root.path().join(".arco"), root.path().into()).unwrap();
+        let agent: Arc<dyn arco_agent_api::Agent> = Arc::new(QueueAgent);
+        let core = Core::new(home, crate::registry::Registry::new([agent]).unwrap());
+        core.ledger_ready().await;
+        let state = Timeline::new(new_summary("queue-fixture", "parent", "A".into(), None));
+        let thread_id = state.summary.id.clone();
+        core.sessions.insert(Arc::new(Thread::new(&core, state)));
+        let path = core.home.root().join("state.json");
+        if path.exists() {
+            std::fs::rename(&path, path.with_extension("bak")).unwrap();
+        }
+        std::fs::create_dir(&path).unwrap();
+        let (child, thread) = core
+            .fork_thread(ThreadForkParams {
+                thread_id,
+                turn_id: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(child.native_id, "live");
+        assert!(Arc::ptr_eq(&core.sessions.get(&child.id).unwrap(), &thread));
+        assert!(thread.state.lock().unwrap().session.is_some());
+        assert!(core.home.read_state(|s| !s.threads.contains_key(&child.id)));
+    }
+
+    #[tokio::test]
+    async fn unbound_threads_ignore_a_damaged_ledger_and_managed_auth_is_single_shot() {
+        let root = tempfile::tempdir().unwrap();
+        let home = crate::home::Home::open(root.path().join(".arco"), root.path().into()).unwrap();
+        std::fs::write(home.root().join("conversations.sqlite3"), b"corrupt").unwrap();
+        let agent: Arc<dyn arco_agent_api::Agent> = Arc::new(QueueAgent);
+        let core = Core::new(home, crate::registry::Registry::new([agent]).unwrap());
+        core.ledger_ready().await;
+        assert_eq!(core.conversation_health().status, "recovery");
+        let state = Timeline::new(new_summary("queue-fixture", "legacy", "L".into(), None));
+        let thread = Arc::new(Thread::new(&core, state));
+        let s = thread.snapshot(Some(1));
+        assert!(!core.managed_thread(&s.thread.id));
+        assert!(core
+            .admit_native((s.clone(), 0), &[], None, false)
+            .await
+            .unwrap()
+            .is_none());
+        core.admit_model_change(
+            s,
+            &ThreadSetOptionParams {
+                thread_id: "queue-fixture:legacy".into(),
+                option_id: "model".into(),
+                value: "m".into(),
+            },
+        )
+        .await
+        .unwrap();
+        let count = AtomicU64::new(0);
+        let trace = Arc::new(arco_agent_api::SubmissionTrace::default());
+        let preflight: Result<()> = arco_agent_api::SUBMISSION_TRACE
+            .scope(
+                trace,
+                core.submit_once(&core.registry(), "queue-fixture", || async {
+                    arco_agent_api::preparing_prompt();
+                    Err(AgentError::new(
+                        ErrorCode::AuthRequired,
+                        "initialize refused",
+                    ))
+                }),
+            )
+            .await;
+        assert_eq!(preflight.unwrap_err().code, ErrorCode::AgentUnavailable);
+        let result: Result<()> = core
+            .submit_once(&core.registry(), "queue-fixture", || async {
+                count.fetch_add(1, Ordering::SeqCst);
+                assert!(arco_agent_api::SINGLE_SUBMISSION.try_with(|_| ()).is_ok());
+                Err(AgentError::new(ErrorCode::AuthRequired, "after write"))
+            })
+            .await;
+        assert_eq!(result.unwrap_err().code, ErrorCode::DeliveryUnknown);
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        assert!(arco_agent_api::SINGLE_SUBMISSION.try_with(|_| ()).is_err());
+    }
+
+    #[tokio::test]
+    async fn meter_snapshot_skips_attachments_queue_commands_and_catalogues() {
+        let root = tempfile::tempdir().unwrap();
+        let home = crate::home::Home::open(root.path().join(".arco"), root.path().into()).unwrap();
+        let core = Core::new(
+            home,
+            crate::registry::Registry::new(Vec::<Arc<dyn arco_agent_api::Agent>>::new()).unwrap(),
+        );
+        let mut state = Timeline::new(new_summary("codex", "meter", "title".into(), None));
+        state.item(user("user", Some("turn"), &"x".repeat(1024 * 1024)));
+        let first = state.items.last().unwrap().ordinal + 1;
+        for _ in 0..32 {
+            state
+                .enqueue(
+                    &core,
+                    vec![ContentBlock::Text {
+                        text: "queued".repeat(1000),
+                    }],
+                    None,
+                )
+                .unwrap();
+        }
+        let thread = Thread::new(&core, state);
+        let (small, before) = thread.meter_snapshot(8, false);
+        assert_eq!(before, first);
+        assert!(small.items.is_empty() && small.commands.is_empty() && small.queue.is_empty());
+        assert_eq!(thread.state.lock().unwrap().queue.len(), 32);
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        tx.send(arco_agent_api::SubmissionReply::Received).unwrap();
+        drop(tx);
+        let mut slot = Some(rx);
+        assert_eq!(
+            take_ready_reply(&mut slot, "codex:meter"),
+            Some(Some(arco_agent_api::SubmissionReply::Received))
+        );
+        assert!(slot.is_none());
+    }
+
+    #[tokio::test]
+    async fn takeover_races_never_enqueue_or_lose_custody() {
+        let root = tempfile::tempdir().unwrap();
+        let home = crate::home::Home::open(root.path().join(".arco"), root.path().into()).unwrap();
+        let agent: Arc<dyn arco_agent_api::Agent> = Arc::new(QueueAgent);
+        let core = Core::new(home, crate::registry::Registry::new([agent]).unwrap());
+        let mut state = Timeline::new(new_summary("queue-fixture", "target", "T".into(), None));
+        state.session = Some(Arc::new(QuietSession));
+        let thread = core.sessions.insert(Arc::new(Thread::new(&core, state)));
+        assert!(thread.route_ready());
+        thread.reservation.store(1, Ordering::Release);
+        let drain = thread.operations.lock().await;
+        assert!(!thread.claim_route());
+        assert!(core.sessions.routing_busy());
+        drop(drain);
+        assert!(thread.claim_route());
+        let trace = Arc::new(arco_agent_api::SubmissionTrace::default());
+        trace.reservation.set(thread.reservation.clone()).unwrap();
+        arco_agent_api::SUBMISSION_TRACE
+            .scope(trace, async {
+                assert!(thread.cancel_takeover());
+                assert!(arco_agent_api::claim_prompt(&QuietSession).is_err());
+                thread.reservation.store(1, Ordering::Release);
+                assert!(thread.claim_route());
+                arco_agent_api::claim_prompt(&QuietSession).unwrap();
+                assert!(!thread.cancel_takeover());
+                assert!(arco_agent_api::claim_prompt(&QuietSession).is_err());
+            })
+            .await;
+        thread.reservation.store(0, Ordering::Release);
+        let body = vec![ContentBlock::Text {
+            text: "private".into(),
+        }];
+        thread.state.lock().unwrap().status = ThreadStatus::Running;
+        assert_eq!(
+            thread
+                .send_inner(body.clone(), Some(ThreadSendMode::Queue), None, true)
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::Busy
+        );
+        {
+            let mut s = thread.state.lock().unwrap();
+            assert!(s.queue.is_empty());
+            s.status = ThreadStatus::Idle;
+            s.managed = true;
+            s.enqueue(&core, body.clone(), None).unwrap();
+            s.queue_ops.insert("q:1".into(), 77);
+        }
+        assert_eq!(
+            thread
+                .send_inner(body.clone(), None, None, true)
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::Busy
+        );
+        assert_eq!(thread.detach(true).await.unwrap_err().code, ErrorCode::Busy);
+        thread
+            .dispatch_content(body, Some(ThreadSendMode::Queue), None)
+            .await
+            .unwrap();
+        let s = thread.state.lock().unwrap();
+        assert_eq!(s.queue.len(), 2);
+        assert_eq!(s.queue.front().unwrap().id, "q:1");
+        assert!(!s.queue_held);
+    }
+
+    #[tokio::test]
+    async fn native_queue_edits_are_immediate_during_a_slow_steer() {
+        let root = tempfile::tempdir().unwrap();
+        let home = crate::home::Home::open(root.path().join(".arco"), root.path().into()).unwrap();
+        let agent: Arc<dyn arco_agent_api::Agent> = Arc::new(QueueAgent);
+        let core = Core::new(home, crate::registry::Registry::new([agent]).unwrap());
+        let mut state = Timeline::new(new_summary("queue-fixture", "steer", "Q".into(), None));
+        for text in ["sending", "editable"] {
+            state
+                .enqueue(&core, vec![ContentBlock::Text { text: text.into() }], None)
+                .unwrap();
+        }
+        state.steering_queue = Some("q:1".into());
+        let thread = Arc::new(Thread::new(&core, state));
+        let _slow_send = thread.operations.lock().await;
+        tokio::time::timeout(Duration::from_millis(250), async {
+            for discard in [false, true] {
+                assert_eq!(
+                    thread
+                        .cancel_queued("q:1", "paired", discard)
+                        .await
+                        .unwrap_err()
+                        .code,
+                    ErrorCode::Busy
+                );
+            }
+            assert!(thread.cancel_queued("q:2", "paired", false).await.unwrap());
+        })
+        .await
+        .unwrap();
+        assert_eq!(thread.state.lock().unwrap().queue.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn empty_policy_does_not_enroll_and_managed_steer_explains_queueing() {
+        let root = tempfile::tempdir().unwrap();
+        let home = crate::home::Home::open(root.path().join(".arco"), root.path().into()).unwrap();
+        let agent: Arc<dyn arco_agent_api::Agent> = Arc::new(QueueAgent);
+        let core = Core::new(home, crate::registry::Registry::new([agent]).unwrap());
+        let mut state = Timeline::new(new_summary("queue-fixture", "idle", "Q".into(), None));
+        let id = state.summary.id.clone();
+        state.session = Some(Arc::new(QuietSession));
+        let thread = core.sessions.insert(Arc::new(Thread::new(&core, state)));
+        for empty in [Some(0), None] {
+            core.set_policy(arco_proto::conversation::Policy {
+                thread_id: id.clone(),
+                limit: empty,
+                warning: empty,
+                reset: true,
+            })
+            .await
+            .unwrap();
+            assert!(!core.managed_thread(&id));
+            assert!(!core.home.root().join("conversations.sqlite3").exists());
+        }
+        {
+            let mut state = thread.state.lock().unwrap();
+            state.managed = true;
+            state.status = ThreadStatus::Running;
+        }
+        thread
+            .dispatch_content(
+                vec![ContentBlock::Text {
+                    text: "follow up".into(),
+                }],
+                Some(ThreadSendMode::Steer),
+                None,
+            )
+            .await
+            .unwrap();
+        let state = thread.state.lock().unwrap();
+        assert_eq!(state.queue.len(), 1);
+        assert!(state.items.iter().any(|item|matches!(&item.kind,ItemKind::Notice{level:NoticeLevel::Info,text,..} if text.contains("next turn"))));
+    }
+
+    #[tokio::test]
+    async fn stopped_managed_queue_allows_desktop_control_and_resume() {
+        let root = tempfile::tempdir().unwrap();
+        let home = crate::home::Home::open(root.path().join(".arco"), root.path().into()).unwrap();
+        let agent: Arc<dyn arco_agent_api::Agent> = Arc::new(QueueAgent);
+        let core = Core::new(home, crate::registry::Registry::new([agent]).unwrap());
+        let mut state = Timeline::new(new_summary("queue-fixture", "source", "A".into(), None));
+        state.managed = true;
+        state
+            .enqueue(
+                &core,
+                vec![ContentBlock::Text {
+                    text: "queued".into(),
+                }],
+                Some(("paired".into(), "r".into())),
+            )
+            .unwrap();
+        let thread = Arc::new(Thread::new(&core, state));
+        thread.reservation.store(1, Ordering::Release);
+        thread.interrupt().await.unwrap();
+        assert_eq!(thread.reservation.load(Ordering::Acquire), 2);
+        assert!(thread.queue_blocked());
+        assert!(thread.resume_stopped().await.is_err());
+        assert!(thread.resume_takeover().await.is_err());
+        assert_eq!(thread.reservation.load(Ordering::Acquire), 2);
+        assert!(thread.queue_blocked());
+        assert!(thread.cancel_queued("q:1", "local", false).await.unwrap());
+        thread.resume_takeover().await.unwrap();
+        assert_eq!(thread.reservation.load(Ordering::Acquire), 1);
+        thread.reset_management();
+        assert!(!thread.state.lock().unwrap().managed);
+    }
+
+    #[tokio::test]
+    async fn takeover_resume_parks_the_old_body_without_draining_it() {
+        let folder = tempfile::tempdir().unwrap();
+        let home =
+            crate::home::Home::open(folder.path().join(".arco"), folder.path().into()).unwrap();
+        let agent: Arc<dyn arco_agent_api::Agent> = Arc::new(QueueAgent);
+        let core = Core::new(home, crate::registry::Registry::new([agent]).unwrap());
+        let mut state = Timeline::new(new_summary("queue-fixture", "queued", "Q".into(), None));
+        let id = state.summary.id.clone();
+        state.session = Some(Arc::new(RefusingSession));
+        state.summary.live = true;
+        let thread = core.sessions.insert(Arc::new(Thread::new(&core, state)));
+        core.set_policy(arco_proto::conversation::Policy {
+            thread_id: id.clone(),
+            limit: Some(1000000),
+            warning: None,
+            reset: false,
+        })
+        .await
+        .unwrap();
+        let body = vec![ContentBlock::Text {
+            text: "  first\r\n".into(),
+        }];
+        let key = ("local".to_owned(), "held".to_owned());
+        let (seq, _) = core
+            .admit_native(thread.meter_snapshot(1, false), &body, Some(&key), false)
+            .await
+            .unwrap()
+            .unwrap();
+        core.settle_native(seq, &Ok(true), true, None, None, None)
+            .await
+            .unwrap();
+        {
+            let mut state = thread.state.lock().unwrap();
+            state.managed = true;
+            state.enqueue(&core, body.clone(), Some(key)).unwrap();
+            state.queue_ops.insert("q:1".into(), seq);
+        }
+        thread.reservation.store(1, Ordering::Release);
+        thread.interrupt().await.unwrap();
+        thread.resume_takeover().await.unwrap();
+        assert!(thread.route_ready());
+        assert_eq!(
+            core.recover_entry(id.clone(), seq, false).await.unwrap(),
+            body
+        );
+        core.recover_entry(id, seq, true).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn takeover_gate_separates_native_send_and_stop() {
+        let root = tempfile::tempdir().unwrap();
+        let home = crate::home::Home::open(root.path().join(".arco"), root.path().into()).unwrap();
+        let agent: Arc<dyn arco_agent_api::Agent> = Arc::new(QueueAgent);
+        let core = Core::new(home, crate::registry::Registry::new([agent]).unwrap());
+        let state = Timeline::new(new_summary("queue-fixture", "source", "A".into(), None));
+        let thread = Arc::new(Thread::new(&core, state));
+        let _reservation = thread.route_gate.write().await;
+        let stopped = thread.cancel_route.subscribe();
+        let body = vec![ContentBlock::Text {
+            text: "  unchanged  ".into(),
+        }];
+        let error = thread.send(body, None, None).await.unwrap_err();
+        assert_eq!(error.code, ErrorCode::Busy);
+        thread.interrupt().await.unwrap();
+        assert!(stopped.has_changed().unwrap());
+        assert!(thread.route_ready());
     }
 
     #[tokio::test]

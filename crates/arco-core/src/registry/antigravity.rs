@@ -6,12 +6,12 @@ use std::{
 
 use arco_agent_acp::AcpAgent;
 use arco_agent_api::{
-    Agent, AgentError, AgentOptions, EventSink, Result, Session, SessionPage, SessionRecord,
-    StartRequest, Transcript, async_trait,
+    async_trait, Agent, AgentError, AgentOptions, EventSink, Result, Session, SessionPage,
+    SessionRecord, StartRequest, Transcript,
 };
 use arco_proto::{
-    AgentInfo, ThreadSource,
     rpc::{AuthenticateResult, ErrorCode},
+    AgentInfo, ThreadSource,
 };
 use arco_store_antigravity::Store;
 

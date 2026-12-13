@@ -42,6 +42,17 @@ pub(crate) struct State {
     pub local_session_hashes: Vec<String>,
     pub devices: BTreeMap<String, Device>,
     pub threads: BTreeMap<String, ThreadOverlay>,
+    #[serde(skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub managed_threads: std::collections::BTreeSet<String>,
+    /// Native creation succeeded but final receipt persistence failed.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub pending_bindings: BTreeMap<String, String>,
+    /// Local-only barrier, durable before a managed start. A missing ID means
+    /// discovery may see the provider's session before start has returned.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub provisional: BTreeMap<String, (String, Option<String>)>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub conversation_store: Option<String>,
     pub projects: BTreeMap<String, ProjectOverlay>,
     pub options: BTreeMap<String, AgentOptionsResult>,
     pub prefs: BTreeMap<String, serde_json::Value>,
@@ -76,6 +87,8 @@ pub(crate) struct Device {
 
 #[derive(Clone, Default, Deserialize, Serialize)]
 pub(crate) struct ThreadOverlay {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fork_origin: Option<String>,
     pub title: Option<String>,
     pub archived: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

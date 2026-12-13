@@ -322,12 +322,16 @@ pub(crate) fn bubble(
             .rounded((padding + 1.).min(18.))
             .bg(surface)
             .children(|ui| {
+                // The outer bubble fits short messages. Once it has been capped,
+                // every inner column and text node must wrap at the padded width.
+                // A fit-sized child can otherwise grow back to a path's min-content width.
                 let mut body = |ui: &mut Ui<'_>| {
                     if !styled.is_empty() {
                         let ink = crate::work_header::token("infoForeground");
                         let code = assets::color(&palette["muted"]);
                         return ui
                             .column()
+                            .w_fill()
                             .gap(0)
                             .children_with_response(|ui| {
                                 clicked = ui
@@ -357,6 +361,7 @@ pub(crate) fn bubble(
                                     .font(font)
                                     .text_size(size)
                                     .line_height(line)
+                                    .w_fill()
                                     .selectable()
                                     .clicked_key()
                                     .map(str::to_owned);
@@ -368,6 +373,7 @@ pub(crate) fn bubble(
                         .font(font)
                         .text_size(size)
                         .line_height(line)
+                        .w_fill()
                         .selectable()
                         .response()
                         .rect()
@@ -393,7 +399,7 @@ pub(crate) fn bubble(
                     Some(false) => None,
                     None => Some(FOLDED + SLACK),
                 };
-                let mut area = ui.column().gap(0);
+                let mut area = ui.column().w_fill().gap(0);
                 if let Some(clip) = clip {
                     area = area.max_h(clip).overflow_hidden();
                 }

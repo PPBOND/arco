@@ -500,6 +500,18 @@ impl Conversation {
                         let room = (MAX_HEIGHT - SEARCH - FOOTER - LIST_PADDING)
                             .min(window_height * 0.6 - SEARCH - FOOTER)
                             .max(PROJECT_ROW * 2.);
+                        // At rest end the menu on a whole project, never half a second line.
+                        let mut visible = 0.;
+                        let mut list_height = 0.;
+                        for entry in &state.entries {
+                            visible += entry.height();
+                            if visible > room {
+                                break;
+                            }
+                            if entry.selectable() {
+                                list_height = visible;
+                            }
+                        }
                         let pointer = ui.pointer();
                         let moved = pointer != state.pointer;
                         state.pointer = pointer;
@@ -511,7 +523,11 @@ impl Conversation {
                             let list = ui
                                 .list(entries.len())
                                 .estimated_row_height(PROJECT_ROW)
-                                .h(content.min(room))
+                                .h(if content <= room || list_height == 0. {
+                                    content.min(room)
+                                } else {
+                                    list_height
+                                })
                                 .row_key(|index| match entries[index] {
                                     Entry::Project(at) => candidates[at].path.as_str(),
                                     Entry::Quick => "\0quick",

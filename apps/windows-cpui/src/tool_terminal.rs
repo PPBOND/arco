@@ -62,7 +62,30 @@ impl Terminal {
                         .items_start()
                         .children(|ui| {
                             ui.text("$").mono().text_size(12.).line_height(19.5).muted();
-                            ui.column().w_fill().children(|ui| {
+                            // A long command has an intrinsic minimum width larger than the
+                            // card. Reserve both labels before allowing the command to wrap.
+                            let status = exit.map(|code| {
+                                (
+                                    code,
+                                    assets::t("item.exitCode").replace("{code}", &code.to_string()),
+                                )
+                            });
+                            let measure = |text: &str, size| {
+                                ui.font_system()
+                                    .measure(
+                                        cpui::Font::new(
+                                            cpui::FontKind::Mono,
+                                            theme.text_size(size),
+                                        ),
+                                        text,
+                                    )
+                                    .ceil()
+                            };
+                            let labels = measure("$", 12.)
+                                + 8.
+                                + status.as_ref().map_or(0., |(_, s)| measure(s, 10.) + 8.);
+                            let room = (ui.available_width() - labels).max(1.);
+                            ui.column().w_fill().max_w(room).children(|ui| {
                                 ui.selection_block(
                                     (&group, "terminal", self.lines.epoch),
                                     [0, 0, 0],
@@ -76,17 +99,15 @@ impl Terminal {
                                     },
                                 );
                             });
-                            if let Some(code) = exit {
-                                ui.text(
-                                    assets::t("item.exitCode").replace("{code}", &code.to_string()),
-                                )
-                                .mono()
-                                .text_size(10.)
-                                .text_color(if code == 0 {
-                                    theme.muted_foreground
-                                } else {
-                                    crate::work_header::token("errorForeground")
-                                });
+                            if let Some((code, label)) = status {
+                                ui.text(label)
+                                    .mono()
+                                    .text_size(10.)
+                                    .text_color(if code == 0 {
+                                        theme.muted_foreground
+                                    } else {
+                                        crate::work_header::token("errorForeground")
+                                    });
                             }
                         });
                     ui.column().w_fill().h(1).bg(theme.border).children(|_| {});
@@ -146,7 +167,7 @@ impl Terminal {
                                     .font(cpui::FontKind::Mono)
                                     .text_size(12.)
                                     .line_height(19.5)
-                                    .w_fill()
+                                    .w(cpui::Sizing::Percent(1.))
                                     .selectable();
                                 },
                             );

@@ -62,6 +62,65 @@ fn prose(seed: usize, sentences: usize) -> String {
     text
 }
 
+/// A single answer with explicit line breaks must scroll without laying out
+/// every line on every frame. Run the same corpus against both binaries.
+#[test]
+#[ignore]
+fn perf_reading_long_replies() {
+    use std::fmt::Write;
+    let mut results = Vec::new();
+    for kind in ["lines", "outline", "table"] {
+        let mut text = String::new();
+        if kind == "table" {
+            text.push_str("|步骤|原方案|新方案|\n|---|---|---|\n");
+        }
+        for i in 1..=144 {
+            let phrase = CJK[i % CJK.len()];
+            match kind {
+                "lines" => writeln!(text, "第 {i} 步  {phrase}。{phrase}。"),
+                "outline" if i % 9 == 1 => {
+                    writeln!(text, "{i:03} h2 第 {} 节 任务与进度", i / 9 + 1)
+                }
+                "outline" => writeln!(
+                    text,
+                    "{i:03} p {phrase}。用 `revision` 核对记录，避免重复追加。"
+                ),
+                _ => writeln!(text, "|{i}|{phrase}|{phrase}。|"),
+            }
+            .unwrap();
+        }
+        let mut parse = Vec::new();
+        for _ in 0..16 {
+            let start = Instant::now();
+            let blocks = crate::document::markdown(std::hint::black_box(&text));
+            std::hint::black_box(&blocks);
+            parse.push(start.elapsed().as_secs_f64() * 1000.);
+        }
+        let mut bench = Bench::new(
+            loaded(&[item(
+                1,
+                1,
+                ItemKind::AgentMessage {
+                    text,
+                    streaming: false,
+                },
+            )]),
+            false,
+        );
+        let mut first = Vec::new();
+        let mut scroll = Samples::default();
+        for _ in 0..RUNS {
+            bench.reopen();
+            first.push(bench.frame().0.as_secs_f64() * 1000.);
+            bench.settle(16, None);
+            bench.wheel(-36., 16, &mut scroll);
+            bench.wheel(36., 16, &mut scroll);
+        }
+        results.push(json!({"kind":kind,"parse_ms":stats(&parse),"first_ms":stats(&first),"scroll":report(&scroll)}));
+    }
+    emit("reading_long_replies", json!(results));
+}
+
 fn code(seed: usize, lines: usize) -> String {
     let mut text = String::from("```rust\n");
     for n in 0..lines {

@@ -3,14 +3,19 @@ use std::{
     time::Instant,
 };
 
-use super::host_runtime::{Url, spawn};
-use anyhow::{Context, anyhow};
-use tokio::sync::{broadcast, oneshot, watch};
-use arco_core::{Core, WindowTheme, home::Home, registry::Registry, server::Server};
+use super::host_runtime::Url;
+use super::host_runtime::spawn;
+use anyhow::Context;
+use anyhow::anyhow;
+use arco_core::home::Home;
+use arco_core::registry::Registry;
+use arco_core::server::Server;
+use arco_core::{Core, WindowTheme};
 use arco_proto::rpc::NotifyParams;
+use tokio::sync::{broadcast, oneshot, watch};
 
 pub struct ShutdownHandle {
-    trigger: oneshot::Sender<()>,
+    trigger: Option<oneshot::Sender<()>>,
     done: watch::Receiver<bool>,
 }
 
@@ -26,8 +31,10 @@ fn startup_phase(phase: &str, started: Instant) {
 
 impl ShutdownHandle {
     pub async fn stop(mut self) {
-        let _ = self.trigger.send(());
-        let _ = self.done.wait_for(|done| *done).await;
+        if let Some(trigger) = self.trigger.take() {
+            let _ = trigger.send(());
+        }
+        self.stopped().await;
     }
 
     pub async fn stopped(&mut self) {
@@ -40,6 +47,7 @@ impl ShutdownHandle {
 pub struct CoreHandle {
     pub url: String,
     pub embedded_core: Weak<Core>,
+    #[cfg(windows)]
     pub desktop_connector: Option<arco_core::server::DesktopConnector>,
     pub theme_rx: Option<watch::Receiver<WindowTheme>>,
     pub badge_rx: Option<watch::Receiver<u32>>,
@@ -59,6 +67,7 @@ pub async fn start() -> anyhow::Result<CoreHandle> {
         return Ok(CoreHandle {
             url,
             embedded_core: Weak::new(),
+            #[cfg(windows)]
             desktop_connector: None,
             theme_rx: None,
             badge_rx: None,
@@ -99,8 +108,6 @@ pub async fn start() -> anyhow::Result<CoreHandle> {
         startup_phase("connector", started);
         Some(connector)
     };
-    #[cfg(not(windows))]
-    let desktop_connector = None;
     let (trigger, stop_rx) = oneshot::channel::<()>();
     let (done_tx, done) = watch::channel(false);
     spawn(async move {
@@ -117,12 +124,16 @@ pub async fn start() -> anyhow::Result<CoreHandle> {
     Ok(CoreHandle {
         url,
         embedded_core,
+        #[cfg(windows)]
         desktop_connector,
         theme_rx: Some(theme_rx),
         badge_rx: Some(badge_rx),
         language_rx: Some(language_rx),
         notify_rx: Some(notify_rx),
-        shutdown: Some(ShutdownHandle { trigger, done }),
+        shutdown: Some(ShutdownHandle {
+            trigger: Some(trigger),
+            done,
+        }),
     })
 }
 
@@ -133,7 +144,10 @@ mod tests {
     async fn cancelling_a_completion_wait_does_not_skip_shutdown() {
         let (trigger, stop) = oneshot::channel();
         let (done_tx, done) = watch::channel(false);
-        let mut handle = ShutdownHandle { trigger, done };
+        let mut handle = ShutdownHandle {
+            trigger: Some(trigger),
+            done,
+        };
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(1), handle.stopped())
                 .await

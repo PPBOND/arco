@@ -9,7 +9,7 @@ use arco_agent_api::{Result, SessionRecord};
 use arco_proto::ThreadSource;
 use serde_json::Value;
 
-use super::{Fingerprint, file_mark, modified_ms};
+use super::{file_mark, modified_ms, Fingerprint};
 use crate::internal;
 
 #[cfg(feature = "acp")]

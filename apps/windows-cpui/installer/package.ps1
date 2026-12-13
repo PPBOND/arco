@@ -16,7 +16,9 @@ $compiler = (Get-Command $MakeNsis -CommandType Application -ErrorAction Stop).S
 $dir = [IO.Directory]::CreateDirectory($OutputDirectory).FullName
 $standalone = Join-Path $dir "Arco-$version-windows-x64.exe"
 $installer = Join-Path $dir "Arco-$version-windows-x64-setup.exe"
-$defines = @("/DVERSION=$version", "/DOUTPUT=$installer", "/DPROGRAM=$standalone")
+$icon = Join-Path $PSScriptRoot '../../desktop/src-tauri/icons/icon.ico'
+$iconId = (Get-FileHash -LiteralPath $icon -Algorithm SHA256).Hash.Substring(0, 12).ToLowerInvariant()
+$defines = @("/DVERSION=$version", "/DOUTPUT=$installer", "/DPROGRAM=$standalone", "/DICON_ID=$iconId")
 Copy-Item -LiteralPath $program.FullName -Destination $standalone -Force
 if ($CertificateThumbprint) {
     if ($CertificateThumbprint -notmatch '^[a-fA-F0-9]{40}$') { throw 'Invalid signing certificate thumbprint.' }

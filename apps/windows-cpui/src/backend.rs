@@ -502,9 +502,12 @@ async fn run(
         ))
         .await;
     let url = handle.url;
-    let diagnostic_websocket =
-        std::env::var("CPUI_DIAGNOSTIC_TRANSPORT").as_deref() == Ok("websocket");
-    let desktop_connector = handle.desktop_connector.filter(|_| !diagnostic_websocket);
+    #[cfg(windows)]
+    let desktop_connector = handle
+        .desktop_connector
+        .filter(|_| std::env::var("CPUI_DIAGNOSTIC_TRANSPORT").as_deref() != Ok("websocket"));
+    #[cfg(not(windows))]
+    let desktop_connector: Option<arco_core::server::DesktopConnector> = None;
     let mut shutdown = handle.shutdown;
     let mut badge = handle.badge_rx;
     let mut language = handle.language_rx;
@@ -908,7 +911,7 @@ impl Client<'_> {
                     };
                     self.next+=1;let id=self.next;
                     crate::startup_trace::step(format_args!("send {method} id={id}"));
-                    let timeout=match method {"voice.install"=>900,"threads.sideQuestion"=>780,"agents.authenticate"|"workspace.createWorktree"=>310,"voice.transcribe"=>150,"voice.cleanup"=>45,_=>30};
+                    let timeout=match method {"conversations.submit"|"conversations.preview"=>86400,"voice.install"=>900,"threads.sideQuestion"=>780,"agents.authenticate"|"workspace.createWorktree"=>310,"voice.transcribe"=>150,"voice.cleanup"=>45,_=>30};
                     pending.insert(id,(command,std::time::Instant::now()+std::time::Duration::from_secs(timeout)));
                     if let Err(error)=self.socket.send(Message::Text(json!({"id":id,"method":method,"params":params}).to_string().into())).await {
                         for (_, (command,_)) in pending.drain(){self.reject(command,"delivery_unknown",&format!("{error:#}")).await;}

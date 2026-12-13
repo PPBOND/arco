@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use ts_rs::TS;
 
+pub mod conversation;
 pub mod rpc;
 
 pub const PROTOCOL_VERSION: u32 = 1;

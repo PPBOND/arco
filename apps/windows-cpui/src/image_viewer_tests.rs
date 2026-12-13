@@ -48,7 +48,11 @@ impl Run {
     /// The viewer's image: the last button so named, as the dialog is declared over the
     /// timeline, whose images are named "preview image".
     fn image(&self) -> Bounds {
-        bounds(&self.find(Role::Button, assets::t("item.image")).expect("viewer image"))
+        bounds(
+            &self
+                .find(Role::Button, assets::t("item.image"))
+                .expect("viewer image"),
+        )
     }
 
     fn dialog(&self) -> Option<Bounds> {
@@ -203,10 +207,16 @@ fn small_images_are_never_blown_up_and_sit_centered() {
         let mut run = open(picture, (1152., 720.), false);
         let image = run.image();
         let (w, h) = image.size();
-        assert!((w - side).abs() < 0.5 && (h - side).abs() < 0.5, "{image:?}");
+        assert!(
+            (w - side).abs() < 0.5 && (h - side).abs() < 0.5,
+            "{image:?}"
+        );
         let dialog = run.dialog().expect("dialog");
         assert!(dialog.size().0 >= MIN_VIEW.0 + 2. * PAD - 0.5, "{dialog:?}");
-        assert!((image.center().0 - dialog.center().0).abs() < 1., "{image:?} {dialog:?}");
+        assert!(
+            (image.center().0 - dialog.center().0).abs() < 1.,
+            "{image:?} {dialog:?}"
+        );
         let toggle = run.find(Role::Button, "100%").expect("toggle");
         assert!(toggle.is_disabled(), "it already shows at 100%");
         // A click on the scrim closes it.
@@ -230,7 +240,10 @@ fn full_size_scrolls_and_pans_and_a_drag_is_not_a_click() {
     let dialog = run.dialog().expect("dialog");
     assert!(full.size().0 > dialog.size().0 && full.size().1 > dialog.size().1);
     // The point clicked, the middle, stays under the pointer.
-    let (x, y) = (full.center().0 - fitted.center().0, full.center().1 - fitted.center().1);
+    let (x, y) = (
+        full.center().0 - fitted.center().0,
+        full.center().1 - fitted.center().1,
+    );
     assert!(x.abs() < 2. && y.abs() < 2., "{fitted:?} {full:?}");
 
     run.context.input.pointer = Some(dialog.center());
@@ -317,7 +330,10 @@ fn zoom_steps_stop_at_the_ends_and_anchor_the_point_under_the_pointer() {
     assert_eq!(step(0.13, 0.13, false), 0.13);
     assert_eq!(step(4., 1., true), 4.);
     let small = measure((1152., 720.), (16, 16), None);
-    assert_eq!((small.fit, small.image, small.view), (1., (16., 16.), MIN_VIEW));
+    assert_eq!(
+        (small.fit, small.image, small.view),
+        (1., (16., 16.), MIN_VIEW)
+    );
     let before = measure((1152., 720.), (3000, 2000), None);
     let after = measure((1152., 720.), (3000, 2000), Some(1.));
     let middle = (before.view.0 / 2., before.view.1 / 2.);

@@ -5,14 +5,14 @@ use std::{
 };
 
 use arco_agent_api::{AgentError, Result};
-use arco_proto::{PROTOCOL_VERSION, rpc::*};
-use serde::{Serialize, de::DeserializeOwned};
-use serde_json::{Value, value::RawValue};
+use arco_proto::{rpc::*, PROTOCOL_VERSION};
+use serde::{de::DeserializeOwned, Serialize};
+use serde_json::{value::RawValue, Value};
 use tokio::sync::watch;
 
 use super::{
-    HttpState,
     auth::{self, Client},
+    HttpState,
 };
 use crate::{
     bad_request, files, internal,
@@ -164,6 +164,29 @@ impl Response {
     }
 }
 
+pub(super) fn restricted(core: &crate::Core, p: &Value) -> bool {
+    ["threadId", "parentId"]
+        .into_iter()
+        .filter_map(|field| p[field].as_str())
+        .any(|id| core.private_candidate(id))
+}
+
+pub(super) fn paired_event(core: &crate::Core, event: &ServerEvent) -> bool {
+    match event {
+        ServerEvent::Thread { thread_id, .. } | ServerEvent::AppNavigate { thread_id } => {
+            !core.private_candidate(thread_id)
+        }
+        ServerEvent::ThreadCompleted { thread } => !core.private_summary(thread),
+        ServerEvent::ThreadsUpserted { threads } => {
+            !threads.iter().any(|thread| core.private_summary(thread))
+        }
+        ServerEvent::ThreadsRemoved { thread_ids } => {
+            !thread_ids.iter().any(|id| core.private_candidate(id))
+        }
+        _ => true,
+    }
+}
+
 pub(super) async fn dispatch(
     state: &HttpState,
     client: &Client,
@@ -212,6 +235,9 @@ async fn call(
     let method = request.method.as_str();
     if !connection.hello && method != "app.hello" {
         return Err(bad_request("Call app.hello first"));
+    }
+    if client.remote() && restricted(core, &params) {
+        return Err(crate::not_found("Unknown thread"));
     }
     match method {
         "app.hello" => {
@@ -289,7 +315,24 @@ async fn call(
         }
         "threads.list" => {
             let params = parse(params)?;
-            output(off_runtime(core, move |core| core.threads(params)).await?)
+            let mut page = off_runtime(core, move |core| core.threads(params)).await?;
+            if client.remote() {
+                page.threads.retain(|t| !core.private_summary(t));
+                if page
+                    .next_cursor
+                    .as_deref()
+                    .and_then(|c| serde_json::from_str::<(i64, String)>(c).ok())
+                    .is_some_and(|(_, id)| core.private_candidate(&id))
+                {
+                    page.next_cursor = page
+                        .threads
+                        .last()
+                        .map(|t| serde_json::to_string(&(t.updated_at, &t.id)))
+                        .transpose()
+                        .map_err(internal)?;
+                }
+            }
+            output(page)
         }
         "threads.setDeleted" => {
             let params: ThreadSetDeletedParams = parse(params)?;
@@ -321,7 +364,13 @@ async fn call(
             }
             empty()
         }
-        "threads.active" => output(off_runtime(core, |core| core.active_threads()).await?),
+        "threads.active" => {
+            let mut page = off_runtime(core, |core| core.active_threads()).await?;
+            if client.remote() {
+                page.threads.retain(|t| !core.private_summary(t));
+            }
+            output(page)
+        }
         "threads.lookup" => {
             client.desktop()?;
             let params = parse(params)?;
@@ -395,6 +444,225 @@ async fn call(
         }
         "threads.rewindFiles" => output(core.rewind_thread_files(parse(params)?).await?),
         "threads.sideQuestion" => output(core.side_question(parse(params)?).await?),
+        "conversations.capabilities" | "conversations.recoveryOptions" => {
+            client.desktop()?;
+            core.ledger_ready().await;
+            output(core.conversation_health())
+        }
+        "conversations.recover" => {
+            client.desktop()?;
+            if params["confirmed"] != true || params["decision"] != "reset" {
+                return Err(bad_request("Explicit reset decision required"));
+            }
+            let challenge = params["challenge"]
+                .as_str()
+                .ok_or_else(|| bad_request("Missing recovery challenge"))?;
+            core.recover_ledger(challenge.to_owned()).await?;
+            output(core.conversation_health())
+        }
+        "conversations.closeEstimate" => {
+            client.desktop()?;
+            let thread = params["threadId"]
+                .as_str()
+                .ok_or_else(|| bad_request("Missing member"))?
+                .to_owned();
+            let seq = params["seq"]
+                .as_i64()
+                .ok_or_else(|| bad_request("Missing operation"))?;
+            let cost = params["expected"]
+                .as_u64()
+                .ok_or_else(|| bad_request("Missing estimated amount"))?;
+            if params["confirmed"] != true {
+                return Err(bad_request("Review the unmeasured charge first"));
+            }
+            core.close_estimate(thread.clone(), seq, cost).await?;
+            output(core.conversation_usage(thread).await?)
+        }
+        "conversations.setModelBudget" => {
+            client.desktop()?;
+            let thread = params["threadId"]
+                .as_str()
+                .ok_or_else(|| bad_request("Missing thread"))?
+                .to_owned();
+            core.check_thread_visible(&thread)?;
+            core.set_model_policy(parse(params)?).await?;
+            output(core.conversation_usage(thread).await?)
+        }
+        "conversations.setBudget" => {
+            client.desktop()?;
+            let policy: arco_proto::conversation::Policy = parse(params)?;
+            let id = policy.thread_id.clone();
+            core.set_policy(policy).await?;
+            output(core.conversation_usage(id).await?)
+        }
+        "conversations.resumeTakeover" => {
+            client.desktop()?;
+            let params: ThreadIdParams = parse(params)?;
+            core.thread(&params.thread_id)
+                .await?
+                .resume_takeover()
+                .await?;
+            empty()
+        }
+        "conversations.recoverEntry" => {
+            client.desktop()?;
+            let seq = params["seq"]
+                .as_i64()
+                .ok_or_else(|| bad_request("Missing held entry"))?;
+            let discard = params["discard"] == true;
+            let params: ThreadIdParams = parse(params)?;
+            let blocks = core.recover_entry(params.thread_id, seq, discard).await?;
+            output(core.recovery_payload(seq, blocks).await?)
+        }
+        "conversations.resume" => {
+            client.desktop()?;
+            let params: ThreadIdParams = parse(params)?;
+            core.thread(&params.thread_id)
+                .await?
+                .resume_stopped()
+                .await?;
+            empty()
+        }
+        "conversations.cachedCommands" => {
+            client.desktop()?;
+            output(core.composer_catalogue(parse(params)?)?)
+        }
+        "conversations.targets" => {
+            client.desktop()?;
+            let cwd = params["cwd"]
+                .as_str()
+                .ok_or_else(|| bad_request("Missing workspace"))?;
+            output(core.targets(cwd))
+        }
+        "conversations.bindings" => {
+            client.desktop()?;
+            let params: ThreadLookupParams = parse(params)?;
+            output(core.bindings(params.thread_ids).await?)
+        }
+        "conversations.timeline" => {
+            client.desktop()?;
+            output(core.timeline_page(parse(params)?).await?)
+        }
+        "conversations.activeMember" => {
+            client.desktop()?;
+            let params: ThreadIdParams = parse(params)?;
+            output(core.active_member(params.thread_id).await?)
+        }
+        "conversations.status" => {
+            client.desktop()?;
+            let params: ThreadIdParams = parse(params)?;
+            core.check_thread_visible(&params.thread_id)?;
+            use arco_proto::conversation::{Phase, ReservationStatus};
+            let thread = core
+                .sessions
+                .get(&params.thread_id)
+                .ok_or_else(|| bad_request("Thread no longer open"))?;
+            let phase = match thread
+                .reservation
+                .load(std::sync::atomic::Ordering::Acquire)
+            {
+                1 => Some(Phase::Queued),
+                2 => Some(Phase::Held),
+                3 => Some(Phase::Dispatching),
+                4 => Some(Phase::Possible),
+                5 => Some(Phase::Cancelled),
+                _ => None,
+            };
+            output(ReservationStatus {
+                thread_id: params.thread_id,
+                phase,
+            })
+        }
+        "conversations.cancel" => {
+            client.desktop()?;
+            let params: ThreadIdParams = parse(params)?;
+            let thread = core
+                .sessions
+                .get(&params.thread_id)
+                .ok_or_else(|| bad_request("Thread no longer open"))?;
+            if !thread.cancel_takeover() {
+                return Err(AgentError::new(
+                    ErrorCode::DeliveryUnknown,
+                    "Switch already dispatched. Interrupt requested, delivery is possible.",
+                ));
+            }
+            empty()
+        }
+        "conversations.chooseRoute" => {
+            client.desktop()?;
+            let expected = params["expectedActive"]
+                .as_str()
+                .ok_or_else(|| bad_request("Expected active member required"))?
+                .to_owned();
+            let params: ThreadIdParams = parse(params)?;
+            core.choose_route(params.thread_id, expected).await?;
+            empty()
+        }
+        "conversations.prepareResend" => {
+            client.desktop()?;
+            if params["duplicateRiskAccepted"] != true
+                || params["checkedHistory"] != true
+                || params["chosenThreadId"] != params["threadId"]
+            {
+                return Err(bad_request(
+                    "Review native history and explicitly choose the retry member",
+                ));
+            }
+            let seq = params["seq"]
+                .as_i64()
+                .ok_or_else(|| bad_request("Missing operation"))?;
+            let p: ThreadIdParams = parse(params)?;
+            let blocks = core
+                .acknowledge_unknown(p.thread_id.clone(), seq, p.thread_id, true)
+                .await?;
+            output(core.recovery_payload(seq, blocks).await?)
+        }
+        "conversations.acknowledgeUnknown" => {
+            client.desktop()?;
+            let seq = params["seq"]
+                .as_i64()
+                .ok_or_else(|| bad_request("Missing operation"))?;
+            if params["checkedHistory"] != true {
+                return Err(bad_request("Check native history first"));
+            }
+            let chosen = params["chosenThreadId"]
+                .as_str()
+                .ok_or_else(|| bad_request("Choose a route explicitly"))?
+                .to_owned();
+            let params: ThreadIdParams = parse(params)?;
+            core.acknowledge_unknown(params.thread_id, seq, chosen, false)
+                .await?;
+            empty()
+        }
+        "conversations.page" => {
+            client.desktop()?;
+            output(core.conversation_page(parse(params)?).await?)
+        }
+        "conversations.usage" => {
+            client.desktop()?;
+            let params: ThreadIdParams = parse(params)?;
+            output(core.conversation_usage(params.thread_id).await?)
+        }
+        "conversations.preview" => {
+            client.desktop()?;
+            let core = core.clone();
+            let intent = parse(params)?;
+            output(
+                tokio::spawn(async move { core.preview(intent).await })
+                    .await
+                    .map_err(internal)??,
+            )
+        }
+        "conversations.submit" => {
+            client.desktop()?;
+            let core = core.clone();
+            let intent: arco_proto::conversation::Intent = parse(params)?;
+            let key = intent.client_message_id.clone();
+            let thread = tokio::spawn(async move { core.takeover(intent).await })
+                .await
+                .map_err(internal)??;
+            output(state.core.receipt(key, thread).await)
+        }
         "threads.send" => {
             let params: ThreadSendParams = parse(params)?;
             let recover_only = params.recover_only.unwrap_or_default();
@@ -438,7 +706,12 @@ async fn call(
             let removed = core
                 .thread(&params.thread_id)
                 .await?
-                .cancel_queued(&params.queue_id)?;
+                .cancel_queued(
+                    &params.queue_id,
+                    client.device_key(),
+                    method == "threads.cancelQueued",
+                )
+                .await?;
             if method == "threads.editQueued" && !removed {
                 return Err(AgentError::new(
                     ErrorCode::NotFound,
@@ -451,7 +724,8 @@ async fn call(
             let params: ThreadQueueCancelParams = parse(params)?;
             let thread = core.thread(&params.thread_id).await?;
             // Finish updating the queue even if the requesting client disconnects.
-            tokio::spawn(async move { thread.steer_queued(&params.queue_id).await })
+            let device = client.device_key().to_owned();
+            tokio::spawn(async move { thread.steer_queued(&params.queue_id, &device).await })
                 .await
                 .map_err(internal)??;
             empty()
@@ -480,6 +754,9 @@ async fn call(
             empty()
         }
         "projects.archiveThreads" => {
+            if client.remote() && core.home.read_state(|s| !s.provisional.is_empty()) {
+                return Err(crate::conversation::busy());
+            }
             let params = parse(params)?;
             let core = state.core.clone();
             output(
@@ -517,11 +794,14 @@ async fn call(
         "search.threads" => {
             let params = parse(params)?;
             let core = core.clone();
-            output(
-                tokio::task::spawn_blocking(move || core.search(params))
-                    .await
-                    .map_err(internal)??,
-            )
+            let worker = core.clone();
+            let mut result = tokio::task::spawn_blocking(move || worker.search(params))
+                .await
+                .map_err(internal)??;
+            if client.remote() {
+                result.hits.retain(|h| !core.private_summary(&h.thread));
+            }
+            output(result)
         }
         "fs.list" => {
             let params: FsListParams = parse(params)?;
@@ -557,8 +837,10 @@ async fn call(
                     .to_string_lossy()
                     .into_owned();
             }
+            // Queue on the async side so rapid typing cannot start overlapping walks.
+            let mut finder = core.file_finder.clone().lock_owned().await;
             output(
-                tokio::task::spawn_blocking(move || files::find(params))
+                tokio::task::spawn_blocking(move || finder.find(params))
                     .await
                     .map_err(internal)??,
             )
@@ -824,12 +1106,10 @@ fn voice_model_params_allow_legacy_and_targeted_requests() {
     use serde_json::json;
 
     for params in [Value::Null, json!({}), json!({"modelId": null})] {
-        assert!(
-            parse::<VoiceModelParams>(params)
-                .unwrap()
-                .model_id
-                .is_none()
-        );
+        assert!(parse::<VoiceModelParams>(params)
+            .unwrap()
+            .model_id
+            .is_none());
     }
     let params = parse::<VoiceModelParams>(json!({"modelId": "qwen3-asr"})).unwrap();
     assert_eq!(params.model_id.as_deref(), Some("qwen3-asr"));

@@ -35,7 +35,7 @@ pub(crate) fn body(
     }) {
         match load {
             Some(ToolLoad::Failed(error)) => {
-                ui.text(error).text_sm().selectable();
+                ui.text(error).text_sm().w_fill().selectable();
                 result.load = ui
                     .button(assets::t("common.retry"))
                     .ghost()
@@ -347,7 +347,11 @@ impl Tools<'_> {
                                     16.,
                                 );
                                 ui.image(&mark).size(16, 16);
-                                ui.text(&delegated).text_size(14.).font_medium();
+                                ui.text(&delegated)
+                                    .text_size(14.)
+                                    .font_medium()
+                                    .truncate()
+                                    .tooltip(&delegated);
                                 ui.text(title).text_size(14.).w_fill().truncate().muted();
                                 crate::child::outcome_icon(
                                     ui,

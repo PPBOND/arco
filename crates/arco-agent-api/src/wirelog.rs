@@ -11,8 +11,8 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use serde_json::Value;
 use arco_proto::{RawDirection, RawEntry};
+use serde_json::Value;
 
 struct LogState {
     entries: VecDeque<RawEntry>,
@@ -124,16 +124,25 @@ impl WireLog {
     /// Returns an incremental page when the cursor still describes this live ring.
     pub fn read_page(&self, cursor: Option<&str>, limit: usize) -> WireLogPage {
         static EPOCH: LazyLock<u128> = LazyLock::new(|| {
-            SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos()
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
         });
         let key = format!("{:x}-{:x}:", *EPOCH, self.id);
         let state = self.state.lock().unwrap();
         let oldest = state.next - state.entries.len() as u64;
         let since = cursor
             .and_then(|value| value.strip_prefix(&key)?.parse::<u64>().ok())
-            .filter(|&from| from >= oldest && from <= state.next && state.next - from <= limit as u64);
+            .filter(|&from| {
+                from >= oldest && from <= state.next && state.next - from <= limit as u64
+            });
         let entries = if let Some(from) = since {
-            state.entries.range((from - oldest) as usize..).cloned().collect()
+            state
+                .entries
+                .range((from - oldest) as usize..)
+                .cloned()
+                .collect()
         } else {
             self.prefix.iter().chain(&state.entries).cloned().collect()
         };
@@ -444,7 +453,13 @@ mod tests {
         log.record(RawDirection::Received, "b".into());
         let next = log.read_page(Some(&first.cursor), 2);
         assert!(next.append);
-        assert_eq!(next.entries.iter().map(|entry| entry.text.as_str()).collect::<Vec<_>>(), ["b"]);
+        assert_eq!(
+            next.entries
+                .iter()
+                .map(|entry| entry.text.as_str())
+                .collect::<Vec<_>>(),
+            ["b"]
+        );
         assert!(log.read_page(Some(&next.cursor), 2).entries.is_empty());
         log.record(RawDirection::Received, "c".into());
         let advanced = log.read_page(Some(&next.cursor), 2);
@@ -455,7 +470,14 @@ mod tests {
         }
         let reset = log.read_page(Some(&next.cursor), 2);
         assert!(!reset.append);
-        assert_eq!(reset.entries.iter().map(|entry| entry.text.as_str()).collect::<Vec<_>>(), ["d", "e"]);
+        assert_eq!(
+            reset
+                .entries
+                .iter()
+                .map(|entry| entry.text.as_str())
+                .collect::<Vec<_>>(),
+            ["d", "e"]
+        );
         assert!(!WireLog::new(4096).read_page(Some(&next.cursor), 2).append);
     }
 }

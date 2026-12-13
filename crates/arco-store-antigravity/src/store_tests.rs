@@ -10,9 +10,9 @@ use std::{
 use arco_proto::{
     ContentBlock, ItemKind, NoticeLevel, ThreadSource, ToolContent, ToolKind, ToolStatus,
 };
-use rusqlite::{Connection, params};
+use rusqlite::{params, Connection};
 
-use crate::{Store, steps::UNKNOWN_STEP_PREFIX, wire::enc::Enc};
+use crate::{steps::UNKNOWN_STEP_PREFIX, wire::enc::Enc, Store};
 
 const T0: i64 = 1_790_000_000_000;
 
@@ -863,7 +863,7 @@ fn saved_reads_tell_empty_conversations_from_undecoded_ones() {
     };
     let undecoded = (0, 14, 3, step(14, 3, meta(T0), 19, Enc::new()), None);
     conversation(&cli, "0000-1", &[]);
-    conversation(&cli, "0000-2", &[undecoded.clone()]);
+    conversation(&cli, "0000-2", std::slice::from_ref(&undecoded));
     conversation(&desktop, "0000-3", &[]);
     conversation(&cli, "0000-3", &[user_step(0, "hello")]);
     fs::write(cli.join("conversations/0000-4.db"), b"not a database").unwrap();

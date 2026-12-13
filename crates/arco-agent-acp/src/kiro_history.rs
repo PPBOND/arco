@@ -5,11 +5,11 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use serde_json::Value;
 use arco_agent_api::{ItemDraft, SessionRecord, Transcript};
 use arco_proto::{ContentBlock, ItemKind, StopReason};
+use serde_json::Value;
 
-use crate::{SpawnSpec, mapping};
+use crate::{mapping, SpawnSpec};
 
 pub(crate) fn sessions_root(spec: &SpawnSpec) -> Option<PathBuf> {
     let home_key = if cfg!(windows) { "USERPROFILE" } else { "HOME" };

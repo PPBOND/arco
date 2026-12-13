@@ -46,6 +46,7 @@ struct State {
 struct Measured {
     key: (FontKind, u32, u64),
     widths: Vec<f32>,
+    fitted: Option<(u32, Arc<[f32]>, f32)>,
     next: usize,
     frame: Option<Duration>,
 }
@@ -237,7 +238,7 @@ fn measured_widths(
     font: FontKind,
     math: &mut Math,
     available: f32,
-) -> Vec<f32> {
+) -> (Arc<[f32]>, f32) {
     let key = (font, size.to_bits(), ui.font_system().revision());
     let minimum = 6. * size + 24.;
     let mut state = row.table.state.lock().unwrap();
@@ -248,10 +249,11 @@ fn measured_widths(
         .unwrap_or_else(|| Measured {
             key,
             widths: vec![minimum; row.table.align.len()],
+            fitted: None,
             next: 0,
             frame: None,
         });
-    if measured.frame != Some(ui.elapsed()) {
+    if measured.next < state.cells.len() && measured.frame != Some(ui.elapsed()) {
         measured.frame = Some(ui.elapsed());
         MEASURE_BUDGET.with_borrow_mut(|budget| {
             let frame = (ui.elapsed(), ui.font_system().revision());
@@ -270,15 +272,42 @@ fn measured_widths(
                 let cell = &state.cells[measured.next];
                 if measured.widths.len() <= cell.column {
                     measured.widths.resize(cell.column + 1, minimum);
+                    measured.fitted = None;
                 }
-                measured.widths[cell.column] =
-                    measured.widths[cell.column].max(measure_cell(ui, cell, size, font, math));
+                let value = measure_cell(ui, cell, size, font, math);
+                if value > measured.widths[cell.column] {
+                    measured.widths[cell.column] = value;
+                    measured.fitted = None;
+                }
                 measured.next += 1;
                 budget.cells += 1;
             }
         });
     }
-    let result = widths(&measured.widths, minimum, available);
+    // All visible rows of this table share the fitted column widths. Invalidate
+    // only on a width change, new column or different font/viewport.
+    if measured
+        .fitted
+        .as_ref()
+        .is_none_or(|(key, _, _)| *key != available.to_bits())
+    {
+        // Numbered exports have one extra, compact column for the source ID.
+        let numbered = state
+            .cells
+            .first()
+            .and_then(|c| c.runs.first())
+            .is_some_and(|run| run.annotation);
+        let min = if numbered {
+            minimum.min((available / measured.widths.len().max(1) as f32).max(size * 4. + 20.))
+        } else {
+            minimum
+        };
+        let fit = widths(&measured.widths, min, available);
+        let total = fit.iter().sum();
+        measured.fitted = Some((available.to_bits(), fit.into(), total));
+    }
+    let (_, fit, total) = measured.fitted.as_ref().unwrap();
+    let result = (fit.clone(), *total);
     if measured.next < state.cells.len() {
         ui.request_repaint();
     }
@@ -297,8 +326,7 @@ pub(crate) fn row(
 ) -> Option<String> {
     let palette = assets::current_palette();
     let available = (ui.available_width() - 2.).max(1.);
-    let widths = measured_widths(ui, layout, size * 0.9, font, math, available);
-    let content_width: f32 = widths.iter().sum();
+    let (widths, content_width) = measured_widths(ui, layout, size * 0.9, font, math, available);
     let first = layout.is_first();
     let last = layout.is_last();
     let mut clicked = None;

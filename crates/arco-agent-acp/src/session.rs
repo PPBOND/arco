@@ -29,7 +29,25 @@ use crate::{
     wire::{agent_error, Connection, Reply},
 };
 
-static NEXT_LIVE_INSTANCE: AtomicU64 = AtomicU64::new(1);
+// A replay keeps instance zero. Live IDs must not alias an older process's
+// first live turn in the durable ledger, even on session/resume without replay.
+fn live_instance() -> u64 {
+    use std::hash::{BuildHasher, RandomState};
+    static SEED: std::sync::LazyLock<RandomState> = std::sync::LazyLock::new(RandomState::new);
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    loop {
+        let id = SEED.hash_one(NEXT.fetch_add(1, Ordering::Relaxed));
+        if id != 0 {
+            return id;
+        }
+    }
+}
+#[test]
+fn live_turns_are_nonzero_and_never_reuse_the_replay_instance() {
+    let ids = (0..1024).map(|_| live_instance()).collect::<HashSet<_>>();
+    assert_eq!(ids.len(), 1024);
+    assert!(!ids.contains(&0));
+}
 const AUTONOMOUS_REPLY_CLOSED_DELAY: Duration = Duration::from_millis(2500);
 const AUTONOMOUS_MESSAGE_QUIET_DELAY: Duration = Duration::from_secs(15);
 const AUTONOMOUS_TOOL_QUIET_DELAY: Duration = Duration::from_secs(60);
@@ -93,10 +111,37 @@ struct State {
     usage: ThreadUsage,
 }
 
+fn classify_submission(
+    result: std::result::Result<(), Option<i64>>,
+    observed: Option<bool>,
+) -> arco_agent_api::SubmissionReply {
+    use arco_agent_api::SubmissionReply::*;
+    match (result, observed) {
+        (Ok(()), _) | (Err(Some(-32800)), Some(true)) => Received,
+        (Err(Some(-32700 | -32600 | -32601 | -32602 | -32000)), Some(false)) => Rejected,
+        _ => Unknown,
+    }
+}
+
+#[test]
+fn correlated_reply_requires_clean_observation_for_rejection() {
+    use arco_agent_api::SubmissionReply::*;
+    assert_eq!(classify_submission(Ok(()), Some(false)), Received);
+    for code in [-32700, -32600, -32601, -32602, -32000] {
+        assert_eq!(classify_submission(Err(Some(code)), Some(false)), Rejected);
+        assert_eq!(classify_submission(Err(Some(code)), Some(true)), Unknown);
+        assert_eq!(classify_submission(Err(Some(code)), None), Unknown);
+    }
+    assert_eq!(classify_submission(Err(Some(-32800)), Some(true)), Received);
+    assert_eq!(classify_submission(Err(Some(-32800)), Some(false)), Unknown);
+    assert_eq!(classify_submission(Err(Some(-32603)), Some(false)), Unknown);
+}
+
 struct Turn {
     id: String,
     since: Instant,
     pending: usize,
+    observed: bool,
     autonomous: bool,
     reply_closed: bool,
     settle_gen: u64,
@@ -181,11 +226,7 @@ impl AcpSession {
                 sink,
                 replay: capture_replay.then(Replay::default),
                 antigravity,
-                instance: if capture_replay {
-                    0
-                } else {
-                    NEXT_LIVE_INSTANCE.fetch_add(1, Ordering::Relaxed)
-                },
+                instance: if capture_replay { 0 } else { live_instance() },
                 ..State::default()
             }),
         })
@@ -239,6 +280,8 @@ impl AcpSession {
         retry: bool,
     ) -> Result<()> {
         let session = Arc::downgrade(self);
+        arco_agent_api::writing_prompt(Some(&turn_id));
+        let sink = arco_agent_api::SUBMISSION_REPLY.try_with(Clone::clone).ok();
         let retry_params = retry.then(|| params.clone());
         self.connection.begin_user_work();
         self.connection
@@ -246,6 +289,22 @@ impl AcpSession {
                 let Some(session) = session.upgrade() else {
                     return;
                 };
+                if let Some(sink) = sink {
+                    let observed = {
+                        let state = session.state.lock().unwrap();
+                        state
+                            .turn
+                            .as_ref()
+                            .filter(|turn| turn.id == turn_id && !state.closed)
+                            .map(|turn| turn.observed)
+                    };
+                    let code = match &reply {
+                        Ok(_) => Ok(()),
+                        Err(Error::Remote(e)) => Err(Some(e.code)),
+                        Err(_) => Err(None),
+                    };
+                    let _ = sink.send(classify_submission(code, observed));
+                }
                 if let (Some(params), Err(Error::Remote(error))) = (retry_params, &reply) {
                     if error.code == -32000 {
                         session.connection.observe_auth("session/prompt", &reply);
@@ -329,6 +388,9 @@ impl AcpSession {
             let mut state = self.state.lock().unwrap();
             if state.closed {
                 return;
+            }
+            if let Some(turn) = state.turn.as_mut() {
+                turn.observed = true;
             }
             let update = value["sessionUpdate"].as_str();
             if state.awaiting_first_prompt
@@ -491,6 +553,9 @@ impl AcpSession {
         state.end_message();
         let draft = state.draft(id.clone(), ItemKind::Request(request));
         state.upsert(draft.clone());
+        if let Some(turn) = state.turn.as_mut() {
+            turn.observed = true;
+        }
         state.interactions.insert(
             id,
             PendingInteraction {
@@ -801,6 +866,7 @@ impl Session for AcpSession {
     }
 
     async fn send(&self, content: Vec<ContentBlock>) -> Result<()> {
+        arco_agent_api::preparing_prompt();
         let prompt = mapping::prompt(&content, &self.cwd, self.image)?;
         let _outbound = self.outbound.lock().await;
         let requires_auth =
@@ -815,6 +881,7 @@ impl Session for AcpSession {
             .connection
             .session(&self.id)
             .ok_or_else(|| agent_error(Error::Closed))?;
+        arco_agent_api::claim_prompt(self)?;
         let (turn_id, steering) = {
             let mut state = self.state.lock().unwrap();
             state.ensure_open()?;
@@ -827,6 +894,12 @@ impl Session for AcpSession {
                 Self::finish_prompt(&mut state, StopReason::EndTurn);
             }
             let session_running = state.turn.is_some();
+            if session_running && arco_agent_api::SINGLE_SUBMISSION.try_with(|_| ()).is_ok() {
+                return Err(AgentError::new(
+                    ErrorCode::Busy,
+                    "Managed input requires a new ACP turn",
+                ));
+            }
             if let Some(turn) = state.turn.as_mut().filter(|_| self.kiro_steering) {
                 let [ContentBlock::Text { text }] = content.as_slice() else {
                     return Err(AgentError::new(
@@ -860,6 +933,7 @@ impl Session for AcpSession {
                         id: state.id("turn"),
                         since: Instant::now(),
                         pending: 1,
+                        observed: false,
                         autonomous: false,
                         reply_closed: false,
                         settle_gen: 0,
@@ -876,13 +950,14 @@ impl Session for AcpSession {
             }
         };
         if let Some(message) = steering {
+            arco_agent_api::writing_prompt(Some(&turn_id));
             return session.steer(turn_id, message).await;
         }
         session
             .submit_prompt(
                 json!({ "sessionId": self.id, "prompt": prompt }),
                 turn_id,
-                true,
+                arco_agent_api::SINGLE_SUBMISSION.try_with(|_| ()).is_err(),
             )
             .await
     }
@@ -1148,6 +1223,7 @@ impl State {
             id: self.id("turn"),
             since: Instant::now(),
             pending: 0,
+            observed: false,
             autonomous: true,
             reply_closed: false,
             settle_gen: 0,

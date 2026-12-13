@@ -93,6 +93,7 @@ fn message_typography_keeps_cjk_lists_and_headings_aligned_at_fractional_scale()
         (410., 15.5, 1.25, false, "chat-type-narrow"),
     ] {
         let mut page = fixture(false, 1.);
+        let token = "a".repeat(112);
         let c = &mut page.conversation;
         c.product.prefs = json!({"language":"zh","themeId":"default","theme":if dark {"dark"}else{"light"},"chatFontSize":size});
         c.product.options.clear();
@@ -107,7 +108,7 @@ fn message_typography_keeps_cjk_lists_and_headings_aligned_at_fractional_scale()
             ts: None,
             turn_id: Some("turn-1".into()),
             kind: ItemKind::AgentMessage {
-                text: answer.into(),
+                text: format!("{answer}\n\n> - {token}"),
                 streaming: false,
             },
         });
@@ -141,7 +142,15 @@ fn message_typography_keeps_cjk_lists_and_headings_aligned_at_fractional_scale()
         assert!(first.height() > second.height());
         assert!(first.y1 < second.y0 && second.y1 < text.y0);
         assert!((number.y0 - text.y0).abs() <= 1. && (number.height() - text.height()).abs() <= 1.);
-        assert!(number.x1 < text.x0 && text.x1 <= f64::from(width) + 1.);
+        assert!(
+            number.x1 < text.x0 && text.x1 <= f64::from(width) + 1.,
+            "{number:?} {text:?}"
+        );
+        let nested = rect(&token);
+        assert!(
+            nested.x1 <= f64::from(width) + 1. && nested.height() > text.height(),
+            "{nested:?}"
+        );
     }
 }
 
@@ -855,4 +864,380 @@ fn long_code_blocks_fold_under_a_show_more_control_and_open_in_place() {
     }
     assert!(shown(&d, 12) && !shown(&d, 13));
     assert_eq!(buttons(&d, &more).len(), 1);
+}
+
+/// A long inline run can have a minimum width larger than the bubble.
+/// Exercise both the folded clipping column and its expanded counterpart.
+#[test]
+fn mixed_user_prompts_wrap_inside_the_bubble() {
+    struct Prompt {
+        folds: Option<user_message::Folds>,
+        text: String,
+        width: f32,
+        size: f32,
+    }
+    impl App for Prompt {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            let theme = ui.theme();
+            assets::set_current(
+                &json!({"themeId":"default","language":"zh"}),
+                theme.is_dark(),
+            );
+            ui.column()
+                .fill()
+                .bg(theme.background)
+                .pt(12)
+                .children(|ui| {
+                    ui.column().w(self.width).children(|ui| {
+                        user_message::bubble(
+                            ui,
+                            &self.text,
+                            self.size,
+                            cpui::FontKind::Ui,
+                            self.folds.as_mut().map(|folds| (folds, (1, 0))),
+                        );
+                    });
+                });
+        }
+    }
+    let path = r"C:\Users\example\.codex\skills\draw-layered-engineering-diagrams\SKILL.md";
+    // An unbroken identifier below the fold used to widen even the first line.
+    let id = "a".repeat(86);
+    let message = format!(
+        "请检查 `draw-layered-engineering-diagrams` 的文档（位于 `{path}`），并核对 `image_gen` 的输入输出。\n\n\
+         ### 检查清单\n1. 先阅读 `{path}` 以及 `references/style-spec.md`。\n\
+         2. 再检查 [使用说明](https://example.org/manual)，保留文档末尾。\n\
+         3. 请确认中英文标点和路径保持完整。\n4. 完成后检查结果。\n5. 核对输出标识符 `{id}`。"
+    );
+    for (width, dpi, zoom, size, dark, name) in [
+        (692., 1.25, 1., 14., false, "mixed"),
+        (372., 1.25, 1., 15.5, true, "narrow"),
+        (440., 1., 1.5, 14., false, "zoom"),
+    ] {
+        let mut d = Driver {
+            r: Offscreen::with_fonts(
+                (width + 120.) * zoom,
+                920. * zoom,
+                dpi,
+                &assets::fonts(&json!({})),
+            )
+            .unwrap(),
+            ctx: Context::new(Theme {
+                motion: 0.,
+                ..if dark { Theme::dark() } else { Theme::light() }
+            }),
+            app: Prompt {
+                text: message.clone(),
+                width,
+                size,
+                folds: Some(Default::default()),
+            },
+        };
+        d.ctx.set_zoom(zoom);
+        let edge = (width * dpi * zoom).round() as usize;
+        for expanded in [false, true] {
+            for _ in 0..5 {
+                d.frame();
+            }
+            let state = if expanded { "expanded" } else { "folded" };
+            crate::render_tests::save(&d.r, &format!("bubble-{name}-{state}"));
+            let img = d.r.snapshot();
+            let leaked = img
+                .pixels
+                .chunks_exact(img.width as usize)
+                .map(|row| {
+                    row[edge + 1..]
+                        .iter()
+                        .filter(|&&px| px != img.pixels[0])
+                        .count()
+                })
+                .sum::<usize>();
+            let label = d.first(Role::Label);
+            assert_eq!(
+                label.value(),
+                Some(user_message::visible_text(&message).as_str())
+            );
+            let body = label.bounds().unwrap();
+            assert_eq!(leaked, 0, "{name} {state} {body:?}");
+            assert!(
+                body.x1 <= f64::from(width - size + 1.),
+                "{name} {state} {body:?}"
+            );
+            if !expanded {
+                let toggle = d
+                    .node(Role::Button, assets::t("item.showFull"))
+                    .bounds()
+                    .unwrap();
+                d.click_at(middle(toggle));
+            } else {
+                let toggle = d
+                    .node(Role::Button, assets::t("item.showLess"))
+                    .bounds()
+                    .unwrap();
+                assert!(toggle.y0 >= body.y1, "{toggle:?} {body:?}");
+            }
+        }
+        // The same widget also renders without folding in previews. Reuse
+        // its position to check that narrowing the pane actually adds lines.
+        d.app.folds = None;
+        for value in [id.clone(), format!("`{id}`")] {
+            d.app.text = value;
+            let mut previous = 0.;
+            for w in [width, width * 0.55] {
+                d.app.width = w;
+                for _ in 0..3 {
+                    d.frame();
+                }
+                let label = d.first(Role::Label);
+                let bounds = label.bounds().unwrap();
+                assert_eq!(label.value(), Some(id.as_str()));
+                assert!(bounds.x1 <= f64::from(w - size + 1.), "{name} {bounds:?}");
+                assert!(bounds.height() > previous, "{name} {bounds:?}");
+                previous = bounds.height();
+            }
+        }
+    }
+}
+
+/// An empty gutter exposes paint leaks. Check the accessible bounds too,
+/// since a scroll view can hide text and controls laid out past its edge.
+#[test]
+fn long_content_stays_inside_narrow_panels() {
+    struct Panel {
+        app: Conversation,
+        kind: &'static str,
+        block: Block,
+        tool: tool_log::Tool,
+        error: String,
+        width: f32,
+    }
+    impl App for Panel {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            let theme = ui.theme();
+            assets::set_current(&self.app.product.prefs, theme.is_dark());
+            ui.column().fill().bg(theme.background).children(|ui| {
+                ui.column()
+                    .w(self.width)
+                    .h_fill()
+                    .gap(0)
+                    .children(|ui| match self.kind {
+                        "agents" => self.app.settings_ui(ui),
+                        "child" => self.app.child_ui(ui),
+                        "workspace" => self.app.workspace_ui(ui),
+                        "attachment" => user_message::attachment(ui, &self.error),
+                        "load-error" | "terminal" => {
+                            let failure = application::ToolLoad::Failed(self.error.clone());
+                            work_log::body(
+                                ui,
+                                &mut self.tool,
+                                "audit",
+                                Some(&failure),
+                                tool_log::Options {
+                                    cwd: "",
+                                    wrap: true,
+                                    connected: false,
+                                    running: false,
+                                    surface: tool_log::Surface::Inline,
+                                },
+                                false,
+                            );
+                        }
+                        _ => {
+                            paint_block(
+                                ui,
+                                &self.block,
+                                &mut self.app.math,
+                                &mut self.app.inline_images,
+                                "",
+                            );
+                        }
+                    });
+            });
+        }
+    }
+    let long = "abcdefghij".repeat(15);
+    let error = format!("Cannot read C:\\projects\\{long}.rs");
+    let run = |text: &str| Run {
+        text: text.into(),
+        ..Run::default()
+    };
+    let math = "x+".repeat(48) + "y";
+    let mut failures = Vec::new();
+    for (panel, dpi, scale, theme, suffix) in [
+        (310., 1.25, 1., Theme::light(), ""),
+        (384., 1.5, 1.5, Theme::dark(), "-large"),
+        (264., 1., 1., Theme::light(), "-compact"),
+    ] {
+        for (kind, block) in [
+            ("agents", Block::TurnEnd),
+            (
+                "list",
+                document::markdown(&format!("> - {long}")).pop().unwrap(),
+            ),
+            (
+                "deep",
+                document::markdown(&format!("{}{}", "> ".repeat(26), long))
+                    .pop()
+                    .unwrap(),
+            ),
+            (
+                "mdtable",
+                document::markdown(&format!("|file|right|\n|---|---|\n|{long}|data|"))
+                    .pop()
+                    .unwrap(),
+            ),
+            (
+                "image",
+                Block::Image(Rc::new(RefCell::new(Picture::Still(
+                    cpui::Bitmap::from_rgba(320, 180, vec![128; 320 * 180 * 4]).unwrap(),
+                )))),
+            ),
+            (
+                "notice",
+                Block::Notice(arco_proto::NoticeLevel::Warning, error.clone()),
+            ),
+            ("note", Block::Note(error.clone())),
+            ("tool-text", Block::Tool(error.clone())),
+            (
+                "header",
+                Block::CodeHeader(long.clone(), "fn main() {}".into()),
+            ),
+            ("attachment", Block::TurnEnd),
+            ("workspace", Block::TurnEnd),
+            ("child", Block::TurnEnd),
+            ("load-error", Block::TurnEnd),
+            ("terminal", Block::TurnEnd),
+            ("reply", Block::Paragraph(vec![run(&long)], 14.)),
+            (
+                "inline",
+                Block::Paragraph(
+                    vec![
+                        run("检查 "),
+                        Run {
+                            code: true,
+                            ..run(&long)
+                        },
+                    ],
+                    14.,
+                ),
+            ),
+            ("code", Block::Highlighted(vec![run(&long)])),
+            (
+                "table",
+                Block::Table(vec![vec![run(&long)], vec![run("boundary")]], false),
+            ),
+            ("live", Block::Live(long.clone())),
+            (
+                "math",
+                Block::Paragraph(
+                    vec![
+                        run("Formula "),
+                        Run {
+                            math: true,
+                            ..run(&math)
+                        },
+                        run(" end"),
+                    ],
+                    14.,
+                ),
+            ),
+            ("display", Block::Formula(math.clone())),
+            (
+                "fallback",
+                Block::Formula(format!("\\badcommand{{{long}}}")),
+            ),
+        ] {
+            let mut app = crate::render_tests::conversation_fixture();
+            app.workspace.tab = "files".into();
+            app.workspace.error = error.clone();
+            app.child.id = "test:failure".into();
+            app.child_history_failed(history_load::Kind::Open, error.clone());
+            let mut call: arco_proto::ToolCall = serde_json::from_value(json!({
+                "callId":"abc", "kind":"execute", "title":"Command", "status":"completed",
+                "content":[], "locations":[], "childThreadIds":[]
+            }))
+            .unwrap();
+            call.content.push(arco_proto::ToolContent::Terminal {
+                command: Some(long.clone()),
+                cwd: None,
+                output: long.clone(),
+                output_deferred: Some(kind == "load-error"),
+                exit_code: Some(0),
+            });
+            let width = match kind {
+                "agents" => panel + 360.,
+                "image" => panel * 0.55,
+                _ => panel,
+            };
+            if kind == "agents" {
+                app.product.settings_page = Some("agents".into());
+                app.product.prefs["sidebarCollapsed"] = json!(true);
+                app.product.agents = serde_json::from_value(json!([{
+                "id":"fixture","name":long,"version":long,"kind":"codex","installed":true,
+                "auth":{"state":"ok","methods":[],"account":long},
+                "capabilities":{"imageInput":true,"midTurnInput":true,"resume":true,"listSessions":true}
+            }])).unwrap();
+            }
+            let mut d = Driver {
+                r: Offscreen::with_fonts(
+                    width + 150.,
+                    500.,
+                    dpi,
+                    &assets::fonts(&app.product.prefs),
+                )
+                .unwrap(),
+                ctx: Context::new(Theme {
+                    motion: 0.,
+                    ..theme
+                }),
+                app: Panel {
+                    app,
+                    kind,
+                    block,
+                    tool: tool_log::Tool::new(call),
+                    error: error.clone(),
+                    width,
+                },
+            };
+            d.ctx.set_system_text_scale(scale);
+            for _ in 0..6 {
+                d.frame();
+            }
+            let img = d.r.snapshot();
+            let edge = (width * dpi).ceil() as usize;
+            let background = img.pixels[img.width as usize - 1];
+            let leaked = img
+                .pixels
+                .chunks_exact(img.width as usize)
+                .any(|row| row[edge + 1..].iter().any(|&pixel| pixel != background));
+            // Display math has a deliberately wider, horizontally scrollable bitmap.
+            let nodes = d.nodes();
+            let clipped = kind != "display"
+                && nodes
+                    .iter()
+                    .filter_map(|(_, node)| node.bounds())
+                    .any(|bounds| bounds.x1 > f64::from(width) + 1.);
+            if leaked || clipped {
+                failures.push(format!("{kind}{suffix} leaked={leaked} clipped={clipped}"));
+            }
+            if kind == "agents" {
+                assert!(nodes.iter().any(|(_, n)| n.role() == Role::Switch));
+            }
+            if kind == "terminal" {
+                assert_eq!(
+                    nodes
+                        .iter()
+                        .filter(|(_, n)| n.value() == Some(&long)
+                            && n.bounds().is_some_and(|b| b.height() > 35.))
+                        .count(),
+                    2
+                );
+            }
+            crate::render_tests::save(&d.r, &format!("bounds-{kind}{suffix}"));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "content outside the panel: {failures:?}"
+    );
 }

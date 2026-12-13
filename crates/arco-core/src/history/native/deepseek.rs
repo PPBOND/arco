@@ -5,13 +5,13 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use serde_json::Value;
 use arco_agent_api::{ItemDraft, Result, SessionRecord, Transcript};
 use arco_proto::{
     ContentBlock, ItemKind, NoticeLevel, StopReason, ToolCall, ToolContent, ToolKind, ToolStatus,
 };
+use serde_json::Value;
 
-use super::{Inventory, blank, insert_file, uuid};
+use super::{blank, insert_file, uuid, Inventory};
 use crate::internal;
 
 const MAX_LINE: u64 = 8 * 1024 * 1024;

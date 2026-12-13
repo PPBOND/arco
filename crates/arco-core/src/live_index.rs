@@ -5,7 +5,7 @@ use std::{
 
 use arco_proto::{ContentBlock, Item, ItemKind, ThreadSummary, ToolKind, ToolStatus};
 
-use crate::links::{Call, IndexedMessage, Projection, background_shell, shell_reference};
+use crate::links::{background_shell, shell_reference, Call, IndexedMessage, Projection};
 
 #[derive(Default)]
 pub(crate) struct Pending {

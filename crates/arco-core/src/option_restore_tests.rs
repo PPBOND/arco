@@ -1,6 +1,6 @@
 use super::*;
 use crate::{home::Home, registry::Registry};
-use arco_agent_api::{Agent, AgentOptions, EventSink, SessionPage, WireLog, async_trait};
+use arco_agent_api::{async_trait, Agent, AgentOptions, EventSink, SessionPage, WireLog};
 
 #[derive(Default)]
 struct OptionSession {

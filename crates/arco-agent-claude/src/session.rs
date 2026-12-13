@@ -6,19 +6,19 @@ use std::{
 };
 
 use arco_agent_api::{
-    AgentError, AgentOptions, EventSink, ItemDraft, Result, Session, SessionEvent, WireLog,
     async_trait, output_speed,
     process::{Process, SpawnSpec, Stdout},
+    AgentError, AgentOptions, EventSink, ItemDraft, Result, Session, SessionEvent, WireLog,
 };
 use arco_proto::{
+    rpc::{ErrorCode, RewindFilesResult},
     ConfigCategory, ConfigChoice, ConfigOption, ContentBlock, InteractionRequest, ItemKind,
     NoticeLevel, PermissionOption, PermissionOptionKind, Question, QuestionChoice, RateLimit,
     RequestBody, RequestResolution, SlashCommand, StopReason, ThreadStatus, ThreadUsage,
     TokenUsage,
-    rpc::{ErrorCode, RewindFilesResult},
 };
-use serde_json::{Value, json};
-use tokio::sync::{Mutex as AsyncMutex, oneshot};
+use serde_json::{json, Value};
+use tokio::sync::{oneshot, Mutex as AsyncMutex};
 
 use crate::{bad_request, events::Timeline, history, io_error, string, uuid};
 
@@ -49,6 +49,10 @@ struct State {
     speed: String,
     commands: Vec<SlashCommand>,
     usage: ThreadUsage,
+    last_request: Option<TokenUsage>,
+    model_counters: BTreeMap<String, TokenUsage>,
+    managed_prompts: HashSet<String>,
+    counter_gap: bool,
     request_timing: Option<RequestTiming>,
     output_messages: HashSet<String>,
 }
@@ -290,10 +294,23 @@ impl ClaudeSession {
     }
 
     async fn write(&self, value: Value) -> Result<()> {
-        self.process
-            .send_line(value.to_string())
-            .await
-            .map_err(io_error)
+        match self.process.send_line(value.to_string()).await {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => {
+                // The first control write can lose a race with a startup failure.
+                // Reuse the bounded, redacted stderr tail from the exit path.
+                let detail = self.process.exit_detail().await;
+                if detail.is_empty() {
+                    Err(io_error(error))
+                } else {
+                    Err(AgentError::new(
+                        ErrorCode::AgentUnavailable,
+                        format!("Claude process closed{detail}"),
+                    ))
+                }
+            }
+            Err(error) => Err(io_error(error)),
+        }
     }
 
     async fn control(&self, request: Value, deadline: Duration) -> Result<Value> {
@@ -439,6 +456,15 @@ impl ClaudeSession {
                         state.usage.output_speed = None;
                         events.push(SessionEvent::Usage(state.usage.clone()));
                     }
+                    if row["type"] == "assistant"
+                        && main_lane(row)
+                        && row["message"]["usage"].is_object()
+                    {
+                        let usage = token_usage(&row["message"]["usage"]);
+                        if usage.input.is_some() {
+                            state.last_request = Some(usage);
+                        }
+                    }
                     state.match_prompt(row);
                     state
                         .timeline
@@ -559,9 +585,11 @@ impl Session for ClaudeSession {
     }
 
     async fn send(&self, content: Vec<ContentBlock>) -> Result<()> {
+        arco_agent_api::preparing_prompt();
         let blocks = prompt_blocks(&content)?;
         let id = uuid()?;
         let _writes = self.writes.lock().await;
+        arco_agent_api::claim_prompt(self)?;
         {
             let mut state = self.state.lock().unwrap();
             if state.closed {
@@ -573,6 +601,12 @@ impl Session for ClaudeSession {
             let active = state.timeline.turn.clone();
             state.request_timing = None;
             state.usage.output_speed = None;
+            if arco_agent_api::SINGLE_SUBMISSION.try_with(|_| ()).is_ok() {
+                state.managed_prompts.insert(id.clone());
+            }
+            if state.prompts.is_empty() {
+                state.last_request = None;
+            }
             state.prompts.push_back(id.clone());
             let mut events = vec![SessionEvent::Usage(state.usage.clone())];
             state.timeline.user(&id, content, &mut events);
@@ -583,6 +617,7 @@ impl Session for ClaudeSession {
             self.emit(SessionEvent::Status(state.status()));
         }
         self.process.begin_user_work();
+        arco_agent_api::writing_prompt(Some(&id));
         let sent = self
             .write(json!({
                 "type":"user","uuid":id,"session_id":self.id,"parent_tool_use_id":null,
@@ -594,6 +629,7 @@ impl Session for ClaudeSession {
             state.request_timing = None;
             state.usage.output_speed = None;
             self.emit(SessionEvent::Usage(state.usage.clone()));
+            state.managed_prompts.remove(&id);
             state.prompts.retain(|prompt| *prompt != id);
             state.timeline.turn = state.prompts.front().cloned();
             self.emit(SessionEvent::Status(ThreadStatus::Error));
@@ -1111,6 +1147,7 @@ impl State {
                     self.request_timing = None;
                     return;
                 };
+                self.last_request = Some(token_usage(&event["message"]["usage"]));
                 let valid = self.request_timing.is_none();
                 self.request_timing = Some(RequestTiming {
                     turn,
@@ -1121,6 +1158,12 @@ impl State {
                 });
             }
             Some("message_delta") => {
+                if let (Some(request), Some(output)) = (
+                    &mut self.last_request,
+                    event["usage"]["output_tokens"].as_u64(),
+                ) {
+                    request.output = Some(output);
+                }
                 if let (Some(timing), Some(tokens)) = (
                     &mut self.request_timing,
                     event["usage"]["output_tokens"].as_u64(),
@@ -1170,9 +1213,63 @@ impl State {
         }
     }
 
+    fn model_deltas(&mut self, raw: &Value) -> (Option<TokenUsage>, BTreeMap<String, TokenUsage>) {
+        let Some(models) = raw.as_object().filter(|m| !m.is_empty()) else {
+            self.counter_gap = true;
+            return (None, BTreeMap::new());
+        };
+        // The first sample can include the entire resumed session.
+        let first = self.model_counters.is_empty();
+        let mut total = TokenUsage::default();
+        let mut deltas = BTreeMap::new();
+        for (name, model) in models {
+            let read = model["cacheReadInputTokens"].as_u64();
+            let usage = TokenUsage {
+                input: add_tokens(
+                    add_tokens(model["inputTokens"].as_u64(), read),
+                    model["cacheCreationInputTokens"].as_u64(),
+                ),
+                cached_input: read,
+                output: model["outputTokens"].as_u64(),
+                reasoning: model["thinkingTokens"].as_u64(),
+                ..Default::default()
+            };
+            total = accumulate_usage(&total, &usage);
+            let previous = self.model_counters.insert(name.clone(), usage.clone());
+            let diff = |now: Option<u64>, old: Option<u64>| {
+                now.and_then(|n| n.checked_sub(old.unwrap_or(0)))
+            };
+            let prior = previous.unwrap_or_default();
+            let delta = TokenUsage {
+                input: diff(usage.input, prior.input),
+                output: diff(usage.output, prior.output),
+                cached_input: diff(usage.cached_input, prior.cached_input),
+                reasoning: diff(usage.reasoning, prior.reasoning),
+                ..Default::default()
+            };
+            if delta.input.is_none() || delta.output.is_none() {
+                self.counter_gap = true;
+            }
+            deltas.insert(name.clone(), delta);
+        }
+        if std::mem::take(&mut self.counter_gap) || first {
+            deltas.clear();
+        }
+        (Some(total), deltas)
+    }
+
     fn result(&mut self, row: &Value, events: &mut Vec<SessionEvent>) {
         self.request_timing = None;
-        let confirmed = !self.prompts.is_empty() && row["subtype"] == "success";
+        let managed = self
+            .prompts
+            .front()
+            .is_some_and(|id| self.managed_prompts.remove(id));
+        let confirmed = !self.prompts.is_empty()
+            && (row["subtype"] == "success"
+                || managed
+                    && row["usage"]["output_tokens"]
+                        .as_u64()
+                        .is_some_and(|n| n > 0));
         if let Some(state) = row.get("fast_mode_state").filter(|state| state.is_string()) {
             let fast_before = self.fast_mode_report();
             self.initialize["fast_mode_state"] = state.clone();
@@ -1203,29 +1300,14 @@ impl State {
                 _ => StopReason::EndTurn,
             }
         };
-        let usage_this_turn = row["usage"].as_object().map(|_| token_usage(&row["usage"]));
-        let total = row["modelUsage"]
-            .as_object()
-            .filter(|models| !models.is_empty())
-            .map(|models| {
-                models.values().fold(TokenUsage::default(), |total, model| {
-                    let cached = model["cacheReadInputTokens"].as_u64();
-                    let created = model["cacheCreationInputTokens"].as_u64();
-                    accumulate_usage(
-                        &total,
-                        &TokenUsage {
-                            input: add_tokens(
-                                add_tokens(model["inputTokens"].as_u64(), cached),
-                                created,
-                            ),
-                            cached_input: cached,
-                            output: model["outputTokens"].as_u64(),
-                            reasoning: model["thinkingTokens"].as_u64(),
-                            ..TokenUsage::default()
-                        },
-                    )
-                })
-            });
+        let mut usage_this_turn = row["usage"].as_object().map(|_| token_usage(&row["usage"]));
+        if let Some(last) = &mut usage_this_turn {
+            last.context_used = self
+                .last_request
+                .take()
+                .and_then(|u| u.input.map(|n| n.saturating_add(u.output.unwrap_or(0))));
+        }
+        let (total, breakdown) = self.model_deltas(&row["modelUsage"]);
         if total.is_some() || usage_this_turn.is_some() {
             self.usage.total = total.or_else(|| {
                 let turn = usage_this_turn.as_ref()?;
@@ -1282,6 +1364,16 @@ impl State {
         );
         turn_end.turn_id = assistant_uuid.or_else(|| self.timeline.turn.clone());
         let end_item_id = turn_end.id.clone();
+        if managed {
+            events.push(SessionEvent::TurnBreakdown {
+                prompt: self.prompts.front().cloned().unwrap_or_default(),
+                turn: turn_end
+                    .turn_id
+                    .clone()
+                    .unwrap_or_else(|| turn_end.id.clone()),
+                models: breakdown,
+            });
+        }
         events.push(SessionEvent::Item(turn_end));
         if confirmed {
             events.push(SessionEvent::TurnConfirmed { end_item_id });
@@ -1418,7 +1510,7 @@ fn control_error(response: &Value) -> AgentError {
     AgentError::new(code, text)
 }
 
-fn prompt_blocks(content: &[ContentBlock]) -> Result<Vec<Value>> {
+pub(crate) fn prompt_blocks(content: &[ContentBlock]) -> Result<Vec<Value>> {
     if content.is_empty() {
         return Err(bad_request("Claude prompt has no content"));
     }
@@ -1696,6 +1788,65 @@ mod tests {
         );
     }
     #[test]
+    fn managed_result_uses_child_deltas_and_last_main_context_only() {
+        let mut s = State::default();
+        let mut events = Vec::new();
+        for (id, total) in [("t1", 10), ("t2", 20)] {
+            s.prompts.push_back(id.into());
+            s.managed_prompts.insert(id.into());
+            s.last_request = Some(TokenUsage {
+                input: Some(4),
+                output: Some(1),
+                ..Default::default()
+            });
+            events.clear();
+            s.result(&json!({"subtype":"success","usage":{"input_tokens":9,"output_tokens":2},
+                "modelUsage":{"main":{"inputTokens":total,"outputTokens":total/5},
+                "child":{"inputTokens":total*2,"cacheReadInputTokens":total,"outputTokens":total/2}}}),&mut events);
+            assert_eq!(s.usage.last_turn.as_ref().unwrap().context_used, Some(5));
+
+            let models = events
+                .iter()
+                .find_map(|e| match e {
+                    SessionEvent::TurnBreakdown { models, .. } => Some(models),
+                    _ => None,
+                })
+                .unwrap();
+            if id == "t1" {
+                assert!(models.is_empty());
+                continue;
+            }
+            assert_eq!(models["child"].input, Some(30));
+            assert_eq!(models["child"].output, Some(5));
+            assert_eq!(models["main"].input, Some(10));
+        }
+        let (_, delta) = s.model_deltas(&json!({"main":{"inputTokens":1,"outputTokens":1}}));
+        assert!(delta.is_empty());
+        let (_, delta) = s.model_deltas(&json!({"main":{"inputTokens":3,"outputTokens":2}}));
+        assert_eq!(delta["main"].input, Some(2));
+    }
+    #[test]
+    fn output_on_error_only_confirms_managed_prompts() {
+        for managed in [false, true] {
+            let mut s = State::default();
+            s.prompts.push_back("id".into());
+            if managed {
+                s.managed_prompts.insert("id".into());
+            }
+            let mut events = Vec::new();
+            s.result(
+                &json!({"subtype":"error","usage":{"output_tokens":8}}),
+                &mut events,
+            );
+            assert_eq!(
+                events
+                    .iter()
+                    .any(|e| matches!(e, SessionEvent::TurnConfirmed { .. })),
+                managed
+            );
+        }
+    }
+    #[test]
     fn output_counter_subtracts_initial_usage_and_ignores_duplicate_metadata_tail() {
         let mut s = State::default();
         s.prompts.push_back("turn".into());
@@ -1937,13 +2088,11 @@ mod tests {
             &serde_json::json!({"type": "result", "subtype": "success", "fast_mode_state": "on"}),
             &mut events,
         );
-        assert!(
-            events
-                .iter()
-                .any(|event| matches!(event, SessionEvent::Options(options)
+        assert!(events
+            .iter()
+            .any(|event| matches!(event, SessionEvent::Options(options)
             if options.iter().any(|option| option.id == "speed"
-                && option.choices[1].description.is_none())))
-        );
+                && option.choices[1].description.is_none()))));
         state.speed.clear();
         state.initialize["fast_mode_disabled_reason"] = serde_json::Value::Null;
         state.initialize["fast_mode_state"] = "on".into();

@@ -323,7 +323,16 @@ pub(super) fn build(app: &Conversation, now: i64) -> (Vec<Row>, Option<i64>) {
     let mut attention = Vec::new();
     let mut pins = Vec::new();
     let mut archived_rows = Vec::new();
+    let mut seen = HashSet::new();
     for thread in &app.catalog {
+        if let Some(group) = app.product.logical.by_id.get(&thread.id) {
+            if thread.id != group.active && app.product.catalog_ids.contains_key(&group.active) {
+                continue;
+            }
+            if !seen.insert(&group.root) {
+                continue;
+            }
+        }
         if let Some(parent) = &thread.parent {
             children.entry(&parent.thread_id).or_default().push(thread);
             continue;
@@ -521,6 +530,7 @@ pub(super) fn build(app: &Conversation, now: i64) -> (Vec<Row>, Option<i64>) {
                     key.into(),
                     list.len().saturating_sub(limit),
                     project_nested,
+                    None,
                 ));
             }
         };
@@ -598,7 +608,15 @@ pub(super) fn build(app: &Conversation, now: i64) -> (Vec<Row>, Option<i64>) {
                 .saturating_sub(loaded.get(&key).copied().unwrap_or(0))
         };
         if remote > 0 || has_next {
-            out.push(Row::Remote(scope, remote, 2, true));
+            // Project expansion and project paging are independent actions on
+            // the same row. Child pagination always belongs to its own thread.
+            if let Some(Row::More(path, _, true, next)) = out.last_mut()
+                && *path == group.path
+            {
+                *next = Some((scope, remote));
+            } else {
+                out.push(Row::Remote(scope, remote, 2, true));
+            }
         }
         if !automated.is_empty() {
             let id = format!("auto:{}", group.path);
@@ -862,9 +880,9 @@ mod tests {
         assert_eq!(nested("ungrouped", 2), Some((0, false)));
         assert!(
             rows.iter()
-                .any(|row| matches!(row, Row::More(path, _, true) if path == "C:/work"))
+                .any(|row| matches!(row, Row::More(path, _, true, Some(_)) if path == "C:/work"))
         );
-        assert!(rows.iter().any(
+        assert!(!rows.iter().any(
             |row| matches!(row, Row::Remote(Scope::Project(path), _, _, true) if path == "C:/work")
         ));
         assert!(rows.iter().any(
@@ -893,10 +911,10 @@ mod tests {
         ));
         let (rows, _) = build(&app, now);
         assert!(has(&rows, "old-active", 0));
-        assert!(
-            rows.iter()
-                .any(|row| matches!(row, Row::Remote(Scope::Project(_), _, _, _)))
-        );
+        assert!(rows.iter().any(|row| matches!(
+            row,
+            Row::More(_, _, true, Some(_)) | Row::Remote(Scope::Project(_), _, _, _)
+        )));
     }
     #[test]
     fn scope_order_activity_and_disabled_history_affect_actual_rows() {
@@ -938,6 +956,32 @@ mod tests {
         app.product.prefs["filters"] = json!({"agentIds":["a"]});
         let (rows, _) = build(&app, now);
         assert!(has(&rows, "project", 2));
+    }
+    #[test]
+    fn logical_sidebar_keeps_one_root_across_a_b_a_and_rejects_stale_routes() {
+        let mut app = Conversation::default();
+        let now = 30 * DAY;
+        app.product.projects = vec![project("C:/work", 2, now)];
+        app.upsert(vec![
+            thread("a", Some("C:/work"), now - 1),
+            thread("b", Some("C:/work"), now),
+        ]);
+        let binding = |active: &str, revision| arco_proto::conversation::Binding {
+            root: "a".into(),
+            active: active.into(),
+            revision,
+            members: vec!["a".into(), "b".into()],
+        };
+        app.product.logical.apply(binding("b", 1));
+        let (rows, _) = build(&app, now);
+        assert!(has(&rows, "b", 2));
+        assert!(!has(&rows, "a", 2));
+        assert_eq!(app.product.logical.root("b"), "a");
+        app.product.logical.apply(binding("a", 2));
+        app.product.logical.apply(binding("b", 1));
+        let (rows, _) = build(&app, now);
+        assert!(has(&rows, "a", 2));
+        assert!(!has(&rows, "b", 2));
     }
     #[test]
     fn active_pinned_and_project_copies_have_distinct_row_keys() {

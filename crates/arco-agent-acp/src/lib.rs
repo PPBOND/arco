@@ -7,15 +7,15 @@ use std::{
 };
 
 use arco_agent_api::{
-    Agent, AgentError, AgentOptions, EventSink, Result, Session, SessionPage, SessionWatch,
-    StartRequest, Transcript, WireLog, async_trait, process::Process,
+    async_trait, process::Process, Agent, AgentError, AgentOptions, EventSink, Result, Session,
+    SessionPage, SessionWatch, StartRequest, Transcript, WireLog,
 };
 use arco_proto::{
+    rpc::{AuthenticateResult, ErrorCode},
     AgentAuth, AgentCapabilities, AgentInfo, AgentKind, AuthMethod, AuthState, ConfigCategory,
     ConfigChoice, ConfigOption,
-    rpc::{AuthenticateResult, ErrorCode},
 };
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use tokio::sync::{Mutex as AsyncMutex, OnceCell};
 
 pub use arco_agent_api::process::SpawnSpec;
@@ -32,7 +32,7 @@ mod wire;
 
 use mapping::{array, string};
 use session::AcpSession;
-use wire::{Connection, agent_error, session_error};
+use wire::{agent_error, session_error, Connection};
 
 pub struct AcpAgent {
     id: String,
@@ -494,6 +494,15 @@ impl Runtime {
 
 #[async_trait]
 impl Agent for AcpAgent {
+    fn validate_takeover(
+        &self,
+        content: &[arco_proto::ContentBlock],
+        _cwd: &std::path::Path,
+        _images: bool,
+    ) -> arco_agent_api::Result<()> {
+        mapping::prompt(content, _cwd, _images).map(|_| ())
+    }
+
     fn id(&self) -> &str {
         &self.id
     }
@@ -805,6 +814,7 @@ impl Agent for AcpAgent {
     }
 
     async fn start(&self, req: StartRequest, sink: EventSink) -> Result<Arc<dyn Session>> {
+        arco_agent_api::preparing_prompt();
         let cwd = self.cwd(Some(&req.cwd))?;
         let runtime = self.runtime(Some(&cwd)).await?;
         mapping::prompt(&req.content, &cwd, runtime.capabilities.image)?;
@@ -865,6 +875,10 @@ impl Agent for AcpAgent {
                 runtime.discard_prepared(session).await;
                 return Err(error);
             }
+        }
+        if let Err(error) = arco_agent_api::verify_reviewed_access(session.as_ref()) {
+            session.detach().await;
+            return Err(error);
         }
         if let Err(error) = session.send(req.content).await {
             session.detach().await;

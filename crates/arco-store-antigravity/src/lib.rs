@@ -12,10 +12,10 @@ use std::{
 };
 
 use arco_agent_api::{AgentError, Result, SessionRecord, Transcript};
-use arco_proto::{ThreadSource, rpc::ErrorCode};
+use arco_proto::{rpc::ErrorCode, ThreadSource};
 use rusqlite::{Connection, OptionalExtension};
 
-use crate::wire::{Msg, timestamp_ms};
+use crate::wire::{timestamp_ms, Msg};
 
 pub mod steps;
 #[cfg(test)]

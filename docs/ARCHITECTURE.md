@@ -131,6 +131,12 @@ Codex can discover sessions under multiple configured roots. [Native lookup](../
 
 Historical `TurnEnd` items carry completion metadata supported by the source. A generic ACP replay can infer a boundary when a settled answer is followed by the next user input. Native completion events can also close the final turn. Timestamps, elapsed time and token usage are optional.
 
+## Search
+
+The [search index](../crates/arco-core/src/storage.rs) keeps title and message hits separate while ranking threads. The dedicated reader can reuse up to eight small result sets for 15 seconds. A change in SQLite data version or thread overlays invalidates the cache. Scope and limit must match, and each lookup checks project visibility. Filtered pages are never cached.
+
+The [file finder](../crates/arco-core/src/files/search.rs) reuses paths for one validated project, with a 24 MiB retention budget and a 100,000-entry visit limit. Windows and macOS watch for structural and ignore-file changes and expire the list after ten seconds. Without a watcher the lifetime is 750 ms. Oversized projects still produce a bounded set of matches without retaining the index. Remote clients must pass the workspace check on every request.
+
 ## Git history and blame (read-only)
 
 `workspace.gitLog`, `workspace.gitCommit` and `workspace.gitBlame` run in the core with gitoxide (`gix`), on blocking worker threads, without the git binary. Status, diff and review still run `git` as before. A repository is discovered from the workspace and opened with its own and the user's configuration only: no system configuration (finding it on Windows runs `git`), no include files and no `GIT_*` environment overrides. The one exception is `core.autocrlf`, which Git for Windows sets system-wide: when neither the repository nor the user sets it, the system gitconfig file is read directly once per process (`/etc/gitconfig`, or `etc/gitconfig` beside Git for Windows), honouring `GIT_CONFIG_NOSYSTEM` and `GIT_CONFIG_SYSTEM`. Blame converts line endings with gitoxide's built-in pipeline and the `text`, `eol` and `binary` attributes, taking a `.gitattributes` missing from the work tree from the index as Git does; it reads the index once per index version and file, keeping only the `.gitattributes` entries on the file's path and the file's staged blob; filter drivers, text conversion and other configured commands are never run, objects are never fetched, and nothing is written. Remote clients reach only work trees inside known projects, and file paths are checked like `workspace.gitDiff`.

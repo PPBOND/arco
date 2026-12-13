@@ -5,6 +5,7 @@ SetCompressor /SOLID lzma
 !include "FileFunc.nsh"
 !include "LogicLib.nsh"
 !include "x64.nsh"
+!include "Win\COM.nsh"
 !include "hooks.nsh"
 
 !define MAINBINARYNAME "arco-desktop"
@@ -15,8 +16,9 @@ Name "Arco"
 OutFile "${OUTPUT}"
 InstallDir "$LOCALAPPDATA\Arco"
 InstallDirRegKey HKCU "${APPKEY}" ""
-Icon "..\..\desktop\src-tauri\icons\icon.ico"
-UninstallIcon "..\..\desktop\src-tauri\icons\icon.ico"
+!define MUI_ICON "..\..\desktop\src-tauri\icons\icon.ico"
+!define MUI_UNICON "${MUI_ICON}"
+!define SHORTCUT_ICON "Arco-${ICON_ID}.ico"
 VIProductVersion "${VERSION}.0"
 VIAddVersionKey "ProductName" "Arco"
 VIAddVersionKey "FileDescription" "Arco Setup"
@@ -76,6 +78,39 @@ Function SkipPassive
   ${EndIf}
 FunctionEnd
 
+; Explorer caches icons by path even after an in-place EXE replacement.
+; Updates change only the icon on existing links to this installation.
+Function ArcoShortcut
+  Pop $0
+  StrCpy $1 "$LOCALAPPDATA\Arco\Icons\${SHORTCUT_ICON}"
+  ${If} $UpdateMode != 1
+    CreateShortcut "$0" "$INSTDIR\arco-desktop.exe" "" "$1" 0
+  ${ElseIf} ${FileExists} "$0"
+    !insertmacro ComHlpr_CreateInProcInstance ${CLSID_ShellLink} ${IID_IShellLink} r2 ""
+    ${If} $2 P<> 0
+      ${IUnknown::QueryInterface} $2 '("${IID_IPersistFile}",.r3)'
+      ${If} $3 P<> 0
+        ${IPersistFile::Load} $3 '("$0",${STGM_READWRITE}).r4'
+        ${If} $4 = 0
+          ${IShellLink::GetPath} $2 '(.r5,${NSIS_MAX_STRLEN},0,0).r4'
+          ${If} $4 = 0
+          ${AndIf} $5 == "$INSTDIR\arco-desktop.exe"
+            ${IShellLink::SetIconLocation} $2 '("$1",0).r4'
+            ${If} $4 = 0
+              ${IPersistFile::Save} $3 '("$0",1)'
+            ${EndIf}
+          ${EndIf}
+        ${EndIf}
+        ${IUnknown::Release} $3 ""
+      ${EndIf}
+      ${IUnknown::Release} $2 ""
+    ${EndIf}
+  ${Else}
+    Return
+  ${EndIf}
+  System::Call 'shell32::SHChangeNotify(i 0x2000, i 0x1005, w "$0", p 0)'
+FunctionEnd
+
 Section "Arco"
   !insertmacro BeforeInstall
   SetOutPath "$INSTDIR"
@@ -112,10 +147,16 @@ Section "Arco"
   WriteRegDWORD HKCU "${UNINSTKEY}" "NoRepair" 1
   WriteRegDWORD HKCU "${UNINSTKEY}" "EstimatedSize" ${SIZE_KIB}
   ${If} $NoShortcuts != 1
-  ${AndIf} $UpdateMode != 1
-    CreateShortcut "$SMPROGRAMS\Arco.lnk" "$INSTDIR\arco-desktop.exe"
-    CreateShortcut "$DESKTOP\Arco.lnk" "$INSTDIR\arco-desktop.exe"
+    SetOutPath "$LOCALAPPDATA\Arco\Icons"
+    File "/oname=${SHORTCUT_ICON}" "${MUI_ICON}"
+    SetOutPath "$INSTDIR"
+    Push "$SMPROGRAMS\Arco.lnk"
+    Call ArcoShortcut
+    Push "$DESKTOP\Arco.lnk"
+    Call ArcoShortcut
   ${EndIf}
+  ; Explorer can retain the previous executable icon across in-place updates.
+  System::Call 'shell32::SHChangeNotify(i 0x2000, i 0x1005, w "$INSTDIR\arco-desktop.exe", p 0)'
   !insertmacro AfterInstall
   ${If} $Passive = 1
     SetAutoClose true
@@ -156,6 +197,8 @@ Section "Uninstall"
   ${If} $0 == "$INSTDIR"
     Delete "$SMPROGRAMS\Arco.lnk"
     Delete "$DESKTOP\Arco.lnk"
+    Delete "$LOCALAPPDATA\Arco\Icons\${SHORTCUT_ICON}"
+    RMDir "$LOCALAPPDATA\Arco\Icons"
     ReadRegStr $1 HKCU "${RUNKEY}" "Arco"
     ${If} $1 == '"$INSTDIR\arco-desktop.exe" --autostart'
       DeleteRegValue HKCU "${RUNKEY}" "Arco"

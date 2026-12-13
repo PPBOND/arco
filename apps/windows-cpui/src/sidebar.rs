@@ -14,7 +14,12 @@ pub enum Row {
     Heading(String),
     Project(String, String, bool, usize, Option<model::Mark>),
     Thread(ThreadSummary, usize, u8, Option<String>, bool),
-    More(String, usize, bool),
+    More(
+        String,
+        usize,
+        bool,
+        Option<(crate::catalogue::Scope, usize)>,
+    ),
     Remote(crate::catalogue::Scope, usize, u8, bool),
     Section(String, String, usize, bool),
     Empty(String, String, bool),
@@ -28,7 +33,7 @@ impl Row {
             Self::Heading(s) => (0, 0, s),
             Self::Project(path, ..) => (1, 0, path),
             Self::Thread(t, _, scope, _, _) => (2, *scope, &t.id),
-            Self::More(p, _, _) => (3, 0, p),
+            Self::More(p, ..) => (3, 0, p),
             Self::Remote(crate::catalogue::Scope::Project(path), _, slot, _) => (4, *slot, path),
             Self::Remote(crate::catalogue::Scope::Children(parent), _, slot, _) => {
                 (7, *slot, parent)
@@ -137,19 +142,199 @@ fn project_mark(ui: &mut Ui<'_>, mark: model::Mark) {
         .children(|ui| dot(ui, token, 6.));
 }
 
-/// The original's "show more" row: 12-pixel muted text, 10 pixels into a small ghost button.
-fn more_button(ui: &mut Ui<'_>, label: String, disabled: bool) -> cpui::Response {
-    let mut theme = ui.theme();
-    theme.foreground = theme.muted_foreground;
-    theme.font_size_sm = 12.;
-    theme.spacing = 8.;
-    ui.with_theme(theme, |ui| {
-        ui.button(label)
-            .ghost()
-            .small()
-            .disabled(disabled)
-            .response()
-    })
+#[derive(Clone, Copy)]
+enum PageAction {
+    Expand(usize),
+    Collapse,
+    Fetch(usize),
+    History,
+}
+
+impl PageAction {
+    fn control(self, ui: &mut Ui<'_>, lang: &str, pending: bool, enabled: bool) -> bool {
+        let (icon, key, count, zh, hant, en) = match self {
+            Self::Expand(n) => (
+                "chevron-down",
+                "sidebar.showMore",
+                n,
+                "展开",
+                "展開",
+                "Show",
+            ),
+            Self::Collapse => ("arrow-up", "sidebar.showLess", 0, "收起", "收起", "Less"),
+            Self::Fetch(n) => ("arrow-down", "sidebar.loadMore", n, "加载", "載入", "Load"),
+            Self::History => (
+                "history",
+                "sidebar.loadOlder",
+                0,
+                "更早的会话",
+                "較早的對話",
+                "Earlier chats",
+            ),
+        };
+        let global = matches!(self, Self::History);
+        let number = if count > 0 {
+            count.to_string()
+        } else {
+            String::new()
+        };
+        let full = assets::t(if pending {
+            "common.loading"
+        } else if matches!(self, Self::Fetch(0)) {
+            "sidebar.loadOlder"
+        } else {
+            key
+        })
+        .replace("{n}", &number);
+        let caption = match lang {
+            _ if pending => assets::t("common.loading"),
+            "zh" => zh,
+            "zh-Hant" => hant,
+            "en" => en,
+            _ => full.as_str(),
+        };
+        let theme = ui.theme();
+        let quiet = theme.foreground.mix(theme.muted_foreground, 0.74);
+        let disabled = pending || !enabled;
+        ui.column().w_fill().disabled(disabled).children(|ui| {
+            let response = ui.action_row(&full, None, |ui, r| {
+                let hot = !disabled && (r.hovered() || r.focused());
+                let ink = if hot { theme.foreground } else { quiet };
+                ui.row()
+                    .w_fill()
+                    .h(28)
+                    .px(5)
+                    .gap(5)
+                    .rounded(7)
+                    .items_center()
+                    .justify_center()
+                    .bg(theme.foreground.alpha(if hot { 0.065 } else { 0. }))
+                    .children(|ui| {
+                        if pending {
+                            ui.spinner().size(13.);
+                        } else {
+                            let mark = assets::icon_color_at(ui, icon, false, ink, 14.);
+                            ui.image(&mark).size(14, 14);
+                        }
+                        let badge =
+                            count > 0 && !pending && matches!(lang, "zh" | "zh-Hant" | "en");
+                        let room = (ui.available_width() - if badge { 46. } else { 22. })
+                            .max(if lang.starts_with("zh") { 26. } else { 31. });
+                        ui.row().max_w(room).children(|ui| {
+                            ui.text(caption)
+                                .text_color(ink)
+                                .text_size(12.)
+                                .font_medium()
+                                .truncate();
+                        });
+                        if badge {
+                            ui.row()
+                                .h(17)
+                                .px(5)
+                                .rounded(9)
+                                .items_center()
+                                .bg(ink.alpha(0.10))
+                                .children(|ui| {
+                                    ui.text(&number)
+                                        .text_color(ink)
+                                        .text_size(11.)
+                                        .tabular_nums(true);
+                                });
+                        }
+                    });
+            });
+            if !disabled && (global || caption != full) {
+                ui.tooltip(&response, &full);
+            }
+            response.clicked() && !disabled
+        })
+    }
+}
+
+impl Conversation {
+    fn page_actions(
+        &mut self,
+        ui: &mut Ui<'_>,
+        local: Option<(&str, usize)>,
+        remote: Option<(&crate::catalogue::Scope, usize)>,
+        nested: bool,
+    ) {
+        let lang = assets::language(&self.product.prefs);
+        let paired = local.is_some() && remote.is_some();
+        let narrow = paired && ui.available_width() < 248.;
+        let inset = if narrow {
+            14
+        } else if nested {
+            if paired { 30 } else { 40 }
+        } else {
+            14
+        };
+        let rule = ui.theme().muted_foreground.alpha(0.22);
+        ui.row()
+            .w_fill()
+            .pl(inset)
+            .pr(if narrow { 8 } else { 12 })
+            .h(34)
+            .items_center()
+            .gap(3)
+            .children(|ui| {
+                if let Some((path, count)) = local {
+                    let action = if count == 0 {
+                        PageAction::Collapse
+                    } else {
+                        PageAction::Expand(count)
+                    };
+                    if action.control(ui, lang, false, true) {
+                        if count == 0 {
+                            self.product.expanded.remove(path);
+                        } else {
+                            self.product.expanded.insert(path.to_owned());
+                        }
+                        self.product.sidebar_dirty = true;
+                    }
+                }
+                if paired {
+                    ui.column().w(1).h(13).bg(rule).children(|_| {});
+                }
+                if let Some((scope, count)) = remote {
+                    let pending = self.product.pages.get(scope).is_some_and(|p| p.pending);
+                    if PageAction::Fetch(count).control(ui, lang, pending, self.product.connected) {
+                        match scope {
+                            crate::catalogue::Scope::Project(path) => self.load_project_group(path),
+                            _ => self.load_page(scope.clone(), false),
+                        }
+                    }
+                }
+            });
+    }
+
+    fn catalogue_history(&mut self, ui: &mut Ui<'_>) {
+        let lang = assets::language(&self.product.prefs);
+        let rule = ui.theme().muted_foreground.alpha(0.22);
+        let line = |ui: &mut Ui<'_>| ui.column().w_fill().h(1).bg(rule).children(|_| {});
+        ui.row()
+            .w_fill()
+            .px(16)
+            .h(42)
+            .items_center()
+            .gap(8)
+            .children(|ui| {
+                line(ui);
+                let width = (ui.available_width() - 44.).clamp(98., 152.);
+                let clicked = ui.column().w(width).children(|ui| {
+                    PageAction::History.control(
+                        ui,
+                        lang,
+                        self.catalog_pending,
+                        self.product.connected,
+                    )
+                });
+                line(ui);
+                if clicked {
+                    self.more_catalogue();
+                }
+            });
+    }
 }
 
 /// A section label without its "({n})" part, which the row shows in its own slot.
@@ -215,7 +400,6 @@ const SWITCHES: [(&str, &str); 3] = [
 
 /// Height of a filter chip; its corners are half of it.
 const CHIP_HEIGHT: f32 = 28.;
-const SEARCH_PAUSE: std::time::Duration = std::time::Duration::from_millis(150);
 
 /// The strings in the filter array `key`.
 fn chosen_values(filters: &Value, key: &str) -> BTreeSet<String> {
@@ -410,7 +594,7 @@ impl Conversation {
             .unwrap_or(false);
         ui.column().fill().bg(base).gap(0).children(|ui| {
             ui.row().w_fill().h(48).pl(16).pr(8).gap(8).items_center().drag_window().children(|ui| {
-                if !collapsed {let logo=assets::icon_color_at(ui,"arco",false,ui.theme().accent,20.);ui.image(&logo).size(20,20);ui.text("Arco").text_size(16.).font_semibold();ui.spacer();}
+                if !collapsed {assets::arco_mark(ui,20.);ui.text("Arco").text_size(16.).font_semibold();ui.spacer();}
                 if assets::button(ui,if collapsed {"panel-left-open"}else{"panel-left-close"},crate::assets::t("sidebar.collapse")) {self.pref("sidebarCollapsed",json!(!collapsed));}
             });
             if collapsed {
@@ -450,20 +634,25 @@ impl Conversation {
                             if *count > 0 { ui.text(count).text_sm().tabular_nums(true).muted(); }
                             if response.clicked()||arrow{let mut expanded=self.product.prefs["projectExpanded"].as_object().cloned().unwrap_or_default();expanded.insert(path.clone(),json!(!open));self.pref("projectExpanded",json!(expanded));if !open&&(!self.product.catalog_loaded||self.product.catalog_cursor.is_some()){self.load_project_group(path);}}
                             ui.context_menu(&response).children(|ui| {
-                                if ui.menu_item(crate::assets::t("sidebar.newThread")).clicked(){self.new_thread(Some(path.clone()));}
-                                if ui.menu_item(assets::t("thread.rename")).clicked(){self.begin_rename(ui,"project",path,name);}
+                                use assets::context_action as item;
                                 let (pinned,hidden,added)=self.project_by_key(&path_key(path)).map(|project|(project.pinned,project.hidden,project.added)).unwrap_or_default();
-                                if ui.menu_item(assets::t(if pinned{"sidebar.unpin"}else{"sidebar.pin"})).clicked(){self.action("projects.update",json!({"path":path,"pinned":!pinned}));}
-                                if ui.menu_item(crate::assets::t("open.reveal")).clicked(){self.action("workspace.openExternal",json!({"cwd":path,"target":"folder"}));}
-                                if ui.menu_item(assets::t(if hidden{"sidebar.unhide"}else{"sidebar.hide"})).clicked(){self.action("projects.update",json!({"path":path,"hidden":!hidden}));}
-                                if ui.menu_item(assets::t("sidebar.archiveProjectThreads")).clicked(){self.product.confirm=Some(("projects.archiveThreads",json!({"path":path}),assets::text(&self.product.prefs,"sidebar.archiveProjectTitle")));}
-                                if added&&ui.menu_item(assets::t("sidebar.remove")).clicked(){self.action("projects.remove",json!({"path":path}));}
+                                if item(ui,"square-pen",assets::t("sidebar.newThread"),true,false){self.new_thread(Some(path.clone()));}
+                                if item(ui,"folder-open",assets::t("open.reveal"),true,false){self.action("workspace.openExternal",json!({"cwd":path,"target":"folder"}));}
+                                ui.menu_separator();
+                                if item(ui,"pencil",assets::t("thread.rename"),true,false){self.begin_rename(ui,"project",path,name);}
+                                if item(ui,"pin",assets::t(if pinned{"sidebar.unpin"}else{"sidebar.pin"}),true,false){self.action("projects.update",json!({"path":path,"pinned":!pinned}));}
+                                if item(ui,if hidden{"eye"}else{"panel-left-close"},assets::t(if hidden{"sidebar.unhide"}else{"sidebar.hide"}),true,false){self.action("projects.update",json!({"path":path,"hidden":!hidden}));}
+                                ui.menu_separator();
+                                if item(ui,"archive",assets::t("sidebar.archiveProjectThreads"),true,false){self.product.confirm=Some(("projects.archiveThreads",json!({"path":path}),assets::text(&self.product.prefs,"sidebar.archiveProjectTitle")));}
+                                if added&&item(ui,"folder-x",assets::t("sidebar.remove"),true,true){self.action("projects.remove",json!({"path":path}));}
                             });
                         });}
-                        Row::Thread(thread,depth,_,context,nested)=>{ui.key(&thread.id,|ui| {
+                        Row::Thread(thread,depth,_,context,nested)=>{
+                        let stable=self.product.logical.root(&thread.id).to_owned();
+                        ui.key(&stable,|ui| {
                             let icon=assets::sidebar_agent_icon(ui,&thread.agent_id);
                             let mut selected=self.selected.as_str();let mut toggle=false;
-                            let active=thread.id==self.selected;
+                            let active=stable==self.product.logical.root(&self.selected);
                             let mut theme=ui.theme();
                             // Project threads use one extra indent. Recent and pinned copies stay flush.
                             theme.radius_sm=8.;
@@ -477,7 +666,8 @@ impl Conversation {
                                 if active{row=row.bg(theme.muted);}
                                 let state=model::mark(thread,&self.product.prefs);
                                 row.children(|ui| ui.with_theme(theme,|ui| {
-                                    let item=ui.sidebar_item(&mut selected,thread.id.as_str(),&thread.title).icon(&icon);
+                                    let title=self.product.catalog_ids.get(&stable).and_then(|&i|self.catalog.get(i)).map_or(&thread.title,|t|&t.title);
+                                    let item=ui.sidebar_item(&mut selected,thread.id.as_str(),title).icon(&icon);
                                     let response=match state{Some(state)=>item.aria_description(mark_label(state)),None=>item}.response();
                                     if let Some(context)=context{ui.text(context).text_size(12.).muted().truncate().w(84);}
                                     if thread.child_count>0 {let open=self.product.children_open.contains(&thread.id);let label=assets::text(&self.product.prefs,"sidebar.children").replace("{n}",&thread.child_count.to_string());if assets::button(ui,if open{"chevron-down"}else{"chevron-right"},&label){toggle=true;}}
@@ -488,26 +678,32 @@ impl Conversation {
                             let chose=selected!=self.selected;
                             if toggle{self.toggle_children(&thread.id);}
                             if response.clicked(){self.product.settings_page=None;}
-                            if chose{self.open(thread.id.clone());}
+                            if chose{self.open(self.product.logical.active(&thread.id).to_owned());}
                             ui.context_menu(&response).children(|ui| {
-                                if ui.menu_item(assets::t("thread.rename")).clicked(){self.begin_rename(ui,"thread",&thread.id,&thread.title);}
-                                if ui.menu_item(if thread.pinned {assets::t("thread.unpin")}else{assets::t("thread.pin")}).clicked(){self.action("threads.update",json!({"threadId":thread.id,"pinned":!thread.pinned}));}
-                                if ui.menu_item(if thread.archived {assets::t("thread.unarchive")}else{assets::t("thread.archive")}).clicked(){self.action("threads.update",json!({"threadId":thread.id,"archived":!thread.archived}));}
-                                if ui.menu_item(crate::assets::t("drawer.child")).disabled(thread.child_count==0).clicked(){self.toggle_children(&thread.id);}
-                                if let Some(parent)=&thread.parent{if ui.menu_item(assets::t("thread.parent")).clicked(){self.open(parent.thread_id.clone());}}
-                                if ui.menu_item(assets::t("thread.fork")).disabled(!self.product.connected||!thread.resumable||crate::work_projection::running(Some(thread))||!self.product.agents.iter().find(|agent|agent.id==thread.agent_id).is_some_and(|agent|agent.capabilities.fork.whole)).clicked(){self.action("threads.fork",json!({"threadId":thread.id}));}
-                                if ui.menu_item(crate::assets::t("thread.detach")).disabled(!self.product.connected||!thread.live||crate::work_projection::running(Some(thread))).clicked(){self.action("threads.detach",json!({"threadId":thread.id}));}
-                                if ui.menu_item(crate::assets::t("thread.delete")).clicked(){self.product.confirm=Some(("threads.setDeleted",json!({"threadId":thread.id,"deleted":true}),assets::t("thread.delete").into()));}
+                                use assets::context_action as item;
+                                let idle=self.product.connected&&!crate::work_projection::running(Some(thread));
+                                let can_fork=idle&&thread.resumable&&self.product.agents.iter().find(|agent|agent.id==thread.agent_id).is_some_and(|agent|agent.capabilities.fork.whole);
+                                if item(ui,"pencil",assets::t("thread.rename"),true,false){self.begin_rename(ui,"thread",&thread.id,&thread.title);}
+                                if item(ui,"pin",assets::t(if thread.pinned{"thread.unpin"}else{"thread.pin"}),true,false){self.action("threads.update",json!({"threadId":thread.id,"pinned":!thread.pinned}));}
+                                if item(ui,if thread.archived{"rotate-ccw"}else{"archive"},assets::t(if thread.archived{"thread.unarchive"}else{"thread.archive"}),true,false){self.action("threads.update",json!({"threadId":thread.id,"archived":!thread.archived}));}
+                                ui.menu_separator();
+                                if let Some(parent)=&thread.parent{
+                                    if item(ui,"corner-down-left",assets::t("thread.parent"),true,false){self.open(parent.thread_id.clone());}
+                                }
+                                if item(ui,"layers",assets::t("drawer.child"),thread.child_count>0,false){self.toggle_children(&thread.id);}
+                                if item(ui,"git-fork",assets::t("thread.fork"),can_fork,false){self.action("threads.fork",json!({"threadId":thread.id}));}
+                                if item(ui,"unplug",assets::t("thread.detach"),idle&&thread.live,false){self.action("threads.detach",json!({"threadId":thread.id}));}
+                                ui.menu_separator();
+                                if item(ui,"trash-2",assets::t("thread.delete"),true,true){self.product.confirm=Some(("threads.setDeleted",json!({"threadId":thread.id,"deleted":true}),assets::t("thread.delete").into()));}
                             });
                         });}
-                        Row::More(path,count,nested)=>{ui.row().w_fill().pl(if *nested{50}else{34}).h(29).items_center().children(|ui| {
-                            let label=if *count==0{assets::text(&self.product.prefs,"sidebar.showLess")}else{assets::text(&self.product.prefs,"sidebar.showMore").replace("{n}",&count.to_string())};
-                            if more_button(ui,label,false).clicked(){if *count==0{self.product.expanded.remove(path);}else{self.product.expanded.insert(path.clone());}self.product.sidebar_dirty=true;}
-                        });}
-                        Row::Remote(scope,count,_,nested)=>{let pending=self.product.pages.get(scope).is_some_and(|page|page.pending);ui.row().w_fill().pl(if *nested{50}else{34}).h(29).items_center().children(|ui|{let label=assets::text(&self.product.prefs,if pending{"common.loading"}else if *count>0{"sidebar.loadMore"}else{"sidebar.loadOlder"}).replace("{n}",&count.to_string());if more_button(ui,label,pending||!self.product.connected).clicked(){match scope{crate::catalogue::Scope::Project(path)=>self.load_project_group(path),_=>self.load_page(scope.clone(),false)}}});}
+                        Row::More(path,count,nested,extra)=>{
+                            self.page_actions(ui,Some((path,*count)),extra.as_ref().map(|(s,n)|(s,*n)),*nested);
+                        }
+                        Row::Remote(scope,count,_,nested)=>self.page_actions(ui,None,Some((scope,*count)),*nested),
                         Row::Section(key,label,count,open)=>{ui.row().w_fill().px(2).h(40).items_center().children(|ui|{let mut theme=ui.theme();theme.font_size=12.;theme.foreground=theme.muted_foreground;ui.with_theme(theme,|ui|{let icon=assets::icon(ui,if *open{"chevron-down"}else{"chevron-right"},false);let spoken=if label.contains("{n}"){label.replace("{n}",&count.to_string())}else{format!("{label} ({count})")};if section_row(ui,&spoken,section_title(label),*count,*open,&icon).clicked(){let mut groups=self.product.prefs["sidebarGroupsOpen"].as_object().cloned().unwrap_or_default();groups.insert(key.clone(),json!(!open));self.pref("sidebarGroupsOpen",json!(groups));}});});}
                         Row::Empty(_,text,nested)=>{ui.row().w_fill().pl(if *nested{44.}else{20.}).h(30).items_center().children(|ui|{ui.text(text).text_sm().muted();});}
-                        Row::LoadOlder=>{ui.row().w_fill().px(4).h(37).items_center().children(|ui|{let mut theme=ui.theme();theme.font_size=12.;theme.foreground=theme.muted_foreground;ui.with_theme(theme,|ui|{if ui.button(assets::t("sidebar.loadOlder")).ghost().align_start().w_fill().disabled(self.catalog_pending||!self.product.connected).clicked(){self.more_catalogue();}});});}
+                        Row::LoadOlder=>self.catalogue_history(ui),
                     }
                 });
                 self.product.sidebar=rows;
@@ -593,74 +789,6 @@ impl Conversation {
                 }
                 self.product.fields.insert("rename:value".into(), value);
             });
-    }
-    fn search_dialog(&mut self, ui: &mut Ui<'_>) {
-        if !ui.is_dialog_open("search") {
-            self.product.search_due = None;
-        }
-        ui.dialog("search").title(crate::assets::t("sidebar.search")).children(|ui| {
-            let response = ui
-                .text_input(&mut self.product.search)
-                .placeholder(crate::assets::t("palette.placeholder"))
-                .w_fill()
-                .response();
-            let now = std::time::Instant::now();
-            if response.submitted() {
-                self.product.search_due = Some(now);
-            } else if response.changed() {
-                self.product.search_due = Some(now + SEARCH_PAUSE);
-            }
-            if let Some(due) = self.product.search_due.filter(|due| *due > now) {
-                ui.request_repaint_after(due - now);
-            } else if self.product.search_due.take().is_some() {
-                self.fetch(
-                    "search.threads",
-                    json!({"query":self.product.search,"limit":100,"includeHidden":self.product.prefs["filters"]["showHidden"]==true,"includeInternal":self.product.prefs["filters"]["showInternal"]==true}),
-                    "search",
-                );
-            }
-            let results = &self.product.search_results;
-            let mut selected = None;
-            let epoch_now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |elapsed| elapsed.as_millis() as i64);
-            ui.list(results.len())
-                .row_height(42)
-                .fill()
-                .h(400)
-                .row_key(|i| &results[i].id)
-                .show(|ui, i| {
-                    let meta = self.search_meta(&results[i], epoch_now);
-                    let row = ui.action_row(&results[i].title, None, |ui, response| {
-                        let theme = ui.theme();
-                        ui.column()
-                            .w_fill()
-                            .h(40)
-                            .px(8)
-                            .justify_center()
-                            .rounded(theme.radius)
-                            .bg(if response.hovered() {
-                                theme.muted
-                            } else {
-                                theme.muted.alpha(0.)
-                            })
-                            .children(|ui| {
-                                ui.text(&results[i].title).text_size(14.).w_fill().truncate();
-                                ui.text(&meta).text_size(12.).w_fill().truncate().muted();
-                            });
-                    });
-                    if row.clicked() {
-                        selected = Some(results[i].clone());
-                    }
-                });
-            if let Some(thread) = selected {
-                let id = thread.id.clone();
-                self.upsert(vec![thread]);
-                self.product.settings_page = None;
-                self.open(id);
-                ui.close_dialog("search");
-            }
-        });
     }
     pub(crate) fn search_meta(&self, thread: &ThreadSummary, now: i64) -> String {
         let cwd = thread.cwd.as_deref().unwrap_or("");

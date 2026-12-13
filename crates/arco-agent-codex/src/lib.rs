@@ -14,17 +14,18 @@ use std::{
 };
 
 use arco_agent_api::{
-    Agent, AgentError, AgentOptions, EventSink, Result, Session, SessionPage, StartRequest,
-    Transcript, WireLog, async_trait, gateway_origin,
+    async_trait, gateway_origin,
     jsonrpc::{self, Incoming, Peer, RemoteError, Version},
     process::{Process, SpawnSpec},
+    Agent, AgentError, AgentOptions, EventSink, Result, Session, SessionPage, StartRequest,
+    Transcript, WireLog,
 };
 use arco_proto::{
+    rpc::{AuthenticateResult, ErrorCode},
     AgentAuth, AgentCapabilities, AgentInfo, AgentKind, AuthMethod, AuthState,
     HistoryEditCapabilities, ItemKind, MentionTarget, RateLimit,
-    rpc::{AuthenticateResult, ErrorCode},
 };
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use session::Live;
 use tokio::sync::Mutex as AsyncMutex;
 
@@ -148,6 +149,15 @@ impl Default for CodexAgent {
 
 #[async_trait]
 impl Agent for CodexAgent {
+    fn validate_takeover(
+        &self,
+        content: &[arco_proto::ContentBlock],
+        _cwd: &std::path::Path,
+        _images: bool,
+    ) -> arco_agent_api::Result<()> {
+        mapping::input(content.to_vec()).map(|_| ())
+    }
+
     fn id(&self) -> &str {
         &self.id
     }
@@ -361,6 +371,7 @@ impl Agent for CodexAgent {
     }
 
     async fn start(&self, req: StartRequest, sink: EventSink) -> Result<Arc<dyn Session>> {
+        arco_agent_api::preparing_prompt();
         let content = mapping::without_file_hints(req.content);
         let input = mapping::input(content.clone())?;
         let app = self.app().await?;
@@ -370,7 +381,28 @@ impl Agent for CodexAgent {
         let id = mapping::string(&response["thread"], "id")
             .ok_or_else(|| unavailable("Codex returned a thread without an id"))?;
         let live = Live::register(app, id, sink, catalog)?;
+        if arco_agent_api::SINGLE_SUBMISSION.try_with(|_| ()).is_ok()
+            && req.options.get("model").is_some_and(|model| {
+                [
+                    response["model"].as_str(),
+                    response["thread"]["model"].as_str(),
+                ]
+                .into_iter()
+                .flatten()
+                .any(|actual| !actual.is_empty() && actual != model)
+            })
+        {
+            live.detach().await;
+            return Err(AgentError::new(
+                arco_proto::rpc::ErrorCode::BadRequest,
+                "Codex started a different model. Review the destination again.",
+            ));
+        }
         live.hydrate(&response, 0, &req.options);
+        if let Err(error) = arco_agent_api::verify_reviewed_access(live.as_ref()) {
+            live.detach().await;
+            return Err(error);
+        }
         if let Err(error) = live
             .start_turn(
                 content,

@@ -3,13 +3,13 @@ use std::{
     path::PathBuf,
 };
 
-use serde_json::{json, Value};
 use arco_agent_api::{codex_internal_source, ItemDraft, Result, SessionRecord, Transcript};
 use arco_proto::{
     ContentBlock, ItemKind, MentionKind, MentionTarget, NoticeLevel, PlanEntry, PlanStatus,
     RateLimit, StopReason, ThreadSource, TokenUsage, ToolCall, ToolContent, ToolKind, ToolLocation,
     ToolStatus,
 };
+use serde_json::{json, Value};
 
 use crate::bad_request;
 
@@ -440,30 +440,43 @@ pub fn recorded_file_change(
     changes: &Value,
 ) -> Option<ItemDraft> {
     let content = if let Some(changes) = changes.as_object() {
-        changes.iter().filter_map(|(path, change)| {
-            let (old_text, new_text, unified) = match change["type"].as_str()? {
-                "add" => (None, Some(change["content"].as_str()?.to_owned()), None),
-                "delete" => (Some(change["content"].as_str()?.to_owned()), None, None),
-                "update" => (None, None, Some(change["unified_diff"].as_str()?.to_owned())),
-                _ => return None,
-            };
-            Some(ToolContent::Diff {
-                path: display_path(path),
-                old_text,
-                new_text,
-                unified,
+        changes
+            .iter()
+            .filter_map(|(path, change)| {
+                let (old_text, new_text, unified) = match change["type"].as_str()? {
+                    "add" => (None, Some(change["content"].as_str()?.to_owned()), None),
+                    "delete" => (Some(change["content"].as_str()?.to_owned()), None, None),
+                    "update" => (
+                        None,
+                        None,
+                        Some(change["unified_diff"].as_str()?.to_owned()),
+                    ),
+                    _ => return None,
+                };
+                Some(ToolContent::Diff {
+                    path: display_path(path),
+                    old_text,
+                    new_text,
+                    unified,
+                })
             })
-        }).collect::<Vec<_>>()
+            .collect::<Vec<_>>()
     } else {
         diffs(changes)
     };
     if content.is_empty() {
         return None;
     }
-    let locations = content.iter().filter_map(|block| match block {
-        ToolContent::Diff { path, .. } => Some(ToolLocation { path: path.clone(), line: None }),
-        _ => None,
-    }).collect();
+    let locations = content
+        .iter()
+        .filter_map(|block| match block {
+            ToolContent::Diff { path, .. } => Some(ToolLocation {
+                path: path.clone(),
+                line: None,
+            }),
+            _ => None,
+        })
+        .collect();
     Some(ItemDraft {
         id: id.clone(),
         ts,

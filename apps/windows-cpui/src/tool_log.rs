@@ -341,7 +341,7 @@ impl Lines {
                 ui.selection_block((&group, "log-text", self.epoch), [i as u64, 0, 0], |ui| {
                     ui.text(text[self.rows[i].clone()].trim_end_matches('\r'))
                         .mono()
-                        .w_fill()
+                        .w(cpui::Sizing::Percent(1.))
                         .selectable();
                 });
             });
@@ -770,7 +770,10 @@ impl Tool {
                 .estimated_row_height(112)
                 .row_key(|i| (id, i))
                 .show(|ui, i| {
-                    ui.column().w_fill().pb(8).children(|ui| paint(ui, i));
+                    ui.column()
+                        .w(cpui::Sizing::Percent(1.))
+                        .pb(8)
+                        .children(|ui| paint(ui, i));
                 });
         }
         result

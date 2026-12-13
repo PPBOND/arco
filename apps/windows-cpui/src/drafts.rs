@@ -1,4 +1,4 @@
-//! Device-local draft files; each edit writes one conversation, on an I/O worker.
+//! Device-local drafts and last conversation. The same I/O worker orders writes before shutdown.
 use crate::{Conversation, application::Pending};
 use arco_proto::ContentBlock;
 use serde::{Deserialize, Serialize};
@@ -152,6 +152,8 @@ impl Write for Limited<'_> {
 
 #[derive(Clone, Serialize, Deserialize, Default)]
 struct Saved {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    target: Option<arco_proto::conversation::Target>,
     #[serde(default)]
     text: String,
     #[serde(default, skip_serializing)]
@@ -239,6 +241,7 @@ struct Patch {
 }
 enum Command {
     Write(Vec<(String, Patch)>),
+    RememberThread(String),
     Claim(Vec<String>),
     Retry,
     Barrier(u64),
@@ -293,6 +296,8 @@ impl Drop for Worker {
 #[derive(Default)]
 pub(crate) struct State {
     worker: Option<Worker>,
+    last_thread: String,
+    saved_generation: u64,
     dirty: BTreeSet<String>,
     touched: BTreeSet<String>,
     known: BTreeSet<String>,
@@ -322,6 +327,7 @@ fn filename(key: &str) -> String {
 }
 #[derive(Default)]
 struct Load {
+    last_thread: String,
     drafts: HashMap<String, Saved>,
     blocked: BTreeMap<String, String>,
 }
@@ -520,6 +526,34 @@ fn collect_images(root: &Path, journal: &Journal) {
         }
     }
 }
+// This small marker is separate from the hashed draft records: clearing a
+// draft must not clear the selection, and a bad marker cannot block sending.
+const LAST_THREAD: &str = "last-thread";
+fn read_last_thread(root: &Path) -> Option<String> {
+    let path = root.join(LAST_THREAD);
+    let meta = path.symlink_metadata().ok()?;
+    if !meta.is_file() || meta.len() > 16 * 1024 {
+        return None;
+    }
+    let id = fs::read_to_string(path).ok()?;
+    let (agent, native) = id.split_once(':')?;
+    (!agent.is_empty() && !native.is_empty() && !id.chars().any(char::is_control)).then_some(id)
+}
+
+fn save_last_thread(root: &Path, id: &str) -> Result<(), String> {
+    directory(root)?;
+    let path = root.join(LAST_THREAD);
+    if id.is_empty() {
+        return match fs::remove_file(path) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.to_string()),
+            _ => Ok(()),
+        };
+    }
+    fs::create_dir_all(root).map_err(|error| error.to_string())?;
+    directory(root)?;
+    write_atomic(root, &path, 0, |output| output.write_all(id.as_bytes()))
+}
+
 fn load(root: &Path) -> Result<Load, String> {
     directory(root)?;
     let mut loaded = Load::default();
@@ -531,6 +565,10 @@ fn load(root: &Path) -> Result<Load, String> {
     for entry in entries {
         let entry = entry.map_err(|error| error.to_string())?;
         let name = entry.file_name().to_string_lossy().into_owned();
+        if name == LAST_THREAD {
+            loaded.last_thread = read_last_thread(root).unwrap_or_default();
+            continue;
+        }
         if name.len() != 69
             || !name.to_ascii_lowercase().ends_with(".json")
             || !name.as_bytes()[..64].iter().all(u8::is_ascii_hexdigit)
@@ -554,7 +592,8 @@ fn save(root: &Path, key: &str, draft: &Saved, serial: u64) -> Result<Vec<String
     fs::create_dir_all(root).map_err(|error| error.to_string())?;
     directory(root)?;
     let path = root.join(filename(key));
-    let empty = draft.text.is_empty()
+    let empty = draft.target.is_none()
+        && draft.text.is_empty()
         && draft.attachments.is_empty()
         && draft.reviews.is_empty()
         && draft.replies.is_empty()
@@ -574,6 +613,7 @@ fn save(root: &Path, key: &str, draft: &Saved, serial: u64) -> Result<Vec<String
     let mut stored;
     let draft = if draft.attempt.is_some() || !draft.queued_edits.is_empty() {
         stored = Saved {
+            target: draft.target.clone(),
             text: draft.text.clone(),
             mentioned: draft.mentioned.clone(),
             reviews: draft.reviews.clone(),
@@ -884,6 +924,12 @@ impl Worker {
                     let mut barrier = None;
                     match command {
                         Command::Write(items) => pending.extend(items),
+                        Command::RememberThread(id) => {
+                            if let Err(error) = save_last_thread(&root, &id) {
+                                eprintln!("Unable to remember the last conversation: {error}");
+                            }
+                            continue;
+                        }
                         Command::Claim(keys) => journal.claim(keys),
                         Command::Retry => reload = true,
                         Command::Barrier(id) => barrier = Some(id),
@@ -1059,14 +1105,102 @@ impl Conversation {
             self.product.draft_store.stopped = true;
             self.draft_reply(Reply::LoadStatus("The draft writer stopped.".into()));
         }
+        self.remember_thread(false);
         self.flush_drafts(false);
     }
+
+    /// Save only a settled main selection. A failed open, a child inspector,
+    /// or a reconnect should not replace the last conversation the user saw.
+    pub(crate) fn remember_thread(&mut self, just_opened: bool) {
+        let state = &mut self.product.draft_store;
+        if state.saved_generation == self.generation
+            || !state.loaded
+            // The blank composer is not a conversation. Its own draft is
+            // persisted separately and can still be opened from New thread.
+            || (self.selected.is_empty() && self.product.new_thread_open)
+            || (!self.selected.is_empty() && !just_opened && !self.snapshot_ready)
+        {
+            return;
+        }
+        let Some(worker) = &state.worker else { return };
+        state.saved_generation = self.generation;
+        if state.last_thread != self.selected {
+            state.last_thread.clone_from(&self.selected);
+            let _ = worker
+                .tx
+                .send(Command::RememberThread(self.selected.clone()));
+        }
+    }
+
+    /// Run after startup messages and notification clicks. Opening or starting
+    /// a conversation advances generation, so late reads never steal navigation.
+    pub(crate) fn restore_last_thread(&mut self) {
+        if self.generation != 0
+            || !self.product.visible
+            || !self.product.ready
+            || !self.product.connected
+            || self.shutting_down()
+            || !self.selected.is_empty()
+            || self.product.new_thread_open
+            || self.product.settings_page.is_some()
+        {
+            return;
+        }
+        let id = &self.product.draft_store.last_thread;
+        if id.is_empty() || self.restoring_thread {
+            return;
+        }
+        let id = id.clone();
+        if self
+            .core
+            .upgrade()
+            .is_some_and(|core| core.may_be_managed(&id))
+        {
+            self.restoring_thread = true;
+            self.rpc(
+                "conversations.activeMember",
+                serde_json::json!({"threadId":id}),
+                Pending::RestoreLast(id),
+            );
+        } else {
+            self.finish_restore(id);
+        }
+    }
+
+    pub(crate) fn finish_restore(&mut self, id: String) {
+        self.restoring_thread = false;
+        if self.generation != 0
+            || self.shutting_down()
+            || self.product.new_thread_open
+            || !self.selected.is_empty()
+            || self.product.settings_page.is_some()
+        {
+            return;
+        }
+        if !self.product.connected || !self.product.visible {
+            return;
+        }
+        self.open(id);
+        self.restoring_thread = true;
+    }
+
+    pub(crate) fn awaiting_last_thread(&self) -> bool {
+        self.generation == 0
+            && self.selected.is_empty()
+            && !self.product.new_thread_open
+            && self.product.connected
+            && !self.product.draft_store.last_thread.is_empty()
+    }
+
     fn draft_reply(&mut self, reply: Reply) {
         match reply {
             Reply::Loaded(snapshot) => {
                 let state = &mut self.product.draft_store;
                 state.read_started = true;
                 state.load_error.clear();
+                if !state.loaded {
+                    state.last_thread = snapshot.last_thread;
+                }
                 state.protected = snapshot.blocked;
                 state
                     .known
@@ -1178,7 +1312,9 @@ impl Conversation {
             if let Some(attempt) = &draft.attempt {
                 let valid = match attempt.method.as_str() {
                     "threads.start" => key.is_empty(),
-                    "threads.send" => attempt.params["threadId"].as_str() == Some(key.as_str()),
+                    "threads.send" | "conversations.submit" => {
+                        attempt.params["threadId"].as_str() == Some(key.as_str())
+                    }
                     _ => false,
                 } && attempt.params["clientMessageId"]
                     .as_str()
@@ -1197,6 +1333,12 @@ impl Conversation {
                     .draft_store
                     .images
                     .insert(key.clone(), draft.images);
+                if let Some(target) = draft.target {
+                    self.product.routes.insert(
+                        key.clone(),
+                        crate::completions::Selection::new(target, 0, String::new()),
+                    );
+                }
                 self.drafts.insert(key.clone(), draft.text);
                 self.product
                     .attachments
@@ -1209,6 +1351,7 @@ impl Conversation {
                 let method = match attempt.method.as_str() {
                     "threads.start" => "threads.start",
                     "threads.send" => "threads.send",
+                    "conversations.submit" => "conversations.submit",
                     _ => unreachable!(),
                 };
                 let id = attempt.params["clientMessageId"].as_str().unwrap();
@@ -1405,6 +1548,7 @@ impl Conversation {
                 })
                 .collect();
             let mut draft = Saved {
+                target: self.product.routes.get(&key).map(|v| v.target.clone()),
                 text: self.drafts.get(&key).cloned().unwrap_or_default(),
                 attachments,
                 images,
@@ -1457,7 +1601,9 @@ impl Conversation {
                     {
                         let mut params = params.clone();
                         if let Some(content) = params["content"].as_array_mut() {
-                            content.retain(|part| part["type"] != "text");
+                            if *method != "conversations.submit" {
+                                content.retain(|part| part["type"] != "text");
+                            }
                         } else {
                             params["content"] =
                                 serde_json::to_value(attachments).unwrap_or_default();
@@ -1482,7 +1628,9 @@ impl Conversation {
                         ));
                     let mut params = params.clone();
                     if let Some(content) = params["content"].as_array_mut() {
-                        content.retain(|part| part["type"] != "text");
+                        if *method != "conversations.submit" {
+                            content.retain(|part| part["type"] != "text");
+                        }
                     }
                     draft.attempt = Some(Attempt {
                         method: (*method).into(),
@@ -1723,6 +1871,217 @@ mod tests {
         }
     }
 
+    fn startup(
+        root: &Path,
+    ) -> (
+        Conversation,
+        tokio::sync::mpsc::UnboundedReceiver<crate::backend::Command>,
+    ) {
+        let (backend, commands) = crate::backend::Backend::recording();
+        let mut app = Conversation::default();
+        app.backend = Some(backend);
+        app.product.connected = true;
+        app.product.ready = true;
+        app.product.visible = true;
+        let worker = Worker::start(root.to_owned(), cpui::Waker::new(|| {}));
+        let reply = worker.rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(reply, Reply::Loaded(_)));
+        app.product.draft_store.worker = Some(worker);
+        app.draft_reply(reply);
+        (app, commands)
+    }
+
+    fn opened(app: &mut Conversation, id: &str) {
+        assert_eq!(app.selected, id);
+        let (agent, native) = id.split_once(':').unwrap();
+        let thread = serde_json::from_value(serde_json::json!({
+            "id":id, "agentId":agent, "nativeId":native, "title":"Fixture",
+            "updatedAt":1, "source":"cli", "status":"idle", "live":false,
+            "resumable":false, "childCount":0, "archived":false
+        }))
+        .unwrap();
+        let result = arco_proto::rpc::ThreadOpenResult {
+            thread,
+            items: vec![],
+            has_more: false,
+            seq: 1,
+            options: vec![],
+            commands: vec![],
+            usage: Default::default(),
+            queue: vec![],
+        };
+        app.update_model(crate::backend::Update::Opened(app.generation, result));
+        app.finish_history_for_test();
+        app.poll_drafts(cpui::Waker::new(|| {}));
+    }
+
+    #[test]
+    fn restart_resolves_the_active_member_once_and_does_not_steal_navigation() {
+        use crate::application::Pending;
+        let mut app = Conversation::default();
+        app.product.visible = true;
+        app.product.connected = true;
+        app.product.ready = true;
+        app.restoring_thread = true;
+        app.product
+            .pending
+            .insert(13, Pending::RestoreLast("codex:saved".into()));
+        app.receive_reply(13, serde_json::json!("claude:active"));
+        assert_eq!(app.selected, "claude:active");
+        assert!(app.restoring_thread);
+        app.open("codex:manual".into());
+        app.product
+            .pending
+            .insert(14, Pending::RestoreLast("codex:saved".into()));
+        app.receive_reply(14, serde_json::json!("claude:stale"));
+        assert_eq!(app.selected, "codex:manual");
+    }
+
+    #[test]
+    fn restart_keeps_the_latest_open_even_if_new_is_clicked_before_the_next_frame() {
+        let home = Fixture::new();
+        {
+            let (mut app, _) = startup(&home.0);
+            app.open("codex:resume".into());
+            opened(&mut app, "codex:resume");
+            app.new_thread(None);
+            app.poll_drafts(cpui::Waker::new(|| {}));
+        }
+        let (mut app, _) = startup(&home.0);
+        app.restore_last_thread();
+        assert_eq!(app.selected, "codex:resume");
+    }
+
+    #[test]
+    fn restart_opens_the_last_main_thread_once_even_outside_the_first_page() {
+        use crate::backend::Command as Request;
+        let home = Fixture::new();
+        let id = "codex-0123456789abcdef:项目:session";
+        {
+            let (mut app, _requests) = startup(&home.0);
+            app.restore_last_thread();
+            assert!(app.selected.is_empty());
+            app.open("claude:first".into());
+            opened(&mut app, "claude:first");
+            app.open(id.into());
+            opened(&mut app, id);
+            app.child.id = "codex:inspector".into();
+            app.product.settings_page = Some("general".into());
+            app.poll_drafts(cpui::Waker::new(|| {}));
+        }
+        assert_eq!(read_last_thread(&home.0).as_deref(), Some(id));
+        assert!(load(&home.0).unwrap().drafts.is_empty());
+        let (mut app, mut requests) = startup(&home.0);
+        app.product.visible = false;
+        app.restore_last_thread();
+        app.product.visible = true;
+        app.product.ready = false;
+        app.restore_last_thread();
+        assert!(app.selected.is_empty());
+        app.product.ready = true;
+        app.restore_last_thread();
+        app.restore_last_thread();
+        let mut opened_ids = Vec::new();
+        while let Ok(command) = requests.try_recv() {
+            match command {
+                Request::Open(_, target) => opened_ids.push(target),
+                Request::Subscriptions(_) => (),
+                _ => panic!("restoring a selection should only subscribe and open"),
+            }
+        }
+        assert_eq!(opened_ids, [id]);
+        opened(&mut app, id);
+        assert!(app.snapshot_ready);
+        assert_eq!(app.product.thread.as_ref().unwrap().id, id);
+        assert!(app.product.catalog_ids.contains_key(id));
+        assert!(!app.restoring_thread);
+        app.new_thread(None);
+        app.poll_drafts(cpui::Waker::new(|| {}));
+        drop(app);
+        assert_eq!(read_last_thread(&home.0).as_deref(), Some(id));
+    }
+
+    #[test]
+    fn restart_yields_to_explicit_navigation_and_ignores_stale_failures() {
+        use crate::backend::Update;
+        let home = Fixture::new();
+        save_last_thread(&home.0, "claude:old").unwrap();
+        let (mut app, _requests) = startup(&home.0);
+        app.open("codex:notification".into());
+        app.restore_last_thread();
+        assert_eq!(app.selected, "codex:notification");
+        drop(app);
+        let (mut app, _requests) = startup(&home.0);
+        app.restore_last_thread();
+        let previous = app.generation;
+        app.open("codex:user".into());
+        app.update_model(Update::ThreadFailed(
+            previous,
+            "not_found".into(),
+            "gone".into(),
+        ));
+        app.restore_last_thread();
+        assert_eq!(app.selected, "codex:user");
+        assert!(app.opening);
+        assert!(app.status.is_empty());
+    }
+
+    #[test]
+    fn restart_clears_a_deleted_selection_but_keeps_transient_failures() {
+        use crate::backend::Update;
+        let home = Fixture::new();
+        let id = "antigravity:past";
+        save_last_thread(&home.0, id).unwrap();
+        {
+            let (mut app, _requests) = startup(&home.0);
+            app.restore_last_thread();
+            app.update_model(Update::ThreadFailed(
+                app.generation,
+                "busy".into(),
+                "Retry later".into(),
+            ));
+            app.poll_drafts(cpui::Waker::new(|| {}));
+            assert_eq!(app.open_error.as_deref(), Some("Retry later"));
+        }
+        let (mut app, _requests) = startup(&home.0);
+        app.restore_last_thread();
+        assert_eq!(app.selected, id);
+        app.update_model(Update::ThreadFailed(
+            app.generation,
+            "not_found".into(),
+            "gone".into(),
+        ));
+        app.poll_drafts(cpui::Waker::new(|| {}));
+        assert!(app.selected.is_empty() && !app.product.new_thread_open);
+        assert!(app.status.is_empty() && app.open_error.is_none());
+        drop(app);
+        let (mut next, _requests) = startup(&home.0);
+        next.restore_last_thread();
+        assert!(next.selected.is_empty());
+    }
+
+    #[test]
+    fn invalid_last_thread_does_not_block_real_drafts() {
+        let home = Fixture::new();
+        save(
+            &home.0,
+            "codex:valid",
+            &Saved {
+                text: "unsent".into(),
+                ..Default::default()
+            },
+            1,
+        )
+        .unwrap();
+        for bad in ["", "not-an-id", ":missing-agent", "a:", "bad:\nline"] {
+            fs::write(home.0.join(LAST_THREAD), bad).unwrap();
+            let state = load(&home.0).unwrap();
+            assert!(state.last_thread.is_empty());
+            assert_eq!(state.drafts["codex:valid"].text, "unsent");
+            assert!(state.blocked.is_empty());
+        }
+    }
+
     #[cfg(windows)]
     #[test]
     fn long_windows_draft_paths_keep_atomic_overwrites_and_unicode() {
@@ -1808,6 +2167,40 @@ mod tests {
             std::io::ErrorKind::InvalidInput
         );
     }
+    #[test]
+    fn takeover_file_round_trip_keeps_destination_and_exact_body() {
+        let fixture = Fixture::new();
+        let key = "codex:source";
+        let target = serde_json::json!({"agentId":"claude","optionId":"model","model":"opus","label":"Opus","account":"Work","version":"fixture"});
+        let content = serde_json::json!([{"type":"text","text":"  \r\n中文 "},{"type":"file","path":"note.md","name":"note.md"},{"type":"text","text":"last "}]);
+        let params = serde_json::json!({"threadId":key,"target":target,"content":content,"clientMessageId":"r1"});
+        save(
+            &fixture.0,
+            key.into(),
+            &Saved {
+                target: Some(serde_json::from_value(target).unwrap()),
+                text: "newer draft".into(),
+                attempt: Some(Attempt {
+                    method: "conversations.submit".to_owned(),
+                    params: params.clone(),
+                    text: "sent".into(),
+                    reviews: vec![],
+                    replies: vec![],
+                }),
+                ..Default::default()
+            },
+            1,
+        )
+        .unwrap();
+        let data = load(&fixture.0).unwrap().drafts.remove(key).unwrap();
+        let mut app = Conversation::default();
+        app.import_drafts(vec![(key.into(), Some(data))]);
+        assert_eq!(app.product.routes[key].target.model, "opus");
+        assert!(app.product.routes[key].preview.is_none());
+        assert_eq!(app.product.recovery[key].1, params);
+        assert_eq!(app.drafts[key], "newer draft");
+    }
+
     #[test]
     fn per_conversation_atomic_updates_preserve_other_drafts_and_unicode_attachments() {
         let fixture = Fixture::new();
@@ -2506,6 +2899,7 @@ mod tests {
                 },
             )]),
             blocked: BTreeMap::from([(filename("broken"), "unsupported record".into())]),
+            ..Default::default()
         }));
         assert!(!app.drafts_send_blocked("good"));
         assert!(app.drafts_send_blocked("broken"));

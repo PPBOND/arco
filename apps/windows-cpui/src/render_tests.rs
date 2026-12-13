@@ -185,7 +185,7 @@ fn switches_stay_beside_their_text_when_other_controls_drop_below() {
     save(&target, "notifications-900-inline-switches");
 }
 #[test]
-fn notification_controls_keep_the_reference_client_geometry() {
+fn notification_controls_share_the_card_trailing_edge() {
     let mut app = fixture();
     app.0.product.settings_page = Some("notifications".into());
     app.0.product.settings["notifications"] = json!({"mode":"off"});
@@ -201,15 +201,16 @@ fn notification_controls_keep_the_reference_client_geometry() {
             .unwrap()
     };
     let mode = bounds("提醒方式", cpui::accesskit::Role::ComboBox);
-    assert_eq!(
-        (mode.x0, mode.y0, mode.x1, mode.y1),
-        (1083., 106., 1243., 134.)
-    );
     let badge = bounds("显示角标计数", cpui::accesskit::Role::Switch);
-    assert_eq!(
-        (badge.x0, badge.y0, badge.x1, badge.y1),
-        (1213., 227., 1243., 245.)
-    );
+    assert_eq!((mode.width(), mode.height()), (160., 28.));
+    assert_eq!((badge.width(), badge.height()), (34., 20.));
+    assert!((mode.x1 - badge.x1).abs() < 1.);
+    assert!(mode.y0 > 48. && mode.y1 < badge.y0 && badge.y1 < 400.);
+    let nav = bounds("提醒与通知", cpui::accesskit::Role::Link);
+    assert!(nav.x1 < 240. && mode.x0 > nav.x1);
+    // The centered column ends 16 px inside the card plus its border.
+    let end = (1424. + 229. + 756.) * 0.5 - 26. - 17.;
+    assert!((mode.x1 - end).abs() < 1., "{mode:?}");
     save(&target, "notifications-reference-geometry");
 }
 #[cfg(windows)]
@@ -401,6 +402,126 @@ fn composer_numbers_each_image_and_gives_it_its_own_remove_button() {
     assert!(labels.contains(&format!("{name} 2")), "{labels:?}");
     let remove = crate::assets::t("composer.removeAttachment");
     assert_eq!(labels.iter().filter(|label| *label == remove).count(), 2);
+}
+
+#[test]
+fn welcome_page_shows_recent_threads_and_keeps_primary_actions_visible() {
+    use cpui::accesskit::Role;
+    for (w, h, dark, lang) in [
+        (1152., 760., false, "zh"),
+        (1060., 710., true, "zh"),
+        (680., 520., false, "en"),
+        (860., 650., false, "zh"),
+    ] {
+        let mut app = fixture();
+        app.0.product.prefs = json!({"theme":if dark{"dark"}else{"light"},"language":lang,"themeId":"default","sidebarWidth":240,"projectExpanded":{"C:/fixture/workspace":true}});
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        let template = app.0.product.thread.take().unwrap();
+        app.0.selected.clear();
+        app.0.product.connected = true;
+        app.0.product.catalog_loaded = true;
+        app.0.replace_projects(serde_json::from_value(json!([{
+            "path":"C:/fixture/workspace","name":"Arco","exists":true,"pinned":false,"hidden":false,"added":true,
+            "threadCount":4,"rootThreadCount":4,"lastActivityAt":now,"lastRootActivityAt":now
+        }])).unwrap());
+        let titles = [
+            "会话切换与上下文恢复",
+            "优化工作区的文件搜索",
+            "整理 Windows 安装包的图标资源",
+            "不显示的归档会话",
+        ];
+        app.0.upsert(
+            titles
+                .iter()
+                .enumerate()
+                .map(|(n, title)| {
+                    let mut t = template.clone();
+                    if n > 0 {
+                        t.id = format!("codex:recent-{n}");
+                    }
+                    if n == 1 {
+                        t.agent_id = "claude".into();
+                        t.id = "claude:recent".into();
+                    }
+                    t.archived = n == 3;
+                    t.title = (*title).into();
+                    t.child_count = 0;
+                    t.updated_at = now - [180_000, 3600_000, 86400_000, 0][n];
+                    t
+                })
+                .collect(),
+        );
+        let mut d = crate::test_driver::Driver::with_size(app, w, h);
+        for _ in 0..5 {
+            d.frame();
+        }
+        save(&d.r, &format!("welcome-{lang}-{w}"));
+        let button = |label: &str| {
+            d.nodes().into_iter().map(|(_, n)| n).find(|n| {
+                n.role() == Role::Button
+                    && n.label() == Some(label)
+                    && n.bounds().is_some_and(|b| b.x0 > 220.)
+            })
+        };
+        for key in ["sidebar.newThread", "sidebar.search", "sidebar.addProject"] {
+            let label = assets::t(key);
+            let bounds = button(label)
+                .unwrap_or_else(|| panic!("missing {key} at {w}"))
+                .bounds()
+                .unwrap();
+            assert!(
+                bounds.x1 <= f64::from(w) + 1. && bounds.y0 > 0. && bounds.y1 < f64::from(h),
+                "{bounds:?} at {w}"
+            );
+        }
+        assert!(button(titles[3]).is_none());
+        let recent = button(titles[0]).expect("recent action");
+        d.click_node(&recent);
+        d.frame();
+        assert_eq!(d.app.0.selected, template.id);
+    }
+}
+
+#[test]
+fn welcome_page_without_history_opens_search_and_new_thread() {
+    use cpui::accesskit::Role;
+    let mut app = fixture();
+    app.0.selected.clear();
+    app.0.product.thread = None;
+    app.0.catalog.clear();
+    app.0.product.catalog_ids.clear();
+    let mut d = crate::test_driver::Driver::with_size(app, 1040., 680.);
+    for _ in 0..4 {
+        d.frame();
+    }
+    save(&d.r, "welcome-first-run");
+    for key in ["sidebar.search", "sidebar.newThread"] {
+        let row = d
+            .nodes()
+            .into_iter()
+            .map(|(_, n)| n)
+            .find(|n| {
+                n.role() == Role::Button
+                    && n.label() == Some(assets::t(key))
+                    && n.bounds().is_some_and(|b| b.x0 > 256.)
+            })
+            .unwrap();
+        d.click_node(&row);
+        for _ in 0..3 {
+            d.frame();
+        }
+        if key == "sidebar.search" {
+            assert!(d.nodes().iter().any(|(_, n)| n.role() == Role::Dialog));
+            d.key(cpui::Key::Escape);
+            for _ in 0..3 {
+                d.frame();
+            }
+        }
+    }
+    assert!(d.app.0.product.new_thread_open);
 }
 
 #[test]

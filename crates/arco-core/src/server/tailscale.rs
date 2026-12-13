@@ -1,11 +1,11 @@
 use std::{env, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 
-use serde_json::Value;
 use arco_agent_api::{
     process::{Process, SpawnSpec},
     Result, WireLog,
 };
 use arco_proto::rpc::TailscaleStatus;
+use serde_json::Value;
 
 use crate::{bad_request, internal};
 
@@ -39,7 +39,10 @@ impl Tailscale {
     pub(super) async fn status(&self) -> TailscaleStatus {
         let (info, status_error) = match self.json(&["status", "--json"]).await {
             Ok(info) if info["BackendState"].is_string() => (info, None),
-            Ok(_) => (Value::Null, Some("Tailscale returned an unrecognized status".into())),
+            Ok(_) => (
+                Value::Null,
+                Some("Tailscale returned an unrecognized status".into()),
+            ),
             Err(error) => (Value::Null, Some(error.message)),
         };
         let dns_name = info["Self"]["DNSName"]

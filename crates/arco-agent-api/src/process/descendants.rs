@@ -85,7 +85,9 @@ impl Tracker {
 
     pub(super) unsafe fn terminate(&mut self) {
         self.refresh();
-        for identity in self.processes[..self.count].iter().flatten().rev() {
+        // The leader is recorded first. A parent waiting on its child can otherwise
+        // reap it and report a successful exit during a forced stop.
+        for identity in self.processes[..self.count].iter().flatten() {
             if process(identity.pid).is_some_and(|(current, _)| current == *identity) {
                 libc::kill(identity.pid, libc::SIGKILL);
             }

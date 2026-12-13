@@ -777,8 +777,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn large_projection_keeps_first_call_order_and_latest_duplicate_without_partial_cancelled_results()
-     {
+    fn large_projection_keeps_first_call_order_and_latest_duplicate_without_partial_cancelled_results(
+    ) {
         let mut parent = child("claude");
         parent.source = ThreadSource::Cli;
         let call = |id: String, title: &str| ItemDraft {

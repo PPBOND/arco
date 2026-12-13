@@ -1,11 +1,12 @@
 import { cn } from "~/lib/utils";
 
-/** The Arco mark: a bolt through a comet arc, in the current text colour. */
 export function ArcoMark({ className }: { className?: string }) {
   return (
-    <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden className={cn("shrink-0", className)}>
-      <path d="M4.71 17.72 3.93 16.31 3.40 14.79 3.13 13.20 3.14 11.58 3.44 9.99 4.00 8.46 4.83 7.06 5.89 5.81 7.16 4.76 8.59 3.94 10.16 3.38 11.80 3.10 13.48 3.11 15.14 3.41 16.73 4.00 18.20 4.87 19.50 5.98 20.60 7.31 21.46 8.82 22.04 10.47 22.33 12.21 22.31 13.98 21.98 15.73 21.35 17.41 18.97 16.14 19.55 14.94 19.92 13.65 20.06 12.30 19.95 10.93 19.60 9.59 19.01 8.33 18.20 7.18 17.20 6.18 16.02 5.37 14.72 4.78 13.32 4.43 11.87 4.32 10.41 4.48 9.00 4.90 7.68 5.56 6.49 6.45 5.48 7.54 4.67 8.79 4.09 10.18 3.76 11.65 3.71 13.16 3.92 14.66 4.40 16.10 5.13 17.44Z" fillOpacity="0.5" />
-      <path d="M14.90 2.40 6.20 13.50 11.50 13.50 9.10 21.60 18.10 9.90 12.80 9.90Z" />
-    </svg>
+    <img
+      src="/favicon.png"
+      alt=""
+      draggable={false}
+      className={cn("shrink-0 object-contain", className)}
+    />
   );
 }

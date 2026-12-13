@@ -126,27 +126,60 @@ async fn test() {
     let ready = temp.path().join("warm-session-id");
     fs::write(&ready, "").unwrap();
     let options = BTreeMap::new();
-    agent.warm_draft(Some(temp.path()), Some(ID), &options).await.unwrap();
-    assert_eq!(fs::read_to_string(&ready).unwrap(), "", "no speculative resume");
+    agent
+        .warm_draft(Some(temp.path()), Some(ID), &options)
+        .await
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(&ready).unwrap(),
+        "",
+        "no speculative resume"
+    );
     let alternate = tempfile::tempdir().unwrap();
     let other = alternate.path().to_path_buf();
     // The first initialize fails before any prompt. A real send can still start normally.
     let fail = other.join("warm-session-id");
     fs::write(&fail, "reject").unwrap();
-    assert!(agent.warm_draft(Some(&other), None, &options).await.is_err());
+    assert!(agent
+        .warm_draft(Some(&other), None, &options)
+        .await
+        .is_err());
     let (sink, _events) = unbounded_channel();
     let cold = std::time::Instant::now();
-    let retry = agent.start(StartRequest {
-        cwd: other.clone(), content: vec![text(PROMPT)], options: options.clone(),
-    }, sink).await.unwrap();
-    println!("Fake Claude cold send after failed initialization {:?}", cold.elapsed());
+    let retry = agent
+        .start(
+            StartRequest {
+                cwd: other.clone(),
+                content: vec![text(PROMPT)],
+                options: options.clone(),
+            },
+            sink,
+        )
+        .await
+        .unwrap();
+    println!(
+        "Fake Claude cold send after failed initialization {:?}",
+        cold.elapsed()
+    );
     assert_eq!(retry.native_id(), fs::read_to_string(&fail).unwrap());
     retry.detach().await;
-    agent.warm_draft(Some(&other), None, &options).await.unwrap();
-    agent.warm_draft(Some(temp.path()), None, &options).await.unwrap();
-    assert_ne!(fs::read_to_string(&ready).unwrap(), fs::read_to_string(&fail).unwrap());
+    agent
+        .warm_draft(Some(&other), None, &options)
+        .await
+        .unwrap();
+    agent
+        .warm_draft(Some(temp.path()), None, &options)
+        .await
+        .unwrap();
+    assert_ne!(
+        fs::read_to_string(&ready).unwrap(),
+        fs::read_to_string(&fail).unwrap()
+    );
     let effort = BTreeMap::from([("effort".into(), "low".into())]);
-    agent.warm_draft(Some(temp.path()), None, &effort).await.unwrap();
+    agent
+        .warm_draft(Some(temp.path()), None, &effort)
+        .await
+        .unwrap();
     let with_effort = fs::read_to_string(&ready).unwrap();
     let started = std::time::Instant::now();
     agent
@@ -156,7 +189,10 @@ async fn test() {
     let initialization = started.elapsed();
     let reserved = fs::read_to_string(&ready).unwrap();
     assert!(!reserved.is_empty());
-    assert_ne!(reserved, with_effort, "a changed option must use a new session");
+    assert_ne!(
+        reserved, with_effort,
+        "a changed option must use a new session"
+    );
     agent
         .warm_draft(Some(temp.path()), None, &options)
         .await

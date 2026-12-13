@@ -255,6 +255,7 @@ impl Live {
         extra: Value,
         mode: Option<&str>,
     ) -> Result<()> {
+        arco_agent_api::claim_prompt(self)?;
         let (collaboration, mut local_user) = {
             let mut state = self.state.lock().unwrap();
             check_open(&state)?;
@@ -277,6 +278,7 @@ impl Live {
         let live = self.app.live(&self.id).map(|live| Arc::downgrade(&live));
         let local_user_id = local_user.id.clone();
         self.app.peer.begin_user_work();
+        arco_agent_api::writing_prompt(None);
         let response = self
             .app
             .call_ordered("turn/start", params, move |reply| {
@@ -319,8 +321,12 @@ impl Live {
                 return Err(error);
             }
         };
-        string(&response["turn"], "id")
+        let confirmed_turn = string(&response["turn"], "id")
             .ok_or_else(|| unavailable("Codex returned a turn without an id"))?;
+        arco_agent_api::writing_prompt(Some(&confirmed_turn));
+        let _ = arco_agent_api::SUBMISSION_REPLY.try_with(|sink| {
+            let _ = sink.send(arco_agent_api::SubmissionReply::Received);
+        });
         Ok(())
     }
 
@@ -774,6 +780,7 @@ impl Session for Live {
     }
 
     async fn send(&self, content: Vec<ContentBlock>) -> Result<()> {
+        arco_agent_api::preparing_prompt();
         let content = mapping::without_file_hints(content);
         let input = mapping::input(content.clone())?;
         let _operation = self.operations.lock().await;
@@ -783,6 +790,12 @@ impl Session for Live {
             state.active.clone()
         };
         if let Some(turn) = active {
+            if arco_agent_api::SINGLE_SUBMISSION.try_with(|_| ()).is_ok() {
+                return Err(AgentError::new(
+                    ErrorCode::Busy,
+                    "Managed input requires a new Codex turn",
+                ));
+            }
             let local_user = {
                 let mut state = self.state.lock().unwrap();
                 check_open(&state)?;
@@ -790,6 +803,7 @@ impl Session for Live {
             };
             let local_user_id = local_user.id.clone();
             let live = self.app.live(&self.id).map(|live| Arc::downgrade(&live));
+            arco_agent_api::writing_prompt(Some(&turn));
             if let Err(error) = self
                 .app
                 .call_ordered(

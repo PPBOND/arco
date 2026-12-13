@@ -47,7 +47,7 @@ The last two prompts produced one result. After the permission was answered, the
 
 Permission answers reference the original request ID. Allow-once returns the original `updatedInput`. Always-allow returns the CLI's own `permission_suggestions` as `updatedPermissions` when offered. `AskUserQuestion` returns `updatedInput.answers` keyed by question text. Plan approval is an interaction request. Denial, interrupt, and cancellations update the timeline. Always-allow, questions, plan approval, interrupt, compaction, rate limits, and subagent forwarding use synthetic coverage. The native test deliberately denies the request to avoid creating a file or storing a permission rule.
 
-`result.usage` covers the main agent loop for that turn. The cumulative `result.modelUsage` includes subagents and auxiliary calls. The adapter uses it for the session total when available.
+`result.usage` covers the main agent loop for that turn. The cumulative `result.modelUsage` includes subagents and auxiliary calls. The adapter uses it for the session total when available. The first sample in a process is a baseline because a resume can include historical counters. Managed turns link the local prompt UUID to the terminal turn and schedule validated differences before confirmation without blocking the display of the terminal item. A missing sample or a counter reset breaks the difference chain. The main loop remains explicitly partial in that case. Only the last main-lane request supplies live context occupancy. The sum of all request inputs in a turn is unsuitable for that estimate.
 
 ## Native settings in Arco
 
@@ -77,4 +77,4 @@ The history listing scans top-level project JSONL files and skips large payload 
 
 - `ToolCall` lacks typed child items. Claude Agent calls carry their nested timeline in `output.subagentItems` and preserve the native result in `output.result`.
 - `SessionEvent` has no tool inventory event, so the inventory is visible in the raw `system/init` frame. `Session::native_id()` cannot represent an ID changed by a native session reset.
-- Claude's message shape provides text and images. The adapter returns a bad-request error for a structured local file mention because it has no native representation that preserves the original prompt.
+- Claude's message shape provides text and images. The adapter filters structured local file hints and preserves the typed path in the original text.

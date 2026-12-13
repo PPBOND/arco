@@ -3,9 +3,15 @@
 CPUI is based on upstream commit
 `4da1047e52188abc401ef2c61330541dffafb34a` from
 https://github.com/DEEIX-AI/cpui. Arco applies the adjacent
-`animated-gif.patch` and `native-document.patch`; the pinned result is
-recorded in `apps/windows-cpui/prepare-sdk.mjs`.
+`animated-gif.patch`, `native-document.patch`, `taskbar-icon.patch` and, from Arco 1.1.0,
+`rustfmt.patch`. The last patch only formats Rust path dependencies
+visited by the workspace formatter. The pinned 1.1 tree in
+`apps/windows-cpui/prepare-sdk.mjs` is
+`e1070c0ed00b64977fcfcc668c29c3fcdef391b5`.
+For the 1.0 build, preserve the prepared 1.1 SDK and follow the
+[Windows SDK rollback instructions](../../apps/windows-cpui/README.md#sdk-and-product-assets).
 
+The taskbar patch passes the window icon to both Windows icon slots.
 The native patch pauses animation clocks and repaint timers while minimized,
 retains the last layout and pending repaint, and invalidates one restored frame.
 Occlusion is tracked separately from minimization and application visibility.

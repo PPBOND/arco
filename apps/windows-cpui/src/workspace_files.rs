@@ -908,10 +908,10 @@ impl Conversation {
                 }
             });
         ui.context_menu(&bar).children(|ui| {
-            if ui.menu_item(assets::t("changes.refresh")).clicked() {
+            if assets::context_action(ui, "refresh-cw", assets::t("changes.refresh"), true, false) {
                 refresh = true;
             }
-            if ui.menu_item(assets::t("files.title")).clicked() {
+            if assets::context_action(ui, "folder", assets::t("files.title"), true, false) {
                 browser.expanded.clear();
                 browser.expanded.insert(String::new());
                 browser.query.clear();
@@ -933,7 +933,7 @@ impl Conversation {
             browser.active = 0;
             browser.top = Some(0);
             browser.due =
-                (!browser.term.is_empty()).then(|| Instant::now() + Duration::from_millis(180));
+                (!browser.term.is_empty()).then(|| Instant::now() + Duration::from_millis(45));
         }
         let request = if browser.due.is_some_and(|due| Instant::now() >= due) {
             browser.due = None;
@@ -1005,27 +1005,12 @@ impl Conversation {
         let mut open = None;
         let list = ui
             .list(browser.search_paths.len())
-            .row_height(32)
+            .row_height(48)
             .fill()
+            .row_key(|index| &browser.search_paths[index])
             .show(|ui, index| {
                 let path = &browser.search_paths[index];
-                let row = Row {
-                    path: path.clone(),
-                    name: path.clone(),
-                    depth: 0,
-                    kind: Kind::File,
-                    change: None,
-                };
-                if file_row(
-                    ui,
-                    &row,
-                    browser.active == index || browser.selected == *path,
-                    None,
-                    false,
-                    true,
-                )
-                .clicked()
-                {
+                if file_result(ui, path, &browser.term, browser.active == index).clicked() {
                     open = Some(path.clone());
                 }
             });
@@ -1068,7 +1053,6 @@ impl Conversation {
                     selected_path(&browser.selected, &row.path),
                     change,
                     changes,
-                    false,
                 );
                 if response.clicked() {
                     action = Some(row.clone());
@@ -1200,13 +1184,49 @@ impl Conversation {
     }
 }
 
+fn file_result(ui: &mut Ui<'_>, path: &str, query: &str, selected: bool) -> cpui::Response {
+    let (folder, name) = path.rsplit_once('/').unwrap_or((".", path));
+    let theme = ui.theme();
+    let response = ui.action_row(path, Some(selected), |ui, response| {
+        let fill = if selected {
+            theme
+                .background
+                .mix(theme.accent, if theme.is_dark() { 0.24 } else { 0.10 })
+        } else if response.hovered() {
+            theme.muted
+        } else {
+            theme.muted.alpha(0.)
+        };
+        ui.row()
+            .w_fill()
+            .h(46)
+            .px(9)
+            .gap(9)
+            .items_center()
+            .rounded(8)
+            .bg(fill)
+            .children(|ui| {
+                let icon = assets::file_icon(ui, path, 16., 0.).unwrap_or_else(|| {
+                    assets::icon_color_at(ui, "file", false, theme.muted_foreground, 16.)
+                });
+                ui.image(&icon).size(16, 16);
+                ui.column().w_fill().justify_center().gap(2).children(|ui| {
+                    let term = query.rsplit(['/', '\\']).next().unwrap_or(query);
+                    crate::search::matched_label(ui, name, term, 13.);
+                    ui.text(folder).text_size(11.).muted().w_fill().truncate();
+                });
+            });
+    });
+    ui.tooltip(&response, path);
+    response
+}
+
 fn file_row(
     ui: &mut Ui<'_>,
     row: &Row,
     selected: bool,
     change: Option<&GitFileChange>,
     changes: bool,
-    search: bool,
 ) -> cpui::Response {
     // Web rows: files are h-8 px-2 gap-2 with nesting `ms-3 border-s ps-1` (17px a level);
     // changed files are h-7 px-1.5 gap-1.5 with `ms-3 border-s ps-0.5` (15px a level).
@@ -1331,7 +1351,7 @@ fn file_row(
                                     12.,
                                 );
                                 ui.image(&arrow).size(12, 12);
-                            } else if change.is_none() && !changes && !search {
+                            } else if change.is_none() && !changes {
                                 // Web indents tree files by `ps-6`: 24px against the folder's 8px
                                 // padding. Search results keep the plain row padding.
                                 ui.text("").w(24. - pad - gap);
@@ -1367,7 +1387,7 @@ fn file_row(
                             }
                             {
                                 let name = ui.text(&row.name).text_sm().truncate().w_fill();
-                                if (changes && row.kind == Kind::File) || search {
+                                if changes && row.kind == Kind::File {
                                     name.mono();
                                 }
                             }
@@ -1544,6 +1564,53 @@ mod tests {
         browser.rebuild();
         assert_eq!(browser.requests().len(), 1);
     }
+    #[cfg(windows)]
+    #[test]
+    fn search_files_show_basename_and_path_in_both_themes() {
+        struct Page(bool);
+        impl cpui::App for Page {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                let prefs = json!({"themeId":"default","language":"zh"});
+                assets::set_current(&prefs, self.0);
+                let theme = assets::theme(&prefs, self.0);
+                ui.with_theme(theme, |ui| {
+                    ui.column()
+                        .fill()
+                        .p(8)
+                        .gap(2)
+                        .bg(theme.background)
+                        .children(|ui| {
+                            for (i, path) in [
+                                "src/storage/nas.rs",
+                                "deploy/dev/nas.conf",
+                                "config/网络服务/nas.yaml",
+                                "tests/integration/remote/nas_check.rs",
+                            ]
+                            .iter()
+                            .enumerate()
+                            {
+                                file_result(ui, path, "nas", i == 0);
+                            }
+                        });
+                });
+            }
+        }
+        for dark in [false, true] {
+            let mut d = crate::test_driver::Driver::with_size(Page(dark), 325., 220.);
+            for _ in 0..3 {
+                d.frame();
+            }
+            crate::render_tests::save(&d.r, if dark { "files-dark" } else { "files-light" });
+            assert!(
+                d.node(cpui::accesskit::Role::Button, "src/storage/nas.rs")
+                    .bounds()
+                    .unwrap()
+                    .height()
+                    >= 46.
+            );
+        }
+    }
+
     #[test]
     fn search_receipts_preserve_the_newer_query_and_its_pending_state() {
         let mut browser = Browser::default();
@@ -1686,7 +1753,7 @@ mod tests {
                                     kind: Kind::File,
                                     change: None,
                                 };
-                                file_row(ui, &row, selected, None, false, false);
+                                file_row(ui, &row, selected, None, false);
                             }
                         });
                 });

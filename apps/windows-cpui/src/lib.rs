@@ -10,6 +10,7 @@ mod chrome;
 mod code_view;
 mod colors;
 mod completions;
+mod continuity;
 #[path = "../../desktop/src-tauri/src/core.rs"]
 mod core_host;
 #[path = "../../desktop/src-tauri/src/desktop_state.rs"]
@@ -57,6 +58,7 @@ mod reasoning;
 mod render_tests;
 mod replies;
 mod review;
+mod search;
 mod session_navigation;
 mod settings;
 mod side_questions;
@@ -81,6 +83,7 @@ mod user_message;
 mod voice;
 #[cfg(any(windows, test))]
 mod voice_audio;
+mod welcome;
 #[cfg(all(test, windows))]
 mod wheel_glide_tests;
 mod work_header;
@@ -149,6 +152,7 @@ struct Conversation {
     catalog: Vec<ThreadSummary>,
     catalog_pending: bool,
     selected: String,
+    restoring_thread: bool,
     generation: u64,
     opening: bool,
     open_error: Option<String>,
@@ -167,6 +171,7 @@ struct Conversation {
     bookmarks: HashMap<String, (u64, usize, f32)>,
     restore: Option<(u64, usize, f32)>,
     find_reveal: Option<u64>,
+    search_jump: Option<(String, String)>,
     pinned: Option<((u64, usize, f32), u8)>,
     status: String,
     /// Counts statuses set through `report`, so the same failure from a new attempt shows again.
@@ -366,6 +371,9 @@ impl Conversation {
         if id.is_empty() {
             return;
         }
+        if !refresh {
+            self.restoring_thread = false;
+        }
         if !refresh && id == self.selected && (self.snapshot_ready || self.opening) {
             self.product.settings_page = None;
             return;
@@ -403,6 +411,20 @@ impl Conversation {
         self.product.raw.clear();
         self.product.new_thread_open = false;
         self.selected = id;
+        self.product.past = Default::default();
+        self.product.inactive_route = None;
+        if self
+            .core
+            .upgrade()
+            .is_some_and(|core| core.may_be_managed(&self.selected))
+        {
+            self.request_past();
+            self.rpc(
+                "conversations.activeMember",
+                serde_json::json!({"threadId":self.selected}),
+                crate::application::Pending::ActiveMember(self.selected.clone(), self.generation),
+            );
+        }
         self.product.thread = self
             .product
             .catalog_ids
@@ -581,7 +603,10 @@ impl Conversation {
             }
             Update::ThreadFailed(g, code, message) if g == self.generation => {
                 self.loading = false;
-                if code == "history_changed" {
+                if self.restoring_thread && code == "not_found" {
+                    // The saved conversation was removed while Arco was closed.
+                    self.remove_threads(vec![self.selected.clone()]);
+                } else if code == "history_changed" {
                     self.reopen();
                 } else {
                     self.fail_open(&message);
@@ -615,6 +640,18 @@ impl Conversation {
                 }
             }
             Update::Opened(g, open) if g == self.generation => {
+                if self.selected == open.thread.id {
+                    // Remember the successful reply, even during multi-frame layout.
+                    self.remember_thread(true);
+                }
+                if self.restoring_thread {
+                    startup_trace::process_mark("previous-conversation-opened");
+                    self.restoring_thread = false;
+                    // This conversation can be outside the first catalogue page.
+                    if !self.product.catalog_ids.contains_key(&open.thread.id) {
+                        self.upsert(vec![open.thread.clone()]);
+                    }
+                }
                 self.begin_history_open(g, open);
             }
             Update::Earlier(g, page) if g == self.generation => {
@@ -801,25 +838,11 @@ impl Conversation {
                 .h(48)
                 .drag_window()
                 .children(|_| {});
-            ui.column().fill().center().gap(16).px(24).children(|ui| {
-                if !self.status.is_empty() {
-                    ui.text(&self.status).w_fill().selectable();
-                }
-                let mark = assets::icon_color_at(ui, "arco", false, ui.theme().foreground, 36.);
-                ui.image(&mark).size(36, 36);
-                ui.text(assets::text(&self.product.prefs, "empty.title"))
-                    .text_size(16.)
-                    .font_medium();
-                ui.column().w(260).gap(2).pt(4).children(|ui| {
-                    if empty_action(ui, "square-pen", assets::t("sidebar.newThread"), None) {
-                        self.new_thread(None);
-                    }
-                    let search = cpui::Shortcut::command('k');
-                    if empty_action(ui, "search", assets::t("sidebar.search"), Some(search)) {
-                        ui.open_dialog("search");
-                    }
-                });
-            });
+            if self.awaiting_last_thread() {
+                self.launch_progress(ui, true);
+            } else {
+                self.welcome(ui);
+            }
             return;
         }
         let title = self
@@ -914,6 +937,10 @@ impl Conversation {
                     .ghost()
                     .response();
                 ui.dropdown_menu(&more).children(|ui| {
+                    let children = assets::icon(ui, "layers", false);
+                    let log = assets::icon(ui, "file-text", false);
+                    let side = assets::icon(ui, "message-square", false);
+                    let fork = assets::icon(ui, "git-fork", false);
                     if ui
                         .menu_item(
                             assets::t("drawer.children").replace(
@@ -926,6 +953,7 @@ impl Conversation {
                                     .to_string(),
                             ),
                         )
+                        .icon(&children)
                         .disabled(
                             self.product
                                 .thread
@@ -936,15 +964,22 @@ impl Conversation {
                     {
                         self.open_children(self.selected.clone());
                     }
-                    if ui.menu_item(crate::assets::t("thread.rawLog")).clicked() {
+                    if ui
+                        .menu_item(crate::assets::t("thread.rawLog"))
+                        .icon(&log)
+                        .clicked()
+                    {
                         self.product.raw_open = true;
                     }
-                    if self.side_supported() && ui.menu_item(assets::t("side.title")).clicked() {
+                    if self.side_supported()
+                        && ui.menu_item(assets::t("side.title")).icon(&side).clicked()
+                    {
                         self.show_workspace("side");
                     }
                     let caps = self.history_caps();
                     if ui
                         .menu_item(assets::t("thread.fork"))
+                        .icon(&fork)
                         .disabled(!caps.idle || !caps.fork.whole)
                         .clicked()
                     {
@@ -984,7 +1019,7 @@ impl Conversation {
         self.timeline
             .projection
             .set_running(work_projection::running(self.product.thread.as_ref()));
-        if self.find_reveal.is_some() && ui.input().scroll != 0. {
+        if (self.find_reveal.is_some() || self.search_jump.is_some()) && ui.input().scroll != 0. {
             self.cancel_find_reveal();
         }
         if let Some(ordinal) = self.find_reveal {
@@ -1055,10 +1090,38 @@ impl Conversation {
                     cwd: &cwd,
                     group,
                 };
-                let more = self.has_more as usize;
+                let past = &self.product.past;
+                // On return to an older member its native prefix already occurs
+                // in the logical segments. Keep its live suffix in the normal renderer.
+                let first = past.first;
+                let trim = if first == 0 {
+                    0
+                } else {
+                    let mut left = 0;
+                    let mut right = projection.len();
+                    while left < right {
+                        let mid = (left + right) / 2;
+                        if projection.at(mid).is_some_and(|row| row.anchor().0 < first) {
+                            left = mid + 1;
+                        } else {
+                            right = mid;
+                        }
+                    }
+                    left
+                };
+                let native_more =
+                    self.has_more && trim == 0 && (first == 0 || !projection.contains(first));
+                let history_rows = if native_more {
+                    0
+                } else {
+                    past.rows.len() + usize::from(past.next.is_some() || past.failed)
+                };
+                let more = history_rows + native_more as usize;
+                let mut previous = false;
+                let zh = assets::language(&self.product.prefs).starts_with("zh");
                 let arrivals = &self.arrivals;
                 let mut older = false;
-                let items = projection.len() + more;
+                let items = projection.len() - trim + more;
                 // An opaque viewport lets CPUI reuse lines shifted by a whole pixel.
                 let viewport = cpui::Style::column().fill().bg(ui.theme().background);
                 let list = ui
@@ -1067,15 +1130,21 @@ impl Conversation {
                     .style(viewport)
                     .stick_to_end()
                     .row_key(|i| {
-                        if i < more {
+                        if i < history_rows {
+                            (5u8, 0u64, history_rows - i)
+                        } else if i < more {
                             (0u8, 0u64, 0usize)
                         } else if i == items {
                             (3u8, 0u64, 0usize)
                         } else {
-                            projection.at(i - more).unwrap().key()
+                            projection.at(i - more + trim).unwrap().key()
                         }
                     })
                     .show(|ui, i| {
+                        if i < history_rows {
+                            previous |= past.paint(ui, history_rows - 1 - i, inset, zh);
+                            return;
+                        }
                         if i < more {
                             history_load::older_row(ui, history_busy);
                             return;
@@ -1085,12 +1154,15 @@ impl Conversation {
                             ui.column().h(32).children(|_| {});
                             return;
                         }
-                        let visible = projection.at(i - more).unwrap();
+                        let visible = projection.at(i - more + trim).unwrap();
                         let arrived = arrivals.opacity(ui, visible.anchor().0);
-                        ui.column().w_fill().opacity(arrived).children(|ui| {
+                        // Virtual rows are horizontal. A growing child would retain
+                        // the longest token as its minimum, widening the whole row.
+                        let row = ui.column().w(cpui::Sizing::Percent(1.)).opacity(arrived);
+                        row.children(|ui| {
                             let (paint, body, position) = view.row_with_response(
                                 ui,
-                                i - more,
+                                i - more + trim,
                                 visible,
                                 inset,
                                 &mut group_toggle,
@@ -1140,7 +1212,7 @@ impl Conversation {
                         .top_row(&list)
                         .0
                         .checked_sub(more)
-                        .and_then(|at| projection.at(at))
+                        .and_then(|at| projection.at(at + trim))
                         .map(|visible| visible.anchor().0);
                     self.timeline.rail.show(ui, reading)
                 };
@@ -1162,7 +1234,13 @@ impl Conversation {
                 let upward = self
                     .upward
                     .reached(generation, metrics, scrolling, Instant::now());
-                older |= self.has_more && !history_busy && (upward || wheel_at_top);
+                older |= native_more && !history_busy && (upward || wheel_at_top);
+                previous |= !native_more
+                    && past.next.is_some()
+                    && !past.failed
+                    && !past.pending
+                    && top == 0
+                    && scrolling;
                 if ui.input().scroll != 0. || ui.input().pressed {
                     self.pinned = None;
                 }
@@ -1178,14 +1256,14 @@ impl Conversation {
                 } else if let Some(((ordinal, part, y), frames)) = self.pinned {
                     let row = projection.position(ordinal, part);
                     if projection.contains(ordinal) {
-                        ui.set_top_row(&list, row + more, y);
+                        ui.set_top_row(&list, row.saturating_sub(trim) + more, y);
                     }
                     self.pinned =
                         (frames > 1).then_some(((ordinal, part, y), frames.saturating_sub(1)));
                 } else if let Some((ordinal, part, y)) = self.restore {
                     let at = projection.position(ordinal, part);
                     if projection.contains(ordinal) || (!self.has_more && !self.opening) {
-                        ui.set_top_row(&list, at + more, y);
+                        ui.set_top_row(&list, at.saturating_sub(trim) + more, y);
                         self.restore = None;
                         if self.find_reveal == Some(ordinal) {
                             self.find_reveal = None;
@@ -1195,12 +1273,16 @@ impl Conversation {
                     }
                 } else if ui.is_scrolled_to_end(&list) {
                     self.bookmarks.remove(&self.selected);
-                } else if let Some(visible) = top.checked_sub(more).and_then(|i| projection.at(i)) {
+                } else if let Some(visible) =
+                    top.checked_sub(more).and_then(|i| projection.at(i + trim))
+                {
                     let (ordinal, part) = visible.anchor();
                     self.bookmarks
                         .insert(self.selected.clone(), (ordinal, part, offset));
                 }
-                if older {
+                if previous {
+                    self.request_past();
+                } else if older {
                     self.earlier()
                 }
             });
@@ -1310,11 +1392,15 @@ impl Conversation {
             return false;
         }
         if self.opening {
-            ui.column().fill().pt(64).items_center().children(|ui| {
-                ui.spinner()
-                    .size(20)
-                    .aria_label(assets::t("common.loading"));
-            });
+            if self.restoring_thread {
+                self.launch_progress(ui, true);
+            } else {
+                ui.column().fill().pt(64).items_center().children(|ui| {
+                    ui.spinner()
+                        .size(20)
+                        .aria_label(assets::t("common.loading"));
+                });
+            }
             self.composer(ui, inset);
         } else if let Some(error) = self.open_error.clone() {
             let mut retry = false;
@@ -1414,40 +1500,6 @@ pub(crate) fn single_line(text: &str) -> String {
         line.push_str(word);
     }
     line
-}
-/// A quiet full-width action under the empty conversation, with its shortcut as key caps.
-fn empty_action(
-    ui: &mut Ui<'_>,
-    icon: &str,
-    label: &str,
-    shortcut: Option<cpui::Shortcut>,
-) -> bool {
-    let hover = assets::color(&assets::current_palette()["accent"]);
-    let muted = ui.theme().muted_foreground;
-    ui.action_row(label, None, |ui, response| {
-        let background = if response.hovered() {
-            hover
-        } else {
-            hover.alpha(0.)
-        };
-        ui.row()
-            .w_fill()
-            .h(36)
-            .px(10)
-            .gap(10)
-            .items_center()
-            .rounded(8)
-            .bg(background)
-            .children(|ui| {
-                let image = assets::icon_color_at(ui, icon, false, muted, 16.);
-                ui.image(&image).size(16, 16);
-                ui.text(label).text_size(14.).w_fill().truncate();
-                if let Some(shortcut) = shortcut {
-                    ui.kbd(shortcut);
-                }
-            });
-    })
-    .clicked()
 }
 /// An agent notice as a one-line work row, as the original timeline shows it: startup and
 /// stderr warnings stay out of the way of the conversation.
@@ -1679,6 +1731,7 @@ fn runs_aligned(
         && !run.code
         && run.link.is_none()
         && run.role.is_none()
+        && !run.annotation
     {
         ui.text(&run.text)
             .w_fill()
@@ -1729,8 +1782,19 @@ fn runs_aligned(
     } else {
         Vec::new()
     };
+    // A bitmap cannot break across lines. CPUI can repeat the whole image on
+    // each fragment when its backing string wraps. Keep oversized expressions
+    // selectable as source and let them reflow with the surrounding paragraph.
+    let math_room = runs.iter().any(|r| r.math).then(|| ui.available_width());
     ui.rich_text::<&str>(|rich| {
         for (at, r) in runs.iter().enumerate() {
+            if r.annotation {
+                rich.text(&r.text)
+                    .mono()
+                    .text_size((size.min(15.) * 0.82).max(10.))
+                    .text_color(muted);
+                continue;
+            }
             if let Some(icon) = icons.get(at).and_then(Option::as_ref) {
                 // An image run needs text to be laid out; a word joiner keeps the icon on the
                 // name's line and copies as nothing visible.
@@ -1744,6 +1808,7 @@ fn runs_aligned(
             }
             if r.math
                 && let Some(image) = math.get(&r.text, size * 1.21, scale, color, false)
+                && image.width <= math_room.unwrap_or_default()
             {
                 rich.inline_image(
                     &r.text,
@@ -1847,13 +1912,11 @@ fn draw_picture(
     }
     let (w, h) = bitmap.size();
     let measured = ui.available_width();
-    let available = max_w.unwrap_or_else(|| {
-        if measured > 1. {
-            measured
-        } else {
-            ui.window_size().0
-        }
-    });
+    let available = if measured > 0. {
+        measured
+    } else {
+        ui.window_size().0
+    };
     let factor = if actual {
         1.
     } else {
@@ -1896,8 +1959,16 @@ fn code_header(ui: &mut Ui<'_>, language: &str, text: &str) {
             } else {
                 language
             };
-            ui.text(label).mono().text_size(12.).muted();
-            ui.spacer();
+            let shown = ui
+                .text(label)
+                .mono()
+                .text_size(12.)
+                .muted()
+                .w_fill()
+                .truncate()
+                .response();
+            let font = cpui::Font::new(cpui::FontKind::Mono, ui.theme().text_size(12.));
+            assets::tooltip_if_clipped(ui, &shown, label, font, shown.rect().w);
             let copied = ui.local("copied", || None::<Instant>);
             let since = copied.map(|at| at.elapsed());
             let confirming =
@@ -2054,12 +2125,17 @@ fn paint_block_sized(
         Block::Thought(text) => {
             ui.collapsible(crate::assets::t("item.thought"))
                 .children(|ui| {
-                    ui.text(text).text_sm().muted().selectable();
+                    ui.text(text).text_sm().muted().w_fill().selectable();
                 });
         }
         Block::Table(cells, header) => {
+            // Rows without the shared Markdown table layout still need explicit
+            // column widths. An unbroken token otherwise sizes the entire row.
             let mut link = None;
-            ui.row()
+            let column =
+                (ui.available_width() / cells.len().max(1) as f32).max(6. * size * 0.9 + 24.);
+            ui.scroll()
+                .flex_row()
                 .w_fill()
                 .gap(0)
                 .bg(if *header {
@@ -2069,7 +2145,7 @@ fn paint_block_sized(
                 })
                 .children(|ui| {
                     for cell in cells {
-                        ui.column().w_fill().px(12).py(6.4).children(|ui| {
+                        ui.column().w(column).px(12).py(6.4).children(|ui| {
                             if let Some(clicked) = runs(ui, cell, size * 0.9, *header, math, font) {
                                 link = Some(clicked);
                             }
@@ -2099,13 +2175,17 @@ fn paint_block_sized(
                         });
                 }
                 image => {
-                    ui.row().w_fill().justify_center().children(|ui| {
+                    ui.column().w_fill().items_center().children(|ui| {
                         if let Some(image) = image {
                             ui.image(&image.bitmap)
                                 .size(image.width, image.height)
                                 .aria_label(src);
                         } else {
-                            ui.text(src).mono().selectable();
+                            ui.text(src)
+                                .mono()
+                                .w_fill()
+                                .text_align(cpui::Align::Center)
+                                .selectable();
                         }
                     });
                 }
@@ -2117,7 +2197,8 @@ fn paint_block_sized(
                 .frame(Instant::now(), ui.waker())
                 .map(|(bitmap, _)| bitmap.size())
                 .unwrap_or((224, 20));
-            let factor = (224. / width.max(1) as f32)
+            let limit = (ui.available_width() - 2.).clamp(1., 224.);
+            let factor = (limit / width.max(1) as f32)
                 .min(160. / height.max(1) as f32)
                 .min(1.);
             let clicked = ui.row().w_fill().justify_end().children(|ui| {
@@ -2127,15 +2208,51 @@ fn paint_block_sized(
                     .rounded(12)
                     .border(1, assets::color(&palette["border"]))
                     .overflow_hidden()
-                    .children(|ui| draw_picture(ui, pic, false, 160., Some(224.)))
+                    .children(|ui| draw_picture(ui, pic, false, 160., Some(limit)))
             });
             if clicked {
                 return Some(PaintAction::Picture(pic.clone()));
             }
         }
         Block::Request(_) | Block::TurnEnd => {}
+        Block::Note(text) if text.starts_with("Handoff · quoted history\n") => {
+            let label = if assets::t("common.close") == "关闭" {
+                "交接记录"
+            } else {
+                "Quoted handoff"
+            };
+            ui.collapsible(label).children(|ui| {
+                let page = ui.local("handoff-page", || 0usize);
+                let mut next = page;
+                let mut lines = text.lines().skip(1 + page * 4);
+                for row in lines.by_ref().take(4) {
+                    if let Ok([source, kind, body]) = serde_json::from_str::<[String; 3]>(row) {
+                        ui.text(format!("{source} · {kind}"))
+                            .text_sm()
+                            .muted()
+                            .w_fill();
+                        ui.text(body).text_sm().selectable().w_fill();
+                    }
+                }
+                let more = lines.next().is_some();
+                if page > 0 || more {
+                    ui.row().gap(6).items_center().children(|ui| {
+                        if ui.button("←").ghost().small().disabled(page == 0).clicked() {
+                            next = page.saturating_sub(1);
+                        }
+                        ui.text((page + 1).to_string()).text_sm().muted();
+                        if ui.button("→").ghost().small().disabled(!more).clicked() {
+                            next = page + 1;
+                        }
+                    });
+                }
+                if next != page {
+                    ui.local_mut("handoff-page", || 0usize, |value| *value = next);
+                }
+            });
+        }
         Block::Note(text) | Block::Tool(text) => {
-            ui.text(text).text_sm().muted().selectable();
+            ui.text(text).text_sm().muted().w_fill().selectable();
         }
         Block::Notice(level, text) => notice_row(ui, *level, text),
         Block::Live(text) => {
@@ -2434,24 +2551,12 @@ impl App for Conversation {
                 assets::theme(&self.product.prefs, true),
             );
             assets::set_current(&self.product.prefs, ui.theme().is_dark());
-            ui.column().fill().center().gap(12).children(|ui| {
-                ui.spinner().size(20);
-                ui.text(assets::t("common.loading")).muted();
-                if !self.status.is_empty() {
-                    ui.text(&self.status).w(480).selectable();
-                    if ui.button(assets::t("common.retry")).clicked() {
-                        if self.draft_error().is_some() {
-                            self.retry_drafts();
-                        } else {
-                            self.initialize();
-                        }
-                    }
-                }
-            });
+            self.launch_progress(ui, self.awaiting_last_thread());
             self.dialogs(ui);
             chrome::controls(ui);
             return;
         }
+        self.restore_last_thread();
         self.render(ui);
         self.draft_timer(ui);
         self.trace_startup_frame();
@@ -2520,13 +2625,19 @@ impl Conversation {
                     Some("full") => width,
                     _ => 736.,
                 };
-                let before = workspace::chat_width(
+                let ordinary = workspace::chat_width(
                     width,
                     max,
                     self.product.prefs["workspaceChatWidth"]
                         .as_f64()
                         .map(|w| w as f32),
                 );
+                let markdown = self.workspace.markdown_open();
+                let before = if markdown {
+                    workspace::markdown_split(width, ordinary, self.workspace.markdown_chat_width)
+                } else {
+                    ordinary
+                };
                 let mut chat = before;
                 let (_, divider) = ui
                     .resizable(&mut chat)
@@ -2536,7 +2647,13 @@ impl Conversation {
                     .min_rest(340.)
                     .first(|ui| self.conversation(ui))
                     .second_with_response(|ui| self.workspace_ui(ui));
-                if divider.double_clicked() {
+                if markdown {
+                    if divider.double_clicked() {
+                        self.workspace.markdown_chat_width = None;
+                    } else if (chat - before).abs() > 0.01 {
+                        self.workspace.markdown_chat_width = Some(chat);
+                    }
+                } else if divider.double_clicked() {
                     self.pref("workspaceChatWidth", serde_json::Value::Null);
                 } else if (chat - before).abs() > 0.01 {
                     self.pane_pref("workspaceChatWidth", serde_json::json!(chat));
@@ -2556,6 +2673,52 @@ impl Conversation {
                 self.conversation(ui);
             }
         }
+    }
+    fn desktop_panels(&mut self, ui: &mut Ui<'_>) {
+        ui.column().fill().gap(0).children(|ui| {
+            ui.column().fill().gap(0).children(|ui| {
+                #[cfg(windows)]
+                if self.ssh.open {
+                    let mut height = self.ssh.height;
+                    let max = ssh::max_height(ui.window_size().1);
+                    let minimum = ssh::MIN_HEIGHT.min(max);
+                    let min_rest =
+                        (ui.window_size().1 - ssh::FOOTER - minimum).clamp(0., ssh::CHAT_ROOM);
+                    let (_, divider) = ui
+                        .resizable(&mut height)
+                        .vertical()
+                        .size_second()
+                        .divider_width(0.)
+                        .resize_on_release()
+                        .aria_label(assets::t("ssh.resize"))
+                        .keyboard_step(24.)
+                        .min(minimum)
+                        .max(max)
+                        .min_rest(min_rest)
+                        .first_with_size(|ui, shown| {
+                            self.ssh.shown_height = shown;
+                            ui.global_key("desktop-content", |ui| self.desktop_content(ui))
+                        })
+                        .second_with_response(|ui| self.ssh_ui(ui));
+                    let next = if divider.double_clicked() {
+                        ssh::DEFAULT_HEIGHT
+                    } else {
+                        height
+                    };
+                    if next != self.ssh.height {
+                        ui.request_repaint_after(std::time::Duration::ZERO);
+                    }
+                    self.ssh.height = next;
+                } else {
+                    self.ssh.focused = false;
+                    ui.global_key("desktop-content", |ui| self.desktop_content(ui));
+                }
+                #[cfg(not(windows))]
+                ui.global_key("desktop-content", |ui| self.desktop_content(ui));
+            });
+            #[cfg(windows)]
+            self.ssh_footer(ui);
+        });
     }
     fn render(&mut self, ui: &mut Ui<'_>) {
         self.expire_sessions();
@@ -2594,71 +2757,32 @@ impl Conversation {
             ui.set_zoom(zoom);
         }
         let collapsed = self.product.prefs["sidebarCollapsed"] == true;
-        let before = if collapsed {
-            48.
+        // Settings owns the navigation column until Back. Leave the project
+        // sidebar's width, collapsed state and active conversation intact.
+        if self.product.settings_page.is_some() {
+            self.desktop_panels(ui);
         } else {
-            self.product.prefs["sidebarWidth"].as_f64().unwrap_or(256.) as f32
-        };
-        // The stored sidebar width includes its one-pixel border.
-        let mut sidebar = before - 1.;
-        let (_, divider) = ui
-            .resizable(&mut sidebar)
-            .divider_width(1.)
-            .resize_on_release()
-            .min(if collapsed { 47. } else { 199. })
-            .max(if collapsed { 47. } else { 419. })
-            .min_rest(480.)
-            .first(|ui| self.sidebar(ui))
-            .second_with_response(|ui| {
-                ui.column().fill().gap(0).children(|ui| {
-                    ui.column().fill().gap(0).children(|ui| {
-                        #[cfg(windows)]
-                        if self.ssh.open {
-                            let mut height = self.ssh.height;
-                            let max = ssh::max_height(ui.window_size().1);
-                            let minimum = ssh::MIN_HEIGHT.min(max);
-                            let min_rest = (ui.window_size().1 - ssh::FOOTER - minimum)
-                                .clamp(0., ssh::CHAT_ROOM);
-                            let (_, divider) = ui
-                                .resizable(&mut height)
-                                .vertical()
-                                .size_second()
-                                .divider_width(0.)
-                                .resize_on_release()
-                                .aria_label(assets::t("ssh.resize"))
-                                .keyboard_step(24.)
-                                .min(minimum)
-                                .max(max)
-                                .min_rest(min_rest)
-                                .first_with_size(|ui, shown| {
-                                    self.ssh.shown_height = shown;
-                                    ui.global_key("desktop-content", |ui| self.desktop_content(ui))
-                                })
-                                .second_with_response(|ui| self.ssh_ui(ui));
-                            let next = if divider.double_clicked() {
-                                ssh::DEFAULT_HEIGHT
-                            } else {
-                                height
-                            };
-                            if next != self.ssh.height {
-                                ui.request_repaint_after(std::time::Duration::ZERO);
-                            }
-                            self.ssh.height = next;
-                        } else {
-                            self.ssh.focused = false;
-                            ui.global_key("desktop-content", |ui| self.desktop_content(ui));
-                        }
-                        #[cfg(not(windows))]
-                        ui.global_key("desktop-content", |ui| self.desktop_content(ui));
-                    });
-                    #[cfg(windows)]
-                    self.ssh_footer(ui);
-                });
-            });
-        if divider.double_clicked() {
-            self.pref("sidebarWidth", serde_json::json!(256));
-        } else if !collapsed && (sidebar + 1. - before).abs() > 0.01 {
-            self.pane_pref("sidebarWidth", serde_json::json!(sidebar + 1.));
+            let before = if collapsed {
+                48.
+            } else {
+                self.product.prefs["sidebarWidth"].as_f64().unwrap_or(256.) as f32
+            };
+            // The stored sidebar width includes its one-pixel border.
+            let mut sidebar = before - 1.;
+            let (_, divider) = ui
+                .resizable(&mut sidebar)
+                .divider_width(1.)
+                .resize_on_release()
+                .min(if collapsed { 47. } else { 199. })
+                .max(if collapsed { 47. } else { 419. })
+                .min_rest(480.)
+                .first(|ui| self.sidebar(ui))
+                .second_with_response(|ui| self.desktop_panels(ui));
+            if divider.double_clicked() {
+                self.pref("sidebarWidth", serde_json::json!(256));
+            } else if !collapsed && (sidebar + 1. - before).abs() > 0.01 {
+                self.pane_pref("sidebarWidth", serde_json::json!(sidebar + 1.));
+            }
         }
         self.dialogs(ui);
         self.child_sheet(ui);
@@ -2718,7 +2842,10 @@ impl Conversation {
                 self.product.find_open = true;
                 ui.request_repaint_after(std::time::Duration::ZERO);
             }
-            if !overlay && ui.shortcut_pressed(cpui::Shortcut::command('b')) {
+            if !overlay
+                && self.product.settings_page.is_none()
+                && ui.shortcut_pressed(cpui::Shortcut::command('b'))
+            {
                 self.pref("sidebarCollapsed", serde_json::json!(!collapsed));
                 ui.request_repaint_after(std::time::Duration::ZERO);
             }

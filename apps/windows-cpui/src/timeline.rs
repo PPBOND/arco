@@ -1773,8 +1773,7 @@ mod tests {
     }
 
     #[test]
-    fn released_softbreak_selection_keeps_exact_copy_and_detaches_instead_of_jumping_to_repeated_text()
-     {
+    fn released_softbreak_selection_maps_the_original_prefix_without_jumping_to_repeated_text() {
         for repeated in [false, true] {
             let mut timeline = Timeline::default();
             timeline.set(item(1, true, ""));
@@ -1794,7 +1793,9 @@ mod tests {
             timeline.set(item(1, false, source));
             let (mapped, copied) =
                 timeline.selection_update(Some((selected, false)), Some(selected));
-            assert_eq!(mapped, Some(None));
+            // The canonical form now contains the same newline as the live text.
+            // The selection must stay on the first occurrence even with a repeated suffix.
+            assert_eq!(mapped, Some(Some(range([1, 0, 0], 0, [1, 0, 0], 10))));
             assert_eq!(copied.as_deref(), Some("alpha\nbeta"));
             assert_eq!(timeline.selection_snapshot_builds, 1);
         }

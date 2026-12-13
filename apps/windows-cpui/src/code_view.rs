@@ -258,20 +258,18 @@ fn spans(syntax: &mut crate::syntax::Code, text: &str) -> Vec<Run> {
         _ => Vec::new(),
     }
 }
-pub(crate) fn paint(ui: &mut Ui<'_>, runs: &[Run]) {
-    paint_response(ui, runs);
-}
-pub(crate) fn paint_response(ui: &mut Ui<'_>, runs: &[Run]) -> cpui::Response {
-    paint_inner(ui, runs, None, 20.)
+pub(crate) fn paint(ui: &mut Ui<'_>, runs: &[Run], width: cpui::Sizing) -> cpui::Response {
+    paint_inner(ui, runs, None, 20., width)
 }
 pub(crate) fn paint_at(ui: &mut Ui<'_>, runs: &[Run], size: f32, line_height: f32) {
-    paint_inner(ui, runs, Some(size), line_height);
+    paint_inner(ui, runs, Some(size), line_height, cpui::Sizing::FILL);
 }
 fn paint_inner(
     ui: &mut Ui<'_>,
     runs: &[Run],
     size: Option<f32>,
     line_height: f32,
+    width: cpui::Sizing,
 ) -> cpui::Response {
     let theme = ui.theme();
     let dark = theme.is_dark();
@@ -290,7 +288,7 @@ fn paint_inner(
                 rich.text(" ");
             }
         })
-        .w_fill()
+        .w(width)
         .font(FontKind::Mono)
         .line_height(line_height)
         .selectable();

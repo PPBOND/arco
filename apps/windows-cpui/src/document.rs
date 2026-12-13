@@ -9,6 +9,8 @@ use std::{
 
 #[path = "image_worker.rs"]
 mod image_worker;
+#[path = "document_outline.rs"]
+mod outline;
 #[path = "document_stream.rs"]
 pub(crate) mod stream;
 
@@ -23,6 +25,8 @@ pub struct Run {
     pub link: Option<String>,
     pub role: Option<u8>,
     pub heading: bool,
+    /// A literal record label, such as a section number in an exported outline.
+    pub annotation: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -455,7 +459,7 @@ fn settle_markup<I>(blocks: &mut [Block<I>]) {
         });
         if let Block::Markup { layout, .. } = &mut blocks[index] {
             layout.continuing = continuing;
-            layout.before = before;
+            layout.before = layout.before.or(before);
             if quotes_continue {
                 layout.inner_before = before.unwrap_or(0.);
                 layout.before = Some(0.);
@@ -713,14 +717,24 @@ pub(crate) fn prepare(kind: ItemKind) -> Vec<PreparedBlock> {
     match kind {
         ItemKind::AgentMessage { text, .. } => markdown_impl(&text, false, None).0,
         ItemKind::UserMessage { mut content } => {
+            let mut context = None;
+            if let Some(ContentBlock::Text { text }) = content.first_mut()
+                && let Some((quotes, body)) = arco_proto::conversation::split_handoff(text)
+            {
+                context = Some(Block::Note(format!("Handoff · quoted history\n{quotes}")));
+                *text = body.to_owned();
+                if text.is_empty() {
+                    content.remove(0);
+                }
+            }
             content.sort_by_key(|part| match part {
                 ContentBlock::Image { .. } => 0,
                 ContentBlock::File { .. } => 1,
                 ContentBlock::Text { .. } => 2,
             });
-            content
+            context
                 .into_iter()
-                .map(|part| match part {
+                .chain(content.into_iter().map(|part| match part {
                     ContentBlock::Text { text } => Block::User(text),
                     ContentBlock::Image {
                         mime_type,
@@ -747,14 +761,15 @@ pub(crate) fn prepare(kind: ItemKind) -> Vec<PreparedBlock> {
                             (None, _) => Block::Note("Image attachment unavailable".into()),
                         }
                     }
-                    ContentBlock::File { name, path } => Block::Note(
-                        name.filter(|name| !name.trim().is_empty())
-                            .unwrap_or_else(|| {
+                    ContentBlock::File { name, path } => {
+                        Block::Note(name.filter(|name| !name.trim().is_empty()).unwrap_or_else(
+                            || {
                                 let path = path.trim_end_matches(['/', '\\']);
                                 path.rsplit(['/', '\\']).next().unwrap_or(path).to_owned()
-                            }),
-                    ),
-                })
+                            },
+                        ))
+                    }
+                }))
                 .collect()
         }
         ItemKind::ToolCall(call) => vec![Block::Tool(call.title)],
@@ -1083,6 +1098,25 @@ fn markdown_impl<I>(
                 header = false;
             }
             Event::End(TagEnd::Heading(_) | TagEnd::Paragraph | TagEnd::Item) => {
+                if review
+                    && matches!(event, Event::End(TagEnd::Paragraph))
+                    && structure.path.is_empty()
+                    && runs.iter().any(|r| r.text == "\n")
+                {
+                    outline::compact(&mut runs);
+                } else if !review
+                    && matches!(event, Event::End(TagEnd::Paragraph))
+                    && previews.is_empty()
+                    && !heading
+                {
+                    outline::paragraph(
+                        &mut runs,
+                        size,
+                        &mut out,
+                        &mut structure,
+                        &mut table_ranges,
+                    );
+                }
                 flush(&mut runs, &mut out, size, &mut previews, &mut structure);
                 size = crate::typography::BODY;
                 bold = false;
@@ -1128,12 +1162,7 @@ fn markdown_impl<I>(
                 ..Default::default()
             }),
             Event::SoftBreak | Event::HardBreak => runs.push(Run {
-                text: if matches!(event, Event::SoftBreak) {
-                    " "
-                } else {
-                    "\n"
-                }
-                .into(),
+                text: "\n".into(),
                 bold,
                 italic,
                 strike,
@@ -1467,7 +1496,7 @@ mod markdown_review_tests {
             "alpha\nbeta  \ngamma\n\n# Heading\n\nAfter heading\n\n> First quote\n>\n> Second quote\n",
         );
         assert_eq!(blocks.len(), 5);
-        assert_eq!(paragraph(&blocks[0]), "alpha beta\ngamma");
+        assert_eq!(paragraph(&blocks[0]), "alpha\nbeta\ngamma");
         assert_eq!(ranges[0], (1, 3));
         assert_eq!(block_gap(&blocks[0], &blocks[1]), 20.);
         assert_eq!(block_gap(&blocks[1], &blocks[2]), 10.4);

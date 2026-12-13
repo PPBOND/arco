@@ -3,6 +3,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use arco_agent_api::AgentError;
 use arco_proto::rpc::ErrorCode;
 
+mod conversation;
 pub mod files;
 mod git;
 mod history;

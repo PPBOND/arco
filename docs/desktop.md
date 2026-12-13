@@ -82,11 +82,22 @@ APPIMAGE_EXTRACT_AND_RUN=1 xvfb-run -a node .github/scripts/smoke-appimage.mjs p
 
 The [multi-platform workflow](../.github/workflows/release.yml) has its own build matrix and signing options. Inspect its targets and SDK setup before dispatch. The Windows signing steps above use the maintainer's local key.
 
+## Reopening a conversation
+
+Windows remembers the last successfully displayed main conversation in
+`native-drafts-v1/last-thread` under the active Arco home. The background
+writer stores only the full thread ID, including its agent profile. On the
+first visible launch, Arco requests its newest history page directly.
+An explicit navigation or a new chat takes priority. Deleted conversations
+return to the empty view. The browser keeps its own per-client selection.
+
 ## Icons
 
-Run these commands from `apps/desktop` after changing `icon.svg`.
+Use a square PNG of at least 1024 px for `apps/desktop/icon.png`. From `apps/desktop`, regenerate the platform icons, browser favicon and README banner with Node.js. Sharp is only needed when updating the artwork.
 
 ```sh
-pnpm dlx @resvg/resvg-js-cli --fit-width 1024 icon.svg icon.png
-pnpm dlx @tauri-apps/cli icon icon.png -o src-tauri/icons
+npm install --no-save --no-package-lock sharp@0.34.5
+node generate-icons.cjs
 ```
+
+Rebuild the web client before compiling the desktop executable so paired devices receive the same icon.

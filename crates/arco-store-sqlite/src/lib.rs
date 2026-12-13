@@ -6,12 +6,12 @@
 //! The app's own `-shm` is opened read-only (`readonly_shm=1`), so its contents are never touched.
 
 use std::{
-    ffi::{CStr, c_char, c_int},
+    ffi::{c_char, c_int, CStr},
     path::{Path, PathBuf},
     sync::OnceLock,
 };
 
-use rusqlite::{Connection, OpenFlags, ffi};
+use rusqlite::{ffi, Connection, OpenFlags};
 
 const VFS_NAME: &CStr = c"arco-readonly";
 

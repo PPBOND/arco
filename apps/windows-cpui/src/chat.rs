@@ -4,6 +4,516 @@ use cpui::{Key, Ui};
 use serde_json::json;
 use std::time::{Duration, Instant};
 
+#[derive(Default)]
+pub(crate) struct SwitchMenu {
+    // None opens the native picker, an empty ID lists agents, other IDs list models.
+    page: Option<String>,
+    search: String,
+    // Set before requesting provider options. An empty reply must not restart discovery.
+    prepared_for: Option<String>,
+    pub(crate) owner: String,
+    pub(crate) generation: u64,
+    pub(crate) request: u64,
+    pub(crate) loading: bool,
+    pub(crate) targets: Vec<arco_proto::conversation::Target>,
+    pub(crate) error: String,
+}
+
+pub(crate) fn switch_row_link(
+    ui: &mut Ui<'_>,
+    label: &str,
+    detail: &str,
+    icon: &str,
+    agent: bool,
+) -> bool {
+    let muted = ui.theme().muted_foreground;
+    let mark = assets::icon_color_at(ui, icon, agent, muted, 16.);
+    let next = assets::icon_color_at(ui, "chevron-right", false, muted, 14.);
+    ui.action_row(label, None, |ui, response| {
+        let color = if response.hovered() {
+            assets::color(&assets::current_palette()["accent"])
+        } else {
+            muted.alpha(0.)
+        };
+        ui.row()
+            .w_fill()
+            .h(if detail.is_empty() { 34 } else { 46 })
+            .px(8)
+            .gap(9)
+            .items_center()
+            .rounded(6)
+            .bg(color)
+            .children(|ui| {
+                ui.image(&mark).size(16, 16);
+                ui.column().w_fill().gap(1).children(|ui| {
+                    ui.text(label)
+                        .text_size(13.)
+                        .font_medium()
+                        .truncate()
+                        .w_fill();
+                    if !detail.is_empty() {
+                        ui.text(detail).text_size(11.).muted().truncate().w_fill();
+                    }
+                });
+                if icon != "arrow-left" {
+                    ui.image(&next).size(14, 14);
+                }
+            });
+    })
+    .clicked()
+}
+
+impl Conversation {
+    pub(crate) fn request_switch_targets(&mut self, prepare: Option<String>) {
+        let cwd = self
+            .product
+            .thread
+            .as_ref()
+            .and_then(|t| t.cwd.clone())
+            .unwrap_or_default();
+        let state = &mut self.product.switch_menu;
+        state.owner = self.selected.clone();
+        state.generation = self.generation;
+        state.request += 1;
+        let request = state.request;
+        if let Some(id) = &prepare {
+            state.prepared_for = Some(id.clone());
+        }
+        state.error.clear();
+        state.loading = false;
+        if cwd.is_empty() {
+            state.error = if assets::language(&self.product.prefs).starts_with("zh") {
+                "此会话没有工作目录"
+            } else {
+                "No workspace for this conversation"
+            }
+            .into();
+            return;
+        }
+        state.loading = true;
+        if let Some(id) = prepare {
+            self.rpc(
+                "agents.options",
+                json!({"agentId":id,"cwd":cwd,"prepare":true}),
+                Pending::PrepareSwitch(request),
+            );
+        } else {
+            self.rpc(
+                "conversations.targets",
+                json!({"cwd":cwd}),
+                Pending::SwitchTargets(request),
+            );
+        }
+    }
+
+    fn open_switch_menu(&mut self) {
+        let state = &mut self.product.switch_menu;
+        state.page = Some(String::new());
+        state.prepared_for = None;
+        state.search.clear();
+        state.targets.clear();
+        self.request_switch_targets(None);
+    }
+
+    fn switch_menu_ui(&mut self, ui: &mut Ui<'_>, direct: bool, look: &PickerLook) {
+        let zh = assets::language(&self.product.prefs).starts_with("zh");
+        let agents: Vec<_> = self
+            .product
+            .usable_agents()
+            .map(|agent| {
+                (
+                    agent.id.clone(),
+                    agent.name.clone(),
+                    agent.auth.account.clone(),
+                    agent.auth.state,
+                )
+            })
+            .collect();
+        let current = self
+            .product
+            .thread
+            .as_ref()
+            .map(|t| t.agent_id.as_str())
+            .unwrap_or_default();
+        let busy = self.product.pending_sends.contains(&self.selected)
+            || self.product.recovery.contains_key(&self.selected)
+            || self
+                .product
+                .pending
+                .values()
+                .any(|p| matches!(p,Pending::RoutePreview(id,_) if id==&self.selected));
+        let tr = |cn: &'static str, en: &'static str| if zh { cn } else { en };
+        let draft_target = self.product.routes.get(&self.selected).map(|r| &r.target);
+        let native_model = self
+            .product
+            .thread
+            .as_ref()
+            .and_then(|t| t.model.as_deref());
+        let width = picker_width(ui).min(360.);
+        let state = &mut self.product.switch_menu;
+        if state.owner != self.selected || state.generation != self.generation {
+            return;
+        }
+        let page = state.page.clone().unwrap_or_default();
+        let mut picked = None;
+        let mut prepare = None;
+        let can_restore = self
+            .product
+            .routes
+            .get(&self.selected)
+            .is_some_and(|s| !s.query.1.is_empty());
+        let mut restore = false;
+        let mut reload = false;
+        ui.column().w_fill().p(5).gap(2).children(|ui| {
+            if busy {
+                ui.text(if zh {
+                    "当前消息正在处理，请稍后再切换"
+                } else {
+                    "A message is pending"
+                })
+                .text_sm()
+                .w_fill();
+                return;
+            }
+            if page.is_empty() {
+                if !direct
+                    && switch_row_link(
+                        ui,
+                        if zh { "返回模型" } else { "Back to models" },
+                        "",
+                        "arrow-left",
+                        false,
+                    )
+                {
+                    state.page = None;
+                }
+
+                ui.menu_label(if zh {
+                    "切换智能体"
+                } else {
+                    "Switch agent"
+                });
+                ui.scroll().w_fill().max_h(300).children(|ui| {
+                    for (id, name, account, auth) in &agents {
+                        let mut detail = account.clone().unwrap_or_default();
+                        if id != current
+                            && !state.loading
+                            && !state.targets.iter().any(|t| t.agent_id == *id)
+                        {
+                            if !detail.is_empty() {
+                                detail.push_str(" · ");
+                            }
+                            detail.push_str(tr(
+                                "首次打开可能启动智能体",
+                                "May start agent on first open",
+                            ));
+                        }
+                        let badge = if draft_target.is_some_and(|t| t.agent_id == *id) {
+                            tr("已选择", "Selected")
+                        } else if id == current {
+                            tr("当前", "Current")
+                        } else {
+                            ""
+                        };
+                        if !badge.is_empty() {
+                            if !detail.is_empty() {
+                                detail.push_str(" · ");
+                            }
+                            detail.push_str(badge);
+                        }
+                        if *auth == arco_proto::AuthState::Required {
+                            let icon = assets::icon_color_at(
+                                ui,
+                                id,
+                                true,
+                                ui.theme().muted_foreground,
+                                16.,
+                            );
+                            ui.menu_item(name)
+                                .icon(&icon)
+                                .description(assets::t("composer.needsSignIn"))
+                                .disabled(true)
+                                .clicked();
+                        } else if ui.key(("switch-agent", id), |ui| {
+                            switch_row_link(ui, name, &detail, id, true)
+                        }) {
+                            if id == current && !direct {
+                                state.page = None;
+                            } else {
+                                state.page = Some(id.clone());
+                                state.search.clear();
+                                if state.prepared_for.as_ref().is_some_and(|p| p != id) {
+                                    state.request += 1;
+                                    state.loading = false;
+                                    state.error.clear();
+                                    state.prepared_for = None;
+                                }
+                            }
+                        }
+                    }
+                    if agents.is_empty() {
+                        ui.text(if zh {
+                            "暂无可用智能体，请检查设置"
+                        } else {
+                            "No available agents. Check settings."
+                        })
+                        .text_sm()
+                        .w_fill();
+                    }
+                });
+                if can_restore {
+                    ui.separator();
+                    let undo = assets::icon_color_at(
+                        ui,
+                        "undo-2",
+                        false,
+                        ui.theme().muted_foreground,
+                        14.,
+                    );
+                    if ui
+                        .button(tr("撤销 @ 选择", "Restore @ mention"))
+                        .icon(&undo)
+                        .icon_size(14.)
+                        .small()
+                        .ghost()
+                        .clicked()
+                    {
+                        restore = true;
+                        ui.close_popover();
+                    }
+                }
+            } else {
+                let Some((_, name, account, auth)) = agents.iter().find(|a| a.0 == page) else {
+                    state.page = Some(String::new());
+                    return;
+                };
+                let models: Vec<_> = state
+                    .targets
+                    .iter()
+                    .filter(|m| m.agent_id == page)
+                    .collect();
+                let profile = models
+                    .first()
+                    .and_then(|m| m.account.as_deref())
+                    .or(account.as_deref());
+                let mark = assets::icon_color_at(ui, &page, true, look.strong, 16.);
+                let back = assets::icon_color_at(ui, "arrow-left", false, look.secondary, 14.);
+                let close = assets::icon_color_at(ui, "x", false, look.secondary, 14.);
+                ui.row()
+                    .w_fill()
+                    .items_center()
+                    .px(3)
+                    .py(3)
+                    .gap(7)
+                    .children(|ui| {
+                        let previous = tr("返回智能体", "Back to agents");
+                        if ui
+                            .button(previous)
+                            .ghost()
+                            .small()
+                            .icon(&back)
+                            .icon_size(14.)
+                            .icon_only()
+                            .tooltip(previous)
+                            .clicked()
+                        {
+                            state.page = Some(String::new());
+                            state.search.clear();
+                        }
+                        ui.text(name).font_medium().text_size(14.).truncate();
+                        if let Some(profile) = profile.filter(|a| !a.is_empty() && width > 300.) {
+                            ui.row()
+                                .max_w((width * 0.36).floor())
+                                .rounded(10)
+                                .bg(look.strong.alpha(0.055))
+                                .px(8)
+                                .py(3)
+                                .children(|ui| {
+                                    ui.text(profile).text_size(11.).muted().truncate();
+                                });
+                        }
+                        ui.spacer();
+                        let done = tr("关闭模型菜单", "Close model menu");
+                        if ui
+                            .button(done)
+                            .small()
+                            .ghost()
+                            .icon(&close)
+                            .icon_size(14.)
+                            .icon_only()
+                            .tooltip(done)
+                            .clicked()
+                        {
+                            ui.close_popover();
+                            return;
+                        }
+                    });
+                ui.separator();
+                if state.page.as_deref() != Some(page.as_str()) {
+                    return;
+                }
+                if *auth == arco_proto::AuthState::Required {
+                    ui.text(assets::t("composer.needsSignIn")).text_sm().muted();
+                    return;
+                }
+                if state.error.is_empty() && models.is_empty() {
+                    let tried = state.prepared_for.as_deref() == Some(page.as_str());
+                    if !state.loading && !tried {
+                        prepare = Some(page.clone());
+                    }
+                    if state.loading || !tried {
+                        ui.column().w_fill().p(10).gap(10).children(|ui| {
+                            ui.row().w_fill().items_center().gap(8).children(|ui| {
+                                ui.image(&mark).size(16, 16);
+                                ui.text(tr("正在获取可用模型…", "Looking up available models…"))
+                                    .text_sm()
+                                    .muted();
+                            });
+                            for percent in [0.42, 0.6, 0.5] {
+                                ui.row()
+                                    .w_fill()
+                                    .h(22)
+                                    .items_center()
+                                    .gap(10)
+                                    .children(|ui| {
+                                        ui.column()
+                                            .w(16)
+                                            .h(16)
+                                            .rounded(8)
+                                            .bg(look.bar_off)
+                                            .children(|_| {});
+                                        ui.column()
+                                            .w(width * percent)
+                                            .h(9)
+                                            .rounded(4)
+                                            .bg(look.bar_off)
+                                            .children(|_| {});
+                                    });
+                            }
+                        });
+                    } else {
+                        ui.row().w_fill().items_center().p(8).gap(8).children(|ui| {
+                            ui.text(tr(
+                                "此智能体未返回可用模型",
+                                "No models reported by this agent",
+                            ))
+                            .text_sm()
+                            .muted()
+                            .w_fill();
+                            if ui.button(assets::t("common.retry")).small().clicked() {
+                                prepare = Some(page.clone());
+                            }
+                        });
+                    }
+                } else if state.error.is_empty() {
+                    if models.len() > 6 || !state.search.is_empty() {
+                        ui.column().p(4).w_fill().children(|ui| {
+                            ui.text_input(&mut state.search)
+                                .placeholder(assets::t("composer.searchModels"))
+                                .w_fill()
+                                .response();
+                        });
+                    }
+                    let query = state.search.trim().to_lowercase();
+                    let look = PickerLook {
+                        row: width - 26.,
+                        compact: true,
+                        meters: width >= 330.
+                            && models
+                                .iter()
+                                .any(|m| model_rating(&m.model, &m.label).is_some()),
+                        ..*look
+                    };
+                    picker_head(ui, &look, assets::t("composer.model"));
+                    let mut shown = 0;
+                    let mut caption = None;
+                    ui.scroll().w_fill().max_h(306).gap(0).children(|ui| {
+                        for model in models {
+                            if !query.is_empty()
+                                && !model.label.to_lowercase().contains(&query)
+                                && !model.model.to_lowercase().contains(&query)
+                            {
+                                continue;
+                            }
+                            let checked = draft_target.map_or_else(
+                                || current == page && native_model == Some(model.model.as_str()),
+                                |t| t == model,
+                            );
+                            let choice = arco_proto::ConfigChoice {
+                                value: model.model.clone(),
+                                name: model.label.clone(),
+                                description: None,
+                                group: None,
+                                danger: false,
+                            };
+                            let detail = if model.model.eq_ignore_ascii_case(&model.label) {
+                                ""
+                            } else {
+                                &model.model
+                            };
+                            let row =
+                                ui.key((&model.agent_id, &model.option_id, &model.model), |ui| {
+                                    picker_row(
+                                        ui,
+                                        &look,
+                                        &mark,
+                                        &choice,
+                                        PickerEntry::Model(detail),
+                                        checked,
+                                    )
+                                });
+                            if row.lit {
+                                caption = Some(model.model.as_str());
+                            }
+                            if row.chosen {
+                                picked = Some(model.clone());
+                                ui.close_popover();
+                            }
+                            shown += 1;
+                        }
+                        if shown == 0 {
+                            ui.text(assets::t("find.noResults")).text_sm().muted();
+                        }
+                    });
+                    ui.separator();
+                    picker_foot(
+                        ui,
+                        &look,
+                        caption
+                            .unwrap_or(tr("选择后，下次发送时切换", "Switches on your next send")),
+                        width - 10.,
+                    );
+                }
+            }
+            if !state.error.is_empty() {
+                ui.text(&state.error).text_sm().w_fill();
+                if ui.button(assets::t("common.retry")).small().clicked() {
+                    if !page.is_empty() {
+                        prepare = Some(page.clone());
+                    } else {
+                        reload = true;
+                    }
+                }
+            }
+        });
+        if restore && let Some(route) = self.product.routes.get_mut(&self.selected) {
+            route.undo = true;
+            self.product.focus_composer = true;
+            return;
+        }
+        if let Some(target) = picked {
+            self.product.routes.insert(
+                self.selected.clone(),
+                crate::completions::Selection::new(target, 0, String::new()),
+            );
+            self.mark_draft(&self.selected.clone());
+            self.product.focus_composer = true;
+        } else if reload || prepare.is_some() {
+            self.request_switch_targets(prepare);
+        }
+    }
+}
+
 pub(crate) struct DraftWarmup {
     generation: u64,
     agent: String,
@@ -280,6 +790,7 @@ struct PickerLook {
     row: f32,
     /// Whether the listed models carry speed, quality and cost meters.
     meters: bool,
+    compact: bool,
 }
 
 /// Three 40-pixel columns 8 apart, for the meters and their headings.
@@ -400,9 +911,9 @@ fn picker_row(
             };
             ui.row()
                 .w_fill()
-                .min_h(44)
+                .min_h(if look.compact { 34 } else { 44 })
                 .px(8)
-                .py(6)
+                .py(if look.compact { 4 } else { 6 })
                 .gap(10)
                 .items_center()
                 .rounded(6)
@@ -986,6 +1497,7 @@ fn access_control(
         bar_off: line.alpha(0.08),
         row: panel - 2. * (4. + 8.) - 4.,
         meters: false,
+        compact: false,
     };
     let mut picked = None;
     ui.popover(&trigger)
@@ -1094,8 +1606,208 @@ fn capitalized(text: &str) -> String {
         .unwrap_or_default()
 }
 
-/// A rate limit (`bar`) or the context window (a ring), filled by the share used, then `value`.
-/// `label` names it for assistive technology and `tip` gives the details.
+// Rate-limit windows are provider data. Keep them separate from the conversation budget.
+fn quota_parts(label: &str) -> (&str, &str) {
+    let s = label.trim();
+    let duration = |x: &str| {
+        let Some((unit, n)) = x.as_bytes().split_last() else {
+            return false;
+        };
+        matches!(*unit, b'h' | b'd' | b'm' | b'w')
+            && !n.is_empty()
+            && n.iter().all(u8::is_ascii_digit)
+    };
+    if let Some((group, span)) = s.strip_suffix(')').and_then(|v| v.rsplit_once(" ("))
+        && duration(span)
+    {
+        return (group.trim_end(), span);
+    }
+    ("", s)
+}
+
+fn quota_card(
+    ui: &mut Ui<'_>,
+    limits: &[arco_proto::RateLimit],
+    used: bool,
+    zh: bool,
+    width: f32,
+) -> Option<bool> {
+    let tr = |cn: &'static str, en: &'static str| if zh { cn } else { en };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |t| t.as_millis() as i64);
+    let mut groups = Vec::<(&str, Vec<(&str, &arco_proto::RateLimit)>)>::new();
+    for limit in limits {
+        let (group, span) = quota_parts(&limit.label);
+        if let Some((_, windows)) = groups.iter_mut().find(|(key, _)| *key == group) {
+            windows.push((span, limit));
+        } else {
+            groups.push((group, vec![(span, limit)]));
+        }
+    }
+    let mut view = used;
+    let theme = ui.theme();
+    let muted = theme.muted_foreground;
+    let dark = theme.is_dark();
+    let clock = assets::icon_color_at(ui, "history", false, muted, 12.);
+    let height = (ui.window_size().1 - 148.).clamp(102., 330.);
+    ui.column().w_fill().gap(7).children(|ui| {
+        ui.row().w_fill().items_center().gap(8).children(|ui| {
+            ui.text(tr("套餐额度", "Plan limits"))
+                .font_medium()
+                .text_size(13.);
+            ui.spacer();
+            let mut tabs = crate::settings::segmented_theme(ui);
+            tabs.font_size = 11.;
+            tabs.control_height = 24.;
+            ui.with_theme(tabs, |ui| {
+                ui.segmented(&mut view)
+                    .aria_label(tr("额度显示方式", "Display limits as"))
+                    .children(|group| {
+                        group.item(false, tr("剩余", "Left"));
+                        group.item(true, tr("已用", "Used"));
+                    })
+            });
+        });
+        ui.scroll().max_h(height).w_fill().gap(8).children(|ui| {
+            for (index, (group, rows)) in groups.into_iter().enumerate() {
+                if index > 0 {
+                    ui.separator();
+                }
+                ui.column().w_fill().gap(4).children(|ui| {
+                    if !group.is_empty() {
+                        let heading = if zh {
+                            match group {
+                                "Gemini Models" | "Gemini models" => "Gemini 系列",
+                                "Claude and GPT models" | "Claude and GPT Models" => {
+                                    "Claude 和 GPT 系列"
+                                }
+                                _ => group,
+                            }
+                        } else {
+                            group
+                        };
+                        ui.row().w_fill().gap(5).items_center().children(|ui| {
+                            let logos: &[&str] = match group {
+                                "Gemini Models" | "Gemini models" => &["gemini"],
+                                "Claude and GPT models" | "Claude and GPT Models" => {
+                                    &["claude", "codex"]
+                                }
+                                _ => &[],
+                            };
+                            for id in logos {
+                                let logo =
+                                    assets::icon_color_at(ui, id, true, theme.foreground, 14.);
+                                ui.image(&logo).size(14, 14);
+                            }
+                            ui.text(heading).font_medium().text_size(12.).w_fill();
+                        });
+                    }
+                    let columns =
+                        if width >= 270. && rows.iter().all(|(s, _)| s.chars().count() <= 8) {
+                            2
+                        } else {
+                            1
+                        };
+                    for chunk in rows.chunks(columns) {
+                        let has_reset = chunk.iter().any(|(_, limit)| limit.resets_at.is_some());
+                        ui.row().w_fill().gap(18).children(|ui| {
+                            for &(span, limit) in chunk {
+                                let value = if view {
+                                    limit.used_percent
+                                } else {
+                                    100. - limit.used_percent
+                                }
+                                .clamp(0., 100.)
+                                .round();
+                                let fill = if limit.used_percent >= 100. {
+                                    if dark { 0xfa7777 } else { 0xd84643 }
+                                } else if limit.used_percent >= 80. {
+                                    if dark { 0xf3ba62 } else { 0xcc7a1a }
+                                } else if dark {
+                                    0x72b6ff
+                                } else {
+                                    0x4987ed
+                                };
+                                let tint = cpui::Color::hex(fill);
+                                let reset =
+                                    crate::settings::agents::limit_reset(limit.resets_at, now);
+                                let window = if zh {
+                                    match span {
+                                        "7d" => "7 天",
+                                        "5h" => "5 小时",
+                                        "1d" => "1 天",
+                                        "24h" => "24 小时",
+                                        _ => span,
+                                    }
+                                } else {
+                                    span
+                                };
+                                ui.column().w_fill().gap(4).children(|ui| {
+                                    ui.row().w_fill().items_center().gap(6).children(|ui| {
+                                        ui.text(window).text_size(11.).muted().w_fill().truncate();
+                                        ui.text(format!("{value:.0}%"))
+                                            .text_size(13.)
+                                            .font_medium()
+                                            .text_color(if limit.used_percent >= 80. {
+                                                tint
+                                            } else {
+                                                theme.foreground
+                                            });
+                                    });
+                                    // A static track uses only the current reported fraction.
+                                    ui.canvas(cpui::Sizing::FILL, 4).paint(|p| {
+                                        let (w, h) = p.size();
+                                        p.rounded(
+                                            cpui::Rect::new(0., 0., w, h),
+                                            2.,
+                                            theme.foreground.alpha(0.085),
+                                        );
+                                        if value > 0. {
+                                            p.rounded(
+                                                cpui::Rect::new(
+                                                    0.,
+                                                    0.,
+                                                    (w * value as f32 / 100.).max(h).min(w),
+                                                    h,
+                                                ),
+                                                2.,
+                                                tint,
+                                            );
+                                        }
+                                    });
+                                    if has_reset {
+                                        ui.row().w_fill().items_center().gap(5).children(|ui| {
+                                            ui.image(&clock).size(12, 12);
+                                            ui.text(if reset.is_empty() {
+                                                tr("暂无重置时间", "No reset time")
+                                            } else {
+                                                reset.as_str()
+                                            })
+                                            .text_size(11.)
+                                            .muted()
+                                            .w_fill()
+                                            .truncate();
+                                        });
+                                    }
+                                    if let Some(detail) =
+                                        limit.detail.as_deref().filter(|v| !v.is_empty())
+                                    {
+                                        ui.text(detail).text_size(11.).muted().w_fill();
+                                    }
+                                });
+                            }
+                        });
+                    }
+                });
+            }
+        });
+    });
+    (view != used).then_some(view)
+}
+
+/// Match the bar to the displayed percentage. Return its anchor for the quota card.
+/// The context ring keeps its independent text tooltip.
 fn usage_meter(
     ui: &mut Ui<'_>,
     used: f32,
@@ -1104,7 +1816,7 @@ fn usage_meter(
     value: &str,
     label: &str,
     tip: &str,
-) {
+) -> Option<cpui::Response> {
     let palette = assets::current_palette();
     let hover = assets::color(&palette["accent"]);
     let track = assets::color(&palette["border"]);
@@ -1112,7 +1824,7 @@ fn usage_meter(
     let size = ui.theme().text_size(12.);
     let font = cpui::Font::ui(size).weight(cpui::FontWeight::MEDIUM);
     let value_width = ui.font_system().measure(font, value);
-    let icon = if bar { 14. } else { 12. };
+    let icon = if bar { 19. } else { 12. };
     // px-1.5 on both sides, the icon and a 4-pixel gap after it.
     let width = (12. + icon + 4. + value_width).ceil() + 1.;
     let used = used.clamp(0., 1.);
@@ -1134,10 +1846,28 @@ fn usage_meter(
                 .bg(background)
                 .children(|ui| {
                     if bar {
-                        ui.canvas(14, 12).paint(|p| {
-                            p.rounded(cpui::Rect::new(0., 4., 14., 4.), 2., track);
-                            let fill = (14. * used).max(if used > 0. { 2. } else { 0. });
-                            p.rounded(cpui::Rect::new(0., 4., fill, 4.), 2., color);
+                        ui.canvas(19, 12).paint(|p| {
+                            let ink = if used > 0. && color == muted {
+                                cpui::Color::hex(if p.theme().is_dark() {
+                                    0x55c6a3
+                                } else {
+                                    0x119170
+                                })
+                            } else {
+                                color
+                            };
+                            for i in 0..4 {
+                                let x = i as f32 * 5.;
+                                let fill = (4. * used - i as f32).clamp(0., 1.);
+                                p.rounded(cpui::Rect::new(x, 2., 3.5, 8.), 1.5, track);
+                                if fill > 0. {
+                                    p.rounded(
+                                        cpui::Rect::new(x, 2., (3.5 * fill).max(1.), 8.),
+                                        1.5,
+                                        ink,
+                                    );
+                                }
+                            }
                         });
                     } else {
                         ui.canvas(12, 12).paint(|p| {
@@ -1165,6 +1895,9 @@ fn usage_meter(
                 });
         }));
     });
+    if bar {
+        return meter;
+    }
     if let Some(meter) = meter {
         ui.tooltip(&meter, tip);
         // Clicked or pressed, the details stay open, for touch and the keyboard.
@@ -1180,6 +1913,7 @@ fn usage_meter(
                 });
             });
     }
+    None
 }
 
 fn append_path_hint(draft: &mut String, path: &str) {
@@ -1626,11 +2360,18 @@ impl Conversation {
             };
         let max_rows =
             (((height - reserve - line).max(0.) / advance).floor() as u32 + 1).clamp(1, 10);
-        let agent_id = self
-            .product
-            .thread
-            .as_ref()
-            .map(|thread| thread.agent_id.as_str())
+        let destination = self.product.routes.get(&selected);
+        let switching = destination.is_some();
+        let can_cancel = switching
+            && !self.product.pending_sends.contains(&selected)
+            && !self
+                .product
+                .pending
+                .values()
+                .any(|p| matches!(p,Pending::RoutePreview(id,_) if id==&selected));
+        let agent_id = destination
+            .map(|s| s.target.agent_id.as_str())
+            .or_else(|| self.product.thread.as_ref().map(|t| t.agent_id.as_str()))
             .unwrap_or(&self.product.agent);
         let agent_name = self
             .product
@@ -1785,8 +2526,9 @@ impl Conversation {
                             .px(16)
                             .pt(16)
                             .pb(4)
-                            .min_h(76)
+                            .min_h(if switching { 50 } else { 76 })
                             .children(|ui| {
+                                self.route_panel(ui, &mut draft, &mut draft_changed);
                                 self.completion_keys(ui);
                                 let alternate = ui.input().command;
                                 let enter = self.composer_owns_keys(ui)
@@ -1862,6 +2604,7 @@ impl Conversation {
                                 // Voice and the send options are 28-pixel small buttons, stop and
                                 // send are 32; each after the first follows a 6-pixel gap.
                                 let action_buttons = voice_width
+                                    + if can_cancel { 32. } else { 0. }
                                     + if running { 38. } else { 0. }
                                     + if show_send {
                                         38. + if can_steer { 34. } else { 0. }
@@ -1876,7 +2619,8 @@ impl Conversation {
                                         - action_buttons
                                         - 12.
                                         - (2. * 30. + composer_style::COMPACT_PLAN);
-                                    if spare < room
+                                    if !switching
+                                        && spare < room
                                         && composer_style::plan(&self.product.options).is_some()
                                     {
                                         room = room.min(spare.floor().max(96.));
@@ -1932,17 +2676,22 @@ impl Conversation {
                                                     .as_ref()
                                                     .and_then(|thread| thread.cwd.as_deref())
                                                     .unwrap_or(&self.product.cwd);
+                                                let file = assets::icon(ui, "file", false);
+                                                let terminal =
+                                                    assets::icon(ui, "square-terminal", false);
                                                 let mention = !cwd.is_empty()
                                                     && ui
                                                         .menu_item(assets::t(
                                                             "composer.mentionFile",
                                                         ))
+                                                        .icon(&file)
                                                         .clicked();
                                                 let command = !self.product.commands.is_empty()
                                                     && ui
                                                         .menu_item(assets::t(
                                                             "composer.slashCommand",
                                                         ))
+                                                        .icon(&terminal)
                                                         .clicked();
                                                 if mention || command {
                                                     let token = if mention { "@" } else { "/" };
@@ -1960,11 +2709,44 @@ impl Conversation {
                                                 }
                                             },
                                         );
-                                        self.option_controls(ui, (available - 30.).max(28.));
+                                        if !switching {
+                                            self.option_controls(ui, (available - 30.).max(28.));
+                                        }
                                     });
                                 ui.row().gap(6).items_center().children(|ui| {
                                     if let Some(chip) = &chip {
                                         self.model_chip(ui, chip, chip_width - 6.);
+                                    }
+                                    if can_cancel {
+                                        let label = if assets::language(&self.product.prefs)
+                                            .starts_with("zh")
+                                        {
+                                            "取消切换"
+                                        } else {
+                                            "Cancel switch"
+                                        };
+                                        let x = assets::icon_color_at(
+                                            ui,
+                                            "x",
+                                            false,
+                                            ui.theme().muted_foreground,
+                                            13.,
+                                        );
+                                        if ui
+                                            .button(label)
+                                            .icon(&x)
+                                            .icon_size(13.)
+                                            .icon_only()
+                                            .ghost()
+                                            .small()
+                                            .tooltip(label)
+                                            .clicked()
+                                        {
+                                            self.product.routes.remove(&selected);
+                                            self.mark_draft(&selected);
+                                            self.product.focus_composer = true;
+                                            send = false;
+                                        }
                                     }
                                     #[cfg(windows)]
                                     ui.with_theme(composer_style::controls(ui), |ui| {
@@ -2051,6 +2833,9 @@ impl Conversation {
                     .children(|ui| {
                         self.place_controls(ui, selected.is_empty());
                         self.usage_footer(ui);
+                        if !selected.is_empty() {
+                            self.usage_button(ui);
+                        }
                     });
             });
         draft_changed |= remove_review.is_some() || remove_attachment.is_some();
@@ -2073,6 +2858,9 @@ impl Conversation {
             && !send
             && !creating
             && !draft.trim().is_empty()
+            && !draft.trim_start().starts_with(['/', '@'])
+            && !self.product.completions.completing()
+            && !switching
             && selected == self.selected
         {
             self.warm_typed_draft();
@@ -2081,12 +2869,22 @@ impl Conversation {
         if draft_changed {
             self.mark_draft(&selected);
         }
-        if send {
+        // The editable body and attachments live in local frame state until restored above.
+        let approved = self.product.routes.get_mut(&selected).is_some_and(|route| {
+            if selected != self.selected {
+                route.approved = false;
+            }
+            route.approved
+        });
+        if (send || approved) && selected == self.selected {
             if let Some(mode) = send_mode {
                 self.send_draft_mode(Some(mode));
             } else {
                 self.send_draft();
             }
+        }
+        if let Some(route) = self.product.routes.get_mut(&selected) {
+            route.approved = false;
         }
         if stop {
             self.action("threads.interrupt", json!({"threadId":self.selected}));
@@ -2101,6 +2899,16 @@ impl Conversation {
             let thread = self.product.thread.as_ref();
             thread.map_or_else(|| self.product.agent.clone(), |t| t.agent_id.clone())
         };
+        let switchable = !new && self.product.thread.as_ref().is_some_and(|t| t.resumable);
+        if switchable && let Some(selection) = self.product.routes.get(selected) {
+            return Some(ModelChip {
+                agent: selection.target.agent_id.clone(),
+                model: selection.target.label.clone(),
+                effort: None,
+                new: false,
+                loading: false,
+            });
+        }
         let composer_style::Chip {
             model,
             effort: thought,
@@ -2139,6 +2947,16 @@ impl Conversation {
                     .clone()
             })
             .or_else(|| {
+                if switchable && thought.is_none() {
+                    return Some(
+                        if assets::language(&self.product.prefs).starts_with("zh") {
+                            "切换模型"
+                        } else {
+                            "Switch model"
+                        }
+                        .into(),
+                    );
+                }
                 (new || can_load || thought.is_some())
                     .then(|| name.unwrap_or_else(|| agent.clone()))
             })
@@ -2167,7 +2985,13 @@ impl Conversation {
         let palette = assets::current_palette();
         let hover = assets::color(&palette["accent"]);
         let muted = ui.theme().muted_foreground;
-        let foreground = ui.theme().foreground.alpha(0.8);
+        let switching = self.product.routes.contains_key(&self.selected);
+        let accent = assets::color(&palette["primary"]);
+        let foreground = if switching {
+            accent
+        } else {
+            ui.theme().foreground.alpha(0.8)
+        };
         let icon = assets::icon_color_at(ui, &chip.agent, true, muted, 14.);
         let chevron = assets::icon_color_at(ui, "chevron-down", false, muted.alpha(0.7), 12.);
         let label = chip.label();
@@ -2194,7 +3018,9 @@ impl Conversation {
         let model_width = model_width.min(text_room);
         ui.row().w(width).children(|ui| {
             trigger = Some(ui.action_row(&label, None, |ui, response| {
-                let background = if response.hovered() {
+                let background = if switching {
+                    accent.alpha(if response.hovered() { 0.14 } else { 0.075 })
+                } else if response.hovered() {
                     hover
                 } else {
                     hover.alpha(0.)
@@ -2228,10 +3054,34 @@ impl Conversation {
         let Some(trigger) = trigger else {
             return;
         };
-        if shortened {
+        if let Some(route) = self.product.routes.get(&self.selected) {
+            let target = &route.target;
+            ui.tooltip(
+                &trigger,
+                format!(
+                    "{} · {} · {} · {} · {}",
+                    target.label,
+                    target.model,
+                    target.option_id,
+                    target.agent_id,
+                    target.account.as_deref().unwrap_or("—")
+                ),
+            );
+        } else if shortened {
             ui.tooltip(&trigger, &label);
         }
         let parts = composer_style::chip(&self.product.options);
+        let enabled = !chip.new && self.product.thread.as_ref().is_some_and(|t| t.resumable);
+        let direct = enabled
+            && (self.product.routes.contains_key(&self.selected)
+                || (parts.model.is_none() && parts.effort.is_none() && parts.settings.is_empty()));
+        if trigger.clicked() {
+            self.product.switch_menu.page = direct.then(String::new);
+            self.product.switch_menu.search.clear();
+            if direct {
+                self.open_switch_menu();
+            }
+        }
         let options = std::mem::take(&mut self.product.options);
         let search_key = "composer-model".to_owned();
         let mut search = self.product.fields.remove(&search_key).unwrap_or_default();
@@ -2239,7 +3089,11 @@ impl Conversation {
             search.clear();
         }
         let mut changed = None;
-        let width = picker_width(ui);
+        let width = if enabled && self.product.switch_menu.page.is_some() {
+            picker_width(ui).min(360.)
+        } else {
+            picker_width(ui)
+        };
         let flyout = flyout_width(ui);
         let models = parts.model.map(|index| &options[index]);
         let mut catalog = std::mem::take(&mut self.product.model_catalog);
@@ -2269,6 +3123,7 @@ impl Conversation {
             bar_off: line.alpha(if dark { 0.1 } else { 0.08 }),
             row: width - 2. * (4. + 8.),
             meters,
+            compact: false,
         };
         // A model's caption: its short name, then what its brackets and the agent say of it.
         let caption = |choice: &arco_proto::ConfigChoice| {
@@ -2288,6 +3143,10 @@ impl Conversation {
                 .compact()
                 .children(|ui| {
                     ui.with_theme(inner, |ui| {
+                        if enabled && self.product.switch_menu.page.is_some() {
+                            self.switch_menu_ui(ui, direct, &look);
+                            return;
+                        }
                         let mut lit = None;
                         if let Some(index) = parts.model {
                             let option = &options[index];
@@ -2434,6 +3293,25 @@ impl Conversation {
                         if let Some(shown) = shown.filter(|shown| !shown.is_empty()) {
                             ui.separator();
                             picker_foot(ui, &look, &shown, width);
+                        }
+                        if enabled {
+                            ui.separator();
+                            let zh = assets::language(&self.product.prefs).starts_with("zh");
+                            ui.column().w_fill().p(4).children(|ui| {
+                                if switch_row_link(
+                                    ui,
+                                    if zh {
+                                        "切换智能体"
+                                    } else {
+                                        "Switch agent"
+                                    },
+                                    "",
+                                    "refresh-cw",
+                                    false,
+                                ) {
+                                    self.open_switch_menu();
+                                }
+                            });
                         }
                     });
                 });
@@ -2646,7 +3524,8 @@ impl Conversation {
             self.change_option(&id, &value);
         }
     }
-    fn usage_footer(&self, ui: &mut Ui<'_>) {
+    fn usage_footer(&mut self, ui: &mut Ui<'_>) {
+        let mut changed = None;
         let prefs = &self.product.prefs;
         let empty = arco_proto::ThreadUsage::default();
         let usage = if self.selected.is_empty() {
@@ -2694,46 +3573,9 @@ impl Conversation {
         let palette = assets::current_palette();
         ui.row().gap(2).items_center().children(|ui| {
             if show_limits {
-                // The tightest limit stands for all of them; the tooltip lists each.
+                // Format reset times and group windows only inside the visible card.
                 let tightest = (0..limits.len())
                     .max_by(|a, b| limits[*a].used_percent.total_cmp(&limits[*b].used_percent));
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0, |time| time.as_millis() as i64);
-                let details = limits
-                    .iter()
-                    .map(|limit| {
-                        let reset = crate::settings::agents::limit_reset(limit.resets_at, now);
-                        format!(
-                            "{}: {:.0}% {}{}{}",
-                            limit.label,
-                            if prefs["usageDisplay"] == "used" {
-                                limit.used_percent
-                            } else {
-                                100. - limit.used_percent
-                            },
-                            assets::text(
-                                prefs,
-                                if prefs["usageDisplay"] == "used" {
-                                    "settings.usageDisplay.used"
-                                } else {
-                                    "settings.usageDisplay.remaining"
-                                }
-                            ),
-                            limit
-                                .detail
-                                .as_ref()
-                                .map(|detail| format!(" · {detail}"))
-                                .unwrap_or_default(),
-                            if reset.is_empty() {
-                                reset
-                            } else {
-                                format!(" · {reset}")
-                            }
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n");
                 if let Some(limit) = tightest.map(|index| &limits[index]) {
                     let value = if prefs["usageDisplay"] == "used" {
                         limit.used_percent
@@ -2751,15 +3593,48 @@ impl Conversation {
                             "mutedForeground"
                         }],
                     );
-                    usage_meter(
+                    let label = format!("{} {value:.0}%", limit.label);
+                    if let Some(trigger) = usage_meter(
                         ui,
-                        (limit.used_percent / 100.) as f32,
+                        (value / 100.) as f32,
                         color,
                         true,
                         &format!("{value:.0}%"),
-                        &format!("{} {value:.0}%", limit.label),
-                        &details,
-                    );
+                        &label,
+                        "",
+                    ) {
+                        let width = (ui.window_size().0 - 32.).clamp(208., 282.);
+                        let zh = assets::language(prefs).starts_with("zh");
+                        let used = prefs["usageDisplay"] == "used";
+                        let pinned = ui
+                            .popover(&trigger)
+                            .side(cpui::Side::Top)
+                            .align(cpui::Align::End)
+                            .w(width)
+                            .compact()
+                            .dialog(&label)
+                            .children(|ui| {
+                                ui.column().w_fill().p(12).children(|ui| {
+                                    changed = quota_card(ui, limits, used, zh, width);
+                                });
+                            });
+                        if pinned.is_none() {
+                            let normal = ui.theme();
+                            let mut card = normal;
+                            card.spacing = 6.;
+                            ui.with_theme(card, |ui| {
+                                ui.hover_card(&trigger)
+                                    .side(cpui::Side::Top)
+                                    .align(cpui::Align::End)
+                                    .w(width)
+                                    .children(|ui| {
+                                        changed = ui.with_theme(normal, |ui| {
+                                            quota_card(ui, limits, used, zh, width)
+                                        });
+                                    })
+                            });
+                        }
+                    }
                 }
             }
             if show_context && let Some((used, window)) = context {
@@ -2779,7 +3654,7 @@ impl Conversation {
                 let details = assets::text(prefs, "composer.contextTokens")
                     .replace("{used}", &used.to_string())
                     .replace("{window}", &window.to_string());
-                usage_meter(
+                let _ = usage_meter(
                     ui,
                     ratio,
                     color,
@@ -2814,6 +3689,12 @@ impl Conversation {
                     .tooltip(assets::t(hint));
             }
         });
+        if let Some(used) = changed {
+            self.pref(
+                "usageDisplay",
+                json!(if used { "used" } else { "remaining" }),
+            );
+        }
     }
     /// The requests of `thread` whose answer is on its way: their forms stay disabled until the
     /// core replies, so a second click on a slow connection sends nothing more, and a failed
@@ -2903,11 +3784,21 @@ impl Conversation {
             .unwrap_or(&self.product.agent);
         self.product.agents.iter().find(|entry| entry.id == agent)
     }
+    pub(crate) fn attachment_agent(&self) -> Option<&arco_proto::AgentInfo> {
+        if let Some(selection) = self.product.routes.get(&self.selected) {
+            return self
+                .product
+                .agents
+                .iter()
+                .find(|a| a.id == selection.target.agent_id);
+        }
+        self.composer_agent()
+    }
     /// Files picked or dropped for the composer: images the agent takes are read and attached,
     /// anything else is mentioned by path in the message. Returns the paths to mention.
     fn attach_paths(&mut self, paths: Vec<std::path::PathBuf>) -> Vec<String> {
         let inline_images = self
-            .composer_agent()
+            .attachment_agent()
             .is_some_and(|entry| entry.capabilities.image_input);
         let mut hints = Vec::new();
         for path in paths {
@@ -2940,7 +3831,7 @@ impl Conversation {
     fn attach_pasted(&mut self, image: &cpui::ClipboardImage, attachments: &mut Vec<ContentBlock>) {
         use base64::Engine;
         if !self
-            .composer_agent()
+            .attachment_agent()
             .is_some_and(|entry| entry.capabilities.image_input)
         {
             self.status = self.no_images();

@@ -3,8 +3,8 @@ use std::{
     future::Future,
     path::{Path, PathBuf},
     sync::{
-        Arc, RwLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, RwLock,
     },
     time::Duration,
 };
@@ -12,7 +12,7 @@ use std::{
 use arco_agent_api::{AgentError, Result, SessionRecord};
 use arco_proto::{rpc::*, *};
 use serde_json::Value;
-use tokio::sync::{Mutex, Notify, broadcast, watch};
+use tokio::sync::{broadcast, watch, Mutex, Notify};
 
 use crate::{
     bad_request, files, git,
@@ -58,6 +58,11 @@ fn check_review_snapshot(expected: &str, actual: &str) -> Result<()> {
     Ok(())
 }
 
+type MentionCache = BTreeMap<
+    (String, String, String, Option<String>),
+    (std::time::Instant, Vec<arco_proto::MentionTarget>),
+>;
+
 pub struct Core {
     registry: RwLock<Arc<Registry>>,
     pub(crate) registry_changed: watch::Sender<()>,
@@ -67,11 +72,14 @@ pub struct Core {
     notify_tx: broadcast::Sender<NotifyParams>,
     pub(crate) store: Arc<Index>,
     pub(crate) sessions: Sessions,
+    pub(crate) ledger_store: crate::conversation::Ledger,
+    mention_cache: std::sync::Mutex<MentionCache>,
     pub(crate) history_edits: tokio::sync::RwLock<()>,
     #[cfg(feature = "codex")]
     pub(crate) history_reads: Arc<tokio::sync::Semaphore>,
     #[cfg(feature = "codex")]
     pub(crate) projections: Arc<crate::history::ProjectionCache>,
+    pub(crate) file_finder: Arc<Mutex<files::Finder>>,
     git_context: review::ContextCache,
     git: Arc<git::Caches>,
     #[cfg(feature = "codex")]
@@ -162,7 +170,9 @@ impl Core {
             }
         }
         let external_rate_limits = rate_limits::load(home.root()).unwrap_or_default();
-        Arc::new(Self {
+        let core = Arc::new(Self {
+            ledger_store: crate::conversation::Ledger::deferred(&home),
+            mention_cache: Default::default(),
             home,
             registry: RwLock::new(Arc::new(registry)),
             registry_changed: watch::channel(()).0,
@@ -177,6 +187,7 @@ impl Core {
             history_reads: Arc::new(tokio::sync::Semaphore::new(2)),
             #[cfg(feature = "codex")]
             projections: Arc::default(),
+            file_finder: Arc::default(),
             git_context: review::ContextCache::default(),
             git: Arc::default(),
             #[cfg(feature = "codex")]
@@ -195,7 +206,9 @@ impl Core {
             shutting_down: AtomicBool::new(false),
             voice: VoiceManager::default(),
             updater: RwLock::new(Arc::new(GithubReleasesUpdater)),
-        })
+        });
+        core.start_ledger();
+        core
     }
 
     pub(crate) fn is_shutting_down(&self) -> bool {
@@ -802,6 +815,9 @@ impl Core {
             let idle = (minutes != 0).then(|| Duration::from_secs(u64::from(minutes) * 60));
             #[cfg(feature = "codex")]
             self.projections.expire();
+            if let Ok(mut finder) = self.file_finder.try_lock() {
+                finder.expire();
+            }
             self.sessions
                 .maintenance(idle, &self.unread_completed())
                 .await;
@@ -840,6 +856,7 @@ impl Core {
     pub async fn shutdown(&self) {
         self.shutting_down.store(true, Ordering::Release);
         self.prepare_for_update().await;
+        self.finish_ledger().await;
     }
 
     pub(crate) fn log_native_drift(&self) {
@@ -1265,6 +1282,42 @@ impl Core {
         }
     }
 
+    /// A managed prompt can have reached the provider even when auth expires.
+    /// Never run a prompt-producing closure a second time.
+    pub(crate) async fn submit_once<T, F: Future<Output = Result<T>>>(
+        &self,
+        registry: &Registry,
+        id: &str,
+        call: impl FnOnce() -> F,
+    ) -> Result<T> {
+        let _guard = registry.enter(id, true).await?;
+        let result = self
+            .auth_result(
+                id,
+                arco_agent_api::SINGLE_SUBMISSION.scope((), call()).await,
+            )
+            .await;
+        if arco_agent_api::SUBMISSION_TRACE
+            .try_with(|t| t.before_write())
+            .unwrap_or(false)
+        {
+            return result.map_err(|e| match e.code {
+                ErrorCode::BadRequest | ErrorCode::Busy | ErrorCode::NotResumable => e,
+                _ => AgentError::new(ErrorCode::AgentUnavailable, e.message),
+            });
+        }
+        result.map_err(|e| match e.code {
+            ErrorCode::BadRequest
+            | ErrorCode::NotResumable
+            | ErrorCode::Busy
+            | ErrorCode::DeliveryUnknown => e,
+            _ => AgentError::new(
+                ErrorCode::DeliveryUnknown,
+                "The provider did not confirm submission. Check native history.",
+            ),
+        })
+    }
+
     pub(crate) async fn user_agent_call<T, F: Future<Output = Result<T>>>(
         &self,
         id: &str,
@@ -1317,6 +1370,54 @@ impl Core {
         Some(normalized)
     }
 
+    /// No detection, filesystem probe or transport on a typed completion.
+    pub(crate) fn cached_catalogue(&self, params: &AgentOptionsParams) -> AgentOptionsResult {
+        let empty = || AgentOptionsResult {
+            options: Vec::new(),
+            commands: Vec::new(),
+            needs_session: true,
+        };
+        let Some(version) = self.detected_options_version(&params.agent_id) else {
+            return empty();
+        };
+        let cwd = params.cwd.as_deref().map(Path::new);
+        let selected = params.selected.clone().unwrap_or_default();
+        self.home.read_state(|state| {
+            for options in [&selected, &BTreeMap::new()] {
+                if let Ok(key) = option_key(&params.agent_id, Some(&version), cwd, options) {
+                    if let Some(cached) = state.options.get(&key) {
+                        return cached.clone();
+                    }
+                }
+            }
+            empty()
+        })
+    }
+    pub(crate) fn composer_catalogue(
+        &self,
+        params: AgentOptionsParams,
+    ) -> Result<serde_json::Value> {
+        self.check_agent_enabled(&params.agent_id)?;
+        let commands = self.cached_catalogue(&params).commands;
+        let targets = self
+            .detected_options_version(&params.agent_id)
+            .zip(self.target_account(&params.agent_id))
+            .and_then(|(version, account)| {
+                let cache = self.mention_cache.lock().unwrap();
+                cache
+                    .get(&(
+                        params.agent_id,
+                        version,
+                        params.cwd.unwrap_or_default(),
+                        account,
+                    ))
+                    .filter(|(time, _)| time.elapsed().as_secs() < 60)
+                    .map(|(_, items)| items.clone())
+            })
+            .unwrap_or_default();
+        Ok(serde_json::json!({"commands":commands,"targets":targets}))
+    }
+
     pub(crate) async fn agent_mentions(
         &self,
         params: AgentMentionsParams,
@@ -1336,6 +1437,23 @@ impl Core {
         let targets = self
             .user_agent_call_on(&registry, agent.id(), || agent.mentions(&cwd))
             .await?;
+        if let (Some(version), Some(account)) = (
+            self.detected_options_version(&params.agent_id),
+            self.target_account(&params.agent_id),
+        ) {
+            let mut cache = self.mention_cache.lock().unwrap();
+            cache.retain(|_, (time, _)| time.elapsed().as_secs() < 60);
+            if cache.len() >= 16 {
+                cache.pop_first();
+            }
+            cache.insert(
+                (params.agent_id, version, params.cwd, account),
+                (
+                    std::time::Instant::now(),
+                    targets.iter().take(512).cloned().collect(),
+                ),
+            );
+        }
         Ok(AgentMentionsResult { targets })
     }
 
@@ -1507,6 +1625,17 @@ impl Core {
             self.home
                 .log(&format!("Could not forget cached agent options: {error}"));
         }
+    }
+
+    pub(crate) fn target_account(&self, id: &str) -> Option<Option<String>> {
+        let detection = self.detection.read().unwrap();
+        let agent = detection.agents.as_ref()?.iter().find(|a| {
+            a.id == id
+                && a.installed
+                && a.error.is_none()
+                && a.auth.state != arco_proto::AuthState::Required
+        })?;
+        Some(agent.auth.account.clone())
     }
 
     pub(crate) fn detected_options_version(&self, agent_id: &str) -> Option<String> {
@@ -1713,6 +1842,7 @@ impl Core {
         thread
     }
 
+    #[cfg(test)]
     pub(crate) fn remember_created_here(&self, id: &str) {
         if let Err(error) = self.home.change_state(|state| {
             state.threads.entry(id.to_owned()).or_default().created_here = true;
@@ -2073,7 +2203,7 @@ impl Core {
         })
     }
 
-    fn overlay_json(&self) -> Result<String> {
+    pub(crate) fn overlay_json(&self) -> Result<String> {
         self.home
             .read_state(|state| serde_json::to_string(&state.threads))
             .map_err(internal)
@@ -2586,12 +2716,10 @@ mod tests {
             listed.main_root.as_deref(),
             Some(repo.to_string_lossy().as_ref())
         );
-        assert!(
-            listed
-                .worktrees
-                .iter()
-                .any(|worktree| worktree.path == created.path && worktree.detached)
-        );
+        assert!(listed
+            .worktrees
+            .iter()
+            .any(|worktree| worktree.path == created.path && worktree.detached));
         let from_worktree = core.worktrees(&path, false).await.unwrap();
         assert_eq!(from_worktree.main_root, listed.main_root);
     }
@@ -2666,11 +2794,10 @@ mod tests {
             save("04", ReviewSide::New, 2, &first),
             save("05", ReviewSide::Source, 2, &second),
         ] {
-            assert!(
-                core.save_review(dir.clone(), rejected, false)
-                    .await
-                    .is_err()
-            );
+            assert!(core
+                .save_review(dir.clone(), rejected, false)
+                .await
+                .is_err());
         }
         let diff = |id: &str| GitCommitDiffParams {
             cwd: cwd.clone(),
@@ -3107,16 +3234,12 @@ mod tests {
         .unwrap()
         .threads;
         assert_eq!(records.len(), 3);
-        assert!(
-            records
-                .iter()
-                .any(|t| t.id == "codex:child" && t.parent.is_some())
-        );
-        assert!(
-            records
-                .iter()
-                .any(|t| t.id == "codex:archived" && t.archived)
-        );
+        assert!(records
+            .iter()
+            .any(|t| t.id == "codex:child" && t.parent.is_some()));
+        assert!(records
+            .iter()
+            .any(|t| t.id == "codex:archived" && t.archived));
         assert!(lookup(vec![String::new(); THREAD_LOOKUP_LIMIT + 1]).is_err());
         let roots = list(ThreadsListParams::default());
         assert_eq!(
@@ -3221,15 +3344,14 @@ mod tests {
             .unwrap()
             .hits
         };
-        assert!(
-            core.threads(ThreadsListParams {
+        assert!(core
+            .threads(ThreadsListParams {
                 include_archived: Some(true),
                 ..Default::default()
             })
             .unwrap()
             .threads
-            .is_empty()
-        );
+            .is_empty());
         assert!(core.projects().unwrap().is_empty());
         assert!(search().is_empty());
         assert_eq!(
@@ -3321,12 +3443,10 @@ mod tests {
         for other in ["devin", "kiro"] {
             let mut options = vec![make_mode()];
             normalize_agent_options(other, &mut options);
-            assert!(
-                options[0]
-                    .choices
-                    .iter()
-                    .all(|choice| choice.value != "turbo")
-            );
+            assert!(options[0]
+                .choices
+                .iter()
+                .all(|choice| choice.value != "turbo"));
         }
     }
 
@@ -3379,12 +3499,11 @@ mod tests {
         assert_eq!(batch.archived_count, 1);
         assert_eq!(batch.archived_thread_ids, vec![initial.id.clone()]);
         assert!(core.overlay(initial.clone()).archived);
-        assert!(
-            core.threads(ThreadsListParams::default())
-                .unwrap()
-                .threads
-                .is_empty()
-        );
+        assert!(core
+            .threads(ThreadsListParams::default())
+            .unwrap()
+            .threads
+            .is_empty());
         let needle = || {
             core.search(arco_proto::rpc::SearchParams {
                 query: "needleword".into(),

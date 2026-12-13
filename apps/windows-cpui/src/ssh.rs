@@ -694,20 +694,24 @@ fn grid(
     *focused = ui.is_focused(&response) || response.clicked() || response.pressed();
     let selected = tab.has_selection;
     ui.context_menu(&response).children(|ui| {
-        if ui
-            .menu_item(crate::assets::t("common.copy"))
-            .disabled(!selected)
-            .clicked()
-        {
+        if crate::assets::context_action(
+            ui,
+            "copy",
+            crate::assets::t("common.copy"),
+            selected,
+            false,
+        ) {
             if let Some(text) = tab.session.as_ref().and_then(Session::selection_text) {
                 ui.copy_text(text);
             }
         }
-        if ui
-            .menu_item(crate::assets::t("common.paste"))
-            .disabled(tab.exited.is_some() || tab.session.is_none())
-            .clicked()
-        {
+        if crate::assets::context_action(
+            ui,
+            "corner-down-left",
+            crate::assets::t("common.paste"),
+            tab.exited.is_none() && tab.session.is_some(),
+            false,
+        ) {
             if let Some(text) = ui.clipboard_text() {
                 if let Err(e) = tab.input(text, true) {
                     *error = e.to_string();
@@ -715,7 +719,14 @@ fn grid(
                 ui.request_repaint_after(std::time::Duration::ZERO);
             }
         }
-        if ui.menu_item(crate::assets::t("ssh.bottom")).clicked() {
+        ui.menu_separator();
+        if crate::assets::context_action(
+            ui,
+            "arrow-down",
+            crate::assets::t("ssh.bottom"),
+            true,
+            false,
+        ) {
             tab.scroll = -5000;
             ui.request_repaint_after(std::time::Duration::ZERO);
         }

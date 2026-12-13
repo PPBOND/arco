@@ -18,6 +18,93 @@ impl App for Page {
     }
 }
 
+struct Paging(Conversation, bool);
+impl App for Paging {
+    fn ui(&mut self, ui: &mut Ui<'_>) {
+        assets::set_current(&self.0.product.prefs, self.1);
+        self.0.sidebar(ui);
+    }
+}
+
+#[test]
+fn sidebar_paging_groups_the_project_and_keeps_global_history_separate() {
+    for (width, lang, dark) in [(256., "zh", false), (220., "zh", true), (256., "en", false)] {
+        let mut app = crate::render_tests::conversation_fixture();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        let path = "C:/fixture/workspace";
+        app.product.prefs = json!({"language":lang,"themeId":"default","theme":if dark{"dark"}else{"light"},"projectExpanded":{(path):true}});
+        app.product.connected = true;
+        app.catalog_pending = false;
+        app.product.catalog_cursor = Some("earlier".into());
+        app.product.projects=serde_json::from_value(json!([{"path":path,"name":"workspace","exists":true,"pinned":false,"hidden":false,"added":true,"threadCount":513,"rootThreadCount":513,"lastActivityAt":now,"lastRootActivityAt":now}])).unwrap();
+        let template = app.product.thread.clone().unwrap();
+        app.upsert(
+            (0..499)
+                .map(|i| {
+                    let mut thread = template.clone();
+                    thread.updated_at = now - i;
+                    if i > 0 {
+                        thread.id = format!("codex:row{i}");
+                    }
+                    thread.title = match i {
+                        0 => "Benchmark text".into(),
+                        1 => "Benchmark small".into(),
+                        2 => "Benchmark heavy".into(),
+                        3 => "Benchmark stream".into(),
+                        _ => format!("Benchmark catalog {i}"),
+                    };
+                    thread.child_count = 0;
+                    thread
+                })
+                .collect(),
+        );
+        let fonts = assets::fonts(&app.product.prefs);
+        let mut d = Driver {
+            r: Offscreen::with_fonts(width, 530., 1.25, &fonts).unwrap(),
+            ctx: Context::new(Theme {
+                motion: 0.,
+                ..assets::theme(&app.product.prefs, dark)
+            }),
+            app: Paging(app, dark),
+        };
+        for _ in 0..5 {
+            d.frame();
+        }
+        crate::render_tests::save(&d.r, &format!("sidebar-paging-{lang}-{width}"));
+        let show = t("sidebar.showMore").replace("{n}", "494");
+        let load = t("sidebar.loadMore").replace("{n}", "14");
+        let history = t("sidebar.loadOlder");
+        let a = d.node(Role::Button, &show).bounds().unwrap();
+        let b = d.node(Role::Button, &load).bounds().unwrap();
+        let c = d.node(Role::Button, history).bounds().unwrap();
+        assert!(
+            a.x1 <= b.x0 && (a.y0 - b.y0).abs() < 1. && a.y1 <= c.y0,
+            "{a:?} {b:?} {c:?}"
+        );
+        assert!(b.x1 <= f64::from(width) && c.x1 <= f64::from(width));
+        d.click(Role::Button, &load);
+        d.frame();
+        assert!(
+            d.app
+                .0
+                .product
+                .pages
+                .get(&crate::catalogue::Scope::Project(path.into()))
+                .is_some_and(|p| p.pending)
+        );
+        assert!(!d.app.0.catalog_pending);
+        d.click(Role::Button, history);
+        d.frame();
+        assert!(d.app.0.catalog_pending);
+        d.click(Role::Button, &show);
+        d.frame();
+        assert!(d.app.0.product.expanded.contains(path));
+    }
+}
+
 fn agent(id: &str, name: &str, kind: &str, installed: bool) -> arco_proto::AgentInfo {
     serde_json::from_value(json!({
         "id": id, "name": name, "kind": kind, "installed": installed,

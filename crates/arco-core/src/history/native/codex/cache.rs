@@ -1,7 +1,7 @@
 //! A leased projection snapshot. Never hold the mutex across SQLite or a search.
 //! Only reduced pages and searchable text are kept, never a complete terminal log.
 use super::*;
-use crate::sessions::{MessageSearch, message_text};
+use crate::sessions::{message_text, MessageSearch};
 use arco_proto::rpc::{ThreadFindMatch, ThreadFindResult};
 use std::sync::Arc;
 use std::{
@@ -518,14 +518,12 @@ mod tests {
             )
             .unwrap();
             check(root.path(), "again");
-            assert!(
-                cache
-                    .find(root.path(), "t", "first")
-                    .unwrap()
-                    .unwrap()
-                    .matches
-                    .is_empty()
-            );
+            assert!(cache
+                .find(root.path(), "t", "first")
+                .unwrap()
+                .unwrap()
+                .matches
+                .is_empty());
             check(other.path(), "other");
             check(root.path(), "again");
             let older = cache.page(root.path(), "t", 2, 1, true).unwrap().unwrap();
@@ -563,14 +561,12 @@ mod tests {
                     .ordinal,
                 4
             );
-            assert!(
-                cache
-                    .0
-                    .lock()
-                    .unwrap()
-                    .as_ref()
-                    .is_none_or(|r| r.search.is_none())
-            );
+            assert!(cache
+                .0
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_none_or(|r| r.search.is_none()));
         }
     }
 }

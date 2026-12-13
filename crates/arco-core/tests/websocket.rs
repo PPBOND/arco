@@ -16,6 +16,8 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use arco_agent_api::Agent;
+use arco_core::{home::Home, registry::Registry, server::Server, Core};
 use fixtures::Fake;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
@@ -29,8 +31,6 @@ use tokio_tungstenite::{
     tungstenite::{client::IntoClientRequest, http::HeaderValue, Message},
     MaybeTlsStream, WebSocketStream,
 };
-use arco_agent_api::Agent;
-use arco_core::{home::Home, registry::Registry, server::Server, Core};
 
 const REMOTE_HOST: &str = "arco.example.test:8443";
 const REMOTE_ORIGIN: &str = "https://arco.example.test:8443";
@@ -314,6 +314,8 @@ async fn browser_fixture(path: &Path, cwd: &Path) {
         option_reads: Default::default(),
         items: Default::default(),
         rolled_back: Default::default(),
+        steering: Default::default(),
+        finish_steer: Default::default(),
     });
     let authenticated = fake.authenticated.clone();
     let home = Home::open(path.join(".arco"), path.to_owned()).unwrap();
@@ -405,6 +407,8 @@ async fn exercise(path: &Path, cwd: &Path, fake_bin: &Path, marker_port: u16) {
         option_reads: Default::default(),
         items: Default::default(),
         rolled_back: Default::default(),
+        steering: Default::default(),
+        finish_steer: Default::default(),
     });
     let home = Home::discover().unwrap();
     assert_eq!(home.root(), path.join(".arco"));
@@ -1699,7 +1703,11 @@ async fn exercise_send_modes(fake: &Fake, first: &mut Client, second: &mut Clien
             .count(),
         1
     );
-    let rejected_edit = if left.get("error").is_some() { left } else { right };
+    let rejected_edit = if left.get("error").is_some() {
+        left
+    } else {
+        right
+    };
     assert_eq!(rejected_edit["error"]["code"], "not_found");
     let snapshot = second.call("threads.open", json!({"threadId": id})).await;
     assert_eq!(snapshot["queue"], json!(queue[..4]));
@@ -1707,10 +1715,22 @@ async fn exercise_send_modes(fake: &Fake, first: &mut Client, second: &mut Clien
     let queue = snapshot["queue"].as_array().unwrap();
     let promoted = json!({"threadId": id, "queueId": queue[1]["id"]});
     let rejected = json!({"threadId": id, "queueId": queue[2]["id"]});
+    // Keep a real WebSocket request in flight while a second client edits.
+    let steering = second
+        .send_request("threads.steerQueued", rejected.clone())
+        .await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        fake.steering.notified().await;
+        for method in ["threads.editQueued", "threads.cancelQueued"] {
+            let response = first.request(method, rejected.clone()).await;
+            assert_eq!(response["error"]["code"], "busy", "{response}");
+        }
+    })
+    .await
+    .expect("editing a steering entry must not wait for the agent");
+    fake.finish_steer.notify_one();
     assert_eq!(
-        second
-            .request("threads.steerQueued", rejected.clone())
-            .await["error"]["code"],
+        second.recv_response(steering).await["error"]["code"],
         "bad_request"
     );
     assert_eq!(

@@ -1,9 +1,9 @@
 use std::{borrow::Cow, collections::HashSet, io::Read};
 
-use arco_agent_api::{ItemDraft, Transcript, codex_internal_source, codex_web_source};
+use arco_agent_api::{codex_internal_source, codex_web_source, ItemDraft, Transcript};
 use arco_proto::{
-    ContentBlock, Item, ItemKind, StopReason, ThreadUsage, TokenUsage, ToolCall, ToolContent,
-    ToolKind, ToolStatus, rpc::ThreadItemsResult,
+    rpc::ThreadItemsResult, ContentBlock, Item, ItemKind, StopReason, ThreadUsage, TokenUsage,
+    ToolCall, ToolContent, ToolKind, ToolStatus,
 };
 use arco_store_antigravity::sqlite::open_readonly_cancellable;
 use rusqlite::{Connection, OptionalExtension, Row};
@@ -1360,12 +1360,10 @@ mod tests {
         .unwrap();
         let transcript = read_rollouts(&[path], "thread", true).unwrap();
         assert_eq!(transcript.items.len(), 5);
-        assert!(
-            transcript
-                .items
-                .iter()
-                .all(|item| item.turn_id.as_deref() == Some("turn-1"))
-        );
+        assert!(transcript
+            .items
+            .iter()
+            .all(|item| item.turn_id.as_deref() == Some("turn-1")));
         let ItemKind::ToolCall(first) = &transcript.items[1].kind else {
             panic!("Missing legacy patch");
         };
@@ -1528,11 +1526,9 @@ mod tests {
             r#"{"type":"event_msg","payload":{"type":"user_message","message":"new"}}"#,
         )
         .unwrap();
-        assert!(
-            fallback(root.path(), id, Some(Vec::new()), false)
-                .unwrap()
-                .is_none()
-        );
+        assert!(fallback(root.path(), id, Some(Vec::new()), false)
+            .unwrap()
+            .is_none());
         let next = inventory(root.path(), false).unwrap();
         assert_eq!(next.files[id].paths, vec![path]);
         assert_ne!(first.files[id].mark, next.files[id].mark);
@@ -1546,11 +1542,9 @@ mod tests {
         token.scope(|| {
             token.cancel();
             assert!(databases(root.path()).is_err());
-            assert!(
-                ProjectionCache::default()
-                    .find(root.path(), "missing", "test")
-                    .is_err()
-            );
+            assert!(ProjectionCache::default()
+                .find(root.path(), "missing", "test")
+                .is_err());
         });
     }
 

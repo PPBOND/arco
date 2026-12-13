@@ -2,14 +2,14 @@ use std::{
     collections::{HashMap, HashSet},
     fs,
     path::Path,
-    sync::{Arc, atomic::Ordering},
+    sync::{atomic::Ordering, Arc},
     time::{Duration, UNIX_EPOCH},
 };
 
 use arco_agent_api::{Agent, Result, SessionRecord, Transcript};
 use arco_proto::{
-    ContentBlock, ItemKind, ThreadSummary, ToolContent,
     rpc::{ErrorCode, ServerEvent, ThreadItemsResult},
+    ContentBlock, ItemKind, ThreadSummary, ToolContent,
 };
 use notify::{EventKind, RecursiveMode, Watcher};
 use serde_json::Value;
@@ -21,17 +21,18 @@ use tokio::{
 };
 
 use crate::{
-    Core, internal,
+    internal,
     links::Projection,
     now,
     registry::Registry,
     service::summary,
     storage::{Changes, IndexedHistory, NativeMark},
+    Core,
 };
 
 mod native;
 #[cfg(feature = "codex")]
-pub(crate) use native::{ProjectionCache, thread_home};
+pub(crate) use native::{thread_home, ProjectionCache};
 
 #[cfg(all(
     test,
@@ -672,27 +673,25 @@ impl Core {
             }
         };
         #[cfg(feature = "codex")]
-        if is_codex(id) {
-            if !paths.is_empty() {
-                let mut by_id: HashMap<_, _> = inventory
-                    .files
-                    .iter()
-                    .map(|(id, file)| (id.clone(), file.paths.clone()))
-                    .collect();
-                for record in &list {
-                    by_id.entry(record.native_id.clone()).or_default();
-                }
-                let mut cache = self.codex_rollouts.write().unwrap();
-                cache.retain(|agent, _| registry.history_paths.contains_key(agent));
-                cache.insert(
-                    id.to_owned(),
-                    CodexRollouts {
-                        roots: paths.clone(),
-                        sources: inventory.codex_sources,
-                        paths: by_id,
-                    },
-                );
+        if is_codex(id) && !paths.is_empty() {
+            let mut by_id: HashMap<_, _> = inventory
+                .files
+                .iter()
+                .map(|(id, file)| (id.clone(), file.paths.clone()))
+                .collect();
+            for record in &list {
+                by_id.entry(record.native_id.clone()).or_default();
             }
+            let mut cache = self.codex_rollouts.write().unwrap();
+            cache.retain(|agent, _| registry.history_paths.contains_key(agent));
+            cache.insert(
+                id.to_owned(),
+                CodexRollouts {
+                    roots: paths.clone(),
+                    sources: inventory.codex_sources,
+                    paths: by_id,
+                },
+            );
         }
         let mut entries = HashMap::new();
         for record in list {
@@ -1813,16 +1812,16 @@ mod tests {
     use std::{collections::BTreeMap, sync::Mutex};
 
     use arco_agent_api::{
-        AgentError, AgentOptions, EventSink, Session, SessionEvent, SessionPage, StartRequest,
-        WireLog, async_trait,
+        async_trait, AgentError, AgentOptions, EventSink, Session, SessionEvent, SessionPage,
+        StartRequest, WireLog,
     };
     use arco_proto::{
-        AgentInfo, AuthState, ConfigOption, ContentBlock, RateLimit, RequestResolution,
-        ThreadSource, ThreadStatus, ThreadUsage,
         rpc::{
             AgentOptionsParams, AuthenticateResult, SearchParams, ThreadStartParams,
             ThreadsListParams,
         },
+        AgentInfo, AuthState, ConfigOption, ContentBlock, RateLimit, RequestResolution,
+        ThreadSource, ThreadStatus, ThreadUsage,
     };
     use serde_json::json;
 
@@ -2095,10 +2094,9 @@ mod tests {
         let original = record("same-id");
         let mark = record_mark(&original);
         assert_eq!(mark.len(), 64);
-        assert!(
-            mark.bytes()
-                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
-        );
+        assert!(mark
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()));
         assert_eq!(mark, record_mark(&original.clone()));
         let mut variants = vec![original.clone(); 11];
         variants[0].updated_at += 1;
@@ -2344,7 +2342,7 @@ mod tests {
 
     #[tokio::test]
     async fn purge_cleans_local_records_only_after_the_agent_deletes_the_session() {
-        use arco_proto::{RawDirection, RawEntry, rpc::ThreadSetDeletedParams};
+        use arco_proto::{rpc::ThreadSetDeletedParams, RawDirection, RawEntry};
 
         let root = tempfile::tempdir().unwrap();
         let agent = Arc::new(InventoryAgent {
@@ -2398,14 +2396,13 @@ mod tests {
         core.store
             .mark(&thread, None, "stale", &thread.title)
             .unwrap();
-        assert!(
-            core.set_thread_deleted(ThreadSetDeletedParams {
+        assert!(core
+            .set_thread_deleted(ThreadSetDeletedParams {
                 thread_id: thread.id,
                 deleted: false,
                 purge: None,
             })
-            .is_err()
-        );
+            .is_err());
     }
 
     #[cfg(feature = "acp")]
@@ -2529,12 +2526,11 @@ mod tests {
         assert!(search("hidden thought").is_empty());
         assert!(search("Private runtime snapshot").is_empty());
         assert!(core.store.get(&second).unwrap().unwrap().archived);
-        assert!(
-            core.store
-                .get(&format!("deepseek:{BROKEN}"))
-                .unwrap()
-                .is_some()
-        );
+        assert!(core
+            .store
+            .get(&format!("deepseek:{BROKEN}"))
+            .unwrap()
+            .is_some());
 
         let (broken, _) = core
             .open(&format!("deepseek:{BROKEN}"), None)
@@ -2969,12 +2965,11 @@ mod tests {
             core.refresh_history().await;
             assert!(core.store.get(&deleted).unwrap().is_none());
             assert!(core.store.get(&in_memory).unwrap().is_some());
-            assert!(
-                core.store
-                    .get(&format!("{id}:remaining"))
-                    .unwrap()
-                    .is_some()
-            );
+            assert!(core
+                .store
+                .get(&format!("{id}:remaining"))
+                .unwrap()
+                .is_some());
             assert!(std::iter::from_fn(|| events.try_recv().ok()).any(|event| {
                 matches!(&*event, ServerEvent::ThreadsRemoved { thread_ids } if thread_ids == std::slice::from_ref(&deleted))
             }));
@@ -3050,13 +3045,12 @@ mod tests {
             home,
             Registry::new([agent.clone() as Arc<dyn Agent>]).unwrap(),
         );
-        assert!(
-            core.agent_info("claude")
-                .await
-                .unwrap()
-                .rate_limits
-                .is_empty()
-        );
+        assert!(core
+            .agent_info("claude")
+            .await
+            .unwrap()
+            .rate_limits
+            .is_empty());
 
         let mut events = core.events.subscribe();
         let (_, _thread) = core
@@ -3822,12 +3816,11 @@ mod tests {
         time::sleep(Duration::from_secs(2 * 3600)).await;
         assert_eq!(disk.listed(), 0, "read from disk");
         assert_eq!(protocol.listed(), 0, "nobody looks, so nobody is asked");
-        assert!(
-            core.store
-                .get("antigravity:conversation")
-                .unwrap()
-                .is_some()
-        );
+        assert!(core
+            .store
+            .get("antigravity:conversation")
+            .unwrap()
+            .is_some());
         assert_eq!(
             disk.reads() + protocol.reads(),
             0,
@@ -3894,11 +3887,9 @@ mod tests {
         assert_eq!(synced.queue.len(), 100);
         let marks = core.store.marks("kiro").unwrap();
         assert_eq!(marks.len(), 100);
-        assert!(
-            marks
-                .iter()
-                .all(|(_, mark, indexed)| mark.is_some() && indexed.is_none())
-        );
+        assert!(marks
+            .iter()
+            .all(|(_, mark, indexed)| mark.is_some() && indexed.is_none()));
 
         core.drain(&registry, &erased, &mut synced, None)
             .await
@@ -3906,13 +3897,12 @@ mod tests {
         assert_eq!((synced.indexed, synced.scanned), (100, 100));
         assert_eq!(agent.reads(), 100);
         assert!(synced.queue.is_empty());
-        assert!(
-            core.store
-                .marks("kiro")
-                .unwrap()
-                .iter()
-                .all(|(_, mark, indexed)| mark.is_some() && indexed == mark)
-        );
+        assert!(core
+            .store
+            .marks("kiro")
+            .unwrap()
+            .iter()
+            .all(|(_, mark, indexed)| mark.is_some() && indexed == mark));
         let again = core
             .scan(&registry, &erased, true, true, &HashMap::new())
             .await

@@ -112,6 +112,35 @@ fn progress(driver: &Driver<Page>) -> Vec<Node> {
         .collect()
 }
 
+/// Empty open options trigger a separate model lookup. Check the history state
+/// before completing that request, then let callers check the whole surface.
+fn finish_model_lookup(driver: &mut Driver<Page>) {
+    assert!(
+        progress(driver)
+            .iter()
+            .all(|node| node.label() != Some("Loading…"))
+    );
+    let app = &mut driver.app.conversation;
+    let request = app
+        .product
+        .pending
+        .iter()
+        .find_map(|(id, pending)| {
+            matches!(pending, crate::application::Pending::Data("options", generation, _)
+            if *generation == app.generation)
+            .then_some(*id)
+        })
+        .expect("the model list was requested separately");
+    let options = &crate::render_tests::conversation_fixture().product.options;
+    app.receive_reply(
+        request,
+        json!({"options":options,"commands":[],"needsSession":false}),
+    );
+    for _ in 0..3 {
+        driver.frame();
+    }
+}
+
 fn opened(conversation: &Conversation, id: &str) -> ThreadOpenResult {
     ThreadOpenResult {
         thread: conversation.catalog[conversation.product.catalog_ids[id]].clone(),
@@ -209,6 +238,7 @@ fn catalogue_failure_does_not_interrupt_an_open_or_discard_its_buffered_events()
     assert!(!driver.app.conversation.opening);
     assert!(driver.app.conversation.pending.is_empty());
     assert!(has_text(&driver, "Buffered history event is retained."));
+    finish_model_lookup(&mut driver);
     assert!(progress(&driver).is_empty());
 }
 
@@ -269,6 +299,7 @@ fn an_opened_empty_thread_and_a_new_draft_do_not_keep_a_loading_or_error_state()
     pump(&mut driver, [Update::Opened(generation, result)]);
     assert!(!driver.app.conversation.opening);
     assert!(driver.app.conversation.open_error.is_none());
+    finish_model_lookup(&mut driver);
     assert!(progress(&driver).is_empty());
     assert!(has_text(&driver, "No messages yet."));
     assert!(!has_button(&driver, "Retry"));
@@ -435,6 +466,7 @@ fn latest_page_stays_at_the_end_and_older_history_waits_for_an_upward_scroll() {
         .collect();
     let generation = driver.app.conversation.generation;
     pump(&mut driver, [Update::Opened(generation, result)]);
+    finish_model_lookup(&mut driver);
     assert!(has_text(&driver, "Latest visible message"));
     assert!(!has_text(&driver, "Earlier page message 100"));
     let original = driver.app.conversation.selected.clone();

@@ -2,12 +2,12 @@ use std::{collections::BTreeMap, path::Path};
 
 use arco_agent_api::Result;
 use arco_proto::{ConfigCategory, ConfigChoice, ConfigOption};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
 use crate::{
-    App, bad_request,
+    bad_request,
     mapping::{array, string},
-    unavailable,
+    unavailable, App,
 };
 
 #[derive(Default)]
@@ -497,11 +497,9 @@ mod tests {
             ],
             ..Default::default()
         };
-        assert!(
-            catalog
-                .validate("serviceTier", "ultrafast", &BTreeMap::new())
-                .is_err()
-        );
+        assert!(catalog
+            .validate("serviceTier", "ultrafast", &BTreeMap::new())
+            .is_err());
         let selected = BTreeMap::from([
             ("model".into(), "fast-model".into()),
             ("serviceTier".into(), "ultrafast".into()),
@@ -537,27 +535,21 @@ mod tests {
                 "additionalSpeedTiers":["ultrafast"]})],
             ..Default::default()
         };
-        assert!(
-            catalog
-                .options(&BTreeMap::new())
-                .iter()
-                .all(|option| option.id != "serviceTier")
-        );
+        assert!(catalog
+            .options(&BTreeMap::new())
+            .iter()
+            .all(|option| option.id != "serviceTier"));
         catalog.models[0]
             .as_object_mut()
             .unwrap()
             .remove("serviceTiers");
-        assert!(
-            catalog
-                .validate("serviceTier", "ultrafast", &BTreeMap::new())
-                .is_ok()
-        );
+        assert!(catalog
+            .validate("serviceTier", "ultrafast", &BTreeMap::new())
+            .is_ok());
         catalog.speed_disabled = true;
-        assert!(
-            catalog
-                .options(&BTreeMap::new())
-                .iter()
-                .all(|option| option.id != "serviceTier")
-        );
+        assert!(catalog
+            .options(&BTreeMap::new())
+            .iter()
+            .all(|option| option.id != "serviceTier"));
     }
 }

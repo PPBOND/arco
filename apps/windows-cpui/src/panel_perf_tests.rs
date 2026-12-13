@@ -3,11 +3,11 @@
 //! `native-tests.exe panel_perf_tests --ignored --test-threads=1 --nocapture`.
 //! `ARCO_SNAPSHOT_DIR` also saves each surface open, settled and closed as PNG.
 use super::*;
+use arco_proto::{ConfigCategory, ConfigChoice, ConfigOption, ContentBlock, Item, ItemKind};
 use cpui::{Context, FrameOutput, Key, Offscreen, accesskit::Role};
 use document::Picture;
 use serde_json::{Value, json};
 use std::time::Duration;
-use arco_proto::{ConfigCategory, ConfigChoice, ConfigOption, ContentBlock, Item, ItemKind};
 
 type Hook = Box<dyn FnOnce(&mut Conversation, &mut Ui<'_>)>;
 
@@ -151,11 +151,7 @@ impl Bench {
         match act {
             Act::State(change) => change(&mut self.app.app),
             Act::Hook(make) => self.app.hook = Some(make()),
-            Act::Shortcut(key) => self
-                .ctx
-                .input
-                .shortcuts
-                .push(cpui::Shortcut::command(*key)),
+            Act::Shortcut(key) => self.ctx.input.shortcuts.push(cpui::Shortcut::command(*key)),
             Act::Key(key) => self.ctx.input.keys.push(*key),
             Act::Text(text) => self.ctx.input.text.push_str(text),
             Act::Click(role, labels) => {
@@ -197,7 +193,12 @@ struct Surface {
 }
 
 fn summary(index: usize) -> ThreadSummary {
-    let kinds = ["Benchmark small", "Benchmark text", "Benchmark heavy", "Benchmark stream"];
+    let kinds = [
+        "Benchmark small",
+        "Benchmark text",
+        "Benchmark heavy",
+        "Benchmark stream",
+    ];
     let title = kinds
         .get(index)
         .map(|title| (*title).to_owned())
@@ -215,9 +216,28 @@ fn summary(index: usize) -> ThreadSummary {
 
 fn agents() -> Vec<arco_proto::AgentInfo> {
     let ids = [
-        "codex", "claude", "amp", "auggie", "pi", "codebuddy", "cursor", "vibe", "qwen-code",
-        "kimi", "goose", "copilot", "kilo", "droid", "grok", "antigravity", "devin", "kiro",
-        "deepseek", "gemini", "opencode", "cline",
+        "codex",
+        "claude",
+        "amp",
+        "auggie",
+        "pi",
+        "codebuddy",
+        "cursor",
+        "vibe",
+        "qwen-code",
+        "kimi",
+        "goose",
+        "copilot",
+        "kilo",
+        "droid",
+        "grok",
+        "antigravity",
+        "devin",
+        "kiro",
+        "deepseek",
+        "gemini",
+        "opencode",
+        "cline",
     ];
     ids.iter()
         .map(|id| {
@@ -240,7 +260,9 @@ fn agents() -> Vec<arco_proto::AgentInfo> {
 }
 
 fn custom_themes() -> Value {
-    let seeds = ["#2563eb", "#16a34a", "#dc2626", "#9333ea", "#ea580c", "#0891b2"];
+    let seeds = [
+        "#2563eb", "#16a34a", "#dc2626", "#9333ea", "#ea580c", "#0891b2",
+    ];
     Value::Array(
         seeds
             .iter()
@@ -264,7 +286,11 @@ fn snapshot_window() -> (f32, f32, f32) {
     let parsed = std::env::var("ARCO_SNAPSHOT_SIZE").ok().and_then(|value| {
         let (size, scale) = value.split_once('@')?;
         let (width, height) = size.split_once('x')?;
-        Some((width.parse().ok()?, height.parse().ok()?, scale.parse().ok()?))
+        Some((
+            width.parse().ok()?,
+            height.parse().ok()?,
+            scale.parse().ok()?,
+        ))
     });
     parsed.unwrap_or((1440., 900., 1.25))
 }
@@ -276,8 +302,7 @@ fn app() -> Conversation {
         "language": "zh", "theme": theme, "themeId": "default", "chatFontSize": 14.0,
         "customThemes": custom_themes(), "projectExpanded": {"C:/fixture/workspace": true}
     });
-    app.product.settings =
-        serde_json::to_value(arco_proto::rpc::Settings::default()).unwrap();
+    app.product.settings = serde_json::to_value(arco_proto::rpc::Settings::default()).unwrap();
     app.product.ready = true;
     app.product.visible = true;
     app.product.agents = agents();
@@ -461,10 +486,35 @@ fn surfaces() -> Vec<Surface> {
             close: vec![Act::State(|app| app.ssh.open = false)],
         },
         Surface {
+            name: "usage-panel",
+            setup: vec![],
+            open: vec![
+                Act::Click(Role::Button, || vec!["用量".into(), "Usage".into()]),
+                Act::State(|app| {
+                    app.product.conversation_usage = Some((
+                        app.selected.clone(),
+                        json!({
+                            "active":app.selected,"exposure":34260,"limit":60000,
+                            "measured":{"input":28920,"output":5340},
+                            "models":{"codex / example":{"input":28920,"output":5340}},
+                            "policies":[{"agent":"codex","model":"example","spent":34260,
+                                         "warning":30000,"limit":90000}]
+                        }),
+                    ));
+                }),
+            ],
+            close: vec![Act::Key(Key::Escape)],
+        },
+        Surface {
             name: "model-picker",
             setup: vec![],
             open: vec![Act::Click(Role::Button, || {
-                vec!["gpt-5.5".into(), "gpt-5.5 · medium".into(), "gpt-5.5 medium".into()]
+                vec![
+                    "gpt-5.5 Medium".into(),
+                    "gpt-5.5".into(),
+                    "gpt-5.5 · medium".into(),
+                    "gpt-5.5 medium".into(),
+                ]
             })],
             close: vec![Act::Key(Key::Escape)],
         },
@@ -618,7 +668,10 @@ fn perf_open_close_each_surface() {
     );
     warm.save("initial-window");
     for surface in surfaces() {
-        if only.as_deref().is_some_and(|only| !surface.name.contains(only)) {
+        if only
+            .as_deref()
+            .is_some_and(|only| !surface.name.contains(only))
+        {
             continue;
         }
         let mut samples = Samples::default();

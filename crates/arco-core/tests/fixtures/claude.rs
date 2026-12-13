@@ -5,10 +5,10 @@ use std::{
     sync::Arc,
 };
 
-use serde_json::{json, Value};
-use tokio::sync::oneshot;
 use arco_agent_claude::ClaudeAgent;
 use arco_core::{home::Home, registry::Registry, server::Server, Core};
+use serde_json::{json, Value};
+use tokio::sync::oneshot;
 
 use crate::{hello, http, Client};
 
@@ -88,7 +88,9 @@ pub async fn exercise() {
             .iter()
             .filter(|item| {
                 item["type"] == "notice"
-                    && item["text"].as_str().is_some_and(|text| text.contains("File rewind skipped"))
+                    && item["text"]
+                        .as_str()
+                        .is_some_and(|text| text.contains("File rewind skipped"))
             })
             .count()
     };

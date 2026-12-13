@@ -261,7 +261,7 @@ impl Conversation {
         self.discover_codex_profiles(ui, picked);
         let mut add = None;
         let state = &self.product.codex_profiles;
-        divider(ui);
+        row_divider(ui);
         ui.column().w_fill().px(16).py(10).gap(8).children(|ui| {
             ui.row().w_fill().gap(8).items_center().children(|ui| {
                 ui.text(format!("Codex · {}", assets::t("settings.dataDir")))
@@ -361,78 +361,98 @@ impl Conversation {
             .rate_limits
             .iter()
             .any(|limit| limit.resets_at.is_some());
-        ui.column().w_fill().gap(6).children(|ui| {
-            for (index, limit) in agent.rate_limits.iter().enumerate() {
-                ui.key(index, |ui| {
-                    let percent = limit_percent(limit.used_percent, used);
-                    let color = assets::color(
-                        &palette[if limit.used_percent >= 100. {
-                            "errorForeground"
+        let width = content_width(ui, 34.);
+        let compact = width < (if resets { 470. } else { 350. }) * ui.theme().text_scale;
+        ui.column()
+            .w_fill()
+            .gap(if compact { 9. } else { 7. })
+            .children(|ui| {
+                for (index, limit) in agent.rate_limits.iter().enumerate() {
+                    ui.key(index, |ui| {
+                        let percent = limit_percent(limit.used_percent, used);
+                        let color = if limit.used_percent >= 100. {
+                            assets::color(&palette["errorForeground"])
                         } else if limit.used_percent >= 80. {
-                            "warningForeground"
+                            assets::color(&palette["warningForeground"])
                         } else {
-                            "mutedForeground"
-                        }],
-                    );
-                    ui.row().w_fill().gap(8).items_center().children(|ui| {
-                        ui.text(&limit.label)
-                            .text_sm()
-                            .muted()
-                            .w(96)
-                            .truncate()
-                            .tooltip(&limit.label);
-                        let mut theme = ui.theme();
-                        theme.accent = color;
-                        ui.with_theme(theme, |ui| {
-                            ui.progress(percent as f64 / 100.).w_fill();
-                        });
-                        ui.column().w(80).items_end().children(|ui| {
-                            ui.text(
-                                assets::t(if used {
-                                    "usage.used"
-                                } else {
-                                    "usage.remaining"
-                                })
-                                .replace("{n}", &percent.to_string()),
-                            )
-                            .text_sm()
-                            .text_color(color);
-                        });
-                        if resets {
-                            let reset = limit_reset(limit.resets_at, now);
-                            ui.column().w(112).items_end().children(|ui| {
-                                ui.text(reset).text_sm().muted().w_fill().truncate();
+                            ui.theme().accent
+                        };
+                        let meter = |ui: &mut Ui<'_>| {
+                            let mut theme = ui.theme();
+                            theme.accent = color;
+                            ui.with_theme(theme, |ui| {
+                                ui.progress(percent as f64 / 100.).w_fill();
                             });
+                        };
+                        let value = assets::t(if used {
+                            "usage.used"
+                        } else {
+                            "usage.remaining"
+                        })
+                        .replace("{n}", &percent.to_string());
+                        let reset = limit_reset(limit.resets_at, now);
+                        ui.row().w_fill().gap(10).items_center().children(|ui| {
+                            let title = ui
+                                .text(&limit.label)
+                                .text_sm()
+                                .truncate()
+                                .tooltip(&limit.label);
+                            if compact {
+                                title.w_fill();
+                            } else {
+                                title.w((width * 0.28).min(188.));
+                                meter(ui);
+                            }
+                            ui.text(&value)
+                                .text_sm()
+                                .tabular_nums(true)
+                                .text_align(cpui::Align::End)
+                                .when(!compact, |v| v.w(94))
+                                .when(limit.used_percent >= 80., |v| v.text_color(color));
+                            if resets && !compact {
+                                ui.text(&reset)
+                                    .text_sm()
+                                    .muted()
+                                    .w(112)
+                                    .truncate()
+                                    .text_align(cpui::Align::End)
+                                    .tooltip(&reset);
+                            }
+                        });
+                        if compact {
+                            meter(ui);
+                            if !reset.is_empty() {
+                                ui.text(reset).text_sm().muted().w_fill();
+                            }
+                        }
+                        if let Some(detail) = &limit.detail {
+                            ui.text(detail).text_sm().muted().w_fill();
                         }
                     });
-                    if let Some(detail) = &limit.detail {
-                        ui.text(detail).text_sm().muted().w_fill();
+                }
+                let mut metadata = Vec::new();
+                if agent.rate_limits_external {
+                    if let Some(source) = &agent.rate_limits_source {
+                        metadata.push(source.clone());
                     }
-                });
-            }
-            let mut metadata = Vec::new();
-            if agent.rate_limits_external {
-                if let Some(source) = &agent.rate_limits_source {
-                    metadata.push(source.clone());
                 }
-            }
-            if let Some(updated) = agent.rate_limits_updated_at {
-                let age = now.saturating_sub(updated);
-                metadata.push(if age < 60_000 {
-                    assets::t("usage.updatedNow").into()
-                } else {
-                    assets::t("usage.updated").replace("{time}", &limit_span(age))
-                });
-            }
-            if !agent.rate_limits_external {
-                if let Some(provider) = &agent.auth.provider {
-                    metadata.push(assets::t("usage.viaLocal").replace("{provider}", provider));
+                if let Some(updated) = agent.rate_limits_updated_at {
+                    let age = now.saturating_sub(updated);
+                    metadata.push(if age < 60_000 {
+                        assets::t("usage.updatedNow").into()
+                    } else {
+                        assets::t("usage.updated").replace("{time}", &limit_span(age))
+                    });
                 }
-            }
-            if !metadata.is_empty() {
-                ui.text(metadata.join(" · ")).text_sm().muted().w_fill();
-            }
-        });
+                if !agent.rate_limits_external {
+                    if let Some(provider) = &agent.auth.provider {
+                        metadata.push(assets::t("usage.viaLocal").replace("{provider}", provider));
+                    }
+                }
+                if !metadata.is_empty() {
+                    ui.text(metadata.join(" · ")).text_sm().muted().w_fill();
+                }
+            });
         ui.request_repaint_after(std::time::Duration::from_secs(30));
     }
     fn agent_card(&mut self, ui: &mut Ui<'_>, agent: &arco_proto::AgentInfo, read_only: bool) {
@@ -464,8 +484,9 @@ impl Conversation {
                     .gap(12)
                     .items_center()
                     .children(|ui| {
-                        let icon = assets::icon(ui, &agent.id, true);
-                        ui.image(&icon).size(24, 24);
+                        let icon =
+                            assets::icon_color_at(ui, &agent.id, true, ui.theme().foreground, 28.);
+                        ui.image(&icon).size(28, 28);
                         ui.column().w_fill().gap(2).children(|ui| {
                             ui.row()
                                 .w_fill()
@@ -473,11 +494,42 @@ impl Conversation {
                                 .flex_wrap()
                                 .items_center()
                                 .children(|ui| {
-                                    ui.text(&agent.name).font_medium().line_height(20);
+                                    ui.text(&agent.name)
+                                        .font_semibold()
+                                        .text_size(15.)
+                                        .line_height(20)
+                                        .truncate()
+                                        .tooltip(&agent.name);
                                     if let Some(version) = &agent.version {
-                                        ui.text(version).text_size(12.).muted().tabular_nums(true);
+                                        ui.text(version)
+                                            .text_size(12.)
+                                            .muted()
+                                            .tabular_nums(true)
+                                            .truncate()
+                                            .tooltip(version);
                                     }
-                                    if !status.is_empty() {
+                                    let badge_width = ui
+                                        .font_system()
+                                        .measure(cpui::Font::ui(ui.theme().font_size_sm), &status)
+                                        .ceil()
+                                        + 16.;
+                                    if !status.is_empty()
+                                        && badge_width
+                                            > content_width(
+                                                ui,
+                                                if ui.window_size().0 < 640. {
+                                                    124.
+                                                } else {
+                                                    120.
+                                                },
+                                            )
+                                    {
+                                        ui.text(&status)
+                                            .text_sm()
+                                            .muted()
+                                            .truncate()
+                                            .tooltip(&status);
+                                    } else if !status.is_empty() {
                                         let badge = ui.badge(&status);
                                         match (agent.installed, agent.auth.state) {
                                             (true, arco_proto::AuthState::Ok) => {
@@ -538,7 +590,7 @@ impl Conversation {
                     self.codex_profile_picker(ui);
                 }
                 if agent.installed && !agent.rate_limits.is_empty() {
-                    divider(ui);
+                    row_divider(ui);
                     ui.column().w_fill().px(16).py(12).children(|ui| {
                         self.agent_rate_limits(ui, agent);
                     });
@@ -548,7 +600,7 @@ impl Conversation {
                     && (agent.auth.state == arco_proto::AuthState::Required
                         || !agent.auth.methods.is_empty())
                 {
-                    divider(ui);
+                    row_divider(ui);
                     ui.column().w_fill().px(16).py(10).gap(8).children(|ui| {
                         ui.text(
                             assets::t(if agent.auth.state == arco_proto::AuthState::Required {
@@ -579,7 +631,7 @@ impl Conversation {
                         });
                     });
                 }
-                divider(ui);
+                row_divider(ui);
                 let title = format!(
                     "{} · {} · {}",
                     assets::t("settings.binaryOverride"),
@@ -868,7 +920,7 @@ impl Conversation {
             }
             for (i, agent) in list.iter().enumerate() {
                 if i > 0 {
-                    divider(ui);
+                    row_divider(ui);
                 }
                 ui.row()
                     .w_fill()
@@ -879,6 +931,7 @@ impl Conversation {
                     .children(|ui| {
                         ui.column().w_fill().gap(2).children(|ui| {
                             ui.text(agent["name"].as_str().unwrap_or(""))
+                                .w_fill()
                                 .font_medium()
                                 .line_height(20);
                             let command = std::iter::once(agent["command"].as_str().unwrap_or(""))
@@ -1003,7 +1056,12 @@ impl Conversation {
                         ui.text_input(&mut name)
                             .w_fill()
                             .aria_label(assets::t("custom.name"));
-                        let line = ui.text(&id_line).text_size(12.).mono().line_height(16);
+                        let line = ui
+                            .text(&id_line)
+                            .w_fill()
+                            .text_size(12.)
+                            .mono()
+                            .line_height(16);
                         if clash {
                             line.text_color(assets::color(
                                 &assets::current_palette()["errorForeground"],

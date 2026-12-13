@@ -1080,6 +1080,15 @@ async fn kiro_native_options_and_steering() {
         true
     ));
     session.send(vec![text(PROMPT)]).await.unwrap();
+    let blocked = arco_agent_api::SINGLE_SUBMISSION
+        .scope(
+            (),
+            session.send(vec![text("never merge this managed prompt")]),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(blocked.code, arco_proto::rpc::ErrorCode::Busy);
+    println!("Managed steering rejected before write");
     session
         .send(vec![text("Cancel this steering")])
         .await
@@ -1152,9 +1161,10 @@ async fn antigravity_turbo_mode() {
     assert!(agent.runtime_running());
     let connection = agent.wire_log().await.unwrap();
     agent.warm_draft(None, None, &selected).await.unwrap();
-    assert!(connection.snapshot().iter().all(|row| {
-        !row.text.contains("session/new") && !row.text.contains("session/prompt")
-    }));
+    assert!(connection
+        .snapshot()
+        .iter()
+        .all(|row| { !row.text.contains("session/new") && !row.text.contains("session/prompt") }));
     assert!(std::sync::Arc::ptr_eq(
         &connection,
         &agent.wire_log().await.unwrap()
@@ -1371,6 +1381,9 @@ async fn native_quota_command() {
 }
 
 async fn suites() {
+    if env::args().any(|arg| arg == "managed-steer") {
+        return kiro_native_options_and_steering().await;
+    }
     devin_history_replay().await;
     acp_replay_boundaries().await;
     kiro_native_history_metadata().await;

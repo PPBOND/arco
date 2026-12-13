@@ -76,11 +76,8 @@ fn exact_shadow_corners_preserve_src_over_alpha_on_transparent_targets() {
 impl App for TranslucentShadow {
     fn ui(&mut self, ui: &mut Ui<'_>) {
         ui.column().p(24).children(|ui| {
-            let card = ui
-                .column()
-                .size(80, 60)
-                .rounded(12)
-                .bg(Color::hex(0x6699cc).alpha(self.alpha));
+            let card =
+                ui.column().size(80, 60).rounded(12).bg(Color::hex(0x6699cc).alpha(self.alpha));
             let card = if self.shadow {
                 card.shadow(1, self.offset, Color::hex(0x000000).alpha(0.7))
             } else {
@@ -146,15 +143,11 @@ impl App for RoundedHit {
                 .drag_window()
                 .children(|ui| {
                     if self.nested {
-                        ui.column()
-                            .size(60, 60)
-                            .rounded_full()
-                            .clip_children()
-                            .children(|ui| {
-                                if ui.button("hit").w_fill().clicked() {
-                                    self.hits += 1;
-                                }
-                            });
+                        ui.column().size(60, 60).rounded_full().clip_children().children(|ui| {
+                            if ui.button("hit").w_fill().clicked() {
+                                self.hits += 1;
+                            }
+                        });
                     } else if ui.button("hit").w_fill().clicked() {
                         self.hits += 1;
                     }
@@ -236,15 +229,11 @@ struct ClippedScroll {
 }
 impl App for ClippedScroll {
     fn ui(&mut self, ui: &mut Ui<'_>) {
-        let (_, area) = ui
-            .scroll()
-            .size(120, 80)
-            .rounded(24)
-            .children_with_response(|ui| {
-                ui.column().w_fill().h(600).children(|ui| {
-                    ui.text("scroll content");
-                });
+        let (_, area) = ui.scroll().size(120, 80).rounded(24).children_with_response(|ui| {
+            ui.column().w_fill().h(600).children(|ui| {
+                ui.text("scroll content");
             });
+        });
         self.offset = ui.scroll_metrics(&area).map_or(0., |m| m.offset);
     }
 }
@@ -266,15 +255,11 @@ fn rounded_scroll_areas_ignore_wheel_input_in_the_transparent_corner() {
 struct ClippedPopup(i32);
 impl App for ClippedPopup {
     fn ui(&mut self, ui: &mut Ui<'_>) {
-        ui.column()
-            .size(120, 40)
-            .rounded(20)
-            .clip_children()
-            .children(|ui| {
-                ui.select(&mut self.0, &[(1, "one"), (2, "two")])
-                    .aria_label("clipped select")
-                    .w(120);
-            });
+        ui.column().size(120, 40).rounded(20).clip_children().children(|ui| {
+            ui.select(&mut self.0, &[(1, "one"), (2, "two")])
+                .aria_label("clipped select")
+                .w(120);
+        });
     }
 }
 #[test]
@@ -282,12 +267,7 @@ fn popup_hits_escape_the_rounded_clip_of_their_anchor() {
     let mut d = Driver::new(ClippedPopup(1));
     d.click(Role::ComboBox, "clipped select");
     d.frame();
-    let option = d
-        .nodes()
-        .into_iter()
-        .find(|(_, n)| n.label() == Some("two"))
-        .unwrap()
-        .1;
+    let option = d.nodes().into_iter().find(|(_, n)| n.label() == Some("two")).unwrap().1;
     assert!(option.bounds().unwrap().y1 > 40.);
     d.click_node(&option);
     assert_eq!(d.app.0, 2);
@@ -304,17 +284,11 @@ impl App for DragTable {
             ui.drag_source(&source, || 1_u8);
             let columns = [cpui::TableColumn::new("header").sortable()];
             let mut sort = None;
-            let table = ui
-                .table(&columns, 100)
-                .sort(&mut sort)
-                .h(180)
-                .row_height(30)
-                .show(|row, i| {
+            let table =
+                ui.table(&columns, 100).sort(&mut sort).h(180).row_height(30).show(|row, i| {
                     row.text(i);
                 });
-            self.offset = ui
-                .scroll_metrics(&table.response())
-                .map_or(0., |m| m.offset);
+            self.offset = ui.scroll_metrics(&table.response()).map_or(0., |m| m.offset);
         });
     }
 }
@@ -390,23 +364,15 @@ fn intrinsic_clipping_fits_content_and_preserves_existing_containment() {
 struct RoundedCard(u32);
 impl App for RoundedCard {
     fn ui(&mut self, ui: &mut Ui<'_>) {
-        ui.column()
-            .w(200)
-            .rounded(16)
-            .clip_children()
-            .children(|ui| {
-                for (name, color) in [("top", 0xff0000), ("bottom", 0x0000ff)] {
-                    ui.row()
-                        .w_fill()
-                        .h(40)
-                        .bg(Color::hex(color))
-                        .children(|ui| {
-                            if ui.button(name).clicked() {
-                                self.0 += 1;
-                            }
-                        });
-                }
-            });
+        ui.column().w(200).rounded(16).clip_children().children(|ui| {
+            for (name, color) in [("top", 0xff0000), ("bottom", 0x0000ff)] {
+                ui.row().w_fill().h(40).bg(Color::hex(color)).children(|ui| {
+                    if ui.button(name).clicked() {
+                        self.0 += 1;
+                    }
+                });
+            }
+        });
         ui.button("after");
     }
 }
@@ -431,15 +397,11 @@ impl App for ScrollContainment {
     fn ui(&mut self, ui: &mut Ui<'_>) {
         ui.column().fill().children(|ui| {
             ui.column().w_fill().h(40).children(|_| {});
-            let (_, area) = ui
-                .scroll()
-                .fill()
-                .clip_children()
-                .children_with_response(|ui| {
-                    ui.column().w_fill().h(600).children(|ui| {
-                        ui.button("content");
-                    });
+            let (_, area) = ui.scroll().fill().clip_children().children_with_response(|ui| {
+                ui.column().w_fill().h(600).children(|ui| {
+                    ui.button("content");
                 });
+            });
             if let Some(metrics) = ui.scroll_metrics(&area) {
                 self.height = metrics.viewport;
                 self.range = metrics.max_offset();
@@ -472,13 +434,9 @@ impl App for Choices {
     fn ui(&mut self, ui: &mut Ui<'_>) {
         let values = [(1, "one"), (2, "two")];
         if self.editable {
-            ui.combobox(&mut self.value, &values)
-                .aria_label("mode")
-                .disabled(self.disabled);
+            ui.combobox(&mut self.value, &values).aria_label("mode").disabled(self.disabled);
         } else {
-            ui.select(&mut self.value, &values)
-                .aria_label("mode")
-                .disabled(self.disabled);
+            ui.select(&mut self.value, &values).aria_label("mode").disabled(self.disabled);
         }
     }
 }
@@ -522,12 +480,8 @@ struct Switches {
 }
 impl App for Switches {
     fn ui(&mut self, ui: &mut Ui<'_>) {
-        ui.switch(&mut self.small, "")
-            .size(30, 18)
-            .aria_label("small");
-        ui.switch(&mut self.large, "")
-            .size(38, 22)
-            .aria_label("large");
+        ui.switch(&mut self.small, "").size(30, 18).aria_label("small");
+        ui.switch(&mut self.large, "").size(38, 22).aria_label("large");
     }
 }
 #[test]
@@ -612,11 +566,7 @@ struct Panes {
 }
 impl App for Panes {
     fn ui(&mut self, ui: &mut Ui<'_>) {
-        let panes = ui
-            .resizable(&mut self.size)
-            .divider_width(1)
-            .min(60)
-            .max(300);
+        let panes = ui.resizable(&mut self.size).divider_width(1).min(60).max(300);
         let panes = if self.deferred {
             panes.resize_on_release()
         } else {

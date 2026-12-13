@@ -226,3 +226,76 @@ fn dialog_gallery() {
         }
     }
 }
+
+#[test]
+fn settings_navigation_uses_one_sidebar_and_preserves_chat_preferences() {
+    use cpui::accesskit::Role;
+    for (width, dark, zoom) in [(1152., false, 1.), (900., true, 1.5)] {
+        let mut app = app("zh", dark, zoom);
+        app.product.prefs["sidebarCollapsed"] = json!(false);
+        app.product.prefs["sidebarWidth"] = json!(303.);
+        app.product.settings_page = Some("agents".into());
+        let before = app.product.prefs.clone();
+        let selected = app.selected.clone();
+        let mut d =
+            crate::test_driver::Driver::with_size(Gallery { app, open: vec![] }, width, 780.);
+        for _ in 0..6 {
+            d.frame();
+        }
+        let nav = d.node(Role::Link, "代理").bounds().unwrap();
+        let control = d.node(Role::Switch, "Claude Code").bounds().unwrap();
+        let room = f64::from(width) / zoom;
+        for page in PAGES {
+            let label = crate::assets::text(&before, &format!("settings.{page}"));
+            let bounds = d.node(Role::Link, &label).bounds().unwrap();
+            assert!(bounds.x0 >= 0. && bounds.x1 <= room, "{page}: {bounds:?}");
+        }
+        assert!(control.x0 > 0. && control.x1 <= room, "{control:?}");
+        if zoom == 1. {
+            assert!(nav.x1 < 240. && nav.x1 < control.x0);
+        } else {
+            assert!(nav.y1 < control.y0);
+        }
+        crate::render_tests::save(&d.r, &format!("settings-populated-{width}"));
+        d.click(Role::Button, &crate::assets::t("git.back"));
+        d.frame();
+        assert!(d.app.app.product.settings_page.is_none());
+        assert_eq!(d.app.app.product.prefs, before);
+        assert_eq!(d.app.app.selected, selected);
+    }
+}
+
+/// Compare the same populated pages in a release test binary. Capture cold
+/// page switches separately from stable frames without PNG encoding or I/O.
+#[test]
+#[ignore = "timed offscreen settings comparison"]
+fn settings_frame_cost() {
+    use std::time::Instant;
+    let mut gallery = Gallery {
+        app: app("zh", false, 1.),
+        open: Vec::new(),
+    };
+    gallery.app.product.autostart = Some(false);
+    let fonts = crate::assets::fonts(&gallery.app.product.prefs);
+    let mut target = Offscreen::with_fonts(1152., 780., 1.25, &fonts).unwrap();
+    let mut context = Context::new(Theme {
+        motion: 0.,
+        ..Theme::light()
+    });
+    for round in 0..6 {
+        for page in PAGES {
+            gallery.app.product.settings_page = Some(page.into());
+            let start = Instant::now();
+            for _ in 0..3 {
+                context.frame(&mut target, &mut gallery);
+            }
+            let switch = start.elapsed().as_nanos();
+            let start = Instant::now();
+            for _ in 0..15 {
+                context.frame(&mut target, &mut gallery);
+            }
+            let stable = start.elapsed().as_nanos();
+            println!("SETTINGS {round} {page} {switch} {stable}");
+        }
+    }
+}

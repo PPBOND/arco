@@ -1,0 +1,122 @@
+diff --git a/crates/cpui/src/animated_gif.rs b/crates/cpui/src/animated_gif.rs
+index 5c7b818..4d4d6f4 100644
+--- a/crates/cpui/src/animated_gif.rs
++++ b/crates/cpui/src/animated_gif.rs
+@@ -76,4 +76,7 @@ impl AnimatedGif {
+-        let (w,h)=self.bitmap.size();
+-        self.source.len()+self.canvas.capacity()+w as usize*h as usize*4
+-            +self.previous.as_ref().map_or(0,|region|region.saved.capacity())
+-            +self.canvas.len()+64*1024
++        let (w, h) = self.bitmap.size();
++        self.source.len()
++            + self.canvas.capacity()
++            + w as usize * h as usize * 4
++            + self.previous.as_ref().map_or(0, |region| region.saved.capacity())
++            + self.canvas.len()
++            + 64 * 1024
+diff --git a/crates/cpui/src/context/damage.rs b/crates/cpui/src/context/damage.rs
+index 7e492ea..e63025e 100644
+--- a/crates/cpui/src/context/damage.rs
++++ b/crates/cpui/src/context/damage.rs
+@@ -302 +302,4 @@ impl Context {
+-            if !opaque || by_px.0 != 0 || by_px.1.unsigned_abs() as f32 >= clip.h * self.scale * 0.75 {
++            if !opaque
++                || by_px.0 != 0
++                || by_px.1.unsigned_abs() as f32 >= clip.h * self.scale * 0.75
++            {
+@@ -306 +309,6 @@ impl Context {
+-                .filter(|&i| matches!(self.elements[i], Content::Text { .. } | Content::Rich { .. }))
++                .filter(|&i| {
++                    matches!(
++                        self.elements[i],
++                        Content::Text { .. } | Content::Rich { .. }
++                    )
++                })
+diff --git a/crates/cpui/src/context/pointer.rs b/crates/cpui/src/context/pointer.rs
+index a527238..4d5083f 100644
+--- a/crates/cpui/src/context/pointer.rs
++++ b/crates/cpui/src/context/pointer.rs
+@@ -333 +333,2 @@ impl Context {
+-            (at.0 - p.0).abs() <= DOUBLE_CLICK_DISTANCE && (at.1 - p.1).abs() <= DOUBLE_CLICK_DISTANCE
++            (at.0 - p.0).abs() <= DOUBLE_CLICK_DISTANCE
++                && (at.1 - p.1).abs() <= DOUBLE_CLICK_DISTANCE
+diff --git a/crates/cpui/src/paint.rs b/crates/cpui/src/paint.rs
+index 093f413..d029652 100644
+--- a/crates/cpui/src/paint.rs
++++ b/crates/cpui/src/paint.rs
+@@ -115 +115,5 @@ fn paint_range<A: App>(
+-            i = if node.style.clip { node.end as usize } else { i + 1 };
++            i = if node.style.clip {
++                node.end as usize
++            } else {
++                i + 1
++            };
+diff --git a/crates/cpui/src/ui/combobox.rs b/crates/cpui/src/ui/combobox.rs
+index dcdb571..10149eb 100644
+--- a/crates/cpui/src/ui/combobox.rs
++++ b/crates/cpui/src/ui/combobox.rs
+@@ -92 +92,5 @@ impl State {
+-        let query = if trim { self.query.trim() } else { self.query.as_str() };
++        let query = if trim {
++            self.query.trim()
++        } else {
++            self.query.as_str()
++        };
+@@ -637 +641,5 @@ impl<V: PartialEq + Clone, T: Display> Widget for Combobox<'_, V, T> {
+-            let text = if open && state.typed { state.query.trim() } else { "" };
++            let text = if open && state.typed {
++                state.query.trim()
++            } else {
++                ""
++            };
+diff --git a/crates/cpui/src/ui/list/rows.rs b/crates/cpui/src/ui/list/rows.rs
+index 1e2439f..08c3822 100644
+--- a/crates/cpui/src/ui/list/rows.rs
++++ b/crates/cpui/src/ui/list/rows.rs
+@@ -114 +114,3 @@ impl ListRows {
+-    pub(crate) fn invalidate(&mut self) { self.invalidated = true; }
++    pub(crate) fn invalidate(&mut self) {
++        self.invalidated = true;
++    }
+@@ -154 +156,3 @@ impl ListRows {
+-        if invalidated { self.heights = None; }
++        if invalidated {
++            self.heights = None;
++        }
+@@ -162 +166,5 @@ impl ListRows {
+-        if invalidated || moved.is_some() { self.places().span(self.top).0 - was } else { 0.0 }
++        if invalidated || moved.is_some() {
++            self.places().span(self.top).0 - was
++        } else {
++            0.0
++        }
+diff --git a/crates/cpui/src/ui/popup.rs b/crates/cpui/src/ui/popup.rs
+index 52a98b3..15ec505 100644
+--- a/crates/cpui/src/ui/popup.rs
++++ b/crates/cpui/src/ui/popup.rs
+@@ -490,5 +490 @@ impl<'a> Ui<'a> {
+-        let style = Style::column()
+-            .p(padding)
+-            .gap(t.spacing)
+-            .bg(t.surface)
+-            .rounded(t.radius);
++        let style = Style::column().p(padding).gap(t.spacing).bg(t.surface).rounded(t.radius);
+diff --git a/crates/cpui/src/ui/text.rs b/crates/cpui/src/ui/text.rs
+index c17ef3e..4953195 100644
+--- a/crates/cpui/src/ui/text.rs
++++ b/crates/cpui/src/ui/text.rs
+@@ -517 +517,3 @@ impl Widget for Text {
+-                if let Some((_, order)) = &mut ctx.selection_group { order[2] = order[2].saturating_add(1); }
++                if let Some((_, order)) = &mut ctx.selection_group {
++                    order[2] = order[2].saturating_add(1);
++                }
+diff --git a/crates/cpui/tests/integration/combobox.rs b/crates/cpui/tests/integration/combobox.rs
+index 9d99594..311be6f 100644
+--- a/crates/cpui/tests/integration/combobox.rs
++++ b/crates/cpui/tests/integration/combobox.rs
+@@ -161 +161,4 @@ fn the_typed_query_can_supply_custom_choices_without_changing_the_value() {
+-    struct Search { value: u8, query: String }
++    struct Search {
++        value: u8,
++        query: String,
++    }

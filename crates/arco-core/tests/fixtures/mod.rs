@@ -2,8 +2,8 @@ use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, Mutex,
     },
 };
 
@@ -27,6 +27,8 @@ pub(crate) struct Fake {
     pub option_reads: AtomicUsize,
     pub items: Arc<Mutex<Vec<ItemDraft>>>,
     pub rolled_back: AtomicBool,
+    pub steering: Arc<tokio::sync::Notify>,
+    pub finish_steer: Arc<tokio::sync::Notify>,
 }
 
 #[async_trait]
@@ -360,6 +362,8 @@ impl Fake {
             id: id.into(),
             sink,
             prompts: self.prompts.clone(),
+            steering: self.steering.clone(),
+            finish_steer: self.finish_steer.clone(),
             items: self.items.clone(),
             detaches: self.detaches.clone(),
             log: Arc::new(WireLog::default()),
@@ -371,6 +375,8 @@ impl Fake {
 }
 
 struct FakeSession {
+    steering: Arc<tokio::sync::Notify>,
+    finish_steer: Arc<tokio::sync::Notify>,
     id: String,
     sink: EventSink,
     prompts: Arc<Mutex<Vec<Vec<ContentBlock>>>>,
@@ -463,6 +469,8 @@ impl Session for FakeSession {
         if content.iter().any(
             |block| matches!(block, ContentBlock::Text { text } if text == "Reject queued steering"),
         ) {
+            self.steering.notify_one();
+            self.finish_steer.notified().await;
             return Err(AgentError::new(ErrorCode::BadRequest, "Fake steering rejected"));
         }
         let finish = content.iter().any(

@@ -6,12 +6,12 @@ use std::{
     time::SystemTime,
 };
 
-use sha2::{Digest, Sha256};
 use arco_agent_api::Result;
 use arco_proto::rpc::{
     FilePreviewContent, FileReview, GitReviewContextParams, GitReviewGap, GitReviewResult,
     GitReviewRow, GitReviewRowKind as Kind, ReviewSide,
 };
+use sha2::{Digest, Sha256};
 
 use super::{
     contained_path, has_git_component, open_preview_file, preview_relative, read_file,
@@ -72,19 +72,38 @@ fn review_inputs(root: &Path, raw: &str, old: Option<&str>) -> Option<ReviewInpu
         dotgit
     } else {
         let mut link = String::new();
-        File::open(dotgit).ok()?.take(4096).read_to_string(&mut link).ok()?;
-        let path = Path::new(link.trim_end_matches(['\n', '\r']).strip_prefix("gitdir: ")?);
+        File::open(dotgit)
+            .ok()?
+            .take(4096)
+            .read_to_string(&mut link)
+            .ok()?;
+        let path = Path::new(
+            link.trim_end_matches(['\n', '\r'])
+                .strip_prefix("gitdir: ")?,
+        );
         root.join(path)
     };
     let index = gitdir.join("index");
     let index = (index.clone(), stamp(&index).ok()?);
-    let mut attributes = vec![stamp(&gitdir.join("config")).ok()?, stamp(&gitdir.join("info/attributes")).ok()?];
+    let mut attributes = vec![
+        stamp(&gitdir.join("config")).ok()?,
+        stamp(&gitdir.join("info/attributes")).ok()?,
+    ];
     for (path, _) in std::iter::once(&file).chain(old_file.as_ref()) {
-        for dir in path.parent()?.ancestors().take_while(|dir| dir.starts_with(root)) {
+        for dir in path
+            .parent()?
+            .ancestors()
+            .take_while(|dir| dir.starts_with(root))
+        {
             attributes.push(stamp(&dir.join(".gitattributes")).ok()?);
         }
     }
-    Some(ReviewInputs { file, old_file, index, attributes })
+    Some(ReviewInputs {
+        file,
+        old_file,
+        index,
+        attributes,
+    })
 }
 
 struct OldContext {
@@ -300,10 +319,11 @@ impl Repository {
             .take(3)
             .any(|line| line.starts_with("deleted file mode "))
             && absolute.is_file();
-        if !renamed && patch
-            .lines()
-            .take(3)
-            .any(|line| line.starts_with("new file mode "))
+        if !renamed
+            && patch
+                .lines()
+                .take(3)
+                .any(|line| line.starts_with("new file mode "))
         {
             result.old_path = None;
         }
@@ -408,13 +428,16 @@ impl Repository {
         let inputs = review_inputs(self.root(), &params.path, params.old_path.as_deref());
         let cached = {
             let cache = cache.review.lock().await;
-            cache.as_ref().filter(|entry| {
-                entry.root == self.root()
-                    && entry.head == commit
-                    && entry.requested_path == params.path
-                    && entry.requested_old_path == params.old_path
-                    && inputs.as_ref() == Some(&entry.inputs)
-            }).map(|entry| entry.result.clone())
+            cache
+                .as_ref()
+                .filter(|entry| {
+                    entry.root == self.root()
+                        && entry.head == commit
+                        && entry.requested_path == params.path
+                        && entry.requested_old_path == params.old_path
+                        && inputs.as_ref() == Some(&entry.inputs)
+                })
+                .map(|entry| entry.result.clone())
         };
         let latest = if let Some(result) = cached {
             result
@@ -426,7 +449,9 @@ impl Repository {
             result.rows = Vec::new();
             let result = Arc::new(result);
             if let Some(inputs) = inputs {
-                if review_inputs(self.root(), &params.path, params.old_path.as_deref()).as_ref() == Some(&inputs) {
+                if review_inputs(self.root(), &params.path, params.old_path.as_deref()).as_ref()
+                    == Some(&inputs)
+                {
                     *cache.review.lock().await = Some(CachedReview {
                         root: self.root().to_owned(),
                         head: commit.clone(),

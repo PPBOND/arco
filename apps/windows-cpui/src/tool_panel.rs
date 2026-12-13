@@ -364,7 +364,8 @@ impl Diff {
                                 .w(24. * scale)
                                 .text_align(cpui::Align::Center)
                                 .text_color(color);
-                            ui.column().w_fill().pr(16).children(|ui| {
+                            let room = (width - 24. * scale).max(1.);
+                            ui.column().w(room).pr(16).children(|ui| {
                                 if !options.wrap && !row.pieces.is_empty() {
                                     let first = row.pieces.partition_point(|p| {
                                         p.x + p.width + 24. * scale < horizontal

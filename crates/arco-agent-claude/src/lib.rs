@@ -9,12 +9,12 @@ use std::{
 };
 
 use arco_agent_api::{
-    Agent, AgentError, AgentOptions, EventSink, Result, Session, SessionPage, StartRequest,
-    Transcript, async_trait, gateway_origin, process::SpawnSpec,
+    async_trait, gateway_origin, process::SpawnSpec, Agent, AgentError, AgentOptions, EventSink,
+    Result, Session, SessionPage, StartRequest, Transcript,
 };
 use arco_proto::{
-    AgentAuth, AgentCapabilities, AgentInfo, AgentKind, AuthState,
     rpc::{AuthenticateResult, ErrorCode},
+    AgentAuth, AgentCapabilities, AgentInfo, AgentKind, AuthState,
 };
 use serde_json::Value;
 
@@ -190,6 +190,15 @@ impl ClaudeAgent {
 
 #[async_trait]
 impl Agent for ClaudeAgent {
+    fn validate_takeover(
+        &self,
+        content: &[arco_proto::ContentBlock],
+        _cwd: &std::path::Path,
+        _images: bool,
+    ) -> arco_agent_api::Result<()> {
+        session::prompt_blocks(content).map(|_| ())
+    }
+
     fn id(&self) -> &str {
         "claude"
     }
@@ -432,6 +441,7 @@ impl Agent for ClaudeAgent {
     }
 
     async fn start(&self, req: StartRequest, sink: EventSink) -> Result<Arc<dyn Session>> {
+        arco_agent_api::preparing_prompt();
         let prepared = self.prepared.lock().unwrap().take();
         let ready = match prepared {
             Some(p) if p.matches(&req.cwd, &req.options) => p.ready.await.ok(),
@@ -444,6 +454,10 @@ impl Agent for ClaudeAgent {
             self.launch(uuid()?, Some(req.cwd), LaunchMode::New, req.options, sink)
                 .await?
         };
+        if let Err(error) = arco_agent_api::verify_reviewed_access(session.as_ref()) {
+            session.detach().await;
+            return Err(error);
+        }
         if let Err(error) = session.send(req.content).await {
             session.detach().await;
             return Err(error);

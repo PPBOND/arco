@@ -320,6 +320,7 @@ impl View<'_> {
                 };
                 let mut action = None;
                 if indented {
+                    let room = (ui.available_width() - 12. - 8. - 1.).max(1.);
                     ui.row()
                         .w_fill()
                         .pl(12)
@@ -330,6 +331,7 @@ impl View<'_> {
                             ui.column().w(1).bg(color).children(|_| {});
                             ui.column()
                                 .w_fill()
+                                .max_w(room)
                                 .gap(0)
                                 .pt(space)
                                 .children(|ui| action = draw(ui));

@@ -17,6 +17,917 @@ impl App for Page {
     }
 }
 
+#[test]
+fn slash_discovers_native_skills_and_inserts_the_provider_spelling() {
+    let (mut d, mut rx) = existing_picker(true);
+    let app = &mut d.app.0;
+    app.drafts.clear();
+    app.product.agents[0].capabilities.mention_targets = true;
+    app.product.focus_composer = true;
+    let owner = app.selected.clone();
+    settle(&mut d);
+    d.type_text("/");
+    settle(&mut d);
+    let entries = rpcs(&mut rx);
+    assert!(!entries.iter().any(|(_, m, _)| matches!(
+        *m,
+        "agents.options" | "agents.mentions" | "threads.start" | "threads.send"
+    )));
+    let cached = entries
+        .iter()
+        .find(|(_, m, _)| *m == "conversations.cachedCommands")
+        .unwrap();
+    d.app
+        .0
+        .receive_reply(cached.0, json!({"targets":[],"commands":[]}));
+    settle(&mut d);
+    d.click(Role::Button, "加载命令");
+    settle(&mut d);
+    let entries = rpcs(&mut rx);
+    let req = entries
+        .iter()
+        .find(|(_, name, _)| *name == "agents.mentions")
+        .expect("explicit command discovery");
+    assert_eq!(req.2["agentId"], "codex");
+    d.app.0.receive_reply(req.0,json!({"targets":[
+        {"kind":"skill","name":"review","description":"检查当前改动，列出需要修复的问题","insert":"$review"},
+        {"kind":"skill","name":"docs","description":"查找项目文档","insert":"$docs"}
+    ]}));
+    settle(&mut d);
+    save(&mut d, "slash-skills");
+    d.click(Role::Button, "/review");
+    settle(&mut d);
+    assert_eq!(d.app.0.drafts[&owner], "$review ");
+}
+
+#[test]
+fn mentions_show_grouped_models_files_and_skills() {
+    let (mut d, mut rx) = existing_picker(true);
+    d.app.0.drafts.clear();
+    d.app.0.product.agents[0].capabilities.mention_targets = true;
+    d.app.0.product.focus_composer = true;
+    settle(&mut d);
+    d.type_text("@");
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    settle(&mut d);
+    for (req, method, _) in rpcs(&mut rx) {
+        let response = match method {
+            "conversations.cachedCommands" => {
+                json!({"targets":[{"kind":"skill","name":"review","description":"检查当前改动","insert":"$review"}]})
+            }
+            "conversations.targets" => {
+                json!([{"agentId":"claude","account":"Work","label":"Opus","model":"opus","optionId":"model","version":"fixture"}])
+            }
+            "fs.find" => json!({"paths":["assets","src/main.rs","docs/README.md"]}),
+            _ => continue,
+        };
+        d.app.0.receive_reply(req, response);
+    }
+    settle(&mut d);
+    save(&mut d, "mentions");
+    assert!(has(&d, Role::Button, "main.rs"));
+    d.click(Role::Button, "模型");
+    settle(&mut d);
+    save(&mut d, "mentions-models");
+    assert!(!has(&d, Role::Button, "main.rs"));
+    d.click(Role::Button, "Opus");
+    settle(&mut d);
+    assert_eq!(
+        d.app.0.product.routes[&d.app.0.selected].target.model,
+        "opus"
+    );
+}
+
+fn existing_picker(with_model: bool) -> (Driver<Page>, UnboundedReceiver<Command>) {
+    let (mut app, rx) = fixture(false, "zh");
+    let example = crate::render_tests::conversation_fixture();
+    app.product.thread = example.product.thread.clone();
+    app.selected = example.selected.clone();
+    app.product.new_thread_open = false;
+    app.snapshot_ready = true;
+    app.drafts
+        .insert(app.selected.clone(), "  继续上一步  ".into());
+    let mut other = app.product.agents[0].clone();
+    other.id = "claude".into();
+    other.name = "Claude Code".into();
+    app.product.agents.push(other);
+    if with_model {
+        picker_options(&mut app)
+    } else {
+        app.product.options = example.product.options.clone();
+    }
+    (driver(app, 1152., 760.), rx)
+}
+
+#[test]
+fn markdown_preview_preserves_toolbar_spacing_and_existing_split() {
+    use arco_proto::rpc::{FilePreviewContent, WorkspaceFileResult};
+    for width in [850., 1152.] {
+        let (host, _rx) = existing_picker(true);
+        let mut app = host.app.0;
+        app.product.prefs["workspaceChatWidth"] = json!(640.);
+        app.workspace.open = true;
+        app.workspace.tab = "files".into();
+        app.workspace.cwd = CWD.into();
+        app.workspace.status = json!({"root":CWD});
+        let path = "docs/conversation-takeover.md";
+        app.read_file(path.into());
+        app.receive_reply(app.product.next,json!(WorkspaceFileResult{
+            path:path.into(),resolved_path:format!("{CWD}/{path}"),size_bytes:114*1024,
+            content:FilePreviewContent::Text{
+                text:"# 会话接管与用量控制\n\n在同一个会话里切换模型，原始消息和附件保持不变。\n\n## 上下文交接\n\n- 可编辑的预览\n- 保留原始记录".into(),language:Some("markdown".into()),truncated:false
+            },review:None
+        }));
+        let mut d = driver(app, width, 760.);
+        settle(&mut d);
+        save(
+            &mut d,
+            if width < 900. {
+                "markdown-small"
+            } else {
+                "markdown-wide"
+            },
+        );
+        let back = d
+            .node(Role::Button, crate::assets::t("files.back"))
+            .bounds()
+            .unwrap();
+        let toggle = d
+            .node(Role::Button, crate::assets::t("preview.source"))
+            .bounds()
+            .unwrap();
+        let close = d
+            .node(Role::Button, crate::assets::t("common.close"))
+            .bounds()
+            .unwrap();
+        assert!(
+            toggle.x0 - back.x1 > 60. && close.x0 - toggle.x1 > 18.,
+            "{back:?} {toggle:?} {close:?}"
+        );
+        assert_eq!(d.app.0.product.prefs["workspaceChatWidth"], 640.);
+        if width > 900. {
+            assert!((back.x0 - 537.).abs() < 10., "{back:?}");
+        }
+        let menu = d
+            .nodes()
+            .into_iter()
+            .filter(|(_, n)| {
+                n.role() == Role::Button && n.label() == Some(crate::assets::t("thread.more"))
+            })
+            .filter_map(|(_, n)| n.bounds())
+            .max_by(|a, b| a.x0.total_cmp(&b.x0))
+            .unwrap();
+        d.click_at((
+            ((menu.x0 + menu.x1) / 2.) as f32,
+            ((menu.y0 + menu.y1) / 2.) as f32,
+        ));
+        settle(&mut d);
+        assert!(has(
+            &d,
+            Role::MenuItem,
+            crate::assets::t("open.copyFilePath")
+        ));
+        save(
+            &mut d,
+            if width < 900. {
+                "markdown-more-small"
+            } else {
+                "markdown-more-wide"
+            },
+        );
+        d.key(Key::Escape);
+        settle(&mut d);
+        d.click(Role::Button, crate::assets::t("preview.source"));
+        settle(&mut d);
+        assert!(has(&d, Role::Button, crate::assets::t("preview.rendered")));
+    }
+}
+
+#[test]
+fn quota_windows_group_on_hover_and_click_without_refreshing_the_agent() {
+    for dark in [false, true] {
+        let (mut d, mut rx) = existing_picker(true);
+        d.app.0.product.prefs["theme"] = json!(if dark { "dark" } else { "light" });
+        d.app.0.product.prefs["usageDisplay"] = json!("remaining");
+        let when = now();
+        let limits = vec![
+            ("Gemini Models (7d)", 51., Some(when + 9 * 3600000)),
+            ("Gemini Models (5h)", 0., Some(when + 5 * 3600000)),
+            ("Claude and GPT models (7d)", 50., Some(when + 48 * 3600000)),
+            ("Claude and GPT models (5h)", 0., None),
+        ]
+        .into_iter()
+        .map(|(label, used_percent, resets_at)| arco_proto::RateLimit {
+            label: label.into(),
+            used_percent,
+            resets_at,
+            detail: None,
+        })
+        .collect::<Vec<_>>();
+        d.app.0.product.agents[0].rate_limits = limits.clone();
+        d.app.0.product.usage.rate_limits = limits;
+        settle(&mut d);
+        let label = "Gemini Models (7d) 49%";
+        let bounds = d.node(Role::Button, label).bounds().unwrap();
+        if !dark {
+            d.ctx.input.pointer = Some((
+                ((bounds.x0 + bounds.x1) / 2.) as f32,
+                ((bounds.y0 + bounds.y1) / 2.) as f32,
+            ));
+            settle(&mut d);
+            std::thread::sleep(std::time::Duration::from_millis(550));
+            settle(&mut d);
+            save(&mut d, "quota-hover");
+            assert!(has(&d, Role::RadioButton, "已用"));
+        }
+        d.click(Role::Button, label);
+        settle(&mut d);
+        save(&mut d, if dark { "quota-dark" } else { "quota-light" });
+        assert!(has(&d, Role::RadioButton, "已用"));
+        assert!(
+            !d.nodes()
+                .iter()
+                .any(|(_, n)| n.label().is_some_and(|v| v.contains("剩余 %")))
+        );
+        d.click(Role::RadioButton, "已用");
+        settle(&mut d);
+        assert_eq!(d.app.0.product.prefs["usageDisplay"], "used");
+        assert!(has(&d, Role::Button, "Gemini Models (7d) 51%"));
+        d.key(Key::Escape);
+        settle(&mut d);
+        assert!(!rpcs(&mut rx).iter().any(|(_, m, _)| matches!(
+            *m,
+            "agents.options" | "conversations.usage" | "threads.send"
+        )));
+    }
+}
+
+#[test]
+fn secondary_click_opens_real_sidebar_menus_and_delete_still_requires_confirmation() {
+    for dark in [false, true] {
+        let mut app = crate::render_tests::conversation_fixture();
+        let (backend, mut rx) = crate::backend::Backend::recording();
+        app.backend = Some(backend);
+        app.product.connected = true;
+        let cwd = "C:/fixture/workspace";
+        app.product.prefs["theme"] = json!(if dark { "dark" } else { "light" });
+        app.product.prefs["projectExpanded"] = json!({(cwd):true});
+        app.product.projects =
+            serde_json::from_value(json!([project(cwd, "workspace", 2, 0, false)])).unwrap();
+        let mut root = app.product.thread.clone().unwrap();
+        root.updated_at = now();
+        root.title = "会话接管与用量控制".into();
+        let mut child = root.clone();
+        child.id = "codex:child".into();
+        child.native_id = "child".into();
+        child.child_count = 0;
+        child.title = "检查切换逻辑".into();
+        child.parent = Some(arco_proto::ThreadParent {
+            thread_id: root.id.clone(),
+            call_id: None,
+            confidence: arco_proto::LinkConfidence::Exact,
+        });
+        app.product.children_open.insert(root.id.clone());
+        app.upsert(vec![root.clone(), child.clone()]);
+        app.product.catalog_loaded = true;
+        let mut d = driver(app, 1000., 740.);
+        for (key, title) in [
+            ("project", "workspace"),
+            ("child", child.title.as_str()),
+            ("thread", root.title.as_str()),
+        ] {
+            let nodes = d.nodes();
+            let row = nodes
+                .iter()
+                .filter(|(_, node)| node.label() == Some(title))
+                .filter_map(|(_, node)| node.bounds())
+                .find(|b| b.x0 < 220. && b.y0 > 60.)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "missing {key} {:?}",
+                        nodes
+                            .iter()
+                            .filter_map(|(_, n)| n.label())
+                            .take(24)
+                            .collect::<Vec<_>>()
+                    )
+                });
+            d.ctx.input.pointer = Some((
+                ((row.x0 + row.x1) / 2.) as f32,
+                ((row.y0 + row.y1) / 2.) as f32,
+            ));
+            d.frame();
+            d.ctx.input.secondary = true;
+            settle(&mut d);
+            assert!(has(&d, Role::MenuItem, t("thread.rename")), "{key}");
+            if key == "child" {
+                assert!(has(&d, Role::MenuItem, t("thread.parent")));
+                assert!(d.node(Role::MenuItem, t("drawer.child")).is_disabled());
+            }
+            if key == "project" {
+                assert!(has(&d, Role::MenuItem, t("sidebar.newThread")));
+            }
+            save(
+                &mut d,
+                &format!("context-{key}-{}", if dark { "dark" } else { "light" }),
+            );
+            if key == "thread" {
+                assert!(d.node(Role::MenuItem, t("thread.detach")).is_disabled());
+                d.click(Role::MenuItem, t("thread.delete"));
+                settle(&mut d);
+                assert!(
+                    d.nodes()
+                        .iter()
+                        .any(|(_, n)| matches!(n.role(), Role::Dialog | Role::AlertDialog))
+                );
+                save(
+                    &mut d,
+                    &format!("context-delete-{}", if dark { "dark" } else { "light" }),
+                );
+            }
+            d.ctx.input.pointer = None;
+            d.key(Key::Escape);
+            settle(&mut d);
+            assert!(!has(&d, Role::MenuItem, t("thread.rename")));
+        }
+        assert!(!rpcs(&mut rx).iter().any(|(_, method, _)| matches!(
+            *method,
+            "threads.setDeleted" | "threads.detach" | "threads.update" | "projects.remove"
+        )));
+    }
+}
+
+#[test]
+fn takeover_images_and_side_command_follow_the_destination() {
+    let (mut d, mut rx) = existing_picker(true);
+    let app = &mut d.app.0;
+    let id = app.selected.clone();
+    for agent in &mut app.product.agents {
+        agent.capabilities.image_input = agent.id == "claude";
+    }
+    let target=serde_json::from_value(json!({"agentId":"claude","optionId":"model","model":"opus","label":"Opus","account":"Work","version":"fixture"})).unwrap();
+    app.product.routes.insert(
+        id.clone(),
+        crate::completions::Selection::new(target, 0, String::new()),
+    );
+    assert!(app.attachment_agent().unwrap().capabilities.image_input);
+    app.drafts.insert(id.clone(), "/btw please check".into());
+    app.send_draft();
+    assert_eq!(app.drafts[&id], "/btw please check");
+    assert!(!rpcs(&mut rx).iter().any(|(_, method, _)| matches!(
+        *method,
+        "threads.send" | "threads.sideQuestion" | "conversations.submit"
+    )));
+}
+
+#[test]
+fn logical_history_appears_above_live_rows_and_ignores_stale_pages() {
+    let (host, mut rx) = existing_picker(true);
+    let mut d = driver(host.app.0, 1152., 1150.);
+    d.app.0.has_more = false;
+    let id = d.app.0.selected.clone();
+    d.app.0.request_past();
+    let query = rpcs(&mut rx)
+        .into_iter()
+        .find(|(_, m, _)| *m == "conversations.timeline")
+        .unwrap()
+        .0;
+    let response = json!({"root":"claude:first","revision":2,"first":0,"model":"Opus","next":null,
+      "page":{"threadId":"claude:first","segment":1,"before":null,
+      "rows":[{"role":"User","text":"先保留现有接口"},{"role":"Assistant","text":"已核对旧接口，后续只改显示层。"}]}});
+    d.app.0.receive_reply(query, response.clone());
+    settle(&mut d);
+    assert_eq!(d.app.0.product.past.rows.len(), 3);
+    assert_eq!(d.app.0.product.past.rows[1].1, "先保留现有接口");
+    assert_eq!(d.app.0.drafts[&id], "  继续上一步  ");
+    save(&mut d, "logical-history");
+    d.app.0.product.past.next = Some(1);
+    d.app.0.request_past();
+    let stale = d.app.0.product.next;
+    d.app
+        .0
+        .reject_reply(stale, "busy".into(), "Timeline changed".into());
+    let retry = d.app.0.product.next;
+    assert_ne!(retry, stale);
+    assert!(d.app.0.product.past.rebuilding);
+    assert_eq!(d.app.0.product.past.rows.len(), 3);
+    d.app.0.receive_reply(retry, response.clone());
+    assert!(!d.app.0.product.past.rebuilding);
+    assert_eq!(d.app.0.product.past.rows.len(), 3);
+    assert!(d.nodes().iter().any(|(_, n)| {
+        n.label()
+            .or(n.value())
+            .is_some_and(|s| s.contains("先保留现有接口"))
+    }));
+    d.app.0.request_past();
+    let query = d.app.0.product.next;
+    d.app.0.generation += 1;
+    d.app.0.product.past = Default::default();
+    d.app.0.receive_reply(query, response);
+    assert!(d.app.0.product.past.rows.is_empty());
+}
+
+#[test]
+fn inactive_route_refusal_links_to_active_thread_and_keeps_draft() {
+    let (mut d, mut rx) = existing_picker(true);
+    let id = d.app.0.selected.clone();
+    let generation = d.app.0.generation;
+    d.app.0.rpc(
+        "conversations.activeMember",
+        json!({"threadId":id}),
+        crate::application::Pending::ActiveMember(id.clone(), generation),
+    );
+    let request = d.app.0.product.next;
+    d.app.0.receive_reply(request, json!("claude:active"));
+    settle(&mut d);
+    assert!(has(&d, Role::Button, "前往当前会话"));
+    d.app.0.rpc(
+        "conversations.preview",
+        json!({}),
+        crate::application::Pending::RoutePreview(id.clone(), json!({})),
+    );
+    let request = d.app.0.product.next;
+    d.app.0.reject_reply(
+        request,
+        "busy".into(),
+        "Inactive conversation member. Open Usage to go to the active member.".into(),
+    );
+    settle(&mut d);
+    let health = rpcs(&mut rx)
+        .into_iter()
+        .find(|(_, m, _)| *m == "conversations.capabilities")
+        .unwrap()
+        .0;
+    d.app.0.receive_reply(health, json!({"status":"ready"}));
+    let lookup = rpcs(&mut rx)
+        .into_iter()
+        .find(|(_, m, _)| *m == "conversations.usage")
+        .unwrap()
+        .0;
+    d.app.0.receive_reply(
+        lookup,
+        json!({"active":"claude:active","managed":true,"exposure":22}),
+    );
+    settle(&mut d);
+    save(&mut d, "inactive-member");
+    d.click(Role::Button, "前往当前会话");
+    settle(&mut d);
+    assert_eq!(d.app.0.selected, "claude:active");
+    assert_eq!(d.app.0.drafts[&id], "  继续上一步  ");
+    assert!(
+        !rpcs(&mut rx)
+            .iter()
+            .any(|(_, m, _)| matches!(*m, "threads.send" | "conversations.submit"))
+    );
+}
+
+#[test]
+fn long_model_budget_list_pages_and_preserves_the_draft() {
+    let (mut d, mut rx) = existing_picker(true);
+    let id = d.app.0.selected.clone();
+    d.click(Role::Button, "用量");
+    settle(&mut d);
+    let health = rpcs(&mut rx)
+        .into_iter()
+        .find(|(_, m, _)| *m == "conversations.capabilities")
+        .unwrap()
+        .0;
+    d.app.0.receive_reply(health, json!({"status":"ready"}));
+    let req = rpcs(&mut rx)
+        .into_iter()
+        .find(|(_, m, _)| *m == "conversations.usage")
+        .unwrap()
+        .0;
+    let policies = (0..24)
+        .map(|i| json!({"agent":"codex","model":format!("example-{i}"),"spent":1234,"limit":60000}))
+        .collect::<Vec<_>>();
+    d.app.0.receive_reply(
+        req,
+        json!({"active":id,"managed":true,"managedRoots":2,"visibleRoots":9,"exposure":1234,"policies":policies}),
+    );
+    settle(&mut d);
+    d.click(Role::Button, "模型预算");
+    settle(&mut d);
+    assert!(has(&d, Role::Button, "codex / example-0"));
+    for hint in ["仅受管会话", "2 / 9"] {
+        assert!(
+            d.nodes()
+                .iter()
+                .any(|(_, n)| n.label().or(n.value()).is_some_and(|v| v.contains(hint))),
+            "missing {hint}"
+        );
+    }
+    assert!(!has(&d, Role::Button, "codex / example-8"));
+    d.click(Role::Button, "模型预算 · 下一页");
+    settle(&mut d);
+    save(&mut d, "usage-paged");
+    assert!(!has(&d, Role::Button, "codex / example-0"));
+    assert!(has(&d, Role::Button, "codex / example-8"));
+    d.key(Key::Escape);
+    settle(&mut d);
+    assert_eq!(d.app.0.drafts[&id], "  继续上一步  ");
+}
+
+#[test]
+fn settings_submenus_open_with_visible_choices_and_close_without_changes() {
+    for (page, key) in [
+        ("general", "settings.language"),
+        ("general", "settings.externalEditor"),
+        ("notifications", "settings.notificationsMode"),
+    ] {
+        for (width, dark) in [(1030., false), (690., true)] {
+            let (mut app, _rx) = fixture(dark, "zh");
+            app.product.settings =
+                serde_json::to_value(arco_proto::rpc::Settings::default()).unwrap();
+            app.product.settings_page = Some(page.into());
+            let mut d = driver(app, width, 790.);
+            let before = d.app.0.product.prefs.clone();
+            d.click(Role::ComboBox, t(key));
+            settle(&mut d);
+            save(&mut d, &format!("submenu-{key}-{width}"));
+            let choices = d
+                .nodes()
+                .into_iter()
+                .filter(|(_, n)| n.role() == Role::ListBoxOption)
+                .collect::<Vec<_>>();
+            assert!(
+                choices.len() >= 3,
+                "{key}: expected choices, got {}",
+                choices.len()
+            );
+            for (_, choice) in choices {
+                let b = choice.bounds().unwrap();
+                assert!(
+                    b.x0 >= 0. && b.x1 <= f64::from(width) + 1. && b.width() >= 90.,
+                    "{key} {b:?}"
+                );
+            }
+            d.key(Key::Escape);
+            settle(&mut d);
+            assert!(
+                !d.nodes()
+                    .iter()
+                    .any(|(_, n)| n.role() == Role::ListBoxOption)
+            );
+            assert_eq!(before, d.app.0.product.prefs);
+        }
+    }
+}
+
+#[test]
+fn earlier_handoff_reloads_only_on_request_and_never_sends_the_user_body() {
+    let (mut d, mut rx) = existing_picker(true);
+    let id = d.app.0.selected.clone();
+    let target=serde_json::from_value(json!({"agentId":"claude","optionId":"model","model":"opus","label":"Opus","account":"Work","version":"fixture"})).unwrap();
+    d.app.0.product.routes.insert(
+        id.clone(),
+        crate::completions::Selection::new(target, 0, String::new()),
+    );
+    d.app.0.send_draft();
+    let preview = rpcs(&mut rx)
+        .into_iter()
+        .find(|(_, m, _)| *m == "conversations.preview")
+        .unwrap()
+        .0;
+    let rows=(0..256).map(|ordinal|json!({"ordinal":ordinal,"source":"Codex","kind":"User","text":format!("第 {ordinal} 条 {}", "交接内容".repeat(100))})).collect::<Vec<_>>();
+    let handoff = format!(
+        "{}{}\n\n",
+        arco_proto::conversation::HANDOFF_HEADER,
+        rows.iter()
+            .map(|r| json!([r["source"], r["kind"], r["text"]]).to_string())
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    let tokens = handoff.len() / 2;
+    assert!(arco_proto::conversation::split_handoff(&handoff).is_some());
+    d.app.0.receive_reply(preview,json!({"source":"Codex","destination":"Claude","digest":"fixture","text":handoff,"tokens":tokens,"available":196000,"spent":14,"warning":false,"truncated":true,"resume":false,"requiresAccess":true,"access":["Target permissions unknown"],"omissions":["Older history outside loaded window"],"sections":rows}));
+    settle(&mut d);
+    assert!(
+        d.nodes()
+            .iter()
+            .filter(|(_, node)| node.role() == Role::TextInput)
+            .count()
+            <= 7
+    );
+    save(&mut d, "long-handoff");
+    d.click(Role::Button, "交接片段 · 下一页");
+    settle(&mut d);
+    assert!(
+        d.nodes()
+            .iter()
+            .any(|(_, node)| node.value().is_some_and(|text| text.contains("第 4 条")))
+    );
+    d.key(Key::Escape);
+    settle(&mut d);
+    assert_eq!(d.app.0.drafts[&id], "  继续上一步  ");
+    assert!(
+        !rpcs(&mut rx)
+            .iter()
+            .any(|(_, m, _)| matches!(*m, "threads.send" | "conversations.submit"))
+    );
+}
+
+#[test]
+fn selected_target_keeps_the_editor_clean_and_cancellation_restores_the_menu() {
+    for (width, dark) in [(1152., false), (408., true)] {
+        let (host, mut rx) = existing_picker(true);
+        let mut app = host.app.0;
+        app.product.prefs["theme"] = json!(if dark { "dark" } else { "light" });
+        let id = app.selected.clone();
+        let target=serde_json::from_value(json!({"agentId":"claude","optionId":"model","model":"opus","label":"Opus","account":"Work","version":"fixture"})).unwrap();
+        app.product.routes.insert(
+            id.clone(),
+            crate::completions::Selection::new(target, 0, "@Opus".into()),
+        );
+        app.drafts.insert(id.clone(), String::new());
+        let mut d = driver(app, width, 760.);
+        settle(&mut d);
+        save(&mut d, &format!("composer-selected-{width}"));
+        assert!(!has(&d, Role::Button, "交接设置"));
+        assert!(has(&d, Role::Button, "取消切换"));
+        d.click(Role::Button, "Opus");
+        settle(&mut d);
+        assert!(has(&d, Role::Button, "撤销 @ 选择"));
+        save(&mut d, &format!("composer-change-{width}"));
+        d.key(Key::Escape);
+        settle(&mut d);
+        d.click(Role::Button, "取消切换");
+        settle(&mut d);
+        assert!(!d.app.0.product.routes.contains_key(&id));
+        assert_eq!(d.app.0.drafts[&id], "");
+        assert!(has(&d, Role::Button, "GPT-6.1-Sol High"));
+        for (name, control) in [("attachments", "composer.add"), ("actions", "thread.more")] {
+            d.click(Role::Button, t(control));
+            settle(&mut d);
+            assert!(
+                d.nodes().iter().any(|(_, n)| n.role() == Role::MenuItem),
+                "{control}"
+            );
+            save(&mut d, &format!("submenu-{name}-{width}"));
+            d.key(Key::Escape);
+            settle(&mut d);
+        }
+        assert!(!rpcs(&mut rx).iter().any(|(_, m, _)| matches!(
+            *m,
+            "threads.send" | "conversations.submit" | "threads.start"
+        )));
+    }
+}
+
+#[test]
+fn selected_agent_discovers_models_once_and_never_sends_a_prompt() {
+    for dark in [false, true] {
+        let (mut d, mut rx) = existing_picker(true);
+        if dark {
+            d.app.0.product.prefs["theme"] = json!("dark");
+            settle(&mut d);
+        }
+        let thread = d.app.0.selected.clone();
+        d.click(Role::Button, "GPT-6.1-Sol High");
+        settle(&mut d);
+        d.click(Role::Button, "切换智能体");
+        settle(&mut d);
+        let query = rpcs(&mut rx)
+            .into_iter()
+            .find(|(_, m, _)| *m == "conversations.targets")
+            .unwrap()
+            .0;
+        if !dark {
+            d.app.0.receive_reply(query, json!([]));
+            settle(&mut d);
+        }
+        assert!(!rpcs(&mut rx).iter().any(|(_, m, _)| *m == "agents.options"));
+        d.click(Role::Button, "Claude Code");
+        settle(&mut d);
+        if dark {
+            d.app.0.receive_reply(query, json!([]));
+            settle(&mut d);
+        }
+        let list = rpcs(&mut rx);
+        let preparations = list
+            .iter()
+            .filter(|(_, m, _)| *m == "agents.options")
+            .collect::<Vec<_>>();
+        assert_eq!(preparations.len(), 1);
+        let req = preparations[0];
+        assert_eq!(req.2["agentId"], "claude");
+        assert_eq!(req.2["prepare"], true);
+        assert!(!has(&d, Role::Button, "加载模型"));
+        if !dark {
+            save(&mut d, "switch-auto-loading");
+        }
+        d.app
+            .0
+            .receive_reply(req.0, json!({"options":[],"needsSession":false}));
+        let refreshed = rpcs(&mut rx)
+            .into_iter()
+            .find(|(_, m, _)| *m == "conversations.targets")
+            .unwrap()
+            .0;
+        if dark {
+            d.app.0.receive_reply(refreshed, json!([]));
+            settle(&mut d);
+            assert!(!rpcs(&mut rx).iter().any(|(_, m, _)| *m == "agents.options"));
+            d.click(Role::Button, crate::assets::t("common.retry"));
+            settle(&mut d);
+            let retry = rpcs(&mut rx)
+                .into_iter()
+                .find(|(_, m, _)| *m == "agents.options")
+                .unwrap()
+                .0;
+            d.app
+                .0
+                .receive_reply(retry, json!({"options":[],"needsSession":false}));
+        }
+        let request = if dark {
+            rpcs(&mut rx)
+                .into_iter()
+                .find(|(_, m, _)| *m == "conversations.targets")
+                .unwrap()
+                .0
+        } else {
+            refreshed
+        };
+        let rows=[("Fable","claude-fable-5-2[1m]"),("Haiku","haiku"),("Opus","opus"),("Sonnet","sonnet")].map(|(label,id)|json!({"agentId":"claude","optionId":"model","model":id,"label":label,"account":"Claude Ultra","version":"fixture"}));
+        d.app.0.receive_reply(request, json!(rows));
+        settle(&mut d);
+        assert!(has(&d, Role::ListBoxOption, "Opus"));
+        save(
+            &mut d,
+            if dark {
+                "switch-auto-dark"
+            } else {
+                "switch-auto-light"
+            },
+        );
+        d.click(Role::ListBoxOption, "Sonnet");
+        settle(&mut d);
+        assert_eq!(d.app.0.product.routes[&thread].target.model, "sonnet");
+        assert_eq!(d.app.0.drafts[&thread], "  继续上一步  ");
+        assert!(!rpcs(&mut rx).iter().any(|(_, m, _)| matches!(
+            *m,
+            "threads.start" | "threads.send" | "conversations.submit" | "agents.options"
+        )));
+    }
+}
+
+#[test]
+fn existing_model_menu_switches_agent_without_sending() {
+    for native in [true, false] {
+        let (mut d, mut rx) = existing_picker(native);
+        let id = d.app.0.selected.clone();
+        d.click(
+            Role::Button,
+            if native {
+                "GPT-6.1-Sol High"
+            } else {
+                "切换模型"
+            },
+        );
+        settle(&mut d);
+        if native {
+            save(&mut d, "existing-model-menu");
+            d.click(Role::Button, "切换智能体");
+            settle(&mut d);
+        }
+        let list = rpcs(&mut rx);
+        let request = list
+            .iter()
+            .find(|(_, method, _)| *method == "conversations.targets")
+            .expect("catalogue request")
+            .0;
+        d.app.0.receive_reply(request,json!([{"agentId":"claude","account":"Work","label":"Opus","model":"opus","optionId":"model","version":"fixture"}]));
+        settle(&mut d);
+        if native {
+            save(&mut d, "existing-agents");
+        }
+        d.click(Role::Button, "Claude Code");
+        settle(&mut d);
+        if native {
+            save(&mut d, "existing-agent-models");
+        }
+        d.click(Role::ListBoxOption, "Opus");
+        settle(&mut d);
+        assert_eq!(d.app.0.selected, id);
+        assert_eq!(d.app.0.product.routes[&id].target.agent_id, "claude");
+        assert_eq!(d.app.0.drafts[&id], "  继续上一步  ");
+        assert!(!rpcs(&mut rx).iter().any(|(_, m, _)| matches!(
+            *m,
+            "threads.start" | "threads.send" | "conversations.submit"
+        )));
+        if native {
+            save(&mut d, "existing-selected");
+        }
+    }
+}
+
+#[test]
+fn closed_usage_never_requests_a_ledger_or_follows_a_late_health_reply() {
+    let (mut d, mut rx) = existing_picker(true);
+    for _ in 0..32 {
+        d.frame();
+    }
+    assert!(
+        !rpcs(&mut rx)
+            .iter()
+            .any(|(_, m, _)| matches!(*m, "conversations.capabilities" | "conversations.usage"))
+    );
+    d.click(Role::Button, "用量");
+    settle(&mut d);
+    let old = rpcs(&mut rx)
+        .into_iter()
+        .find(|(_, m, _)| *m == "conversations.capabilities")
+        .unwrap()
+        .0;
+    d.key(Key::Escape);
+    settle(&mut d);
+    d.click(Role::Button, "用量");
+    settle(&mut d);
+    d.app.0.receive_reply(old, json!({"status":"ready"}));
+    assert!(
+        !rpcs(&mut rx)
+            .iter()
+            .any(|(_, m, _)| *m == "conversations.usage")
+    );
+    assert!(d.app.0.product.conversation_usage.is_none());
+}
+
+#[test]
+fn usage_popover_dismisses_without_changing_the_draft() {
+    let (mut d, mut rx) = existing_picker(true);
+    let id = d.app.0.selected.clone();
+    for action in 0..4 {
+        d.click(Role::Button, "用量");
+        settle(&mut d);
+        let health = rpcs(&mut rx)
+            .into_iter()
+            .find(|(_, m, _)| *m == "conversations.capabilities")
+            .unwrap()
+            .0;
+        d.app.0.receive_reply(health, json!({"status":"ready"}));
+        let query = rpcs(&mut rx)
+            .into_iter()
+            .find(|(_, m, _)| *m == "conversations.usage")
+            .unwrap()
+            .0;
+        let usage = if action == 1 {
+            json!({"active":id,"exposure":34260,"limit":60000,"measured":{"input":28920,"output":5340},"models":{"codex / example":{"input":28920,"output":5340}},"policies":[{"agent":"codex","model":"example","spent":34260,"warning":30000,"limit":90000}]})
+        } else {
+            json!({"active":id,"managed":false,"exposure":0,"turns":[],"segments":[],"estimated":0,"reserved":0})
+        };
+        if action != 3 {
+            d.app.0.receive_reply(query, usage.clone());
+        }
+        settle(&mut d);
+        assert!(has(&d, Role::Button, "关闭用量"));
+        assert!(!has(&d, Role::Button, "保存预算"));
+        match action {
+            0 => {
+                save(&mut d, "usage-summary");
+                d.click(Role::Button, "设置预算");
+                settle(&mut d);
+                save(&mut d, "usage-budget");
+                assert!(d.nodes().iter().any(|(_, n)| {
+                    n.label()
+                        .or(n.value())
+                        .is_some_and(|v| v.contains("清空预算也不会退出"))
+                }));
+                assert!(has(&d, Role::Button, "保存预算"));
+                d.click(Role::Button, "关闭用量");
+            }
+            1 => {
+                save(&mut d, "usage-recorded");
+                d.click(Role::Button, "模型预算");
+                settle(&mut d);
+                save(&mut d, "usage-models");
+                d.click(Role::Button, "codex / example");
+                settle(&mut d);
+                save(&mut d, "usage-edit-model");
+                d.click(Role::Button, "保存预算");
+                let (_, _, p) = rpcs(&mut rx)
+                    .into_iter()
+                    .find(|(_, m, _)| *m == "conversations.setModelBudget")
+                    .unwrap();
+                assert_eq!(p["warning"], 30000);
+                assert_eq!(p["limit"], 90000);
+                assert_eq!(p["model"], "example");
+                d.click(Role::Button, "用量");
+            }
+            2 => {
+                d.key(Key::Escape);
+            }
+            _ => {
+                d.click_at((200., 170.));
+                d.app.0.receive_reply(query, usage);
+            }
+        }
+        settle(&mut d);
+        assert!(!has(&d, Role::Button, "关闭用量"), "dismissal {action}");
+        assert!(d.app.0.product.conversation_usage.is_none());
+        assert_eq!(d.app.0.drafts[&id], "  继续上一步  ");
+    }
+}
+
 fn now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

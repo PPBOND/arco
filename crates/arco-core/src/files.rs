@@ -119,68 +119,16 @@ pub(crate) fn workspace_entries(root: &Path, raw: &str) -> Result<Vec<FsEntry>> 
     Ok(entries)
 }
 
-/// Entries a search takes (unreadable ones included) before it answers with what it found, so a
-/// huge folder such as a home directory still answers quickly. Ignored and hidden folders are pruned
-/// without being walked; ignored files inside walked folders are not counted.
-const FIND_VISIT_LIMIT: usize = 100_000;
-
-/// Matches in the file name rank above matches elsewhere in the path, which rank above scattered
-/// letters. Inside a Git repository hidden entries are listed and `.gitignore` decides what is
-/// noise; elsewhere hidden entries are skipped. `.git` itself is never listed.
-pub fn find(params: FsFindParams) -> Result<FsFindResult> {
-    let root = directory(Path::new(&params.cwd))?;
-    let query = display_separators(params.query.to_lowercase());
-    let in_repository = root.ancestors().any(|dir| dir.join(".git").exists());
-    let mut matches = Vec::new();
-    for entry in WalkBuilder::new(&root)
-        .hidden(!in_repository)
-        .require_git(false)
-        .filter_entry(|entry| !entry.file_name().eq_ignore_ascii_case(".git"))
-        .build()
-        .take(FIND_VISIT_LIMIT)
-        .filter_map(std::result::Result::ok)
-    {
-        if params.files_only == Some(true) && !entry.file_type().is_some_and(|kind| kind.is_file())
-        {
-            continue;
-        }
-        let Ok(path) = entry.path().strip_prefix(&root) else {
-            continue;
-        };
-        if path.as_os_str().is_empty() {
-            continue;
-        }
-        let path = display_separators(path.to_string_lossy().into_owned());
-        let lower = path.to_lowercase();
-        let name = lower.rfind('/').map_or(0, |index| index + 1);
-        let (tier, offset) = if let Some(offset) = lower[name..].find(&query) {
-            (0, offset)
-        } else if let Some(offset) = lower.find(&query) {
-            (1, offset)
-        } else if let Some(span) = subsequence(&lower, &query) {
-            (2, span)
-        } else {
-            continue;
-        };
-        matches.push(((tier, offset, path.len()), path));
-    }
-    let limit = page_limit(params.limit, 50, 500);
-    if matches.len() > limit {
-        matches.select_nth_unstable(limit);
-        matches.truncate(limit);
-    }
-    matches.sort_unstable();
-    Ok(FsFindResult {
-        paths: matches.into_iter().map(|(_, path)| path).collect(),
-    })
-}
-
+mod search;
 fn display_separators(path: String) -> String {
     #[cfg(windows)]
-    return path.replace('\\', "/");
-    #[cfg(not(windows))]
+    if path.contains('\\') {
+        return path.replace('\\', "/");
+    }
     path
 }
+pub(crate) use search::Finder;
+pub use search::find;
 
 #[cfg(all(test, unix))]
 #[test]
@@ -239,15 +187,4 @@ fn file_search_ranks_names_first_and_lists_hidden_entries_in_repositories() {
     fs::create_dir_all(plain.path().join(".cache")).unwrap();
     fs::write(plain.path().join(".cache/ci.yml"), "").unwrap();
     assert!(search(plain.path(), "ci.yml").is_empty());
-}
-fn subsequence(candidate: &str, query: &str) -> Option<usize> {
-    let mut chars = candidate.char_indices();
-    let mut first = None;
-    let mut last = 0;
-    for target in query.chars() {
-        let (index, _) = chars.find(|&(_, character)| character == target)?;
-        first.get_or_insert(index);
-        last = index;
-    }
-    Some(last - first.unwrap_or(last))
 }

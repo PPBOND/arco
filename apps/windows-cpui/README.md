@@ -27,7 +27,9 @@ The script writes the standalone executable, per-user installer and SHA-256 chec
 
 ### SDK and product assets
 
-[prepare-sdk.mjs](prepare-sdk.mjs) checks out DEEIX-AI/cpui at `4da1047e52188abc401ef2c61330541dffafb34a` under `.orchestra/cpui-sdk`. It applies the [GIF patch](../../third_party/cpui/animated-gif.patch) and [native document patch](../../third_party/cpui/native-document.patch), then verifies tree `3cabd194c0f51ae60f7a53acb7bdfeeed16062de`. Preserve local edits on a mismatch. Keep reproducible changes in the tracked patches and pin, with the [license and notices](../../third_party/cpui/README.md).
+[prepare-sdk.mjs](prepare-sdk.mjs) checks out DEEIX-AI/cpui at `4da1047e52188abc401ef2c61330541dffafb34a` under `.orchestra/cpui-sdk`. In Arco 1.1.0 it applies the [GIF patch](../../third_party/cpui/animated-gif.patch), [native document patch](../../third_party/cpui/native-document.patch), [taskbar icon patch](../../third_party/cpui/taskbar-icon.patch) and [Rust formatting patch](../../third_party/cpui/rustfmt.patch), then verifies tree `e1070c0ed00b64977fcfcc668c29c3fcdef391b5`. The last patch changes layout only. Root `cargo fmt --all` also visits these path dependencies. Preparation recognizes the original document tree, the taskbar-patched tree and the formatted tree. It applies only missing patches to a clean supported tree. Preserve local edits on a mismatch. Keep reproducible changes in the tracked patches and pin, with the [license and notices](../../third_party/cpui/README.md).
+
+To build 1.0 again, prefer a separate 1.0 source directory and run its own `node apps/windows-cpui/prepare-sdk.mjs` from that root. If reusing a directory, close builds, inspect `git -C .orchestra/cpui-sdk status --short` and preserve the entire SDK folder under an unused sibling name before running the 1.0 script. That script expects tree `3cabd194c0f51ae60f7a53acb7bdfeeed16062de`. It rejects the formatted 1.1 tree. Keep both SDKs and any local changes. This procedure only changes build inputs.
 
 Normal builds consume the checked-in [product assets](assets/product.json). Changes to shared themes, translations or icons may require regeneration with [sync-assets.mjs](sync-assets.mjs). That script also expects unpacked icon and theme packages under `.orchestra/native-assets/`. Check its input paths before running it and review the resulting diff.
 
@@ -76,7 +78,7 @@ The desktop checks the latest GitHub release for `latest.json`. The installer UR
 Use [sign.ps1](installer/sign.ps1) with Minisign and the maintainer’s Ed25519 key to sign the finished installer locally. The script verifies the signature against the public key and writes a base64-encoded `.sig` file. The trusted comment binds both the installer name and version.
 
 ```powershell
-./apps/windows-cpui/installer/sign.ps1 -Installer target/windows-bundle/Arco-1.0.0-windows-x64-setup.exe -KeyFile $HOME/.minisign/minisign.key
+./apps/windows-cpui/installer/sign.ps1 -Installer target/windows-bundle/Arco-1.1.0-windows-x64-setup.exe -KeyFile $HOME/.minisign/minisign.key
 ```
 
 Use the version being released in the installer path. Publish the installer, detached signature and manifest together. The manifest uses the `windows-x86_64` platform with the absolute GitHub release asset URL and detached signature string. Keep the private key on the maintainer's local machine. Forks need their own updater key and repository URL.

@@ -823,7 +823,7 @@ impl Conversation {
                 });
             ui.separator();
             if !self.child.error.is_empty() {
-                ui.text(&self.child.error).selectable();
+                ui.text(&self.child.error).w_fill().selectable();
                 retry = ui
                     .button(assets::t("common.retry"))
                     .ghost()
@@ -1035,7 +1035,7 @@ impl Conversation {
                             crate::history_load::older_row(ui, busy);
                             return;
                         }
-                        ui.column().w_fill().children(|ui| {
+                        ui.column().w(cpui::Sizing::Percent(1.)).children(|ui| {
                             let visible = projection.at(at - more).unwrap();
                             let (paint, body, position) =
                                 view.row_with_response(ui, at - more, visible, 0., &mut toggle);

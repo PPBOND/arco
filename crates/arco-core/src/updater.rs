@@ -1,15 +1,17 @@
 use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
 
-use serde::Deserialize;
 use arco_agent_api::{AgentError, Result};
 use arco_proto::rpc::{ErrorCode, ServerEvent, UpdateCheckResult, UpdateInstallResult};
+use serde::Deserialize;
 
 use crate::internal;
 
 const REPOSITORY: &str = env!("CARGO_PKG_REPOSITORY");
 pub const RELEASES_PAGE: &str = concat!(env!("CARGO_PKG_REPOSITORY"), "/releases/latest");
-pub const UPDATER_ENDPOINT: &str =
-    concat!(env!("CARGO_PKG_REPOSITORY"), "/releases/latest/download/latest.json");
+pub const UPDATER_ENDPOINT: &str = concat!(
+    env!("CARGO_PKG_REPOSITORY"),
+    "/releases/latest/download/latest.json"
+);
 const REPO_URL_PREFIX: &str = concat!(env!("CARGO_PKG_REPOSITORY"), "/");
 
 fn release_api(path: &str) -> String {
@@ -244,7 +246,12 @@ pub fn release_highlights(body: &str) -> Option<String> {
             .filter(|(_, title)| {
                 matches!(
                     title.as_str(),
-                    "whats changed" | "whats new" | "highlights" | "changes" | "changelog" | "更新内容"
+                    "whats changed"
+                        | "whats new"
+                        | "highlights"
+                        | "changes"
+                        | "changelog"
+                        | "更新内容"
                 )
             })
             .map(|(level, _)| (index, *level))
@@ -403,6 +410,9 @@ mod tests {
             "## What's changed\n\n<!-- List the user-visible changes here. -->\n\n## Downloads\n| a | b |";
         assert_eq!(release_highlights(unfilled), None);
         let chinese = "## 更新内容\n\n- 修复会话切换。\n\n## 下载\n- 安装包";
-        assert_eq!(release_highlights(chinese).as_deref(), Some("- 修复会话切换。"));
+        assert_eq!(
+            release_highlights(chinese).as_deref(),
+            Some("- 修复会话切换。")
+        );
     }
 }

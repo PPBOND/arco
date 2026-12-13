@@ -8,12 +8,12 @@ use std::{
 };
 
 use arco_agent_api::{
-    WireLog,
     jsonrpc::{Error, Id, Incoming, Peer, RemoteError, Version},
     process::{Process, SpawnSpec, Stdout},
+    WireLog,
 };
 use arco_proto::{RawDirection, RawEntry};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
 const LINE: &str = r#"{"text":"a \"quote\" and a backslash \\", "unicode":"例"}"#;
 
@@ -155,23 +155,19 @@ async fn background_work_spans_turns() {
     let (process, mut stdout) = spawn("fixture-background", Arc::default());
     process.send_line("start").await.unwrap();
     let helper_pid: u32 = line(&mut stdout).await.parse().unwrap();
-    assert!(
-        process
-            .descendants()
-            .iter()
-            .any(|(pid, _)| *pid == helper_pid)
-    );
+    assert!(process
+        .descendants()
+        .iter()
+        .any(|(pid, _)| *pid == helper_pid));
     process.begin_user_work();
     assert_eq!(process.background_processes(), 0);
 
     process.send_line("start").await.unwrap();
     let task_pid: u32 = line(&mut stdout).await.parse().unwrap();
-    assert!(
-        process
-            .descendants()
-            .iter()
-            .any(|(pid, _)| *pid == task_pid)
-    );
+    assert!(process
+        .descendants()
+        .iter()
+        .any(|(pid, _)| *pid == task_pid));
     assert_eq!(process.background_processes(), 1);
     process.begin_user_work();
     assert_eq!(process.background_processes(), 1);
@@ -233,11 +229,9 @@ async fn round_trip() {
         (RawDirection::Received, LINE),
         (RawDirection::Stderr, "fixture stderr"),
     ] {
-        assert!(
-            entries
-                .iter()
-                .any(|entry| entry.direction == direction && entry.text == text)
-        );
+        assert!(entries
+            .iter()
+            .any(|entry| entry.direction == direction && entry.text == text));
     }
     drop((process, log));
     fs::remove_file(path).unwrap();

@@ -139,6 +139,10 @@ pub fn text(prefs: &Value, key: &str) -> String {
         .to_owned()
 }
 pub fn t(key: &'static str) -> &'static str {
+    localized(key)
+}
+/// Borrow a label using the language already resolved at the start of this frame.
+pub(crate) fn localized(key: &str) -> &str {
     LANGUAGE.with(|language| {
         product()["locales"][language.get()][key]
             .as_str()
@@ -272,6 +276,28 @@ pub fn appearance(prefs: &Value) -> cpui::Appearance {
 }
 pub fn theme(prefs: &Value, dark: bool) -> Theme {
     let p = palette_mode(prefs, dark);
+    // The product's built-in palettes are immutable. Keep one converted palette
+    // per mode and thread. Custom previews are live, so always resolve those.
+    if let Palette::BuiltIn(tokens) = p {
+        thread_local! {
+            static THEMES: std::cell::Cell<[Option<(&'static Value, Theme)>; 2]> =
+                const { std::cell::Cell::new([None, None]) };
+        }
+        let mut cached = THEMES.get();
+        if let Some((key, theme)) = cached[dark as usize]
+            && std::ptr::eq(key, tokens)
+        {
+            return theme;
+        }
+        let theme = palette_theme(tokens, dark);
+        cached[dark as usize] = Some((tokens, theme));
+        THEMES.set(cached);
+        return theme;
+    }
+    palette_theme(&p, dark)
+}
+
+fn palette_theme(p: &Value, dark: bool) -> Theme {
     let mut theme = if dark { Theme::dark() } else { Theme::light() };
     theme.background = color(&p["background"]);
     theme.foreground = color(&p["foreground"]);
@@ -326,6 +352,18 @@ pub fn svg_bitmap(source: &str, width: u32, height: u32) -> Option<Bitmap> {
     Bitmap::from_rgba(width, height, data)
 }
 
+/// Draw the multicolor app mark without SVG tinting or per-frame PNG decoding.
+pub(crate) fn arco_mark(ui: &mut Ui<'_>, size: f32) {
+    thread_local! {
+        static MARK: Bitmap = Bitmap::from_png(include_bytes!(
+            "../../desktop/src-tauri/icons/128x128.png"
+        )).expect("bundled app icon");
+    }
+    MARK.with(|icon| {
+        ui.image(icon).size(size, size);
+    });
+}
+
 pub fn project_folder(ui: &mut Ui<'_>, size: f32) {
     let icon = icon_color_at(ui, "project-folder", false, Color::hex(0), size);
     ui.image(&icon).size(size, size);
@@ -347,6 +385,38 @@ enum IconKind {
     Ui,
     Agent,
     SidebarAgent,
+    Settings,
+}
+
+/// Render each category tile once per scale with the same bundled glyphs
+/// and bitmap cache as the rest of the application.
+pub(crate) fn settings_icon(ui: &Ui<'_>, name: &str, tint: u32, size: f32) -> Bitmap {
+    cached_icon(ui, name, IconKind::Settings, Color::hex(tint), size)
+}
+
+/// The footer is rendered with every streamed frame. Keep the last chart
+/// bitmap directly so the closed control never constructs an owned icon key.
+pub(crate) fn usage_icon(ui: &Ui<'_>) -> Bitmap {
+    thread_local! {static CHART: RefCell<Option<([u32;5],Bitmap)>>=const {RefCell::new(None)};}
+    let color = ui.theme().muted_foreground;
+    let key = [
+        color.r,
+        color.g,
+        color.b,
+        color.a,
+        ui.scale_factor() * ui.zoom(),
+    ]
+    .map(f32::to_bits);
+    CHART.with_borrow_mut(|slot| {
+        if let Some((last, image)) = slot
+            && *last == key
+        {
+            return image.clone();
+        }
+        let image = icon_color_at(ui, "usage-chart", false, color, 16.);
+        *slot = Some((key, image.clone()));
+        image
+    })
 }
 
 pub fn sidebar_agent_icon(ui: &Ui<'_>, name: &str) -> Bitmap {
@@ -359,8 +429,29 @@ pub fn sidebar_agent_icon(ui: &Ui<'_>, name: &str) -> Bitmap {
     )
 }
 
+fn settings_tile(source: &str, rgba: [u8; 4]) -> String {
+    let glyph = source.replace("currentColor", "white").replacen(
+        "<svg ",
+        r#"<svg x="3.5" y="3.5" width="17" height="17" "#,
+        1,
+    );
+    format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
+        <linearGradient id="shine" x2="0" y2="1">
+        <stop stop-color="white" stop-opacity=".19"/>
+        <stop offset="1" stop-color="white" stop-opacity="0"/>
+        </linearGradient>
+        <rect width="24" height="24" rx="6" fill="#{:02x}{:02x}{:02x}"/>
+        <rect width="24" height="24" rx="6" fill="url(#shine)"/>
+        {glyph}</svg>"##,
+        rgba[0], rgba[1], rgba[2]
+    )
+}
+
 fn cached_icon(ui: &Ui<'_>, name: &str, kind: IconKind, color: Color, size: f32) -> Bitmap {
-    let name = if kind != IconKind::Ui && arco_core::registry::is_codex_profile(name) {
+    let name = if matches!(kind, IconKind::Agent | IconKind::SidebarAgent)
+        && arco_core::registry::is_codex_profile(name)
+    {
         "codex"
     } else {
         name
@@ -377,21 +468,27 @@ fn cached_icon(ui: &Ui<'_>, name: &str, kind: IconKind, color: Color, size: f32)
         cache
             .entry(key)
             .or_insert_with(|| {
-                let source = if kind != IconKind::Ui {
+                let source = if matches!(kind, IconKind::Agent | IconKind::SidebarAgent) {
                     product()["agents"][name][if dark { "dark" } else { "light" }].as_str()
+                } else if name == "usage-chart" {
+                    Some(r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 4v14a2 2 0 0 0 2 2h16M8 15v-4m5 4V4m5 11V8"/></svg>"#)
                 } else if name == "project-folder" {
                     Some(include_str!("../assets/project-folder.svg"))
                 } else {
                     product()["icons"][name].as_str()
                 };
                 let source = source.unwrap_or_else(|| product()["icons"]["bot"].as_str().unwrap());
-                let source = source.replace(
-                    "currentColor",
-                    &format!(
-                        "#{:02x}{:02x}{:02x}{:02x}",
-                        rgba[0], rgba[1], rgba[2], rgba[3]
-                    ),
-                );
+                let source = if kind == IconKind::Settings {
+                    settings_tile(source, rgba)
+                } else {
+                    source.replace(
+                        "currentColor",
+                        &format!(
+                            "#{:02x}{:02x}{:02x}{:02x}",
+                            rgba[0], rgba[1], rgba[2], rgba[3]
+                        ),
+                    )
+                };
                 // Keep the sidebar's 16 px slot so the 12 px mark does not shift the title.
                 let source = if kind == IconKind::SidebarAgent {
                     let icon = source.replacen("<svg ", r#"<svg x="2" y="2" width="12" height="12" "#, 1);
@@ -449,6 +546,36 @@ pub fn file_icon(ui: &Ui<'_>, path: &str, size: f32, gap: f32) -> Option<Bitmap>
                 svg_bitmap(&line, width, height)
             })
             .clone()
+    })
+}
+
+/// Only the open menu materializes these icons. Keep the row target and the native
+/// keyboard, focus, dismissal and disabled semantics of a CPUI menu item.
+pub(crate) fn context_action(
+    ui: &mut Ui<'_>,
+    icon: &str,
+    label: impl AsRef<str>,
+    enabled: bool,
+    danger: bool,
+) -> bool {
+    let mut theme = ui.theme();
+    theme.font_size = 13.;
+    theme.row_height = 30.;
+    theme.radius_sm = 6.;
+    theme.spacing = 9.;
+    let color = if danger {
+        theme.danger
+    } else {
+        theme.muted_foreground
+    };
+    let image = icon_color_at(ui, icon, false, color, 15.);
+    ui.with_theme(theme, |ui| {
+        let item = ui.menu_item(label.as_ref()).icon(&image).disabled(!enabled);
+        if danger {
+            item.danger().clicked()
+        } else {
+            item.clicked()
+        }
     })
 }
 

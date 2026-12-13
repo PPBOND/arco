@@ -15,6 +15,21 @@ fn find_count(found: &Value) -> usize {
 }
 
 pub enum Pending {
+    Models(u64),
+    ConversationUsage(String, u64),
+    ActiveMember(String, u64),
+    RestoreLast(String),
+    Bindings(Vec<String>),
+    Past(String, u64),
+    ConversationHealth(String, u64),
+    ReservationStatus(String, u64),
+    ConversationPage(String, u64),
+    LoadTargets(u64),
+    SlashCatalog(u64),
+    SwitchTargets(u64),
+    PrepareSwitch(u64),
+    RoutePreview(String, Value),
+    RecoveredBody(String),
     WorkspaceFiles {
         cwd: String,
         read: crate::workspace::files::Read,
@@ -463,6 +478,78 @@ mod tests {
         }
     }
     #[test]
+    fn recovered_handoff_is_never_part_of_the_plain_draft() {
+        let mut app = Conversation::default();
+        let context = format!(
+            "{}[\"provider\",\"assistant\",\"previous\"]\n\n",
+            arco_proto::conversation::HANDOFF_HEADER
+        );
+        app.restore_held_body(
+            "thread",
+            vec![ContentBlock::Text {
+                text: " exact ".into(),
+            }],
+            Some(context.clone()),
+        );
+        assert_eq!(app.drafts["thread"], " exact ");
+        assert_eq!(app.product.recovered_context["thread"], context);
+    }
+
+    #[test]
+    fn held_draft_retains_interleaved_blocks_and_exact_whitespace() {
+        let mut app = Conversation::default();
+        app.selected = "thread".into();
+        app.product.connected = true;
+        let body = vec![
+            ContentBlock::Text {
+                text: "  first\r\n".into(),
+            },
+            ContentBlock::File {
+                path: "x".into(),
+                name: None,
+            },
+            ContentBlock::Text {
+                text: "second  ".into(),
+            },
+        ];
+        app.restore_held_body("thread", body.clone(), None);
+        app.send_draft();
+        let Pending::Sent { params, .. } = &app.product.pending[&app.product.next] else {
+            panic!("missing send")
+        };
+        assert_eq!(params["content"], json!(body));
+    }
+
+    #[test]
+    fn stale_takeover_requests_a_preview_without_reusing_consent() {
+        let mut app = Conversation::default();
+        let mut request = pending("chat");
+        if let Pending::Sent { method, params, .. } = &mut request {
+            *method = "conversations.submit";
+            *params = json!({
+                "threadId":"chat", "clientMessageId":"old", "approval":"expired",
+                "allowAccessChange":true, "allowTransfer":true, "handoff":"old text",
+                "content":[{"type":"text","text":"  draft  "}]
+            });
+        }
+        app.product.pending.insert(7, request);
+        app.product.pending_sends.insert("chat".into());
+        app.reject_reply(
+            7,
+            "busy".into(),
+            "Review refreshed context before sending".into(),
+        );
+        assert!(!app.product.pending_sends.contains("chat"));
+        let Pending::RoutePreview(thread, body) = &app.product.pending[&app.product.next] else {
+            panic!("expected a fresh preview");
+        };
+        assert_eq!(thread, "chat");
+        assert_eq!(
+            body,
+            &json!({"threadId":"chat","content":[{"type":"text","text":"  draft  "}]})
+        );
+    }
+    #[test]
     fn a_background_acknowledgement_keeps_the_current_send_locked() {
         let mut app = Conversation::default();
         app.product.connected = true;
@@ -479,6 +566,51 @@ mod tests {
         app.send_draft();
         assert_eq!(app.product.pending.len(), count);
     }
+    #[test]
+    fn takeover_receipts_preserve_ambiguous_and_rejected_drafts() {
+        for phase in [
+            "unknown",
+            "dispatching",
+            "held",
+            "queued",
+            "cancelled",
+            "rejected",
+            "superseded",
+            "possible",
+            "confirmed",
+            "settled",
+            "missing",
+            "wrong",
+        ] {
+            let mut app = Conversation::default();
+            let mut request = pending("chat");
+            if let Pending::Sent { method, .. } = &mut request {
+                *method = "conversations.submit";
+            }
+            app.product.pending.insert(7, request);
+            app.product.pending_sends.insert("chat".into());
+            app.drafts.insert("chat".into(), "draft chat".into());
+            let receipt = if phase == "wrong" {
+                "other"
+            } else {
+                "receipt-chat"
+            };
+            let mut value = json!({"thread":{"id":"claude:t","agentId":"claude","nativeId":"t","title":"Test","updatedAt":1,"source":"cli","status":"idle","live":true,"resumable":true,"childCount":0,"archived":false},
+                "op":{"operationId":receipt,"conversationId":"chat","revision":1,"phase":if phase=="wrong"{"confirmed"}else{phase},"reasons":[]}});
+            if phase == "missing" {
+                value.as_object_mut().unwrap().remove("op");
+            }
+            app.receive_reply(7, value);
+            let accepted = matches!(phase, "possible" | "confirmed" | "settled");
+            assert_eq!(app.drafts.contains_key("chat"), !accepted, "{phase}");
+            assert_eq!(
+                app.product.recovery.contains_key("chat"),
+                !accepted && !matches!(phase, "cancelled" | "rejected"),
+                "{phase}"
+            );
+        }
+    }
+
     #[test]
     fn invalid_send_results_retain_the_draft_and_original_delivery_receipt() {
         for (method, value) in [
@@ -764,14 +896,21 @@ pub struct Product {
     pub replies: HashMap<String, Vec<crate::replies::Reply>>,
     pub selection_actions: crate::replies::Selection,
     pub draft_store: crate::drafts::State,
+    pub(crate) usage_view: crate::completions::UsageView,
+    pub(crate) logical: crate::continuity::Routes,
+    pub(crate) past: crate::continuity::Past,
+    pub(crate) inactive_route: Option<(String, String)>,
+    pub(crate) policy_fields: [String; 2],
+    pub(crate) conversation_usage: Option<(String, Value)>,
+    pub(crate) recovered_blocks: HashMap<String, Vec<ContentBlock>>,
+    pub(crate) recovered_context: HashMap<String, String>,
+    pub(crate) switch_menu: crate::chat::SwitchMenu,
+    pub(crate) routes: HashMap<String, crate::completions::Selection>,
     pub completions: crate::completions::State,
     pub side_questions: crate::side_questions::State,
     pub mentioned: HashMap<String, std::collections::BTreeSet<String>>,
     pub mentions: Vec<MentionTarget>,
-    pub search: String,
-    /// When the typed search is sent: typing waits for a pause, Enter sends at once.
-    pub search_due: Option<std::time::Instant>,
-    pub search_results: Vec<ThreadSummary>,
+    pub search: crate::search::Search,
     pub find: String,
     pub find_results: Value,
     pub find_open: bool,
@@ -878,13 +1017,21 @@ impl Default for Product {
             replies: HashMap::new(),
             selection_actions: Default::default(),
             draft_store: Default::default(),
+            usage_view: Default::default(),
+            logical: Default::default(),
+            past: Default::default(),
+            inactive_route: None,
+            policy_fields: Default::default(),
+            conversation_usage: None,
+            recovered_blocks: Default::default(),
+            recovered_context: Default::default(),
+            switch_menu: Default::default(),
+            routes: Default::default(),
             completions: Default::default(),
             side_questions: Default::default(),
             mentioned: HashMap::new(),
             mentions: Vec::new(),
-            search: String::new(),
-            search_due: None,
-            search_results: Vec::new(),
+            search: Default::default(),
             find: String::new(),
             find_results: Value::Null,
             find_open: false,
@@ -1136,6 +1283,7 @@ impl Conversation {
     /// Reads again what a client that fell behind the event stream may have missed. Preferences
     /// and settings are not reread, so unconfirmed local changes are not overwritten.
     pub(crate) fn resync_global_state(&mut self) {
+        self.product.logical = Default::default();
         self.fetch("agents.list", json!({}), "agents");
         self.fetch("projects.list", json!({}), "projects");
         self.fetch("remote.status", json!({}), "remote");
@@ -1370,8 +1518,53 @@ impl Conversation {
         let Some(pending) = self.product.pending.remove(&id) else {
             return;
         };
-        if let Pending::Sent { method, .. } = &pending {
-            let valid = if *method == "threads.start" {
+        if matches!(
+            &pending,
+            Pending::ConversationHealth(..) | Pending::ConversationUsage(..)
+        ) && !self.product.usage_view.accepts(id)
+        {
+            return;
+        }
+        if let Pending::Sent { method, params, .. } = &pending {
+            if *method == "conversations.submit" {
+                use arco_proto::conversation::{Phase, Receipt};
+                let phase = serde_json::from_value::<Receipt>(value.clone())
+                    .ok()
+                    .filter(|receipt| {
+                        !receipt.thread.id.is_empty()
+                            && !receipt.op.operation_id.is_empty()
+                            && Some(receipt.op.operation_id.as_str())
+                                == params["clientMessageId"].as_str()
+                    })
+                    .map(|receipt| receipt.op.phase);
+                match phase {
+                    Some(Phase::Confirmed | Phase::Settled) => {}
+                    Some(Phase::Possible) => {
+                        self.status = if assets::language(&self.product.prefs).starts_with("zh") {
+                            "已提交，等待模型确认"
+                        } else {
+                            "Submitted, awaiting confirmation"
+                        }
+                        .into();
+                    }
+                    Some(Phase::Rejected | Phase::Cancelled) => {
+                        self.product.pending.insert(id, pending);
+                        self.reject_reply(
+                            id,
+                            "rejected".into(),
+                            "Rejected delivery. Open Usage on the desktop to choose a member."
+                                .into(),
+                        );
+                        return;
+                    }
+                    _ => {
+                        self.product.pending.insert(id, pending);
+                        self.reject_reply(id,"delivery_unknown".into(),"Uncertain delivery. Open Usage on the desktop to review native history.".into());
+                        return;
+                    }
+                }
+            }
+            let valid = if matches!(*method, "threads.start" | "conversations.submit") {
                 serde_json::from_value::<ThreadSummary>(value["thread"].clone())
                     .is_ok_and(|thread| !thread.id.is_empty())
             } else {
@@ -1384,6 +1577,197 @@ impl Conversation {
             }
         }
         match pending {
+            Pending::RecoveredBody(id) => {
+                self.request_bindings(vec![id.clone()]);
+                if self.selected == id {
+                    self.request_past();
+                }
+                if self.drafts.get(&id).is_none_or(String::is_empty)
+                    && self
+                        .product
+                        .attachments
+                        .get(&id)
+                        .is_none_or(|parts| parts.is_empty())
+                {
+                    let context = value["context"].as_str().map(str::to_owned);
+                    let blocks = if value.is_array() {
+                        value
+                    } else {
+                        value["content"].clone()
+                    };
+                    if let Ok(body) = serde_json::from_value::<Vec<ContentBlock>>(blocks) {
+                        self.restore_held_body(&id, body, context);
+                        self.status = if assets::language(&self.product.prefs).starts_with("zh") {
+                            "已恢复到草稿，请先核对目标和历史记录。"
+                        } else {
+                            "Restored to draft only. Check the destination before sending."
+                        }
+                        .into();
+                    }
+                } else {
+                    self.status = if assets::language(&self.product.prefs).starts_with("zh") {
+                        "请先保存当前草稿，暂存消息仍可恢复。"
+                    } else {
+                        "Save the current draft first. Held content is still available."
+                    }
+                    .into();
+                }
+            }
+            Pending::ReservationStatus(id, generation) => {
+                if generation == self.generation
+                    && let Some(s) = self.product.routes.get_mut(&id)
+                {
+                    s.phase = value["phase"].as_str().unwrap_or_default().to_owned();
+                }
+            }
+            Pending::ConversationHealth(id, generation) => {
+                if self.selected == id && self.generation == generation {
+                    if value["status"] == "ready" {
+                        self.rpc(
+                            "conversations.usage",
+                            json!({"threadId":id}),
+                            Pending::ConversationUsage(id, generation),
+                        );
+                    } else {
+                        self.product.conversation_usage = Some((id, value));
+                    }
+                }
+            }
+            Pending::Bindings(ids) => {
+                for id in ids {
+                    self.product.logical.requested.remove(&id);
+                }
+                if let Ok(groups) =
+                    serde_json::from_value::<Vec<arco_proto::conversation::Binding>>(value)
+                {
+                    for group in groups {
+                        self.product.logical.apply(group);
+                    }
+                    self.product.sidebar_dirty = true;
+                }
+            }
+            Pending::Past(id, generation) => {
+                if id == self.selected && generation == self.generation {
+                    self.product.past.pending = false;
+                    let empty = value.is_null();
+                    if let Ok(page) =
+                        serde_json::from_value::<arco_proto::conversation::TimelinePage>(value)
+                    {
+                        let zh = assets::language(&self.product.prefs).starts_with("zh");
+                        self.product.past.extend(page, zh);
+                    } else if self.product.past.rebuilding && empty {
+                        self.product.past = Default::default();
+                    }
+                }
+            }
+            Pending::RestoreLast(saved) => {
+                let target = value
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or(saved);
+                self.finish_restore(target);
+            }
+            Pending::ActiveMember(id, generation) => {
+                if id == self.selected && generation == self.generation {
+                    self.product.inactive_route = value
+                        .as_str()
+                        .filter(|dest| *dest != id)
+                        .map(|dest| (id, dest.to_owned()));
+                }
+            }
+            Pending::ConversationUsage(id, generation) => {
+                if self.selected == id && self.generation == generation {
+                    self.product.inactive_route = value["active"]
+                        .as_str()
+                        .filter(|dest| *dest != id)
+                        .map(|dest| (id.clone(), dest.to_owned()));
+                    self.product.policy_fields = ["warning", "limit"].map(|field| {
+                        value[field]
+                            .as_u64()
+                            .map(|n| n.to_string())
+                            .unwrap_or_default()
+                    });
+                    if value["warnNow"] == true {
+                        self.status = if assets::language(&self.product.prefs).starts_with("zh") {
+                            "会话或模型用量已达到提醒值"
+                        } else {
+                            "Conversation or model token warning threshold reached"
+                        }
+                        .into();
+                    }
+                    self.product.conversation_usage = Some((id, value));
+                }
+            }
+            Pending::SwitchTargets(request) => {
+                let state = &mut self.product.switch_menu;
+                if state.request == request
+                    && state.owner == self.selected
+                    && state.generation == self.generation
+                {
+                    state.loading = false;
+                    match serde_json::from_value(value) {
+                        Ok(models) => state.targets = models,
+                        Err(e) => state.error = e.to_string(),
+                    }
+                }
+            }
+            Pending::PrepareSwitch(request) => {
+                let state = &mut self.product.switch_menu;
+                if state.request == request
+                    && state.owner == self.selected
+                    && state.generation == self.generation
+                {
+                    self.request_switch_targets(None);
+                }
+            }
+            Pending::SlashCatalog(epoch) => {
+                let state = &mut self.product.completions;
+                if state.epoch == epoch {
+                    state.fetching_commands = false;
+                    if value["targets"].is_array() {
+                        state.targets =
+                            serde_json::from_value(value["targets"].clone()).unwrap_or_default();
+                        state.targets_loaded = true;
+                    }
+                    state.commands =
+                        Some(serde_json::from_value(value["commands"].clone()).unwrap_or_default());
+                    state.dirty = true;
+                }
+            }
+            Pending::LoadTargets(epoch) => {
+                if self.product.completions.epoch == epoch {
+                    self.product.completions.epoch_models = None;
+                    self.product.completions.dirty = true;
+                }
+            }
+            Pending::ConversationPage(id, generation) => {
+                if self.selected == id
+                    && self.generation == generation
+                    && let Some((owner, data)) = &mut self.product.conversation_usage
+                    && owner == &id
+                {
+                    data["page"] = value;
+                }
+            }
+            Pending::Models(epoch) => {
+                let state = &mut self.product.completions;
+                if state.epoch == epoch {
+                    state.models = serde_json::from_value(value).ok();
+                    state.dirty = true;
+                }
+            }
+            Pending::RoutePreview(thread, params) => {
+                if let Some(selection) = self.product.routes.get_mut(&thread) {
+                    if json!(selection.target) == params["target"] {
+                        selection.allow_access = false;
+                        selection.allow_transfer = false;
+                        selection.approved_sources.clear();
+                        selection.review_opened = false;
+                        selection.preview = serde_json::from_value(value).ok().map(|v| (params, v));
+                    }
+                }
+            }
             Pending::WorkspaceFiles { cwd, read } => {
                 self.workspace_files_reply(&cwd, read, Ok(value))
             }
@@ -1591,8 +1975,23 @@ impl Conversation {
                 }
             }
             Pending::Action {
-                method, generation, ..
+                method,
+                generation,
+                params,
             } => match method {
+                "conversations.chooseRoute" | "conversations.acknowledgeUnknown" => {
+                    if let Some(owner) = params["threadId"].as_str() {
+                        let chosen = params["chosenThreadId"].as_str().unwrap_or(owner);
+                        self.request_bindings(vec![owner.to_owned(), chosen.to_owned()]);
+                        if self.generation == generation && self.selected == owner {
+                            if chosen == owner {
+                                self.reopen();
+                            } else {
+                                self.open(chosen.to_owned());
+                            }
+                        }
+                    }
+                }
                 "threads.fork" => {
                     match serde_json::from_value::<arco_proto::rpc::ThreadResult>(value) {
                         Ok(result) => {
@@ -1681,6 +2080,8 @@ impl Conversation {
                 params,
                 generation,
             } => {
+                self.product.recovered_blocks.remove(&thread);
+                self.product.recovered_context.remove(&thread);
                 if self.drafts.get(&thread) == Some(&text) {
                     self.drafts.remove(&thread);
                 }
@@ -1710,7 +2111,24 @@ impl Conversation {
                 self.product.pending_sends.remove(&thread);
                 self.product.recovery.remove(&thread);
                 self.mark_draft(&thread);
+                if method == "conversations.submit" {
+                    self.product.routes.remove(&thread);
+                    if let Ok(summary) =
+                        serde_json::from_value::<ThreadSummary>(value["thread"].clone())
+                    {
+                        self.upsert(vec![summary.clone()]);
+                        self.request_bindings(vec![thread.clone(), summary.id.clone()]);
+                        if self.generation == generation && self.selected == thread {
+                            if summary.id == self.selected {
+                                self.reopen();
+                            } else {
+                                self.open(summary.id);
+                            }
+                        }
+                    }
+                }
                 if method == "threads.start" {
+                    self.product.routes.remove(&thread);
                     self.product.new_worktree.started(params["cwd"].as_str());
                     if let Ok(summary) =
                         serde_json::from_value::<ThreadSummary>(value["thread"].clone())
@@ -1932,12 +2350,21 @@ impl Conversation {
                             serde_json::from_value(value["targets"].clone()).unwrap_or_default()
                     }
                     "search" => {
-                        self.product.search_results = value["hits"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .filter_map(|h| serde_json::from_value(h["thread"].clone()).ok())
-                            .collect();
+                        self.product.search.waiting = false;
+                        if let Ok(result) = serde_json::from_value(value) {
+                            self.product.search.receive(result);
+                        }
+                    }
+                    "search-item" if generation == self.generation => {
+                        if let Some((item, needle)) = self.search_jump.take() {
+                            if let Some(ordinal) = value["matches"]
+                                .as_array()
+                                .and_then(|rows| rows.iter().find(|r| r["itemId"] == item))
+                                .and_then(|r| r["ordinal"].as_u64())
+                            {
+                                self.reveal_search_item(ordinal, &needle);
+                            }
+                        }
                     }
                     "find" => {
                         self.product.find_total = value["matches"]
@@ -2021,6 +2448,87 @@ impl Conversation {
             return;
         }
         if let Some(pending) = self.product.pending.remove(&id) {
+            if let Pending::Bindings(ids) = &pending {
+                for id in ids {
+                    self.product.logical.requested.remove(id);
+                }
+                return;
+            }
+            if let Pending::Past(id, generation) = &pending {
+                if *id == self.selected && *generation == self.generation {
+                    self.product.past.pending = false;
+                    if message == "Timeline changed" && !self.product.past.rebuilding {
+                        // Keep the current rows visible until a replacement arrives.
+                        self.product.past.rebuilding = true;
+                        self.request_past();
+                    } else {
+                        self.product.past.failed = true;
+                    }
+                }
+                return;
+            }
+            if let Pending::RestoreLast(id) = &pending {
+                self.finish_restore(id.clone());
+                return;
+            }
+            if matches!(pending, Pending::ActiveMember(..)) {
+                return;
+            }
+            let affected = match &pending {
+                Pending::Sent { thread, .. } | Pending::RoutePreview(thread, _) => {
+                    thread == &self.selected
+                }
+                _ => false,
+            };
+            if affected
+                && code != "delivery_unknown"
+                && (message.contains("Open Usage") || message.contains("reservation in Usage"))
+            {
+                self.show_route_resolution();
+            }
+            if let Pending::ConversationHealth(thread, generation)
+            | Pending::ConversationUsage(thread, generation) = &pending
+            {
+                if thread == &self.selected
+                    && *generation == self.generation
+                    && self.product.usage_view.accepts(id)
+                {
+                    self.product.usage_view.error = message;
+                }
+                return;
+            }
+            if matches!(&pending, Pending::ReservationStatus(..)) {
+                return;
+            }
+            if let Pending::SwitchTargets(request) | Pending::PrepareSwitch(request) = &pending {
+                let state = &mut self.product.switch_menu;
+                if state.request == *request
+                    && state.generation == self.generation
+                    && state.owner == self.selected
+                {
+                    state.loading = false;
+                    state.error = message;
+                }
+                return;
+            }
+            if let Pending::SlashCatalog(epoch) = &pending {
+                let state = &mut self.product.completions;
+                if state.epoch == *epoch {
+                    state.fetching_commands = false;
+                    state.commands = Some(Vec::new());
+                    state.error_commands = message;
+                    state.dirty = true;
+                }
+                return;
+            }
+            if let Pending::Models(epoch) = &pending {
+                let state = &mut self.product.completions;
+                if state.epoch == *epoch {
+                    state.models = Some(Vec::new());
+                    state.dirty = true;
+                }
+                return;
+            }
             if matches!(
                 &pending,
                 Pending::Action {
@@ -2178,6 +2686,12 @@ impl Conversation {
                 {
                     return;
                 }
+                if *key == "search" {
+                    self.product.search.waiting = false;
+                }
+                if *key == "search-item" && *generation == self.generation {
+                    self.search_jump = None;
+                }
                 if *key == "settings-custom" {
                     self.custom_agents_failed();
                 }
@@ -2242,15 +2756,70 @@ impl Conversation {
             } = pending
             {
                 self.product.pending_sends.remove(&thread);
+                if method == "conversations.submit"
+                    && let Some(s) = self.product.routes.get_mut(&thread)
+                {
+                    s.preview = None;
+                    s.allow_access = false;
+                    s.allow_transfer = false;
+                    s.approved_sources.clear();
+                    s.approved = false;
+                }
                 self.mark_draft(&thread);
-                if code == "delivery_unknown" {
+                if method == "conversations.submit"
+                    && message == "Review refreshed context before sending"
+                {
+                    let mut updated = params.clone();
+                    for key in [
+                        "allowAccessChange",
+                        "allowTransfer",
+                        "approvedSources",
+                        "approval",
+                        "handoff",
+                        "clientMessageId",
+                    ] {
+                        if let Some(map) = updated.as_object_mut() {
+                            map.remove(key);
+                        }
+                    }
+                    let review = Pending::RoutePreview(thread.clone(), updated.clone());
+                    updated["clientMessageId"] = json!(uuid::Uuid::new_v4().to_string());
+                    self.rpc("conversations.preview", updated, review);
+                }
+                if code == "delivery_unknown"
+                    || (method == "conversations.submit"
+                        && params["recoverOnly"] == true
+                        && code != "rejected")
+                {
                     self.product.recovery.insert(thread, (method, params));
                 } else if let Some(receipt) = params["clientMessageId"].as_str() {
                     self.product.review_receipts.remove(receipt);
                 }
             }
         }
-        self.status = message;
+        self.status = if assets::language(&self.product.prefs).starts_with("zh") {
+            match message.as_str() {
+                s if s.starts_with("Inactive conversation member") => {
+                    "此会话已切换到其他模型，请前往当前会话。".into()
+                }
+                s if s.starts_with("Uncertain delivery") => {
+                    "消息送达状态未知，请在用量面板核对历史。".into()
+                }
+                s if s.starts_with("Rejected delivery") => {
+                    "发送被拒绝，请在用量面板选择会话。".into()
+                }
+                s if s.starts_with("Recover the earlier reservation") => {
+                    "请先在用量面板处理上次暂存的预约。".into()
+                }
+                s if s.starts_with("Native send completed") => {
+                    "原生消息可能已送达，回执保存失败。请先核对历史，切勿重复发送。".into()
+                }
+                s if s.starts_with("A managed delivery") => "正在等待上一条消息的回执。".into(),
+                _ => message,
+            }
+        } else {
+            message
+        };
     }
     pub(crate) fn upsert(&mut self, threads: Vec<ThreadSummary>) {
         self.product.catalog_clock += 1;
@@ -2262,6 +2831,20 @@ impl Conversation {
         self.merge_summaries(threads);
     }
     pub(crate) fn merge_summaries(&mut self, threads: Vec<ThreadSummary>) {
+        if let Some(core) = self.core.upgrade() {
+            let logical = &mut self.product.logical;
+            let ids = threads
+                .iter()
+                .filter(|t| {
+                    t.parent.is_none()
+                        && !logical.by_id.contains_key(&t.id)
+                        && core.may_be_managed(&t.id)
+                        && logical.requested.insert(t.id.clone())
+                })
+                .map(|t| t.id.clone())
+                .collect();
+            self.request_bindings(ids);
+        }
         for thread in threads {
             if thread.archived || thread.parent.is_some() {
                 self.clear_unread(&thread.id);
@@ -2325,6 +2908,7 @@ impl Conversation {
         self.sync_subscriptions();
     }
     pub(crate) fn new_thread(&mut self, cwd: Option<String>) {
+        self.restoring_thread = false;
         self.retain_current_session();
         self.cancel_main_history();
         self.close_child();
@@ -2429,6 +3013,15 @@ impl Conversation {
     /// made for it receives the first message.
     pub(crate) fn send_draft_in(&mut self, mode: Option<String>, mut cwd: Option<String>) {
         let thread = self.selected.clone();
+        if self.unresolved_model() {
+            self.status = if assets::language(&self.product.prefs).starts_with("zh") {
+                "请选择模型，或按原文保留 @ 内容"
+            } else {
+                "Choose a model or keep the @ text literally"
+            }
+            .into();
+            return;
+        }
         if !self.product.connected
             || self.product.new_worktree.creating
             || self.opening
@@ -2451,6 +3044,11 @@ impl Conversation {
             .cloned()
             .unwrap_or_default();
         if self.product.pending_sends.contains(&thread)
+            || self
+                .product
+                .pending
+                .values()
+                .any(|p| matches!(p,Pending::RoutePreview(id,_) if id==&thread))
             || self.product.recovery.contains_key(&thread)
             || (text.trim().is_empty()
                 && attachments.is_empty()
@@ -2465,8 +3063,8 @@ impl Conversation {
             .iter()
             .any(|part| matches!(part, ContentBlock::Image { .. }))
             && self
-                .composer_agent()
-                .is_some_and(|agent| !agent.capabilities.image_input)
+                .attachment_agent()
+                .is_none_or(|agent| !agent.capabilities.image_input)
         {
             self.status = self.no_images();
             return;
@@ -2491,6 +3089,17 @@ impl Conversation {
         }
         parts.extend(reviews.iter().map(crate::review::Draft::message));
         let message = parts.join("\n\n");
+        if self.product.routes.contains_key(&thread)
+            && message.split_whitespace().next() == Some("/btw")
+        {
+            self.status = if assets::language(&self.product.prefs).starts_with("zh") {
+                "请先取消模型切换，再向当前模型发起侧问。"
+            } else {
+                "Remove the selected destination before asking the current model a side question."
+            }
+            .into();
+            return;
+        }
         if self.side_command(&message, &attachments) {
             return;
         }
@@ -2514,17 +3123,88 @@ impl Conversation {
                 }
             }
         }
+        if let Some(original) = self.product.recovered_blocks.get(&thread)
+            && replies.is_empty()
+            && reviews.is_empty()
+        {
+            let original_text = original
+                .iter()
+                .filter_map(|b| match b {
+                    ContentBlock::Text { text } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<String>();
+            if original_text == text
+                && original
+                    .iter()
+                    .filter(|b| !matches!(b, ContentBlock::Text { .. }))
+                    .eq(attachments.iter())
+            {
+                content.clone_from(original);
+            }
+        }
         let mode = mode
             .as_deref()
             .filter(|mode| matches!(*mode, "queue" | "steer"))
             .unwrap_or_else(|| self.default_send_mode());
         let mode = if self.can_steer() { mode } else { "queue" };
         let receipt = uuid::Uuid::new_v4().to_string();
+        let mut managed = None;
+        if thread.is_empty()
+            && let Some(selection) = self.product.routes.get(&thread)
+        {
+            let target = &selection.target;
+            if self.product.agent != target.agent_id
+                || !self.product.options.iter().any(|o| {
+                    o.id == target.option_id
+                        && o.category == arco_proto::ConfigCategory::Model
+                        && o.current_value == target.model
+                        && o.choices
+                            .iter()
+                            .any(|c| c.value == target.model && !c.danger)
+                })
+            {
+                self.status = if assets::language(&self.product.prefs).starts_with("zh") {
+                    "所选模型暂不可用，请重新选择"
+                } else {
+                    "Selected model is unavailable. Refresh the model list."
+                }
+                .into();
+                return;
+            }
+        } else if let Some(selection) = self.product.routes.get_mut(&thread) {
+            let approved = std::mem::take(&mut selection.approved);
+            // Switching the destination must never rewrite an owner's budget policy.
+            let mut intent = json!({"threadId":thread,"target":selection.target,"content":content});
+            if selection.history_pages > 0 {
+                intent["historyPages"] = json!(selection.history_pages);
+            }
+            if let Some((previous, preview)) = &selection.preview
+                && approved
+                && previous == &intent
+            {
+                intent["approval"] = json!(preview.digest);
+                intent["allowAccessChange"] = json!(selection.allow_access);
+                intent["allowTransfer"] = json!(selection.allow_transfer);
+                intent["approvedSources"] = json!(selection.approved_sources);
+                intent["handoff"] = json!(preview.text);
+                intent["clientMessageId"] = json!(receipt);
+                managed = Some(intent);
+            } else {
+                selection.preview = None;
+                let pending = Pending::RoutePreview(thread, intent.clone());
+                intent["clientMessageId"] = json!(receipt);
+                self.rpc("conversations.preview", intent, pending);
+                return;
+            }
+        }
         self.product.review_receipts.insert(
             receipt.clone(),
             (text.clone(), reviews.clone(), replies.clone()),
         );
-        let (method, params) = if thread.is_empty() {
+        let (method, params) = if let Some(intent) = managed {
+            ("conversations.submit", intent)
+        } else if thread.is_empty() {
             (
                 "threads.start",
                 json!({"agentId":self.product.agent,"cwd":cwd.as_deref().unwrap_or(&self.product.cwd),"content":content,"options":self.product.new_options.submitted(&self.product.options),"clientMessageId":receipt}),
@@ -2553,6 +3233,30 @@ impl Conversation {
         );
         self.mark_draft(&draft_owner);
     }
+    fn restore_held_body(&mut self, id: &str, blocks: Vec<ContentBlock>, context: Option<String>) {
+        self.product.recovered_context.remove(id);
+        if let Some(verified) = context {
+            self.product.recovered_context.insert(id.into(), verified);
+        }
+        let text = blocks
+            .iter()
+            .filter_map(|b| match b {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<String>();
+        self.drafts.insert(id.into(), text);
+        let files = self.product.attachments.entry(id.to_owned()).or_default();
+        files.extend(
+            blocks
+                .iter()
+                .filter(|b| !matches!(b, ContentBlock::Text { .. }))
+                .cloned(),
+        );
+        self.product.recovered_blocks.insert(id.into(), blocks);
+        self.mark_draft(id);
+    }
+
     pub(crate) fn restore_draft(&mut self, thread: &str, content: Vec<ContentBlock>) {
         let draft = self.drafts.entry(thread.into()).or_default();
         for part in content {
@@ -2620,6 +3324,9 @@ impl Conversation {
         true
     }
     pub(crate) fn cancel_find_reveal(&mut self) {
+        if self.search_jump.take().is_some() {
+            self.supersede_fetch("search-item");
+        }
         if self.find_reveal.take().is_some() {
             self.restore = None;
         }

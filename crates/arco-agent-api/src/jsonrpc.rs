@@ -3,18 +3,18 @@ use std::{
     io,
     process::ExitStatus,
     sync::{
-        Arc, Mutex,
         atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
     },
 };
 
 use serde::{Deserialize, Serialize};
-use serde_json::{Number, Value, json};
+use serde_json::{json, Number, Value};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::{
-    WireLog,
     process::{Process, Stdout},
+    WireLog,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

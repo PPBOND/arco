@@ -366,7 +366,7 @@ impl Server {
             .await
             .is_err()
         {
-            core.home.log("Timed out shutting down agents");
+            core.home.log("Timed out shutting down the core and agents");
         }
         result
     }
@@ -549,6 +549,12 @@ async fn dispatch_reply(
             rpc::dispatch(state, client, connection, request).await,
         ));
     }
+    if client.remote() && rpc::restricted(&state.core, &request.params) {
+        return DesktopReply::Json(JsonReply(rpc::Response::new(
+            id,
+            Err(crate::not_found("Unknown thread")),
+        )));
+    }
     let reply = if request.method == "threads.open" {
         rpc::open_thread(&state.core, connection, request.params)
             .await
@@ -698,6 +704,7 @@ async fn websocket(mut socket: Socket, state: Arc<HttpState>, host: RequestHost)
                     break;
                 }
                 match event {
+                    Ok(event) if client.remote() && !rpc::paired_event(&state.core,&event) => continue,
                     Ok(event) if !connection.accepts(&event) => continue,
                     Ok(event) if matches!(&*event, ServerEvent::RemoteUpdated { .. }) => {
                         Some(DesktopFrame::Event(Arc::new(ServerEvent::RemoteUpdated {
@@ -726,7 +733,9 @@ async fn websocket(mut socket: Socket, state: Arc<HttpState>, host: RequestHost)
             match connection.merge(completed) {
                 Some(events) => {
                     for event in events {
-                        if connection.accepts(&event) {
+                        if (!client.remote() || rpc::paired_event(&state.core, &event))
+                            && connection.accepts(&event)
+                        {
                             outgoing.push(DesktopFrame::Event(event));
                         }
                     }
@@ -833,6 +842,36 @@ mod desktop_tests {
     use arco_proto::rpc::ServerEvent;
     use serde_json::Value;
 
+    #[tokio::test]
+    async fn paired_candidate_filters_requests_approvals_and_catalog_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = crate::home::Home::open(dir.path().join(".arco"), dir.path().into()).unwrap();
+        let core = crate::Core::new(
+            home,
+            crate::registry::Registry::new(Vec::<Arc<dyn Agent>>::new()).unwrap(),
+        );
+        let candidate = crate::sessions::new_summary("claude", "candidate", "Hidden".into(), None);
+        core.home
+            .change_state(|s| {
+                s.provisional
+                    .insert("op".into(), ("claude".into(), Some(candidate.id.clone())));
+            })
+            .unwrap();
+        assert!(rpc::restricted(
+            &core,
+            &serde_json::json!({"threadId":candidate.id,"requestId":"approval"})
+        ));
+        assert!(!rpc::restricted(
+            &core,
+            &serde_json::json!({"threadId":"claude:other"})
+        ));
+        let event = ServerEvent::ThreadsUpserted {
+            threads: vec![candidate],
+        };
+        assert!(!rpc::paired_event(&core, &event));
+        core.home.change_state(|s| s.provisional.clear()).unwrap();
+        assert!(rpc::paired_event(&core, &event));
+    }
     struct BlockedHistory {
         started: mpsc::UnboundedSender<String>,
         gate: tokio::sync::Semaphore,

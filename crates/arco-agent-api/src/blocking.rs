@@ -3,8 +3,8 @@ use std::{
     future::Future,
     io::{self, Read},
     sync::{
-        Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
+        Arc, OnceLock,
     },
     time::Instant,
 };

@@ -3,12 +3,12 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
 };
 
-use serde_json::{Map, Value, json};
 use arco_agent_api::{ItemDraft, SessionEvent};
 use arco_proto::{
     ContentBlock, ItemKind, NoticeLevel, StopReason, ToolCall, ToolContent, ToolKind, ToolLocation,
     ToolStatus,
 };
+use serde_json::{json, Map, Value};
 
 use crate::string;
 

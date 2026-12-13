@@ -8,14 +8,14 @@ use std::{
 };
 
 use arco_agent_api::{AgentError, ItemDraft, Result, SessionEvent, SessionRecord, Transcript};
-use arco_proto::{ContentBlock, ThreadSource, ThreadUsage, TokenUsage, rpc::ErrorCode};
+use arco_proto::{rpc::ErrorCode, ContentBlock, ThreadSource, ThreadUsage, TokenUsage};
 use memchr::memmem;
 use serde::Deserialize;
 use serde_json::Value;
 
 use crate::{
     bad_request,
-    events::{Timeline, injected_user, synthetic_user, timestamp, user_content},
+    events::{injected_user, synthetic_user, timestamp, user_content, Timeline},
     io_error,
     session::{accumulate_usage, add_tokens, token_usage},
     string,
@@ -1360,12 +1360,10 @@ mod tests {
         rows.extend([cut("three"), cut("two")]);
         let transcript = read_rows(&rows);
         assert_eq!(texts(&transcript), ["First", "First answer"]);
-        assert!(
-            !transcript
-                .items
-                .iter()
-                .any(|item| matches!(item.kind, ItemKind::Notice { .. }))
-        );
+        assert!(!transcript
+            .items
+            .iter()
+            .any(|item| matches!(item.kind, ItemKind::Notice { .. })));
         assert_eq!(transcript.usage.total.as_ref().unwrap().input, Some(30));
         assert_eq!(transcript.usage.last_turn.unwrap().input, Some(10));
 
@@ -1455,12 +1453,10 @@ mod tests {
         .unwrap();
         let transcript = read_checked(root.path(), id);
         assert_eq!(texts(&transcript), ["First", "First answer"]);
-        assert!(
-            !transcript
-                .items
-                .iter()
-                .any(|item| matches!(item.kind, ItemKind::ToolCall(_)))
-        );
+        assert!(!transcript
+            .items
+            .iter()
+            .any(|item| matches!(item.kind, ItemKind::ToolCall(_))));
         assert!(was_rewound(root.path(), id, "two").unwrap());
         assert!(!was_rewound(root.path(), id, "one").unwrap());
         assert_eq!(latest_user_rows(root.path(), id).unwrap(), ["one"]);
@@ -1718,12 +1714,10 @@ mod tests {
         assert_eq!(record.created_at, Some(start));
         assert_eq!(record.source, ThreadSource::Desktop);
         let transcript = read_checked(root.path(), id);
-        assert!(
-            !transcript
-                .items
-                .iter()
-                .any(|item| matches!(&item.kind, ItemKind::Reasoning { .. }))
-        );
+        assert!(!transcript
+            .items
+            .iter()
+            .any(|item| matches!(&item.kind, ItemKind::Reasoning { .. })));
         assert!(transcript.items.iter().any(
             |item| matches!(&item.kind, ItemKind::AgentMessage { text, .. } if text == "Pear.")
         ));

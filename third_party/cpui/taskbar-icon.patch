@@ -1,0 +1,16 @@
+diff --git a/crates/cpui/src/app/view.rs b/crates/cpui/src/app/view.rs
+--- a/crates/cpui/src/app/view.rs
++++ b/crates/cpui/src/app/view.rs
+@@ -456,6 +456,12 @@
+             let (w, h) = icon.size();
+             winit::window::Icon::from_rgba(icon.rgba().to_vec(), w, h).ok()
+         });
++        // Windows has separate small window and large taskbar icon slots.
++        #[cfg(windows)]
++        {
++            use winit::platform::windows::WindowAttributesExtWindows;
++            attributes = attributes.with_taskbar_icon(icon.clone());
++        }
+         attributes = attributes.with_window_icon(icon);
+         // Mobile windows fill the screen.
+         if !MOBILE {

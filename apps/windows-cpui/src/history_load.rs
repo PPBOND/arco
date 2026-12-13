@@ -710,6 +710,7 @@ impl Conversation {
                             if batch.kind == Kind::Open {
                                 self.opening = false;
                                 self.snapshot_ready = true;
+                                self.resolve_search_jump();
                             } else {
                                 self.loading = false;
                             }

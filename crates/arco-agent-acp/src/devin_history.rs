@@ -4,16 +4,16 @@ use std::{
     path::PathBuf,
 };
 
-use rusqlite::{Connection, OptionalExtension};
-use serde_json::Value;
 use arco_agent_api::{AgentError, ItemDraft, Result, SessionPage, SessionRecord, Transcript};
 use arco_proto::{
-    ContentBlock, ItemKind, StopReason, ThreadSource, TokenUsage, ToolContent, ToolStatus,
-    rpc::ErrorCode,
+    rpc::ErrorCode, ContentBlock, ItemKind, StopReason, ThreadSource, TokenUsage, ToolContent,
+    ToolStatus,
 };
 use arco_store_sqlite::open_readonly_cancellable;
+use rusqlite::{Connection, OptionalExtension};
+use serde_json::Value;
 
-use crate::{SpawnSpec, mapping};
+use crate::{mapping, SpawnSpec};
 
 fn check_read() -> rusqlite::Result<()> {
     arco_agent_api::blocking::check_io()
