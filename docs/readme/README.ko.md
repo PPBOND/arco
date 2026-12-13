@@ -1,53 +1,79 @@
 <p align="center">
-  <img src="../../apps/desktop/icon.svg" width="80" height="80" alt="Arco 아이콘">
+  <img src="../images/arco/arco.svg" width="100%" alt="Arco · Windows · Rust · Codex / Claude Code / ACP">
 </p>
 
-<h1 align="center">Arco</h1>
+<h1 align="center">모델을 바꿔도 대화는 이어집니다</h1>
+
+<p align="center">Arco는 터미널 대화, 코드, Git 변경 사항을 한 창에서 살펴볼 수 있는 Windows 네이티브 앱입니다.</p>
 
 <p align="center">
-  내 컴퓨터에 이미 설치된 코딩 에이전트를 하나의 가볍고 깔끔한 창에서.
-</p>
-
-<p align="center">
-  <a href="https://github.com/PPBOND/arco/releases/latest"><strong>다운로드</strong></a> ·
-  <a href="../remote.md">원격 액세스</a> ·
-  <a href="../ARCHITECTURE.md">아키텍처</a> ·
-  <a href="../../CONTRIBUTING.md">기여하기</a>
+  <a href="https://github.com/PPBOND/arco/releases/latest"><img src="../images/arco/download.svg" width="17" height="17" alt="" align="absmiddle">&nbsp;<strong>다운로드</strong></a>&ensp;
+  <a href="#시작하기"><img src="../images/arco/book.svg" width="17" height="17" alt="" align="absmiddle">&nbsp;시작</a>&ensp;
+  <a href="#모델-전환"><img src="../images/arco/transfer.svg" width="17" height="17" alt="" align="absmiddle">&nbsp;모델&nbsp;전환</a>&ensp;
+  <a href="../evidence/conversation-takeover/reading-and-recovery.md"><img src="../images/arco/meter.svg" width="17" height="17" alt="" align="absmiddle">&nbsp;성능</a>
 </p>
 
 <p align="center">
-  <a href="README.en.md">English</a> ·
-  <a href="../../README.md">简体中文</a> ·
-  <a href="README.zh-Hant.md">繁體中文</a> ·
-  <a href="README.ja.md">日本語</a> ·
-  <strong>한국어</strong> ·
-  <a href="README.es.md">Español</a> ·
-  <a href="README.de.md">Deutsch</a> ·
-  <a href="README.fr.md">Français</a>
+  <a href="../../README.md">简体中文</a> &nbsp; <a href="README.en.md">English</a> &nbsp; <a href="README.zh-Hant.md">繁體中文</a> &nbsp; <a href="README.ja.md">日本語</a> &nbsp; <strong>한국어</strong> &nbsp; <a href="README.es.md">Español</a> &nbsp; <a href="README.de.md">Deutsch</a> &nbsp; <a href="README.fr.md">Français</a>
 </p>
 
-<p align="center">
-  <img src="../images/ko/hero.webp" width="100%" alt="T3 Chat 다크 테마에서 Codex 스레드를 표시하는 Arco">
-</p>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../images/arco/atlas-dark.png">
+  <img src="../images/arco/atlas-light.png" width="100%" alt="Arco의 프로젝트 목록, Codex 대화, Rust 코드와 모델 선택 메뉴">
+</picture>
 
-**Arco**(이탈리아어로 ‘호’, 전기 아크에서 따온 이름)는 **Claude Code**, **Codex**, **Cursor**, **Antigravity**, **Gemini CLI**, **DeepSeek Harness**, **Grok**, **GitHub Copilot**, **OpenCode**, **Cline**, **CodeBuddy / WorkBuddy**, **Kiro**, **Devin**, **Pi** 등 **22개 기본 내장 코딩 에이전트**와 모든 [Agent Client Protocol](https://agentclientprotocol.com)(ACP) 도구를 위한 가벼운 네이티브 UI입니다. 인터페이스는 [T3 Code](https://github.com/pingdotgg/t3code)를 참고했습니다.
+## 시작하기
 
-## 왜 Arco인가요?
+터미널에서 Codex, Claude Code 또는 지원되는 ACP 도구에 로그인하세요. Arco에 저장소를 추가하고 기존 대화를 엽니다. <kbd>Ctrl</kbd> + <kbd>K</kbd>로 메시지를 검색할 수 있습니다.
 
-- **투명한 전달.** 입력한 프롬프트가 공식 에이전트 바이너리에 그대로 전달됩니다. 시스템 프롬프트나 래퍼, 추가 MCP 서버를 주입하지 않으므로 `CLAUDE.md`, `config.toml`, hooks, skills, 사용자 지정 게이트웨이와 사용량 한도가 터미널과 똑같이 동작하며 원본 로그 패널에서 모든 프레임을 직접 확인할 수 있습니다.
+## 모델 전환
+
+1.1.0 개발 버전에서는 입력란 아래의 모델 이름을 클릭하거나 `@`를 입력해 모델을 찾습니다. 도구와 계정을 확인한 뒤 보내면 다음 질문도 선택한 모델이 받습니다. 작업 중에 전환을 예약하면 현재 작업과 승인이 끝날 때까지 기다립니다.
+
+도구를 바꿀 때 공유할 기록을 미리 보고 편집할 수 있습니다. 현재 메시지와는 별도로 전송하며 계정 간 공유에는 명시적 승인이 필요합니다. 이전 도구로 돌아가면 가능한 경우 원래 세션을 복원합니다. 전송 여부가 불확실하면 다시 보내기 전에 기록을 확인하세요.
+
+사용량 화면에서 보고된 수치, 추정치, 예약량을 확인하세요. 예산으로 관리 대상 대화의 다음 전송을 일시 중지할 수 있습니다. 이미 진행 중인 요청은 제한할 수 없습니다. 공개 버전의 기능은 릴리스 페이지에서 확인하세요.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../images/arco/diff-dark.png">
+  <img src="../images/arco/diff-light.png" width="100%" alt="답변과 Git 변경 사항 나란히 보기">
+</picture>
+
+## 설치
+
+[릴리스 페이지](https://github.com/PPBOND/arco/releases/latest)에서 Windows x64 버전을 내려받으세요. `*-setup.exe`로 현재 사용자 계정에 설치하거나 `*-windows-x64.exe`를 바로 실행하세요. `SHA256SUMS.txt`로 파일을 확인할 수 있습니다. Windows Authenticode 서명은 없습니다.
+
+## 지원 에이전트
+
+Arco는 각 에이전트의 공식 CLI 인터페이스를 기존 설정과 로그인 상태 그대로 직접 실행합니다:
+
+| 에이전트 | 프로토콜 | 유지되는 로컬 설정 |
+|---|---|---|
+| **Claude Code** | `claude -p` (양방향 `stream-json`) | `CLAUDE.md`, hooks, skills, 플러그인, MCP, 로그인 상태 |
+| **Codex** | `codex app-server` | `config.toml`, ChatGPT / API 로그인, 사용자 지정 공급자, MCP |
+| **20개 기본 내장 ACP 에이전트** | 공식 ACP (`acp` / `--acp` / `--profile acp`) 및 커뮤니티 ACP 어댑터 (`amp-acp`, `pi-acp`) | 각 에이전트 고유의 도구·설정·인증 |
+| **사용자 지정 ACP** | 모든 stdio ACP 명령 | **설정 → 에이전트**에서 추가 |
+
+<details>
+<summary><strong>20개 기본 내장 ACP 에이전트</strong></summary>
+
+Cursor · Antigravity · Gemini CLI · GitHub Copilot · DeepSeek Harness<br>
+Grok · OpenCode · Cline · CodeBuddy / WorkBuddy · Qwen Code<br>
+Kimi Code · Kiro · Devin · Pi · Goose<br>
+Factory Droid · Amp · Auggie · Mistral Vibe · Kilo
+
+</details>
+
 - **Windows 네이티브 화면.** CPUI가 데스크톱 창을 직접 그립니다. Rust 코어는 페어링된 브라우저에 웹 화면을 제공합니다.
-- **흔적 없이, 깔끔한 종료.** Arco는 오직 `~/.arco`(`ARCO_HOME`으로 변경 가능)에만 기록하고 다른 도구의 저장소는 읽기 전용으로만 엽니다. 작업 폴더를 건드리지 않으며 종료 시 자식 프로세스 트리까지 모두 정리합니다. 앱과 `~/.arco`만 삭제하면 완전히 제거됩니다.
 - **도구를 아우르는 하나의 사이드바.** Arco, 공식 데스크톱 앱, CLI의 로컬 기록을 한곳에서 탐색하고 영어·한중일 전체 검색과 에이전트 간 하위 세션(예: Claude Code가 실행한 `codex exec`) 이동을 지원합니다.
 - **비공개 원격 액세스.** Tailscale Serve, 직접 구성한 HTTPS 리버스 프록시 또는 로컬 네트워크로 스마트폰이나 브라우저를 페어링해 이동 중에도 승인 요청을 처리하고 실행 중인 턴에 개입할 수 있습니다.
 
-## 스크린샷
+<details>
+<summary><strong>브라우저 화면</strong></summary>
 
 **10가지 기본 및 사용자 지정 테마**
 
 ![10가지 기본 테마 전체를 보여 주는 화면 스타일 설정](../images/ko/themes.webp)
-
-<details>
-<summary>더 많은 스크린샷 보기 — 원본 로그, 권한 승인, 연결된 하위 세션, 모바일</summary>
 
 #### 원본 통신 로그 및 실행 명령
 
@@ -69,21 +95,6 @@
 
 </details>
 
-## 지원 에이전트
-
-Arco는 각 에이전트의 공식 CLI 인터페이스를 기존 설정과 로그인 상태 그대로 직접 실행합니다:
-
-| 에이전트 | 프로토콜 | 유지되는 로컬 설정 |
-|---|---|---|
-| **Claude Code** | `claude -p` (양방향 `stream-json`) | `CLAUDE.md`, hooks, skills, 플러그인, MCP, 로그인 상태 |
-| **Codex** | `codex app-server` | `~/.codex/config.toml`, ChatGPT / API 로그인, 사용자 지정 공급자, MCP |
-| **20개 기본 내장 ACP 에이전트**<br>Cursor, Antigravity, Gemini CLI, GitHub Copilot, DeepSeek Harness, Grok, OpenCode, Cline, CodeBuddy / WorkBuddy, Qwen Code, Kimi Code, Kiro, Devin, Pi, Goose, Factory Droid, Amp, Auggie, Mistral Vibe, Kilo | 공식 ACP (`acp` / `--acp` / `--profile acp`) 및 커뮤니티 ACP 어댑터 (`amp-acp`, `pi-acp`) | 각 에이전트 고유의 도구·설정·인증 |
-| **사용자 지정 ACP** | 모든 stdio ACP 명령 | **설정 → 에이전트**에서 추가 |
-
-## 설치
-
-[릴리스 페이지](https://github.com/PPBOND/arco/releases/latest)에서 Windows x64 버전을 내려받으세요. `*-setup.exe`로 현재 사용자 계정에 설치하거나 `*-windows-x64.exe`를 바로 실행하세요. `SHA256SUMS.txt`로 파일을 확인할 수 있습니다. Windows Authenticode 서명은 없습니다.
-
 ### 헤드리스 서버
 
 데스크톱 창 없이 동일한 코어를 실행하고 브라우저에서 UI를 엽니다:
@@ -96,23 +107,23 @@ arco serve --open
 
 ## 소스에서 빌드
 
-안정 버전 Rust([rust-toolchain.toml](../../rust-toolchain.toml)), Node.js 24, pnpm 10이 필요합니다(Linux 시스템 패키지는 [docs/desktop.md](../desktop.md) 참고).
+[Windows x64 · CPUI](../../apps/windows-cpui/README.md#build-from-source) · Rust 1.99+ · Node.js 24 · pnpm 10 · Git
 
 ```sh
-# 1. 웹 UI 빌드 (컴파일 시 Rust 코어에 내장됨)
+node apps/windows-cpui/prepare-sdk.mjs
 pnpm --dir apps/web install --frozen-lockfile
 pnpm --dir apps/web build
-
-# 2. 데스크톱 설치 패키지 빌드 (헤드리스 CLI만 빌드할 경우 아래 명령 사용)
-cd apps/desktop
-pnpm dlx @tauri-apps/cli build
-
-# 헤드리스 CLI 전용 빌드
-cargo build --release -p arco-cli --features claude,codex,acp,antigravity-store
-./target/release/arco serve --open
+cargo build --locked --release --target x86_64-pc-windows-gnu -p arco-desktop
 ```
 
-PR 전 검증 명령:
+[CLI](../../crates/arco-cli) · Rust 1.91+
+
+```sh
+cargo build --locked --release -p arco-cli --features claude,codex,acp,antigravity-store
+```
+
+<details>
+<summary>CI · 소스에서 빌드</summary>
 
 ```sh
 pnpm --dir apps/web check:i18n
@@ -122,12 +133,14 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
+</details>
+
 ## 문서
 
 - [원격 액세스](../remote.md) — Tailscale Serve, 사용자 지정 HTTPS 리버스 프록시, 로컬 네트워크, 기기 페어링 경계
 - [아키텍처](../ARCHITECTURE.md) — 코어 구조, 저장소 구성, 클린니스 검증 테스트(영문)
 - [WebSocket / RPC API](../API.md) — UI 유선 계약(영문)
-- [데스크톱 셸](../desktop.md) — Tauri 2 빌드, 플랫폼별 패키징, 아이콘(영문)
+- [데스크톱 빌드 및 패키징](../desktop.md) · [CPUI](../../apps/windows-cpui/README.md)
 - [보안 정책](../../SECURITY.md) — 데이터 경계, 마스킹 규칙, 취약점 제보(영문)
 - [Antigravity 참고](../agents/antigravity.md) 및 [인수 체크리스트](../ACCEPTANCE.md)(영문)
 

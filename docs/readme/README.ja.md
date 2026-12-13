@@ -1,53 +1,79 @@
 <p align="center">
-  <img src="../../apps/desktop/icon.svg" width="80" height="80" alt="Arco アイコン">
+  <img src="../images/arco/arco.svg" width="100%" alt="Arco · Windows · Rust · Codex / Claude Code / ACP">
 </p>
 
-<h1 align="center">Arco</h1>
+<h1 align="center">モデルを切り替えて、会話はそのまま。</h1>
+
+<p align="center">Arco は、ターミナルの会話、コード、Git の変更をひとつのウィンドウで確認できる Windows ネイティブアプリです。</p>
 
 <p align="center">
-  手元のマシンに導入済みのコーディングエージェントを、ひとつの軽快なウィンドウで。
-</p>
-
-<p align="center">
-  <a href="https://github.com/PPBOND/arco/releases/latest"><strong>ダウンロード</strong></a> ·
-  <a href="../remote.md">リモートアクセス</a> ·
-  <a href="../ARCHITECTURE.md">アーキテクチャ</a> ·
-  <a href="../../CONTRIBUTING.md">コントリビュート</a>
+  <a href="https://github.com/PPBOND/arco/releases/latest"><img src="../images/arco/download.svg" width="17" height="17" alt="" align="absmiddle">&#8288;&nbsp;<strong>x64&nbsp;版を入手</strong></a>&ensp;
+  <a href="#使い始める"><img src="../images/arco/book.svg" width="17" height="17" alt="" align="absmiddle">&#8288;&nbsp;使い始める</a>&ensp;
+  <a href="#モデルの切り替え"><img src="../images/arco/transfer.svg" width="17" height="17" alt="" align="absmiddle">&#8288;&nbsp;モデル変更</a>&ensp;
+  <a href="../evidence/conversation-takeover/reading-and-recovery.md"><img src="../images/arco/meter.svg" width="17" height="17" alt="" align="absmiddle">&#8288;&nbsp;性能測定</a>
 </p>
 
 <p align="center">
-  <a href="README.en.md">English</a> ·
-  <a href="../../README.md">简体中文</a> ·
-  <a href="README.zh-Hant.md">繁體中文</a> ·
-  <strong>日本語</strong> ·
-  <a href="README.ko.md">한국어</a> ·
-  <a href="README.es.md">Español</a> ·
-  <a href="README.de.md">Deutsch</a> ·
-  <a href="README.fr.md">Français</a>
+  <a href="../../README.md">简体中文</a> &nbsp; <a href="README.en.md">English</a> &nbsp; <a href="README.zh-Hant.md">繁體中文</a> &nbsp; <strong>日本語</strong> &nbsp; <a href="README.ko.md">한국어</a> &nbsp; <a href="README.es.md">Español</a> &nbsp; <a href="README.de.md">Deutsch</a> &nbsp; <a href="README.fr.md">Français</a>
 </p>
 
-<p align="center">
-  <img src="../images/ja/hero.webp" width="100%" alt="T3 Chat ダークテーマで Codex スレッドを表示している Arco">
-</p>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../images/arco/atlas-dark.png">
+  <img src="../images/arco/atlas-light.png" width="100%" alt="Arco のプロジェクト一覧、Codex の回答、Rust コードとモデル選択メニュー">
+</picture>
 
-**Arco**（イタリア語で「弧」、電気のアークに由来）は、**22 の組み込みコーディングエージェント**（**Claude Code**、**Codex**、**Cursor**、**Antigravity**、**Gemini CLI**、**DeepSeek Harness**、**Grok**、**GitHub Copilot**、**OpenCode**、**Cline**、**CodeBuddy / WorkBuddy**、**Kiro**、**Devin**、**Pi** など）とあらゆる [Agent Client Protocol](https://agentclientprotocol.com)（ACP）ツールに対応した軽量ネイティブ UI です。[T3 Code](https://github.com/pingdotgg/t3code) をベースに設計されています。
+## 使い始める
 
-## なぜ Arco なのか
+まずターミナルで Codex、Claude Code または対応する ACP ツールにログインします。Arco にリポジトリを追加し、既存の会話を開きます。<kbd>Ctrl</kbd> + <kbd>K</kbd> で本文を検索できます。
 
-- **そのまま透過。** 入力したテキストを公式バイナリへそのまま届けます。システムプロンプトやラッパー、余計な MCP サーバーは一切注入せず、`CLAUDE.md`・`config.toml`・hooks・skills・独自ゲートウェイやレート制限も端末どおりに動き、生ログパネルで全フレームを確認できます。
+## モデルの切り替え
+
+開発版 1.1.0 では入力欄の下にあるモデル名をクリックするか、`@` を入力してモデルを検索できます。ツールとアカウントを確認して送信すると、次の質問にも同じモデルが答えます。実行中の切り替えは処理と承認が終わるまで待機します。
+
+別のツールに渡す履歴は送信前に確認・編集できます。今回の入力とは別に扱われ、アカウント間の共有には明示的な許可が必要です。元のツールに戻ると、可能な場合は元のセッションを再開します。送達が不明な場合は再送前に履歴を確認してください。
+
+使用量パネルでは報告値、推定値、予約分を確認できます。予算に応じて管理対象の会話の次回送信を停止できますが、実行中の消費量には上限を設定できません。公開版の機能はリリースページでご確認ください。
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../images/arco/diff-dark.png">
+  <img src="../images/arco/diff-light.png" width="100%" alt="回答と Git の差分を並べて確認">
+</picture>
+
+## インストール
+
+[リリースページ](https://github.com/PPBOND/arco/releases/latest)から Windows x64 版をダウンロードします。`*-setup.exe` で現在のユーザー向けにインストールするか、`*-windows-x64.exe` を直接実行します。`SHA256SUMS.txt` でファイルを確認できます。Windows Authenticode 署名はありません。
+
+## 対応エージェント
+
+Arco は各エージェントの公式プロトコルを既存の設定・認証のまま直接起動します：
+
+| エージェント | プロトコル | 維持されるローカル設定 |
+|---|---|---|
+| **Claude Code** | `claude -p`（双方向 `stream-json`） | `CLAUDE.md`、hooks、skills、プラグイン、MCP、サインイン |
+| **Codex** | `codex app-server` | `config.toml`、ChatGPT / API ログイン、独自プロバイダー、MCP |
+| **20 の組み込み ACP エージェント** | 公式 ACP（`acp` / `--acp` / `--profile acp`）およびコミュニティ ACP アダプター（`amp-acp`、`pi-acp`） | 各エージェントのネイティブツール・設定・認証 |
+| **カスタム ACP** | 任意の stdio ACP コマンド | **設定 → エージェント**から追加 |
+
+<details>
+<summary><strong>20 の組み込み ACP エージェント</strong></summary>
+
+Cursor · Antigravity · Gemini CLI · GitHub Copilot · DeepSeek Harness<br>
+Grok · OpenCode · Cline · CodeBuddy / WorkBuddy · Qwen Code<br>
+Kimi Code · Kiro · Devin · Pi · Goose<br>
+Factory Droid · Amp · Auggie · Mistral Vibe · Kilo
+
+</details>
+
 - **Windows ネイティブ画面。** デスクトップ画面は CPUI が直接描画します。ペアリングしたブラウザーには Rust コアが Web 画面を提供します。
-- **痕跡ゼロ・後腐れなし。** Arco が書くのは `~/.arco`（`ARCO_HOME` で変更可）だけ。他ツールの履歴 DB は読み取り専用で開き、プロジェクトを汚さず、終了時は子プロセスツリーもすべて停止します。アンインストールはアプリと `~/.arco` を消すだけです。
 - **ツール横断の単一サイドバー。** Arco や各社公式アプリ・CLI のローカル履歴をまとめて表示し、英語・CJK の全文検索や、Claude Code が起動した `codex exec` のような子セッションへのジャンプも行えます。
 - **プライベートなリモート操作。** Tailscale Serve、自前の HTTPS リバースプロキシ、またはローカルネットワーク経由でスマートフォンやブラウザーをペアリング可能。移動中でも承認や割り込み送信ができます。
 
-## スクリーンショット
+<details>
+<summary><strong>ブラウザー画面</strong></summary>
 
 **10 種類の組み込み・カスタムテーマ**
 
 ![全 10 種類の組み込みテーマを表示した外観設定画面](../images/ja/themes.webp)
-
-<details>
-<summary>その他のスクリーンショットを見る（生ログ・承認カード・子セッション・モバイル）</summary>
 
 #### 生プロトコルログと起動コマンド
 
@@ -69,21 +95,6 @@
 
 </details>
 
-## 対応エージェント
-
-Arco は各エージェントの公式プロトコルを既存の設定・認証のまま直接起動します：
-
-| エージェント | プロトコル | 維持されるローカル設定 |
-|---|---|---|
-| **Claude Code** | `claude -p`（双方向 `stream-json`） | `CLAUDE.md`、hooks、skills、プラグイン、MCP、サインイン |
-| **Codex** | `codex app-server` | `~/.codex/config.toml`、ChatGPT / API ログイン、独自プロバイダー、MCP |
-| **20 の組み込み ACP エージェント**<br>Cursor、Antigravity、Gemini CLI、GitHub Copilot、DeepSeek Harness、Grok、OpenCode、Cline、CodeBuddy / WorkBuddy、Qwen Code、Kimi Code、Kiro、Devin、Pi、Goose、Factory Droid、Amp、Auggie、Mistral Vibe、Kilo | 公式 ACP（`acp` / `--acp` / `--profile acp`）およびコミュニティ ACP アダプター（`amp-acp`、`pi-acp`） | 各エージェントのネイティブツール・設定・認証 |
-| **カスタム ACP** | 任意の stdio ACP コマンド | **設定 → エージェント**から追加 |
-
-## インストール
-
-[リリースページ](https://github.com/PPBOND/arco/releases/latest)から Windows x64 版をダウンロードします。`*-setup.exe` で現在のユーザー向けにインストールするか、`*-windows-x64.exe` を直接実行します。`SHA256SUMS.txt` でファイルを確認できます。Windows Authenticode 署名はありません。
-
 ### ヘッドレスモード
 
 ウィンドウを開かず同じコアを起動し、ブラウザーから利用します：
@@ -96,23 +107,23 @@ arco serve --open
 
 ## ソースからのビルド
 
-安定版 Rust（[rust-toolchain.toml](../../rust-toolchain.toml)）、Node.js 24、pnpm 10 が必要です（Linux の依存パッケージは [docs/desktop.md](../desktop.md) を参照）。
+[Windows x64 · CPUI](../../apps/windows-cpui/README.md#build-from-source) · Rust 1.99+ · Node.js 24 · pnpm 10 · Git
 
 ```sh
-# 1. Web UI をビルド（コンパイル時に Rust コアへ埋め込まれます）
+node apps/windows-cpui/prepare-sdk.mjs
 pnpm --dir apps/web install --frozen-lockfile
 pnpm --dir apps/web build
-
-# 2. デスクトップ版をビルド（ヘッドレス版のみの場合は下段を実行）
-cd apps/desktop
-pnpm dlx @tauri-apps/cli build
-
-# ヘッドレス CLI のみ
-cargo build --release -p arco-cli --features claude,codex,acp,antigravity-store
-./target/release/arco serve --open
+cargo build --locked --release --target x86_64-pc-windows-gnu -p arco-desktop
 ```
 
-PR 前のチェックコマンド：
+[CLI](../../crates/arco-cli) · Rust 1.91+
+
+```sh
+cargo build --locked --release -p arco-cli --features claude,codex,acp,antigravity-store
+```
+
+<details>
+<summary>CI · ソースからのビルド</summary>
 
 ```sh
 pnpm --dir apps/web check:i18n
@@ -122,12 +133,14 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
+</details>
+
 ## ドキュメント
 
 - [リモートアクセス](../remote.md) — Tailscale Serve、HTTPS リバースプロキシ、ローカルネットワーク、ペアリング権限制御
 - [アーキテクチャ](../ARCHITECTURE.md) — コア構造、ストレージ設計、テスト構成（英語）
 - [WebSocket / RPC API](../API.md) — UI 通信仕様（英語）
-- [デスクトップシェル](../desktop.md) — Tauri 2 ビルドとプラットフォーム別パッケージ（英語）
+- [デスクトップのビルドとパッケージ化](../desktop.md) · [CPUI](../../apps/windows-cpui/README.md)
 - [セキュリティポリシー](../../SECURITY.md) — データ境界、マスキング規則、脆弱性報告（英語）
 - [Antigravity ノート](../agents/antigravity.md) & [受け入れテスト項目](../ACCEPTANCE.md)（英語）
 

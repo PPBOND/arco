@@ -1,86 +1,43 @@
 <p align="center">
-  <img src="../../apps/desktop/icon.svg" width="80" height="80" alt="Arco icon">
+  <img src="../images/arco/arco.svg" width="100%" alt="Arco · Windows · Rust · Codex / Claude Code / ACP">
 </p>
 
-<h1 align="center">Arco</h1>
+<h1 align="center">Switch models. Keep the conversation.</h1>
+
+<p align="center">Arco brings your local coding sessions, files and Git changes into one native Windows app.</p>
 
 <p align="center">
-  One fast, clean window for every coding agent on your machine.
-</p>
-
-<p align="center">
-  <a href="https://github.com/PPBOND/arco/releases/latest"><strong>Download</strong></a> ·
-  <a href="../../docs/remote.md">Remote access</a> ·
-  <a href="../../docs/ARCHITECTURE.md">Architecture</a> ·
-  <a href="../../CONTRIBUTING.md">Contributing</a>
+  <a href="https://github.com/PPBOND/arco/releases/latest"><img src="../images/arco/download.svg" width="17" height="17" alt="" align="absmiddle">&nbsp;<strong>Download</strong></a>&ensp;
+  <a href="#quick-start"><img src="../images/arco/book.svg" width="17" height="17" alt="" align="absmiddle">&nbsp;Start</a>&ensp;
+  <a href="#switch-models"><img src="../images/arco/transfer.svg" width="17" height="17" alt="" align="absmiddle">&nbsp;Models</a>&ensp;
+  <a href="../evidence/conversation-takeover/reading-and-recovery.md"><img src="../images/arco/meter.svg" width="17" height="17" alt="" align="absmiddle">&nbsp;Metrics</a>
 </p>
 
 <p align="center">
-  <strong>English</strong> ·
-  <a href="../../docs/readme/README.zh-CN.md">简体中文</a> ·
-  <a href="../../docs/readme/README.zh-Hant.md">繁體中文</a> ·
-  <a href="../../docs/readme/README.ja.md">日本語</a> ·
-  <a href="../../docs/readme/README.ko.md">한국어</a> ·
-  <a href="../../docs/readme/README.es.md">Español</a> ·
-  <a href="../../docs/readme/README.de.md">Deutsch</a> ·
-  <a href="../../docs/readme/README.fr.md">Français</a>
+  <a href="../../README.md">简体中文</a> &nbsp; <strong>English</strong> &nbsp; <a href="README.zh-Hant.md">繁體中文</a> &nbsp; <a href="README.ja.md">日本語</a> &nbsp; <a href="README.ko.md">한국어</a> &nbsp; <a href="README.es.md">Español</a> &nbsp; <a href="README.de.md">Deutsch</a> &nbsp; <a href="README.fr.md">Français</a>
 </p>
 
-<p align="center">
-  <img src="../../docs/images/en/hero.webp" width="100%" alt="Arco with T3 Chat dark theme showing a Codex thread">
-</p>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../images/arco/atlas-dark.png">
+  <img src="../images/arco/atlas-light.png" width="100%" alt="A Codex conversation in Arco with project history, a Rust snippet and the model picker">
+</picture>
 
-**Arco** (Italian for "arc", as in an electric arc) is a lightweight native UI for **22 built-in coding agents** — including **Claude Code**, **Codex**, **Cursor**, **Antigravity**, **Gemini CLI**, **DeepSeek Harness**, **Grok**, **GitHub Copilot**, **OpenCode**, **Cline**, **CodeBuddy / WorkBuddy**, **Kiro**, **Devin**, and **Pi** — plus any [Agent Client Protocol](https://agentclientprotocol.com) (ACP) tool, styled after [T3 Code](https://github.com/pingdotgg/t3code).
+## Quick start
 
-Arco uses [CPUI](../../apps/windows-cpui/README.md) for the Windows desktop and keeps the web client for remote browsers.
+Sign in to Codex, Claude Code or a supported ACP tool in your terminal. Add your repository in Arco and open an existing conversation. Press <kbd>Ctrl</kbd> + <kbd>K</kbd> to search its messages.
 
-## Why Arco
+## Switch models
 
-- **Transparent.** Prompts go straight to the official agent binary untouched — no injected system instructions, wrappers, tools, or MCP servers. `CLAUDE.md`, `config.toml`, hooks, skills, custom gateways, and rate limits work just like the terminal, and any thread's raw wire log lets you inspect every frame.
-- **Native Windows desktop.** CPUI draws the conversation, file previews and Git changes. The Rust core serves the web client to paired devices.
-- **Zero footprint, clean exit.** Arco writes only inside `~/.arco` (`ARCO_HOME` overrides), reads other tools' stores read-only, leaves projects untouched, and terminates its managed child tree on exit. Remove the app and `~/.arco` to uninstall completely.
-- **One sidebar across tools.** Browse local sessions from Arco, vendor desktop apps, and CLIs, search full transcripts across English and CJK, and jump straight into linked child sessions (such as Claude Code calling `codex exec`).
-- **Private remote access.** Pair a phone or browser over Tailscale Serve, your own HTTPS reverse proxy, or the local network, handle approvals on the move, and steer running turns.
+With the 1.1.0 development build, click the model name below the composer or type `@` to find a model. Check the tool and account, then send. Follow-ups stay with the selected model. A switch requested mid-turn waits for the current work and approvals to finish.
 
-## Web interface screenshots
+When changing tools, review and edit the selected history before sharing it. Your message stays separate. Cross-account transfers require explicit consent. Returning to a tool resumes its native session when available. If delivery is uncertain, check the native history before retrying.
 
-**10 built-in & custom themes**
+Open **Usage** to see reported counts, estimates and reservations. Optional budgets can pause future sends in managed conversations. They cannot cap a request already in flight. See the release page for features in the public build.
 
-![Appearance settings showing all 10 built-in themes](../../docs/images/en/themes.webp)
-
-<details>
-<summary>More screenshots — raw wire log, approvals, linked child sessions, and mobile</summary>
-
-#### Raw wire log & command line
-
-![Raw wire log drawer next to a Codex thread](../../docs/images/en/raw-log.webp)
-
-#### Approval card & Warm Paper theme
-
-![Devin permission prompt in Warm Paper light theme](../../docs/images/en/permission.webp)
-
-#### Linked child session
-
-![Claude Code thread inspecting a child Codex session](../../docs/images/en/linked-child.webp)
-
-#### Mobile & remote approval
-
-<p align="center">
-  <img src="../../docs/images/en/phone.webp" width="300" alt="Mobile layout showing interactive question choices">
-</p>
-
-</details>
-
-## Supported agents
-
-Arco launches each agent's official CLI interface directly with your existing configuration and sign-in:
-
-| Agent | Protocol | What keeps working |
-|---|---|---|
-| **Claude Code** | `claude -p` (`stream-json`) | `CLAUDE.md`, hooks, skills, plugins, MCP, sign-in |
-| **Codex** | `codex app-server` | `~/.codex/config.toml`, ChatGPT / API login, custom providers, MCP |
-| **20 built-in ACP agents**<br>Cursor, Antigravity, Gemini CLI, GitHub Copilot, DeepSeek Harness, Grok, OpenCode, Cline, CodeBuddy / WorkBuddy, Qwen Code, Kimi Code, Kiro, Devin, Pi, Goose, Factory Droid, Amp, Auggie, Mistral Vibe, Kilo | Official ACP (`acp` / `--acp` / `--profile acp`) and community ACP adapters (`amp-acp`, `pi-acp`) | Each agent's native tools, settings, and auth |
-| **Custom ACP** | Any stdio ACP command | Added in **Settings → Agents** |
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../images/arco/diff-dark.png">
+  <img src="../images/arco/diff-light.png" width="100%" alt="Review the answer alongside the Git diff">
+</picture>
 
 ## Install
 
@@ -89,6 +46,58 @@ Starting with 1.0.0, the Windows app checks for updates at startup and asks for 
 Download the [Windows x64 release](https://github.com/PPBOND/arco/releases/latest). Use `*-setup.exe` to install Arco for the current user or `*-windows-x64.exe` to run the desktop app directly. Compare the SHA-256 digest with `SHA256SUMS.txt` before running. The binaries do not have a Windows Authenticode signature.
 
 See the [native Windows build guide](../../apps/windows-cpui/README.md) to build the desktop executable.
+
+## Supported agents
+
+Arco launches each agent's official CLI interface directly with your existing configuration and sign-in:
+
+| Agent | Protocol | What keeps working |
+|---|---|---|
+| **Claude Code** | `claude -p` (`stream-json`) | `CLAUDE.md`, hooks, skills, plugins, MCP, sign-in |
+| **Codex** | `codex app-server` | `config.toml`, ChatGPT / API login, custom providers, MCP |
+| **20 built-in ACP agents** | Official ACP (`acp` / `--acp` / `--profile acp`) and community ACP adapters (`amp-acp`, `pi-acp`) | Each agent's native tools, settings, and auth |
+| **Custom ACP** | Any stdio ACP command | Added in **Settings → Agents** |
+
+<details>
+<summary><strong>20 built-in ACP agents</strong></summary>
+
+Cursor · Antigravity · Gemini CLI · GitHub Copilot · DeepSeek Harness<br>
+Grok · OpenCode · Cline · CodeBuddy / WorkBuddy · Qwen Code<br>
+Kimi Code · Kiro · Devin · Pi · Goose<br>
+Factory Droid · Amp · Auggie · Mistral Vibe · Kilo
+
+</details>
+
+- **Native Windows desktop.** CPUI draws the conversation, file previews and Git changes. The Rust core serves the web client to paired devices.
+- **One sidebar across tools.** Browse local sessions from Arco, vendor desktop apps, and CLIs, search full transcripts across English and CJK, and jump straight into linked child sessions (such as Claude Code calling `codex exec`).
+- **Private remote access.** Pair a phone or browser over Tailscale Serve, your own HTTPS reverse proxy, or the local network, handle approvals on the move, and steer running turns.
+
+<details>
+<summary><strong>Browser gallery</strong></summary>
+
+**10 built-in & custom themes**
+
+![Appearance settings showing all 10 built-in themes](../images/en/themes.webp)
+
+#### Raw wire log & command line
+
+![Raw wire log drawer next to a Codex thread](../images/en/raw-log.webp)
+
+#### Approval card & Warm Paper theme
+
+![Devin permission prompt in Warm Paper light theme](../images/en/permission.webp)
+
+#### Linked child session
+
+![Claude Code thread inspecting a child Codex session](../images/en/linked-child.webp)
+
+#### Mobile & remote approval
+
+<p align="center">
+  <img src="../images/en/phone.webp" width="300" alt="Mobile layout showing interactive question choices">
+</p>
+
+</details>
 
 ### Headless server
 
@@ -102,23 +111,23 @@ CLI utilities: `arco agents`, `arco threads`, `arco show <thread-id>`, and `arco
 
 ## Build from source
 
-Requires stable Rust ([rust-toolchain.toml](../../rust-toolchain.toml)), Node.js 24, and pnpm 10 (see [docs/desktop.md](../../docs/desktop.md) for Linux packages).
+[Windows x64 · CPUI](../../apps/windows-cpui/README.md#build-from-source) · Rust 1.99+ · Node.js 24 · pnpm 10 · Git
 
 ```sh
-# 1. Web UI (embedded into Rust core at build time)
+node apps/windows-cpui/prepare-sdk.mjs
 pnpm --dir apps/web install --frozen-lockfile
 pnpm --dir apps/web build
-
-# 2. Desktop installers (or headless CLI below)
-cd apps/desktop
-pnpm dlx @tauri-apps/cli build
-
-# Headless CLI only
-cargo build --release -p arco-cli --features claude,codex,acp,antigravity-store
-./target/release/arco serve --open
+cargo build --locked --release --target x86_64-pc-windows-gnu -p arco-desktop
 ```
 
-Checks before opening a PR:
+[CLI](../../crates/arco-cli) · Rust 1.91+
+
+```sh
+cargo build --locked --release -p arco-cli --features claude,codex,acp,antigravity-store
+```
+
+<details>
+<summary>CI · Build from source</summary>
 
 ```sh
 pnpm --dir apps/web check:i18n
@@ -128,14 +137,16 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
+</details>
+
 ## Documentation
 
-- [Remote access](../../docs/remote.md) — Tailscale Serve, custom HTTPS reverse proxy, local network, device pairing boundaries
-- [Architecture](../../docs/ARCHITECTURE.md) — Core design, storage layout, verifiable cleanliness tests
-- [WebSocket / RPC API](../../docs/API.md) — UI wire contract
-- [Desktop shell](../../docs/desktop.md) — Native Windows entry, platform packaging and icons
+- [Remote access](../remote.md) — Tailscale Serve, custom HTTPS reverse proxy, local network, device pairing boundaries
+- [Architecture](../ARCHITECTURE.md) — Core design, storage layout, verifiable cleanliness tests
+- [WebSocket / RPC API](../API.md) — UI wire contract
+- [Desktop build and packaging](../desktop.md) · [CPUI](../../apps/windows-cpui/README.md)
 - [Security policy](../../SECURITY.md) — Data boundaries, redaction rules, reporting vulnerabilities
-- [Antigravity notes](../../docs/agents/antigravity.md) & [Acceptance checklist](../../docs/ACCEPTANCE.md)
+- [Antigravity notes](../agents/antigravity.md) & [Acceptance checklist](../ACCEPTANCE.md)
 
 ## Acknowledgements
 

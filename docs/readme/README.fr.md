@@ -1,53 +1,79 @@
 <p align="center">
-  <img src="../../apps/desktop/icon.svg" width="80" height="80" alt="Icône d’Arco">
+  <img src="../images/arco/arco.svg" width="100%" alt="Arco · Windows · Rust · Codex / Claude Code / ACP">
 </p>
 
-<h1 align="center">Arco</h1>
+<h1 align="center">Changez de modèle, gardez le fil</h1>
+
+<p align="center">Arco réunit vos conversations locales, le code et les modifications Git dans une application Windows native.</p>
 
 <p align="center">
-  Une fenêtre rapide et épurée pour tous les agents de code sur votre machine.
-</p>
-
-<p align="center">
-  <a href="https://github.com/PPBOND/arco/releases/latest"><strong>Télécharger</strong></a> ·
-  <a href="../remote.md">Accès distant</a> ·
-  <a href="../ARCHITECTURE.md">Architecture</a> ·
-  <a href="../../CONTRIBUTING.md">Contribuer</a>
+  <a href="https://github.com/PPBOND/arco/releases/latest"><img src="../images/arco/download.svg" width="17" height="17" alt="" align="absmiddle">&nbsp;<strong>Télécharger</strong></a>&ensp;
+  <a href="#démarrage"><img src="../images/arco/book.svg" width="17" height="17" alt="" align="absmiddle">&nbsp;Guide</a>&ensp;
+  <a href="#changer-de-modèle"><img src="../images/arco/transfer.svg" width="17" height="17" alt="" align="absmiddle">&nbsp;Modèles</a>&ensp;
+  <a href="../evidence/conversation-takeover/reading-and-recovery.md"><img src="../images/arco/meter.svg" width="17" height="17" alt="" align="absmiddle">&nbsp;Tests</a>
 </p>
 
 <p align="center">
-  <a href="README.en.md">English</a> ·
-  <a href="../../README.md">简体中文</a> ·
-  <a href="README.zh-Hant.md">繁體中文</a> ·
-  <a href="README.ja.md">日本語</a> ·
-  <a href="README.ko.md">한국어</a> ·
-  <a href="README.es.md">Español</a> ·
-  <a href="README.de.md">Deutsch</a> ·
-  <strong>Français</strong>
+  <a href="../../README.md">简体中文</a> &nbsp; <a href="README.en.md">English</a> &nbsp; <a href="README.zh-Hant.md">繁體中文</a> &nbsp; <a href="README.ja.md">日本語</a> &nbsp; <a href="README.ko.md">한국어</a> &nbsp; <a href="README.es.md">Español</a> &nbsp; <a href="README.de.md">Deutsch</a> &nbsp; <strong>Français</strong>
 </p>
 
-<p align="center">
-  <img src="../images/fr/hero.webp" width="100%" alt="Arco avec le thème sombre T3 Chat affichant un fil Codex">
-</p>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../images/arco/atlas-dark.png">
+  <img src="../images/arco/atlas-light.png" width="100%" alt="Projets, conversation Codex, code Rust et sélecteur de modèle dans Arco">
+</picture>
 
-**Arco** est une interface native légère pour **22 agents de code intégrés** — dont **Claude Code**, **Codex**, **Cursor**, **Antigravity**, **Gemini CLI**, **DeepSeek Harness**, **Grok**, **GitHub Copilot**, **OpenCode**, **Cline**, **CodeBuddy / WorkBuddy**, **Kiro**, **Devin** et **Pi** — ainsi que tout outil compatible avec le [Agent Client Protocol](https://agentclientprotocol.com) (ACP), dans une interface inspirée de [T3 Code](https://github.com/pingdotgg/t3code).
+## Démarrage
 
-## Pourquoi « Arco »
+Connectez-vous à Codex, Claude Code ou à un outil ACP compatible dans le terminal. Ajoutez votre dépôt à Arco et ouvrez une conversation existante. Utilisez <kbd>Ctrl</kbd> + <kbd>K</kbd> pour rechercher un message.
 
-- **Transparent.** Vos messages arrivent intacts au binaire officiel : aucune instruction système ajoutée, aucun enrobage, aucun serveur MCP injecté. Vos fichiers `CLAUDE.md`, `config.toml`, hooks, skills, passerelles et quotas fonctionnent comme dans le terminal, et le journal brut montre chaque trame échangée.
+## Changer de modèle
+
+Dans la version de développement 1.1.0, cliquez sur le nom du modèle sous le champ de saisie ou tapez `@` pour lancer la recherche. Vérifiez l’outil et le compte avant l’envoi. Les questions suivantes vont au modèle choisi. Le changement attend la fin du travail et des validations en cours.
+
+Avant de changer d’outil, vous pouvez relire et modifier l’historique sélectionné. Votre message reste séparé. Le transfert entre deux comptes nécessite une autorisation explicite. Au retour, Arco reprend si possible la session d’origine. En cas de doute sur la livraison, vérifiez l’historique avant de renvoyer le message.
+
+Le panneau de consommation distingue les mesures, les estimations et les réserves. Les budgets peuvent suspendre les prochains envois dans les conversations gérées, sans plafonner une requête en cours. Consultez la page des versions pour les fonctionnalités publiées.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../images/arco/diff-dark.png">
+  <img src="../images/arco/diff-light.png" width="100%" alt="Comparer la réponse aux modifications Git">
+</picture>
+
+## Installation
+
+Téléchargez la [version Windows x64](https://github.com/PPBOND/arco/releases/latest). Utilisez `*-setup.exe` pour installer Arco pour le compte actuel ou lancez directement `*-windows-x64.exe`. Vérifiez le fichier avec `SHA256SUMS.txt`. Les exécutables ne portent pas de signature Windows Authenticode.
+
+## Agents pris en charge
+
+Arco lance directement l’interface CLI officielle de chaque agent tout en conservant votre configuration et votre session :
+
+| Agent | Protocole | Ce qui reste actif |
+|---|---|---|
+| **Claude Code** | `claude -p` (`stream-json`) | `CLAUDE.md`, hooks, skills, extensions, MCP, connexion |
+| **Codex** | `codex app-server` | `config.toml`, compte ChatGPT / API, fournisseurs personnalisés, MCP |
+| **20 agents ACP intégrés** | ACP officiel (`acp` / `--acp` / `--profile acp`) et adaptateurs ACP communautaires (`amp-acp`, `pi-acp`) | Outils, réglages et authentification propres à chaque agent |
+| **ACP personnalisé** | Toute commande ACP stdio | Ajoutée dans **Paramètres → Agents** |
+
+<details>
+<summary><strong>20 agents ACP intégrés</strong></summary>
+
+Cursor · Antigravity · Gemini CLI · GitHub Copilot · DeepSeek Harness<br>
+Grok · OpenCode · Cline · CodeBuddy / WorkBuddy · Qwen Code<br>
+Kimi Code · Kiro · Devin · Pi · Goose<br>
+Factory Droid · Amp · Auggie · Mistral Vibe · Kilo
+
+</details>
+
 - **Interface native de Windows.** CPUI dessine la fenêtre de bureau. Le cœur Rust fournit l’interface web aux navigateurs associés.
-- **Zéro trace, sortie propre.** Arco écrit uniquement dans `~/.arco` (`ARCO_HOME` permet de changer ce dossier), lit les autres bases en lecture seule, laisse vos projets intacts et ferme toute son arborescence de sous-processus à la sortie. Supprimer l’app et `~/.arco` suffit pour tout désinstaller.
 - **Une barre latérale unifiée.** Parcourez les sessions locales issues d’Arco, des apps officielles et des CLI, recherchez en anglais et CJC, et ouvrez directement les sous-sessions liées (par exemple quand Claude Code lance `codex exec`).
 - **Accès distant privé.** Associez un téléphone ou un navigateur via Tailscale Serve, votre propre proxy inverse HTTPS ou le réseau local, approuvez des actions à distance et intervenez en cours de tour.
 
-## Captures d’écran
+<details>
+<summary><strong>Interface web</strong></summary>
 
 **10 thèmes intégrés et personnalisés**
 
 ![Réglages d’apparence présentant les 10 thèmes intégrés](../images/fr/themes.webp)
-
-<details>
-<summary>Plus de captures — journal brut, autorisations, sous-sessions liées et mobile</summary>
 
 #### Journal brut et ligne de commande
 
@@ -69,21 +95,6 @@
 
 </details>
 
-## Agents pris en charge
-
-Arco lance directement l’interface CLI officielle de chaque agent tout en conservant votre configuration et votre session :
-
-| Agent | Protocole | Ce qui reste actif |
-|---|---|---|
-| **Claude Code** | `claude -p` (`stream-json`) | `CLAUDE.md`, hooks, skills, extensions, MCP, connexion |
-| **Codex** | `codex app-server` | `~/.codex/config.toml`, compte ChatGPT / API, fournisseurs personnalisés, MCP |
-| **20 agents ACP intégrés**<br>Cursor, Antigravity, Gemini CLI, GitHub Copilot, DeepSeek Harness, Grok, OpenCode, Cline, CodeBuddy / WorkBuddy, Qwen Code, Kimi Code, Kiro, Devin, Pi, Goose, Factory Droid, Amp, Auggie, Mistral Vibe, Kilo | ACP officiel (`acp` / `--acp` / `--profile acp`) et adaptateurs ACP communautaires (`amp-acp`, `pi-acp`) | Outils, réglages et authentification propres à chaque agent |
-| **ACP personnalisé** | Toute commande ACP stdio | Ajoutée dans **Paramètres → Agents** |
-
-## Installation
-
-Téléchargez la [version Windows x64](https://github.com/PPBOND/arco/releases/latest). Utilisez `*-setup.exe` pour installer Arco pour le compte actuel ou lancez directement `*-windows-x64.exe`. Vérifiez le fichier avec `SHA256SUMS.txt`. Les exécutables ne portent pas de signature Windows Authenticode.
-
 ### Serveur sans interface
 
 Lancez le même cœur sans fenêtre bureau et ouvrez l’UI dans votre navigateur :
@@ -96,23 +107,23 @@ Commandes utiles : `arco agents`, `arco threads`, `arco show <thread-id>` et `ar
 
 ## Compiler depuis les sources
 
-Nécessite Rust stable ([rust-toolchain.toml](../../rust-toolchain.toml)), Node.js 24 et pnpm 10 (paquets système Linux listés dans [docs/desktop.md](../desktop.md)).
+[Windows x64 · CPUI](../../apps/windows-cpui/README.md#build-from-source) · Rust 1.99+ · Node.js 24 · pnpm 10 · Git
 
 ```sh
-# 1. Compiler l’interface Web (intégrée au cœur Rust à la compilation)
+node apps/windows-cpui/prepare-sdk.mjs
 pnpm --dir apps/web install --frozen-lockfile
 pnpm --dir apps/web build
-
-# 2. Générer les paquets bureau (ou compiler uniquement le CLI ci-dessous)
-cd apps/desktop
-pnpm dlx @tauri-apps/cli build
-
-# CLI sans interface uniquement
-cargo build --release -p arco-cli --features claude,codex,acp,antigravity-store
-./target/release/arco serve --open
+cargo build --locked --release --target x86_64-pc-windows-gnu -p arco-desktop
 ```
 
-Vérifications avant d’ouvrir une PR :
+[CLI](../../crates/arco-cli) · Rust 1.91+
+
+```sh
+cargo build --locked --release -p arco-cli --features claude,codex,acp,antigravity-store
+```
+
+<details>
+<summary>CI · Compiler depuis les sources</summary>
 
 ```sh
 pnpm --dir apps/web check:i18n
@@ -122,12 +133,14 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
+</details>
+
 ## Documentation
 
 - [Accès distant](../remote.md) — Tailscale Serve, proxy inverse HTTPS personnel, réseau local et règles d’association
 - [Architecture](../ARCHITECTURE.md) — Conception du cœur, stockage et tests de propreté (en anglais)
 - [API WebSocket / RPC](../API.md) — Contrat d’interface (en anglais)
-- [Application bureau](../desktop.md) — Compilation Tauri 2, empaquetage et icônes (en anglais)
+- [Compilation et distribution de l’application](../desktop.md) · [CPUI](../../apps/windows-cpui/README.md)
 - [Politique de sécurité](../../SECURITY.md) — Frontières des données, masquage et signalement de failles (en anglais)
 - [Notes Antigravity](../agents/antigravity.md) & [liste de validation](../ACCEPTANCE.md) (en anglais)
 

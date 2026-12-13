@@ -1,71 +1,75 @@
 <p align="center">
-  <img src="../../docs/images/arco/arco.svg" width="100%" alt="Arco">
+  <img src="../../docs/images/arco/arco.svg" width="100%" alt="Arco · Windows · Rust · Codex / Claude Code / ACP">
 </p>
 
-<h1 align="center">Arco · Windows 原生 AI 编程工作台</h1>
+<h1 align="center">换个模型，继续聊</h1>
+
+<p align="center">在 Arco 的 Windows 原生工作台里接续终端会话，边看回答，边审阅 Git 改动。</p>
 
 <p align="center">
-  <strong>接着终端里的对话写代码，在同一个窗口里审阅每一行改动。</strong>
-</p>
-
-<p align="center">
-  <a href="https://github.com/PPBOND/arco/releases/latest"><strong>下载 Windows x64 版</strong></a>　·　
-  <a href="#快速上手">快速上手</a>　·　
-  <a href="#支持的编程工具">支持的工具</a>　·　
-  <a href="#在手机上继续">手机配对</a>　·　
-  <a href="#性能实测">性能实测</a>　·　
-  <a href="https://github.com/PPBOND/arco/issues">反馈问题</a>
+  <a href="https://github.com/PPBOND/arco/releases/latest"><img src="../../docs/images/arco/download.svg" width="17" height="17" alt="" align="absmiddle">&nbsp;<strong>下载&nbsp;x64</strong></a>&ensp;
+  <a href="#快速上手"><img src="../../docs/images/arco/book.svg" width="17" height="17" alt="" align="absmiddle">&nbsp;上手指南</a>&ensp;
+  <a href="#切换模型"><img src="../../docs/images/arco/transfer.svg" width="17" height="17" alt="" align="absmiddle">&nbsp;换模型</a>&ensp;
+  <a href="#性能实测"><img src="../../docs/images/arco/meter.svg" width="17" height="17" alt="" align="absmiddle">&nbsp;性能</a>
 </p>
 
 <p align="center">
-  <strong>简体中文</strong> · <a href="../../docs/readme/README.en.md">English</a> · <a href="../../docs/readme/README.zh-Hant.md">繁體中文</a> · <a href="../../docs/readme/README.ja.md">日本語</a> · <a href="../../docs/readme/README.ko.md">한국어</a> · <a href="../../docs/readme/README.es.md">Español</a> · <a href="../../docs/readme/README.de.md">Deutsch</a> · <a href="../../docs/readme/README.fr.md">Français</a>
+  <strong>简体中文</strong> &nbsp; <a href="../../docs/readme/README.en.md">English</a> &nbsp; <a href="../../docs/readme/README.zh-Hant.md">繁體中文</a> &nbsp; <a href="../../docs/readme/README.ja.md">日本語</a> &nbsp; <a href="../../docs/readme/README.ko.md">한국어</a> &nbsp; <a href="../../docs/readme/README.es.md">Español</a> &nbsp; <a href="../../docs/readme/README.de.md">Deutsch</a> &nbsp; <a href="../../docs/readme/README.fr.md">Français</a>
 </p>
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../../docs/images/arco/atlas-dark.png">
-  <img src="../../docs/images/arco/atlas-light.png" width="100%" alt="Arco 1.0 在 Atlas 项目中打开 Codex 会话，左侧按项目排列不同工具的历史，右侧显示中文回答和 Rust 代码">
+  <img src="../../docs/images/arco/atlas-light.png" width="100%" alt="Arco 原生桌面按项目列出会话，右侧显示 Codex 对搜索卡顿的分析、Rust 代码和模型菜单">
 </picture>
-
-昨天让 Codex 排查的卡顿，今天想换个思路再看一遍。你记得讨论过“目录索引”，却想不起当时开了哪个终端。打开 Arco，搜这四个字，找到原来的对话，再把它和今天的 Git 改动并排打开。
-
-Arco 把 **Codex、Claude Code 和 20 种 ACP 工具**的会话按项目放在一起。它直接启动你电脑上的编程工具，沿用原来的登录、模型、技能和项目配置。Windows 桌面使用 **Rust 和 CPUI** 原生绘制。手机和其他电脑配对后，可以通过浏览器连接同一个 Rust 核心，继续桌面上的会话。
-
-| 找回上下文 | 并行开发 | 审阅与交付 |
-| --- | --- | --- |
-| 跨项目搜索消息，沿着工具记录追到子会话 | 给不同任务选择独立的 Git 工作树，分别跟进进度 | 并排阅读代码和回答，按行批注，追溯提交与作者 |
 
 ## 快速上手
 
-### 选择 Windows x64 版本
+1. **安装 Arco。** 从 [GitHub Releases](https://github.com/PPBOND/arco/releases/latest) 下载 `*-setup.exe`，为当前 Windows 账户安装。想直接运行，选 `*-windows-x64.exe`。运行前请[核对文件摘要](#常见问题)。
+2. **接入你在用的工具。** 在终端完成 `codex`、`claude` 或[其他支持工具](#支持的编程工具)的登录。自定义安装路径可在「设置 → 代理」指定。
+3. **打开一个项目。** 在侧栏选择代码目录，打开已有会话或新建对话。按 <kbd>Ctrl</kbd> + <kbd>K</kbd> 搜索消息正文。下次启动，Arco 会尝试恢复上次打开的会话。
 
-| 下载 | 适合谁 |
+> [!NOTE]
+> 下文介绍 **1.1.0 开发版**。公开下载以发布页标注的版本为准。从 0.5.50 或更早版本升级，请先保存工作、退出旧版，再手动安装 1.0.0 或更新版本。
+
+## 切换模型
+
+假设 Codex 刚把目录扫描移到后台。你想让 Claude Code 检查并发问题，再让 Codex 补测试。三步都可以留在同一条时间线上。
+
+| 你想做什么 | 在已有会话里怎么做 |
 | --- | --- |
-| **[安装版 · v1.0.0](https://github.com/PPBOND/arco/releases/download/v1.0.0/Arco-1.0.0-windows-x64-setup.exe)** | 日常使用。安装到当前 Windows 账户，之后可以在应用内更新。 |
-| [独立运行版 · v1.0.0](https://github.com/PPBOND/arco/releases/download/v1.0.0/Arco-1.0.0-windows-x64.exe) | 想先试一试。下载后直接运行，设置和索引仍会保存在本机。 |
-| [所有版本与校验文件](https://github.com/PPBOND/arco/releases) | 查阅更新说明、下载其他版本或核对文件摘要。 |
+| **请另一个模型复查** | 点击输入框下方的模型名称，或输入 `@` 搜索。选中具体模型，核对工具和账户，写下这次的问题。 |
+| **决定哪些内容交给它** | 跨工具时先预览交接内容，删改需要分享的目标、失败证据和近期原文。核对目标权限。跨账户传输需要明确授权。 |
+| **继续追问或切回** | 发送成功后，后续消息默认交给选中的模型，无需重复输入 `@`。切回时优先恢复原生会话，按需补充中间的进展。 |
 
-> [!IMPORTANT]
-> **从 0.5.50 或更早版本升级**，请先保存工作并退出旧版，手动安装一次 1.0.0。之后 Arco 启动时会自动检查更新。在「设置 → 关于」选择「安装并重启」，下载并验证通过后，**由你确认是否安装**。
+> **可以这样问**　如果先搜 `main`，紧接着搜 `main.rs`，第一次搜索最后才返回，界面会显示哪一份结果？
 
-### 打开第一个项目
+**交接会保留多少？** 同一工具支持原生换模型时沿用原会话。跨工具会选取与任务有关的历史，给目标模型留出回复和工作空间。交接内容和这次输入分开组织，正文保持原样。原始历史保留在各自的工具里。不同工具的能力和上下文容量各异，重要约束可以在预览中补充。
 
-1. **选一个熟悉的工具。** 在终端里运行 `codex`、`claude` 或其他已支持的命令，完成登录。已经能用就直接打开 Arco。
-2. **检查工具是否就绪。** 进入「设置 → 代理」。如果程序装在自定义位置，在这里指定可执行文件。
-3. **添加代码目录。** 点击侧栏的「添加项目」，选择仓库所在的文件夹。展开项目，继续已有对话，或新建会话并选择工具。
+<details>
+<summary><strong>正在运行、等待审批或发送失败时怎么办？</strong></summary>
 
-第一次接手陌生仓库，可以从这个问题开始。
+运行中可以预约切换，当前轮次和待处理审批结束后再交接。写入前取消成功，这条消息就不会发出。已经开始写入时只能请求中断，消息可能已送达。
 
-> 请沿着一次真实请求，从程序入口追到数据落盘的位置。列出途经的文件和函数，指出现有测试覆盖了哪一段。先别改代码。
+如果工具没有返回可靠回执，先在原生历史中核对。打开桌面端「用量」，确认接下来由哪个会话继续。确认去向不会重发原消息。若恢复目标模型失败，Arco 会拦住发送，保留草稿供你检查。
+
+</details>
+
+<details>
+<summary><strong>怎样看用量、设置预警和暂停额度？</strong></summary>
+
+点击输入框下方的「用量」，查看受管会话及各模型的输入、缓存、输出与推理用量。工具报告值、估算和预留分别显示。可以只看统计，也可以设置预警或暂停后续发送。
+
+模型预算只覆盖受管会话。启用会话管理后，清空预算不会退出管理。服务商可能延迟上报，已经运行的请求仍可能继续消耗额度。预算不能保证账单硬封顶。
+
+</details>
 
 ## 一次完整的代码审阅
 
-以下示例使用 **Atlas**，一个虚构的文件搜索项目。图中的对话、代码和测试场景均为演示内容，由 [Arco 1.0 的 Windows 原生渲染器](../../apps/windows-cpui/src/render_tests.rs) 生成。页面会随浏览器的深浅色偏好切换截图。
+下面用虚构的文件搜索项目 **Atlas** 演示。截图由 [Windows 原生渲染测试](../../apps/windows-cpui/src/render_tests.rs) 生成，随页面明暗模式切换。
 
 ### 先找出容易漏掉的情况
 
-开发者把目录扫描移到了后台，输入时的卡顿消失了。审阅时再追问一句，问题就具体了。
-
-> 如果先搜 `main`，紧接着搜 `main.rs`，第一次搜索最后才返回，界面会显示哪一份结果？
+除了连续输入，还要试试在结果返回前清空搜索框、重命名文件。把每种操作和预期结果列在一起，方便逐条核对。
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../../docs/images/arco/review-dark.png">
@@ -136,7 +140,7 @@ Arco 把 **Codex、Claude Code 和 20 种 ACP 工具**的会话按项目放在�
 - **执行中**，展开工具记录，看清命令和输出。遇到审批请求，先核对目标文件与操作，再决定是否允许。可以把下一条要求放进发送队列。
 - **完成后**，检查差异和用量，或搜索曾经讨论过的函数。需要排查协议问题时，可以查看原始通信记录，分享前请隐去敏感信息。
 
-Arco 按原样转发你发送的内容，不额外插入系统提示词、工具或 MCP 服务。项目规则和技能仍由所选工具加载。
+项目规则和技能由所选工具加载。打开模型菜单和输入 `/` 时优先使用本地缓存。首次获取某个工具的模型或命令时，可能需要启动对应程序。
 
 ## 为长时间阅读设计
 
@@ -167,7 +171,7 @@ Arco 采用工具上报的输出 Token 数。若同一条回复提供多次累�
     <td width="30%" align="center">
       <img src="../../docs/images/zh/phone.webp" alt="远程网页在手机上显示 Claude Code 的多选问题" width="245">
     </td>
-    <td valign="middle">
+    <td align="absmiddle">
       <h3>配对一台设备</h3>
       <p><strong>1　选择连接方式</strong><br>在电脑上打开「设置 → 远程访问」。同一可信网络可用局域网，跨网络可选 Tailscale Serve 或自有 HTTPS 反向代理。</p>
       <p><strong>2　用手机扫码</strong><br>启动服务并选择配对设备，在手机浏览器中完成连接。共用设备可以只保留当前标签页的会话。</p>
@@ -193,9 +197,24 @@ Arco 采用工具上报的输出 Token 数。若同一条回复提供多次累�
 
 ## 性能实测
 
+### 1.1.0 长回复滚动
+
+在同一台 Windows 电脑上，用优化前后的两个 1.1 构建交替渲染 144 行内容。每个构建运行 5 次，每次记录 160 个滚动帧。下表取各次中位数的中位数，单位为毫秒，越低越好。
+
+| 内容 | 优化前 | 优化后 |
+| --- | ---: | ---: |
+| 多行中文 | 7.42 | **0.80** |
+| 带编号的分节文档 | 6.05 | **1.35** |
+| Markdown 表格 | 1.04 | 1.30 |
+
+长回复按段排版，滚动时能跳过更多屏幕外的内容。普通表格在这次测试中略慢。以上数据只覆盖 CPUI 离屏绘制，屏幕显示和模型响应另计。[测试方法、接管耗时与限制](../../docs/evidence/conversation-takeover/reading-and-recovery.md)
+
+<details>
+<summary><strong>查看 1.0.0 的历史读取速度</strong></summary>
+
 **打开一段有 3 万条消息的会话，需要等多久？** 先把“打开”拆成两步。核心先返回最近一页，再由桌面完成排版和绘制。两步分别测量，才能看出时间花在哪里。
 
-### 1.0.0 的历史读取速度
+
 
 Windows x64，Intel i7-11800H，限制为 4 个逻辑处理器。两个版本在同一台机器上交替运行，使用同一组 512 条模拟会话。下表每项各取 24 个样本，单位为毫秒，越低越好。
 
@@ -212,6 +231,8 @@ Windows x64，Intel i7-11800H，限制为 4 个逻辑处理器。两个版本在
 35 项指标中有 7 项中位数上升。并发读取历史时，心跳请求从 0.80 升到 1.02 毫秒，模拟流式回复的首段文字从 15.12 升到 17.07 毫秒。后者每版只有两次观测，仍需更多样本判断趋势。
 
 [全部 35 项结果](../../docs/performance/windows-1.0.0.json)　·　[复测方法](../../docs/performance.md)　·　[测试脚本](../../scripts/bench/core.mjs)
+
+</details>
 
 <details>
 <summary><strong>查看原生渲染和索引优化的历史对照</strong></summary>
@@ -255,17 +276,17 @@ Windows x64，Intel i7-11800H，限制为 4 个逻辑处理器。两个版本在
 <details>
 <summary><strong>哪些数据留在本机？</strong></summary>
 
-Arco 默认将设置、索引等应用数据放在 `~/.arco`，可用 `ARCO_HOME` 指定其他目录。读取历史时，Arco 以只读方式访问工具的原生数据库。发送消息后，所选工具会按它自己的配置连接模型服务并记录会话。打开远程访问后，已配对设备也能浏览授权范围内的内容。
+Arco 默认将设置、索引、草稿和受管会话的本地账本放在 `~/.arco`，可用 `ARCO_HOME` 指定其他目录。读取历史时，Arco 以只读方式访问工具的原生数据库。发送消息后，所选工具会按它自己的配置连接模型服务并记录会话。打开远程访问后，已配对设备也能浏览授权范围内的内容。
 
 </details>
 
 <details>
 <summary><strong>如何核对下载文件？为什么 Windows 仍会提示发布者未知？</strong></summary>
 
-在下载目录打开 PowerShell，运行下面的命令，和发布页的 [SHA256SUMS.txt](https://github.com/PPBOND/arco/releases/download/v1.0.0/SHA256SUMS.txt) 对照。
+在下载目录打开 PowerShell，运行下面的命令，和[对应版本发布页](https://github.com/PPBOND/arco/releases)的 `SHA256SUMS.txt` 对照。
 
 ```powershell
-Get-FileHash -Algorithm SHA256 .\Arco-1.0.0-windows-x64-setup.exe
+Get-FileHash -Algorithm SHA256 .\Arco-*-windows-x64-setup.exe
 ```
 
 Arco 会使用内置公钥验证应用内更新的签名和版本。Windows 验证发布者使用另一套机制，当前安装包尚无 Authenticode 代码签名。发布页的 `latest.json` 和 `.sig` 供更新程序使用，手动安装时无需下载。
@@ -285,7 +306,7 @@ Arco 会使用内置公钥验证应用内更新的签名和版本。Windows 验�
 <details>
 <summary><strong>从源码构建 Windows 桌面和命令行工具</strong></summary>
 
-准备 Git、Node.js 24、pnpm 10、Rust 1.99 或更新版本及 Windows GNU x64 工具链。在仓库根目录执行以下命令。
+核心工作区要求 Rust 1.91 或更新版本。构建 Windows 桌面请准备 Git、Node.js 24、pnpm 10、Rust 1.99 或更新版本及 Windows GNU x64 工具链。在仓库根目录执行以下命令。
 
 ```sh
 node apps/windows-cpui/prepare-sdk.mjs
