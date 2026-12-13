@@ -1,16 +1,15 @@
 <p align="center">
-  <img src="../images/arco/arco.svg" width="100%" alt="Arco · Windows · Rust · Codex / Claude Code / ACP">
+  <img src="../images/arco/arco.svg" width="100%" alt="Arco · Native Windows · Rust">
 </p>
 
-<h1 align="center">Switch models. Keep the conversation.</h1>
+<h1 align="center">Pure Rust. Fast. Clean.</h1>
 
-<p align="center">Arco brings your local coding sessions, files and Git changes into one native Windows app.</p>
+<p align="center">A native Windows workspace for Codex, Claude Code and ACP tools, using your existing sign-ins.</p>
 
 <p align="center">
   <a href="https://github.com/PPBOND/arco/releases/latest"><img src="../images/arco/download.svg" width="17" height="17" alt="" align="absmiddle">&nbsp;<strong>Download</strong></a>&ensp;
   <a href="#quick-start"><img src="../images/arco/book.svg" width="17" height="17" alt="" align="absmiddle">&nbsp;Start</a>&ensp;
-  <a href="#switch-models"><img src="../images/arco/transfer.svg" width="17" height="17" alt="" align="absmiddle">&nbsp;Models</a>&ensp;
-  <a href="../evidence/conversation-takeover/reading-and-recovery.md"><img src="../images/arco/meter.svg" width="17" height="17" alt="" align="absmiddle">&nbsp;Metrics</a>
+  <a href="../evidence/conversation-takeover/reading-and-recovery.md"><img src="../images/arco/meter.svg" width="17" height="17" alt="" align="absmiddle">&nbsp;Benchmarks</a>
 </p>
 
 <p align="center">
@@ -22,11 +21,17 @@
   <img src="../images/arco/atlas-light.png" width="100%" alt="A Codex conversation in Arco with project history, a Rust snippet and the model picker">
 </picture>
 
+**Native desktop**　The Windows UI and session core run together in Rust. CPUI draws the window directly, without a WebView.
+
+**Fast scrolling**　Arco loads recent messages first and fetches older pages on demand. In the 1.1 development build, scrolling a 144-line Chinese reply took **0.80 ms per frame** in the offscreen benchmark (median). [Benchmarks](../evidence/conversation-takeover/reading-and-recovery.md)
+
+**Your prompts stay yours**　Arco preserves your message and your agent’s configuration. It adds no hidden prompts, tools or MCP servers. You can edit and approve any context shared between tools.
+
 ## Quick start
 
 Sign in to Codex, Claude Code or a supported ACP tool in your terminal. Add your repository in Arco and open an existing conversation. Press <kbd>Ctrl</kbd> + <kbd>K</kbd> to search its messages.
 
-## Switch models
+### Switch models
 
 With the 1.1.0 development build, click the model name below the composer or type `@` to find a model. Check the tool and account, then send. Follow-ups stay with the selected model. A switch requested mid-turn waits for the current work and approvals to finish.
 

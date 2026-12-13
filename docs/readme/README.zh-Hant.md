@@ -1,16 +1,15 @@
 <p align="center">
-  <img src="../images/arco/arco.svg" width="100%" alt="Arco · Windows · Rust · Codex / Claude Code / ACP">
+  <img src="../images/arco/arco.svg" width="100%" alt="Arco · Native Windows · Rust">
 </p>
 
-<h1 align="center">換個模型，繼續聊</h1>
+<h1 align="center">純 Rust · 極速 · 純淨</h1>
 
-<p align="center">在 Arco 的 Windows 原生工作台接續終端機對話，一邊看回答，一邊檢閱 Git 變更。</p>
+<p align="center">Windows 原生 AI 程式設計工作台，直接使用你已登入的 Codex、Claude Code 和 ACP 工具。</p>
 
 <p align="center">
   <a href="https://github.com/PPBOND/arco/releases/latest"><img src="../images/arco/download.svg" width="17" height="17" alt="" align="absmiddle">&#8288;&nbsp;<strong>下載&nbsp;x64</strong></a>&ensp;
   <a href="#快速上手"><img src="../images/arco/book.svg" width="17" height="17" alt="" align="absmiddle">&#8288;&nbsp;上手指南</a>&ensp;
-  <a href="#切換模型"><img src="../images/arco/transfer.svg" width="17" height="17" alt="" align="absmiddle">&#8288;&nbsp;切換模型</a>&ensp;
-  <a href="../evidence/conversation-takeover/reading-and-recovery.md"><img src="../images/arco/meter.svg" width="17" height="17" alt="" align="absmiddle">&#8288;&nbsp;效能</a>
+  <a href="../evidence/conversation-takeover/reading-and-recovery.md"><img src="../images/arco/meter.svg" width="17" height="17" alt="" align="absmiddle">&nbsp;效能實測</a>
 </p>
 
 <p align="center">
@@ -22,11 +21,17 @@
   <img src="../images/arco/atlas-light.png" width="100%" alt="Arco 原生桌面中的專案、Codex 對話、Rust 程式碼和模型選單">
 </picture>
 
+**原生桌面**　Windows 介面和對話核心都以 Rust 編寫，在同一個處理程序內執行。CPUI 直接繪製視窗，桌面無須 WebView。
+
+**長對話依然流暢**　先載入最近的訊息，往上捲動才讀取更早的紀錄。1.1 開發版測試中，捲動 144 行中文回覆的離屏繪製時間中位數為每幀 **0.80 ms**。 [效能實測](../evidence/conversation-takeover/reading-and-recovery.md)
+
+**原樣傳送**　沿用工具的登入、設定和專案規則。Arco 不注入隱藏提示詞，也不擅自加入工具或 MCP 伺服器。跨工具分享的內容由你預覽、編輯和確認。
+
 ## 快速上手
 
 先在終端機登入 Codex、Claude Code 或支援的 ACP 工具。在 Arco 加入專案，開啟既有對話，或按 <kbd>Ctrl</kbd> + <kbd>K</kbd> 搜尋訊息。
 
-## 切換模型
+### 切換模型
 
 使用 1.1.0 開發版時，點選輸入框下方的模型名稱，或輸入 `@` 搜尋模型。核對工具和帳號後送出，後續訊息會沿用這個模型。執行中可預約切換，待當前工作與核准程序結束後生效。
 

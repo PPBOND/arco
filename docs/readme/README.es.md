@@ -1,16 +1,15 @@
 <p align="center">
-  <img src="../images/arco/arco.svg" width="100%" alt="Arco · Windows · Rust · Codex / Claude Code / ACP">
+  <img src="../images/arco/arco.svg" width="100%" alt="Arco · Native Windows · Rust">
 </p>
 
-<h1 align="center">Cambia de modelo y sigue la conversación</h1>
+<h1 align="center">Rust puro. Rápido y limpio.</h1>
 
-<p align="center">Arco reúne tus conversaciones locales, el código y los cambios de Git en una aplicación nativa de Windows.</p>
+<p align="center">Una aplicación nativa de Windows para Codex, Claude Code y herramientas ACP con tus cuentas habituales.</p>
 
 <p align="center">
   <a href="https://github.com/PPBOND/arco/releases/latest"><img src="../images/arco/download.svg" width="17" height="17" alt="" align="absmiddle">&nbsp;<strong>Descargar</strong></a>&ensp;
   <a href="#primeros-pasos"><img src="../images/arco/book.svg" width="17" height="17" alt="" align="absmiddle">&nbsp;Guía</a>&ensp;
-  <a href="#cambiar-de-modelo"><img src="../images/arco/transfer.svg" width="17" height="17" alt="" align="absmiddle">&nbsp;Modelos</a>&ensp;
-  <a href="../evidence/conversation-takeover/reading-and-recovery.md"><img src="../images/arco/meter.svg" width="17" height="17" alt="" align="absmiddle">&nbsp;Pruebas</a>
+  <a href="../evidence/conversation-takeover/reading-and-recovery.md"><img src="../images/arco/meter.svg" width="17" height="17" alt="" align="absmiddle">&nbsp;Rendimiento</a>
 </p>
 
 <p align="center">
@@ -22,11 +21,17 @@
   <img src="../images/arco/atlas-light.png" width="100%" alt="Arco con proyectos, una conversación de Codex, código Rust y el selector de modelos">
 </picture>
 
+**Escritorio nativo**　La interfaz de Windows y el núcleo de sesiones están escritos en Rust y comparten un proceso. CPUI dibuja la ventana sin WebView.
+
+**Desplazamiento fluido**　Arco muestra los mensajes recientes y carga el historial anterior bajo demanda. En la versión 1.1 en desarrollo, una respuesta de 144 líneas en chino se desplazó con una mediana de **0,80 ms por fotograma** en una prueba de renderizado fuera de pantalla. [Rendimiento](../evidence/conversation-takeover/reading-and-recovery.md)
+
+**Tus mensajes intactos**　Arco respeta la configuración del agente y no añade instrucciones ocultas, herramientas ni servidores MCP. Puedes revisar y editar el contexto antes de autorizar su transferencia.
+
 ## Primeros pasos
 
 Inicia sesión en Codex, Claude Code o una herramienta ACP compatible desde la terminal. Añade tu repositorio a Arco y abre una conversación. Pulsa <kbd>Ctrl</kbd> + <kbd>K</kbd> para buscar mensajes.
 
-## Cambiar de modelo
+### Cambiar de modelo
 
 En la versión de desarrollo 1.1.0, pulsa el nombre del modelo bajo el cuadro de texto o escribe `@` para buscarlo. Comprueba la herramienta y la cuenta antes de enviar. Las siguientes preguntas irán al modelo elegido. Si hay una tarea en curso, el cambio espera a que terminen el trabajo y las aprobaciones pendientes.
 

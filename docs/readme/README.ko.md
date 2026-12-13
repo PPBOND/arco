@@ -1,16 +1,15 @@
 <p align="center">
-  <img src="../images/arco/arco.svg" width="100%" alt="Arco · Windows · Rust · Codex / Claude Code / ACP">
+  <img src="../images/arco/arco.svg" width="100%" alt="Arco · Native Windows · Rust">
 </p>
 
-<h1 align="center">모델을 바꿔도 대화는 이어집니다</h1>
+<h1 align="center">순수 Rust · 빠르고 깔끔하게</h1>
 
-<p align="center">Arco는 터미널 대화, 코드, Git 변경 사항을 한 창에서 살펴볼 수 있는 Windows 네이티브 앱입니다.</p>
+<p align="center">기존 계정으로 Codex, Claude Code, ACP 도구를 사용하는 Windows 네이티브 개발 환경입니다.</p>
 
 <p align="center">
   <a href="https://github.com/PPBOND/arco/releases/latest"><img src="../images/arco/download.svg" width="17" height="17" alt="" align="absmiddle">&nbsp;<strong>다운로드</strong></a>&ensp;
   <a href="#시작하기"><img src="../images/arco/book.svg" width="17" height="17" alt="" align="absmiddle">&nbsp;시작</a>&ensp;
-  <a href="#모델-전환"><img src="../images/arco/transfer.svg" width="17" height="17" alt="" align="absmiddle">&nbsp;모델&nbsp;전환</a>&ensp;
-  <a href="../evidence/conversation-takeover/reading-and-recovery.md"><img src="../images/arco/meter.svg" width="17" height="17" alt="" align="absmiddle">&nbsp;성능</a>
+  <a href="../evidence/conversation-takeover/reading-and-recovery.md"><img src="../images/arco/meter.svg" width="17" height="17" alt="" align="absmiddle">&nbsp;성능 측정</a>
 </p>
 
 <p align="center">
@@ -22,11 +21,17 @@
   <img src="../images/arco/atlas-light.png" width="100%" alt="Arco의 프로젝트 목록, Codex 대화, Rust 코드와 모델 선택 메뉴">
 </picture>
 
+**네이티브 데스크톱**　Windows UI와 세션 코어 모두 Rust로 작성되어 같은 프로세스에서 작동합니다. CPUI가 WebView 없이 창을 직접 그립니다.
+
+**부드러운 스크롤**　최근 메시지를 먼저 표시하고 이전 기록은 필요할 때 불러옵니다. 1.1 개발 버전에서 144줄의 중국어 답변을 스크롤할 때 오프스크린 렌더링 시간의 중앙값은 프레임당 **0.80 ms**였습니다. [성능 측정](../evidence/conversation-takeover/reading-and-recovery.md)
+
+**입력한 메시지 그대로**　도구의 기존 설정을 유지하며 숨겨진 지시문이나 도구, MCP 서버를 추가하지 않습니다. 다른 도구와 공유할 내용은 직접 편집하고 승인합니다.
+
 ## 시작하기
 
 터미널에서 Codex, Claude Code 또는 지원되는 ACP 도구에 로그인하세요. Arco에 저장소를 추가하고 기존 대화를 엽니다. <kbd>Ctrl</kbd> + <kbd>K</kbd>로 메시지를 검색할 수 있습니다.
 
-## 모델 전환
+### 모델 전환
 
 1.1.0 개발 버전에서는 입력란 아래의 모델 이름을 클릭하거나 `@`를 입력해 모델을 찾습니다. 도구와 계정을 확인한 뒤 보내면 다음 질문도 선택한 모델이 받습니다. 작업 중에 전환을 예약하면 현재 작업과 승인이 끝날 때까지 기다립니다.
 

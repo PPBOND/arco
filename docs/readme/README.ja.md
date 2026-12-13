@@ -1,16 +1,15 @@
 <p align="center">
-  <img src="../images/arco/arco.svg" width="100%" alt="Arco · Windows · Rust · Codex / Claude Code / ACP">
+  <img src="../images/arco/arco.svg" width="100%" alt="Arco · Native Windows · Rust">
 </p>
 
-<h1 align="center">モデルを切り替えて、会話はそのまま。</h1>
+<h1 align="center">純 Rust・高速・シンプル</h1>
 
-<p align="center">Arco は、ターミナルの会話、コード、Git の変更をひとつのウィンドウで確認できる Windows ネイティブアプリです。</p>
+<p align="center">Codex、Claude Code、ACP ツールをいつものアカウントで使える Windows ネイティブの開発環境です。</p>
 
 <p align="center">
   <a href="https://github.com/PPBOND/arco/releases/latest"><img src="../images/arco/download.svg" width="17" height="17" alt="" align="absmiddle">&#8288;&nbsp;<strong>x64&nbsp;版を入手</strong></a>&ensp;
   <a href="#使い始める"><img src="../images/arco/book.svg" width="17" height="17" alt="" align="absmiddle">&#8288;&nbsp;使い始める</a>&ensp;
-  <a href="#モデルの切り替え"><img src="../images/arco/transfer.svg" width="17" height="17" alt="" align="absmiddle">&#8288;&nbsp;モデル変更</a>&ensp;
-  <a href="../evidence/conversation-takeover/reading-and-recovery.md"><img src="../images/arco/meter.svg" width="17" height="17" alt="" align="absmiddle">&#8288;&nbsp;性能測定</a>
+  <a href="../evidence/conversation-takeover/reading-and-recovery.md"><img src="../images/arco/meter.svg" width="17" height="17" alt="" align="absmiddle">&nbsp;測定結果</a>
 </p>
 
 <p align="center">
@@ -22,11 +21,17 @@
   <img src="../images/arco/atlas-light.png" width="100%" alt="Arco のプロジェクト一覧、Codex の回答、Rust コードとモデル選択メニュー">
 </picture>
 
+**Rust で動くデスクトップ**　Windows の UI とセッション管理は同じプロセスで動作します。CPUI が直接描画するため、WebView は不要です。
+
+**軽快なスクロール**　最新のメッセージを先に表示し、過去の履歴は必要に応じて読み込みます。1.1 開発版で中国語の回答 144 行をスクロールしたときのオフスクリーン描画時間は、中央値で **0.80 ms/フレーム** でした。 [測定結果](../evidence/conversation-takeover/reading-and-recovery.md)
+
+**入力をそのまま送信**　エージェントの設定を引き継ぎ、隠れた指示やツール、MCP サーバーを追加しません。別のツールに渡す内容は事前に編集、確認できます。
+
 ## 使い始める
 
 まずターミナルで Codex、Claude Code または対応する ACP ツールにログインします。Arco にリポジトリを追加し、既存の会話を開きます。<kbd>Ctrl</kbd> + <kbd>K</kbd> で本文を検索できます。
 
-## モデルの切り替え
+### モデルの切り替え
 
 開発版 1.1.0 では入力欄の下にあるモデル名をクリックするか、`@` を入力してモデルを検索できます。ツールとアカウントを確認して送信すると、次の質問にも同じモデルが答えます。実行中の切り替えは処理と承認が終わるまで待機します。
 

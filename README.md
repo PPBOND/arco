@@ -1,16 +1,15 @@
 <p align="center">
-  <img src="docs/images/arco/arco.svg" width="100%" alt="Arco · Windows · Rust · Codex / Claude Code / ACP">
+  <img src="docs/images/arco/arco.svg" width="100%" alt="Arco · Native Windows · Rust">
 </p>
 
-<h1 align="center">换个模型，继续聊</h1>
+<h1 align="center">纯 Rust · 极速 · 纯净</h1>
 
-<p align="center">在 Arco 的 Windows 原生工作台里接续终端会话，边看回答，边审阅 Git 改动。</p>
+<p align="center">Windows 原生 AI 编程工作台，直接调用你已登录的 Codex、Claude Code 和 ACP 工具。</p>
 
 <p align="center">
   <a href="https://github.com/PPBOND/arco/releases/latest"><img src="docs/images/arco/download.svg" width="17" height="17" alt="" align="absmiddle">&nbsp;<strong>下载&nbsp;x64</strong></a>&ensp;
   <a href="#快速上手"><img src="docs/images/arco/book.svg" width="17" height="17" alt="" align="absmiddle">&nbsp;上手指南</a>&ensp;
-  <a href="#切换模型"><img src="docs/images/arco/transfer.svg" width="17" height="17" alt="" align="absmiddle">&nbsp;换模型</a>&ensp;
-  <a href="#性能实测"><img src="docs/images/arco/meter.svg" width="17" height="17" alt="" align="absmiddle">&nbsp;性能</a>
+  <a href="#性能实测"><img src="docs/images/arco/meter.svg" width="17" height="17" alt="" align="absmiddle">&nbsp;性能实测</a>
 </p>
 
 <p align="center">
@@ -22,6 +21,12 @@
   <img src="docs/images/arco/atlas-light.png" width="100%" alt="Arco 原生桌面按项目列出会话，右侧显示 Codex 对搜索卡顿的分析、Rust 代码和模型菜单">
 </picture>
 
+**原生桌面**　Windows 界面和会话核心都用 Rust 编写，在同一进程内运行。CPUI 直接绘制窗口，桌面无需 WebView。
+
+**长对话也流畅**　打开会话先读最近一页，向上滚动再加载历史。1.1 开发版实测，144 行中文长回复的离屏滚动帧耗时中位数为 **0.80 ms**。 [性能实测](#性能实测)
+
+**原样发送**　沿用工具自己的登录、配置和项目规则。Arco 不注入隐藏提示词，不私自添加工具或 MCP 服务。跨工具交接的内容由你预览、编辑和确认。
+
 ## 快速上手
 
 1. **安装 Arco。** 从 [GitHub Releases](https://github.com/PPBOND/arco/releases/latest) 下载 `*-setup.exe`，为当前 Windows 账户安装。想直接运行，选 `*-windows-x64.exe`。运行前请[核对文件摘要](#常见问题)。
@@ -31,7 +36,7 @@
 > [!NOTE]
 > 下文介绍 **1.1.0 开发版**。公开下载以发布页标注的版本为准。从 0.5.50 或更早版本升级，请先保存工作、退出旧版，再手动安装 1.0.0 或更新版本。
 
-## 切换模型
+### 切换模型
 
 假设 Codex 刚把目录扫描移到后台。你想让 Claude Code 检查并发问题，再让 Codex 补测试。三步都可以留在同一条时间线上。
 

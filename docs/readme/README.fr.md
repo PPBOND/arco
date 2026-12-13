@@ -1,16 +1,15 @@
 <p align="center">
-  <img src="../images/arco/arco.svg" width="100%" alt="Arco · Windows · Rust · Codex / Claude Code / ACP">
+  <img src="../images/arco/arco.svg" width="100%" alt="Arco · Native Windows · Rust">
 </p>
 
-<h1 align="center">Changez de modèle, gardez le fil</h1>
+<h1 align="center">Rust pur. Rapide et épuré.</h1>
 
-<p align="center">Arco réunit vos conversations locales, le code et les modifications Git dans une application Windows native.</p>
+<p align="center">Un espace de travail Windows natif pour Codex, Claude Code et les outils ACP, avec vos comptes habituels.</p>
 
 <p align="center">
   <a href="https://github.com/PPBOND/arco/releases/latest"><img src="../images/arco/download.svg" width="17" height="17" alt="" align="absmiddle">&nbsp;<strong>Télécharger</strong></a>&ensp;
   <a href="#démarrage"><img src="../images/arco/book.svg" width="17" height="17" alt="" align="absmiddle">&nbsp;Guide</a>&ensp;
-  <a href="#changer-de-modèle"><img src="../images/arco/transfer.svg" width="17" height="17" alt="" align="absmiddle">&nbsp;Modèles</a>&ensp;
-  <a href="../evidence/conversation-takeover/reading-and-recovery.md"><img src="../images/arco/meter.svg" width="17" height="17" alt="" align="absmiddle">&nbsp;Tests</a>
+  <a href="../evidence/conversation-takeover/reading-and-recovery.md"><img src="../images/arco/meter.svg" width="17" height="17" alt="" align="absmiddle">&nbsp;Performances</a>
 </p>
 
 <p align="center">
@@ -22,11 +21,17 @@
   <img src="../images/arco/atlas-light.png" width="100%" alt="Projets, conversation Codex, code Rust et sélecteur de modèle dans Arco">
 </picture>
 
+**Bureau natif**　L’interface Windows et le cœur de gestion des sessions sont écrits en Rust et partagent le même processus. CPUI dessine la fenêtre sans WebView.
+
+**Défilement fluide**　Arco affiche les messages récents en premier et charge l’historique à la demande. Pour une réponse de 144 lignes en chinois, le rendu hors écran de la version 1.1 en développement a pris **0,80 ms par image** en médiane pendant le défilement. [Performances](../evidence/conversation-takeover/reading-and-recovery.md)
+
+**Messages préservés**　Arco conserve la configuration de votre outil et n’ajoute aucune consigne cachée, aucun outil ni serveur MCP. Vous pouvez modifier et approuver le contexte transmis à un autre outil.
+
 ## Démarrage
 
 Connectez-vous à Codex, Claude Code ou à un outil ACP compatible dans le terminal. Ajoutez votre dépôt à Arco et ouvrez une conversation existante. Utilisez <kbd>Ctrl</kbd> + <kbd>K</kbd> pour rechercher un message.
 
-## Changer de modèle
+### Changer de modèle
 
 Dans la version de développement 1.1.0, cliquez sur le nom du modèle sous le champ de saisie ou tapez `@` pour lancer la recherche. Vérifiez l’outil et le compte avant l’envoi. Les questions suivantes vont au modèle choisi. Le changement attend la fin du travail et des validations en cours.
 
