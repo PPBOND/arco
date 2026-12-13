@@ -9,7 +9,7 @@
 <p align="center">
   <a href="https://github.com/PPBOND/arco/releases/latest"><img src="../images/arco/download.svg" width="17" height="17" alt="" align="absmiddle">&nbsp;<strong>Descargar</strong></a>&ensp;
   <a href="#primeros-pasos"><img src="../images/arco/book.svg" width="17" height="17" alt="" align="absmiddle">&nbsp;Guía</a>&ensp;
-  <a href="../evidence/conversation-takeover/reading-and-recovery.md"><img src="../images/arco/meter.svg" width="17" height="17" alt="" align="absmiddle">&nbsp;Rendimiento</a>
+  <a href="../../README.md#性能实测"><img src="../images/arco/meter.svg" width="17" height="17" alt="" align="absmiddle">&nbsp;Rendimiento</a>
 </p>
 
 <p align="center">
@@ -23,7 +23,7 @@
 
 **Escritorio nativo**　La interfaz de Windows y el núcleo de sesiones están escritos en Rust y comparten un proceso. CPUI dibuja la ventana sin WebView.
 
-**Desplazamiento fluido**　Arco muestra los mensajes recientes y carga el historial anterior bajo demanda. En la versión 1.1 en desarrollo, una respuesta de 144 líneas en chino se desplazó con una mediana de **0,80 ms por fotograma** en una prueba de renderizado fuera de pantalla. [Rendimiento](../evidence/conversation-takeover/reading-and-recovery.md)
+**Desplazamiento fluido**　Arco muestra los mensajes recientes y carga el historial anterior bajo demanda. [Rendimiento](../../README.md#性能实测)
 
 **Tus mensajes intactos**　Arco respeta la configuración del agente y no añade instrucciones ocultas, herramientas ni servidores MCP. Puedes revisar y editar el contexto antes de autorizar su transferencia.
 

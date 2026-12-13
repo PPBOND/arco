@@ -9,7 +9,7 @@
 <p align="center">
   <a href="https://github.com/PPBOND/arco/releases/latest"><img src="../images/arco/download.svg" width="17" height="17" alt="" align="absmiddle">&nbsp;<strong>Download</strong></a>&ensp;
   <a href="#einstieg"><img src="../images/arco/book.svg" width="17" height="17" alt="" align="absmiddle">&nbsp;Start</a>&ensp;
-  <a href="../evidence/conversation-takeover/reading-and-recovery.md"><img src="../images/arco/meter.svg" width="17" height="17" alt="" align="absmiddle">&nbsp;Messwerte</a>
+  <a href="../../README.md#性能实测"><img src="../images/arco/meter.svg" width="17" height="17" alt="" align="absmiddle">&nbsp;Messwerte</a>
 </p>
 
 <p align="center">
@@ -23,7 +23,7 @@
 
 **Nativ in Rust**　Windows-Oberfläche und Sitzungskern laufen in einem Prozess. CPUI zeichnet das Fenster direkt, ohne WebView.
 
-**Flüssiges Scrollen**　Arco lädt die neuesten Nachrichten zuerst und ältere Seiten bei Bedarf. Beim Scrollen einer chinesischen Antwort mit 144 Zeilen brauchte die Entwicklungsversion 1.1 im Offscreen-Test im Median **0,80 ms pro Bild**. [Messwerte](../evidence/conversation-takeover/reading-and-recovery.md)
+**Flüssiges Scrollen**　Arco lädt die neuesten Nachrichten zuerst und ältere Seiten bei Bedarf. [Messwerte](../../README.md#性能实测)
 
 **Unveränderte Eingaben**　Deine Einstellungen bleiben erhalten. Arco ergänzt keine versteckten Anweisungen, Tools oder MCP-Server. Den Kontext für ein anderes Tool kannst du vor der Übergabe bearbeiten und freigeben.
 

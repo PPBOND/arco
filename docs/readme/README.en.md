@@ -9,7 +9,7 @@
 <p align="center">
   <a href="https://github.com/PPBOND/arco/releases/latest"><img src="../images/arco/download.svg" width="17" height="17" alt="" align="absmiddle">&nbsp;<strong>Download</strong></a>&ensp;
   <a href="#quick-start"><img src="../images/arco/book.svg" width="17" height="17" alt="" align="absmiddle">&nbsp;Start</a>&ensp;
-  <a href="../evidence/conversation-takeover/reading-and-recovery.md"><img src="../images/arco/meter.svg" width="17" height="17" alt="" align="absmiddle">&nbsp;Benchmarks</a>
+  <a href="../../README.md#性能实测"><img src="../images/arco/meter.svg" width="17" height="17" alt="" align="absmiddle">&nbsp;Benchmarks</a>
 </p>
 
 <p align="center">
@@ -23,7 +23,7 @@
 
 **Native desktop**　The Windows UI and session core run together in Rust. CPUI draws the window directly, without a WebView.
 
-**Fast scrolling**　Arco loads recent messages first and fetches older pages on demand. In the 1.1 development build, scrolling a 144-line Chinese reply took **0.80 ms per frame** in the offscreen benchmark (median). [Benchmarks](../evidence/conversation-takeover/reading-and-recovery.md)
+**Fast scrolling**　Arco loads recent messages first and fetches older pages on demand. [Benchmarks](../../README.md#性能实测)
 
 **Your prompts stay yours**　Arco preserves your message and your agent’s configuration. It adds no hidden prompts, tools or MCP servers. You can edit and approve any context shared between tools.
 

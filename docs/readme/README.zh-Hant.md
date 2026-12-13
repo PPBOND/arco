@@ -9,7 +9,7 @@
 <p align="center">
   <a href="https://github.com/PPBOND/arco/releases/latest"><img src="../images/arco/download.svg" width="17" height="17" alt="" align="absmiddle">&#8288;&nbsp;<strong>下載&nbsp;x64</strong></a>&ensp;
   <a href="#快速上手"><img src="../images/arco/book.svg" width="17" height="17" alt="" align="absmiddle">&#8288;&nbsp;上手指南</a>&ensp;
-  <a href="../evidence/conversation-takeover/reading-and-recovery.md"><img src="../images/arco/meter.svg" width="17" height="17" alt="" align="absmiddle">&nbsp;效能實測</a>
+  <a href="../../README.md#性能实测"><img src="../images/arco/meter.svg" width="17" height="17" alt="" align="absmiddle">&nbsp;效能實測</a>
 </p>
 
 <p align="center">
@@ -23,7 +23,7 @@
 
 **原生桌面**　Windows 介面和對話核心都以 Rust 編寫，在同一個處理程序內執行。CPUI 直接繪製視窗，桌面無須 WebView。
 
-**長對話依然流暢**　先載入最近的訊息，往上捲動才讀取更早的紀錄。1.1 開發版測試中，捲動 144 行中文回覆的離屏繪製時間中位數為每幀 **0.80 ms**。 [效能實測](../evidence/conversation-takeover/reading-and-recovery.md)
+**長對話依然流暢**　先載入最近的訊息，往上捲動才讀取更早的紀錄。 [效能實測](../../README.md#性能实测)
 
 **原樣傳送**　沿用工具的登入、設定和專案規則。Arco 不注入隱藏提示詞，也不擅自加入工具或 MCP 伺服器。跨工具分享的內容由你預覽、編輯和確認。
 

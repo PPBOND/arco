@@ -9,7 +9,7 @@
 <p align="center">
   <a href="https://github.com/PPBOND/arco/releases/latest"><img src="../images/arco/download.svg" width="17" height="17" alt="" align="absmiddle">&nbsp;<strong>Télécharger</strong></a>&ensp;
   <a href="#démarrage"><img src="../images/arco/book.svg" width="17" height="17" alt="" align="absmiddle">&nbsp;Guide</a>&ensp;
-  <a href="../evidence/conversation-takeover/reading-and-recovery.md"><img src="../images/arco/meter.svg" width="17" height="17" alt="" align="absmiddle">&nbsp;Performances</a>
+  <a href="../../README.md#性能实测"><img src="../images/arco/meter.svg" width="17" height="17" alt="" align="absmiddle">&nbsp;Performances</a>
 </p>
 
 <p align="center">
@@ -23,7 +23,7 @@
 
 **Bureau natif**　L’interface Windows et le cœur de gestion des sessions sont écrits en Rust et partagent le même processus. CPUI dessine la fenêtre sans WebView.
 
-**Défilement fluide**　Arco affiche les messages récents en premier et charge l’historique à la demande. Pour une réponse de 144 lignes en chinois, le rendu hors écran de la version 1.1 en développement a pris **0,80 ms par image** en médiane pendant le défilement. [Performances](../evidence/conversation-takeover/reading-and-recovery.md)
+**Défilement fluide**　Arco affiche les messages récents en premier et charge l’historique à la demande. [Performances](../../README.md#性能实测)
 
 **Messages préservés**　Arco conserve la configuration de votre outil et n’ajoute aucune consigne cachée, aucun outil ni serveur MCP. Vous pouvez modifier et approuver le contexte transmis à un autre outil.
 

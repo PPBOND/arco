@@ -9,7 +9,7 @@
 <p align="center">
   <a href="https://github.com/PPBOND/arco/releases/latest"><img src="../images/arco/download.svg" width="17" height="17" alt="" align="absmiddle">&#8288;&nbsp;<strong>x64&nbsp;版を入手</strong></a>&ensp;
   <a href="#使い始める"><img src="../images/arco/book.svg" width="17" height="17" alt="" align="absmiddle">&#8288;&nbsp;使い始める</a>&ensp;
-  <a href="../evidence/conversation-takeover/reading-and-recovery.md"><img src="../images/arco/meter.svg" width="17" height="17" alt="" align="absmiddle">&nbsp;測定結果</a>
+  <a href="../../README.md#性能实测"><img src="../images/arco/meter.svg" width="17" height="17" alt="" align="absmiddle">&nbsp;測定結果</a>
 </p>
 
 <p align="center">
@@ -23,7 +23,7 @@
 
 **Rust で動くデスクトップ**　Windows の UI とセッション管理は同じプロセスで動作します。CPUI が直接描画するため、WebView は不要です。
 
-**軽快なスクロール**　最新のメッセージを先に表示し、過去の履歴は必要に応じて読み込みます。1.1 開発版で中国語の回答 144 行をスクロールしたときのオフスクリーン描画時間は、中央値で **0.80 ms/フレーム** でした。 [測定結果](../evidence/conversation-takeover/reading-and-recovery.md)
+**軽快なスクロール**　最新のメッセージを先に表示し、過去の履歴は必要に応じて読み込みます。 [測定結果](../../README.md#性能实测)
 
 **入力をそのまま送信**　エージェントの設定を引き継ぎ、隠れた指示やツール、MCP サーバーを追加しません。別のツールに渡す内容は事前に編集、確認できます。
 

@@ -9,7 +9,7 @@
 <p align="center">
   <a href="https://github.com/PPBOND/arco/releases/latest"><img src="../images/arco/download.svg" width="17" height="17" alt="" align="absmiddle">&nbsp;<strong>다운로드</strong></a>&ensp;
   <a href="#시작하기"><img src="../images/arco/book.svg" width="17" height="17" alt="" align="absmiddle">&nbsp;시작</a>&ensp;
-  <a href="../evidence/conversation-takeover/reading-and-recovery.md"><img src="../images/arco/meter.svg" width="17" height="17" alt="" align="absmiddle">&nbsp;성능 측정</a>
+  <a href="../../README.md#性能实测"><img src="../images/arco/meter.svg" width="17" height="17" alt="" align="absmiddle">&nbsp;성능 측정</a>
 </p>
 
 <p align="center">
@@ -23,7 +23,7 @@
 
 **네이티브 데스크톱**　Windows UI와 세션 코어 모두 Rust로 작성되어 같은 프로세스에서 작동합니다. CPUI가 WebView 없이 창을 직접 그립니다.
 
-**부드러운 스크롤**　최근 메시지를 먼저 표시하고 이전 기록은 필요할 때 불러옵니다. 1.1 개발 버전에서 144줄의 중국어 답변을 스크롤할 때 오프스크린 렌더링 시간의 중앙값은 프레임당 **0.80 ms**였습니다. [성능 측정](../evidence/conversation-takeover/reading-and-recovery.md)
+**부드러운 스크롤**　최근 메시지를 먼저 표시하고 이전 기록은 필요할 때 불러옵니다. [성능 측정](../../README.md#性能实测)
 
 **입력한 메시지 그대로**　도구의 기존 설정을 유지하며 숨겨진 지시문이나 도구, MCP 서버를 추가하지 않습니다. 다른 도구와 공유할 내용은 직접 편집하고 승인합니다.
 

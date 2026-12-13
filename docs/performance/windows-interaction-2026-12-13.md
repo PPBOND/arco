@@ -2,7 +2,7 @@
 
 [Input and display samples](windows-interaction-2026-12-13.json) · [README](../../README.md#性能实测)
 
-This test measures the two installed desktop applications using the same Windows input and screen sampling path. The [startup test](windows-desktop-2026-12-13.md) used an earlier OpenAI package. The package updated before interaction sampling. The separate [CPUI benchmark](windows-conversation-2026-12-13.json) measures internal Arco work and cannot be compared directly with screen observations.
+This test measures the two installed desktop applications using the same Windows input and screen sampling path. The [startup test](windows-desktop-2026-12-13.md) used an earlier OpenAI package. The package updated before interaction sampling.
 
 ## Setup
 
