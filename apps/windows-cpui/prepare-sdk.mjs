@@ -10,7 +10,9 @@ const prototypeTree="7326dee44f1d3847ba4a90df4b500bdea54d2dd5";
 const documentTree="3cabd194c0f51ae60f7a53acb7bdfeeed16062de";
 const formattedTree="3f86b5bcc9a4020540ef919030335f4a455c006b";
 const iconTree="52709edde617537b015726a839758ee653333abd";
-const tree="e1070c0ed00b64977fcfcc668c29c3fcdef391b5";
+const previousTree="e1070c0ed00b64977fcfcc668c29c3fcdef391b5";
+const tree="f5e1349b346f4f8811269198d0f7938f3a2d07e6";
+const scrollPatch=join(root,"third_party","cpui","scroll.patch");
 const taskbarPatch=join(root,"third_party","cpui","taskbar-icon.patch");
 const formatPatch=join(root,"third_party","cpui","rustfmt.patch");
 const patch=join(root,"third_party","cpui","animated-gif.patch");
@@ -26,6 +28,9 @@ function preparePinnedTree(dir){
   }
   if(git(dir,"write-tree")===iconTree){
     git(dir,"apply","--index","--unidiff-zero",formatPatch);
+  }
+  if(git(dir,"write-tree")===previousTree){
+    git(dir,"apply","--index",scrollPatch);
   }
 }
 function verify(dir){

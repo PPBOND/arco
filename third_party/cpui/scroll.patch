@@ -1,0 +1,142 @@
+diff --git a/crates/cpui/src/app/view.rs b/crates/cpui/src/app/view.rs
+index 34619ed..5422d7e 100644
+--- a/crates/cpui/src/app/view.rs
++++ b/crates/cpui/src/app/view.rs
+@@ -558,6 +558,7 @@ impl View {
+         }
+         // The timer counts from the start, so that drawing does not lengthen the interval.
+         self.last_frame = Instant::now();
++        let wheel = ctx.input.scroll_at.filter(|_| trace && ctx.input.scroll_notches);
+         let tapped = self.lifted && ctx.input.pressed && !ctx.input.cancel;
+         let zoom_before = ctx.zoom();
+         ctx.trace = trace;
+@@ -567,6 +568,18 @@ impl View {
+             ctx.draw(&mut surface.renderer, app)
+         };
+         ctx.native = None;
++        if let Some(at) = wheel {
++            let times = ctx.frame_times();
++            eprintln!(
++                "cpui: wheel wait_us={} build_us={} layout_us={} prepare_us={} draw_us={} total_us={}",
++                self.last_frame.saturating_duration_since(at).as_micros(),
++                times.build.as_micros(),
++                times.layout.as_micros(),
++                times.prepare.as_micros(),
++                times.draw.as_micros(),
++                at.elapsed().as_micros(),
++            );
++        }
+         let (width, height) = surface.renderer.logical_size();
+         let scale = surface.renderer.scale();
+         self.caption_geometry = Some((
+diff --git a/crates/cpui/src/context/pointer.rs b/crates/cpui/src/context/pointer.rs
+index 4d5083f..94f692e 100644
+--- a/crates/cpui/src/context/pointer.rs
++++ b/crates/cpui/src/context/pointer.rs
+@@ -289,7 +289,11 @@ impl Context {
+             }
+             if glides {
+                 let at = self.input.scroll_at.unwrap_or(now);
+-                self.inertia[axis].notch(id, delta, at, now, self.dt);
++                let inertia = &mut self.inertia[axis];
++                inertia.notch(id, delta, at, now, self.dt);
++                if self.wheel_glide && self.input.scroll_at.is_some() {
++                    inertia.prime_wheel();
++                }
+                 continue;
+             }
+             if let Some(state) = self.scroll.get_mut(&id) {
+diff --git a/crates/cpui/src/inertia.rs b/crates/cpui/src/inertia.rs
+index b1ff42e..da5c66f 100644
+--- a/crates/cpui/src/inertia.rs
++++ b/crates/cpui/src/inertia.rs
+@@ -157,6 +157,20 @@ impl Inertia {
+         });
+     }
+ 
++    /// A redraw can arrive in the same millisecond as a wheel event. Advance the
++    /// first sample far enough to survive pixel rounding even when resuming at
++    /// low speed. Keep the original distance and any movement already carried.
++    pub(crate) fn prime_wheel(&mut self) {
++        if let Some(glide) = &mut self.glide
++            && glide.carried == 0.0
++            && let Some(since) = &mut glide.since
++        {
++            let speed = glide.distance.abs() * glide.start / glide.duration;
++            let lead = (1.5 / speed).clamp(1.0 / 240.0, 1.0 / 60.0);
++            *since = since.max(lead);
++        }
++    }
++
+     /// Glides `id` by `delta` to a snap point. It is no notch of a run, whichever way the wheel
+     /// went before it: it starts at full speed, and once it ends, so does the next notch.
+     pub(crate) fn snap(&mut self, id: Id, delta: f32, now: Instant, dt: f32) {
+diff --git a/crates/cpui/src/platform/windows/frame_clock.rs b/crates/cpui/src/platform/windows/frame_clock.rs
+index 7d76bdc..54f0b8f 100644
+--- a/crates/cpui/src/platform/windows/frame_clock.rs
++++ b/crates/cpui/src/platform/windows/frame_clock.rs
+@@ -9,8 +9,9 @@ use std::time::{Duration, Instant};
+ use windows_sys::Win32::Graphics::Dwm::DwmFlush;
+ use winit::window::Window;
+ 
+-/// Ticks closer together than this wait out the rest, should `DwmFlush` return at once.
+-const SHORTEST: Duration = Duration::from_millis(4);
++/// Consecutive near-instant flushes indicate a missing composition wait.
++/// Fall back to the monitor timer instead of sleeping after a valid fast tick.
++const MIN_TICK: Duration = Duration::from_millis(1);
+ 
+ #[derive(Default)]
+ struct State {
+@@ -45,8 +46,13 @@ impl FrameClock {
+     }
+ 
+     pub(crate) fn set_running(&mut self, running: bool) {
+-        self.shared.lock().running = running;
+-        self.shared.changed.notify_one();
++        let mut state = self.shared.lock();
++        let wake = running && !state.running;
++        state.running = running;
++        drop(state);
++        if wake {
++            self.shared.changed.notify_one();
++        }
+     }
+ 
+     /// Whether it requests redraws; if not, the caller animates on a timer.
+@@ -72,6 +78,7 @@ impl Shared {
+ /// is gone.
+ fn run(shared: &Shared, window: &Weak<Window>) {
+     let mut last = Instant::now();
++    let mut fast_ticks = 0;
+     loop {
+         {
+             let mut state = shared.lock();
+@@ -83,7 +90,15 @@ fn run(shared: &Shared, window: &Weak<Window>) {
+             }
+         }
+         // SAFETY: takes no arguments; blocks this thread until the next composition.
+-        if unsafe { DwmFlush() } < 0 {
++        let result = unsafe { DwmFlush() };
++        let now = Instant::now();
++        fast_ticks = if now.duration_since(last) < MIN_TICK {
++            fast_ticks + 1
++        } else {
++            0
++        };
++        last = now;
++        if result < 0 || fast_ticks >= 4 {
+             shared.failed.store(true, Ordering::Relaxed);
+             // The caller animating now waits on this clock: a frame makes it start its timer.
+             if let Some(window) = window.upgrade() {
+@@ -91,11 +106,6 @@ fn run(shared: &Shared, window: &Weak<Window>) {
+             }
+             return;
+         }
+-        let since = last.elapsed();
+-        if since < SHORTEST {
+-            thread::sleep(SHORTEST - since);
+-        }
+-        last = Instant::now();
+         let (closed, running) = {
+             let state = shared.lock();
+             (state.closed, state.running)

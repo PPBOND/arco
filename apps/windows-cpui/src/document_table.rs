@@ -92,7 +92,10 @@ impl RowLayout {
         self.row == 0
     }
     pub(crate) fn is_last(&self) -> bool {
-        let state = self.table.state.lock().unwrap();
+        self.last_in(&self.table.state.lock().unwrap())
+    }
+
+    fn last_in(&self, state: &State) -> bool {
         let preview = state
             .provisional
             .as_ref()
@@ -238,10 +241,21 @@ fn measured_widths(
     font: FontKind,
     math: &mut Math,
     available: f32,
-) -> (Arc<[f32]>, f32) {
+) -> (Arc<[f32]>, f32, bool) {
     let key = (font, size.to_bits(), ui.font_system().revision());
     let minimum = 6. * size + 24.;
     let mut state = row.table.state.lock().unwrap();
+    let last = row.last_in(&state);
+    // Scrolling a settled table needs neither a second lock for the last row
+    // nor a transfer of its measurement buffers for every visible cell row.
+    if let Some(measured) = &state.measured
+        && measured.key == key
+        && measured.next == state.cells.len()
+        && let Some((width, fit, total)) = &measured.fitted
+        && *width == available.to_bits()
+    {
+        return (fit.clone(), *total, last);
+    }
     let mut measured = state
         .measured
         .take()
@@ -267,7 +281,7 @@ fn measured_widths(
             let budget = budget.as_mut().unwrap();
             while measured.next < state.cells.len()
                 && budget.cells < 128
-                && (budget.cells == 0 || budget.started.elapsed() < Duration::from_millis(2))
+                && (budget.cells == 0 || budget.started.elapsed() < Duration::from_millis(1))
             {
                 let cell = &state.cells[measured.next];
                 if measured.widths.len() <= cell.column {
@@ -307,7 +321,7 @@ fn measured_widths(
         measured.fitted = Some((available.to_bits(), fit.into(), total));
     }
     let (_, fit, total) = measured.fitted.as_ref().unwrap();
-    let result = (fit.clone(), *total);
+    let result = (fit.clone(), *total, last);
     if measured.next < state.cells.len() {
         ui.request_repaint();
     }
@@ -326,9 +340,9 @@ pub(crate) fn row(
 ) -> Option<String> {
     let palette = assets::current_palette();
     let available = (ui.available_width() - 2.).max(1.);
-    let (widths, content_width) = measured_widths(ui, layout, size * 0.9, font, math, available);
+    let (widths, content_width, last) =
+        measured_widths(ui, layout, size * 0.9, font, math, available);
     let first = layout.is_first();
-    let last = layout.is_last();
     let mut clicked = None;
     ui.column()
         .w_fill()

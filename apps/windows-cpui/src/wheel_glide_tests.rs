@@ -43,3 +43,45 @@ fn a_wheel_notch_glides_only_when_asked_while_the_theme_keeps_motion_off() {
         glide.app.offset
     );
 }
+
+#[test]
+fn timestamped_notches_move_on_the_event_frame_and_preserve_distance() {
+    for hz in [60, 120, 144, 240, 360] {
+        let mut d = Driver::new(Page {
+            glide: true,
+            offset: 0.,
+        });
+        let step = Duration::from_secs_f64(1. / f64::from(hz));
+        let mut now = std::time::Instant::now();
+        d.ctx.input.pointer = Some((150., 150.));
+        d.ctx.input.time = Some(now);
+        d.frame();
+        for (delta, target) in [(60., 60.), (60., 120.), (-60., 60.)] {
+            let before = d.app.offset;
+            now += step;
+            d.ctx.input.time = Some(now);
+            d.ctx.input.scroll_at = Some(now);
+            d.ctx.input.scroll_notches = true;
+            d.ctx.input.scroll = delta;
+            d.frame();
+            // Read back the completed layout without advancing the animation clock.
+            d.ctx.input.time = Some(now);
+            d.frame();
+            let moved = (d.app.offset - before) * delta.signum();
+            assert!(moved >= 0.5 && moved < 60., "{hz} Hz: {moved}");
+            // A second notch after 250 ms resumes slowly and can glide for up to
+            // twice that pause. Check onset above, then allow it to settle.
+            let frames = if before == 0. { hz / 4 } else { hz / 2 + 1 };
+            for _ in 0..frames {
+                now += step;
+                d.ctx.input.time = Some(now);
+                d.frame();
+            }
+            assert!(
+                (d.app.offset - target).abs() < 0.05,
+                "{hz} Hz: {}",
+                d.app.offset
+            );
+        }
+    }
+}
