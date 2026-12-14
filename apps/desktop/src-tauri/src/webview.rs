@@ -177,15 +177,15 @@ pub fn run() -> Result<()> {
         RunEvent::ExitRequested { api, code, .. } => {
             #[cfg(target_os = "windows")]
             app.state::<ssh_terminal::Terminal>().reset(true);
-            if let Some(state) = app.try_state::<CoreShutdown>() {
-                if let Some(shutdown) = state.0.lock().unwrap().take() {
-                    api.prevent_exit();
-                    let exit_app = app.clone();
-                    tauri::async_runtime::spawn(async move {
-                        let _ = tokio::time::timeout(Duration::from_secs(3), shutdown.stop()).await;
-                        exit_app.exit(code.unwrap_or(0));
-                    });
-                }
+            if let Some(state) = app.try_state::<CoreShutdown>()
+                && let Some(shutdown) = state.0.lock().unwrap().take()
+            {
+                api.prevent_exit();
+                let exit_app = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    let _ = tokio::time::timeout(Duration::from_secs(3), shutdown.stop()).await;
+                    exit_app.exit(code.unwrap_or(0));
+                });
             }
         }
         _ => {}
@@ -314,10 +314,9 @@ fn core_window(
                 .notification()
                 .and_then(|data| data.extra().get("threadId"))
                 .and_then(|value| value.as_str())
+                && let Some(core) = core_for_action.upgrade()
             {
-                if let Some(core) = core_for_action.upgrade() {
-                    core.emit_navigate(thread_id.to_owned());
-                }
+                core.emit_navigate(thread_id.to_owned());
             }
         });
         let app = app.clone();
@@ -423,10 +422,10 @@ fn window_builder<'app>(
 
 #[cfg(not(target_os = "macos"))]
 fn arco_home(app: &AppHandle) -> Option<PathBuf> {
-    if let Ok(dir) = std::env::var("ARCO_HOME") {
-        if !dir.is_empty() {
-            return Some(PathBuf::from(dir));
-        }
+    if let Ok(dir) = std::env::var("ARCO_HOME")
+        && !dir.is_empty()
+    {
+        return Some(PathBuf::from(dir));
     }
     app.path().home_dir().ok().map(|home| home.join(".arco"))
 }
@@ -434,13 +433,13 @@ fn arco_home(app: &AppHandle) -> Option<PathBuf> {
 fn watch_window_close(window: &WebviewWindow, core: Weak<Core>) {
     let w = window.clone();
     window.clone().on_window_event(move |event| {
-        if let WindowEvent::CloseRequested { api, .. } = event {
-            if core.upgrade().is_some_and(|core| core.home.close_to_tray()) {
-                api.prevent_close();
-                if w.hide().is_ok() {
-                    #[cfg(target_os = "windows")]
-                    webview_memory::set_background(&w, true);
-                }
+        if let WindowEvent::CloseRequested { api, .. } = event
+            && core.upgrade().is_some_and(|core| core.home.close_to_tray())
+        {
+            api.prevent_close();
+            if w.hide().is_ok() {
+                #[cfg(target_os = "windows")]
+                webview_memory::set_background(&w, true);
             }
         }
     });
@@ -584,10 +583,10 @@ fn system_lang() -> &'static str {
     #[cfg(not(target_os = "windows"))]
     {
         for key in ["LC_ALL", "LC_MESSAGES", "LANG"] {
-            if let Ok(value) = std::env::var(key) {
-                if !value.is_empty() {
-                    return normalize_desktop_lang(&value).unwrap_or("en");
-                }
+            if let Ok(value) = std::env::var(key)
+                && !value.is_empty()
+            {
+                return normalize_desktop_lang(&value).unwrap_or("en");
             }
         }
         "en"

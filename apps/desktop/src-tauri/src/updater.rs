@@ -65,45 +65,43 @@ impl UpdateDriver for DesktopUpdater {
                     .updater_builder()
                     .pubkey(pubkey)
                     .endpoints(vec![endpoint])
+                    && let Ok(updater) = builder.build()
+                    && let Ok(checked) = updater.check().await
                 {
-                    if let Ok(updater) = builder.build() {
-                        if let Ok(checked) = updater.check().await {
-                            match checked {
-                                Some(update) => {
-                                    let version = update.version.clone();
-                                    let notes = match update
-                                        .body
-                                        .as_deref()
-                                        .and_then(arco_core::updater::release_highlights)
-                                    {
-                                        Some(notes) => Some(notes),
-                                        None => arco_core::updater::release_notes(&version).await,
-                                    };
-                                    let published_at = update.date.map(|d| d.to_string());
-                                    *self.pending.lock().await = Some(update);
-                                    return Ok(UpdateCheckResult {
-                                        current_version: current,
-                                        latest_version: Some(version.clone()),
-                                        available: true,
-                                        can_auto_install: true,
-                                        release_url: Some(release_url(&version)),
-                                        notes,
-                                        published_at,
-                                    });
-                                }
-                                None => {
-                                    *self.pending.lock().await = None;
-                                    return Ok(UpdateCheckResult {
-                                        current_version: current.clone(),
-                                        latest_version: Some(current),
-                                        available: false,
-                                        can_auto_install: false,
-                                        release_url: Some(RELEASES_PAGE.to_owned()),
-                                        notes: None,
-                                        published_at: None,
-                                    });
-                                }
-                            }
+                    match checked {
+                        Some(update) => {
+                            let version = update.version.clone();
+                            let notes = match update
+                                .body
+                                .as_deref()
+                                .and_then(arco_core::updater::release_highlights)
+                            {
+                                Some(notes) => Some(notes),
+                                None => arco_core::updater::release_notes(&version).await,
+                            };
+                            let published_at = update.date.map(|d| d.to_string());
+                            *self.pending.lock().await = Some(update);
+                            return Ok(UpdateCheckResult {
+                                current_version: current,
+                                latest_version: Some(version.clone()),
+                                available: true,
+                                can_auto_install: true,
+                                release_url: Some(release_url(&version)),
+                                notes,
+                                published_at,
+                            });
+                        }
+                        None => {
+                            *self.pending.lock().await = None;
+                            return Ok(UpdateCheckResult {
+                                current_version: current.clone(),
+                                latest_version: Some(current),
+                                available: false,
+                                can_auto_install: false,
+                                release_url: Some(RELEASES_PAGE.to_owned()),
+                                notes: None,
+                                published_at: None,
+                            });
                         }
                     }
                 }
@@ -130,23 +128,18 @@ impl UpdateDriver for DesktopUpdater {
             }
             let guard = InstallGuard(Arc::clone(&self.installing));
             let mut update = self.pending.lock().await.take();
-            if update.is_none() {
-                if let Some(pubkey) = Self::configured_pubkey() {
-                    if let Ok(endpoint) = Url::parse(UPDATER_ENDPOINT) {
-                        if let Ok(builder) = self
-                            .app
-                            .updater_builder()
-                            .pubkey(pubkey)
-                            .endpoints(vec![endpoint])
-                        {
-                            if let Ok(updater) = builder.build() {
-                                if let Ok(Some(fresh)) = updater.check().await {
-                                    update = Some(fresh);
-                                }
-                            }
-                        }
-                    }
-                }
+            if update.is_none()
+                && let Some(pubkey) = Self::configured_pubkey()
+                && let Ok(endpoint) = Url::parse(UPDATER_ENDPOINT)
+                && let Ok(builder) = self
+                    .app
+                    .updater_builder()
+                    .pubkey(pubkey)
+                    .endpoints(vec![endpoint])
+                && let Ok(updater) = builder.build()
+                && let Ok(fresh) = updater.check().await
+            {
+                update = fresh;
             }
             if let Some(update) = update {
                 publish(ServerEvent::UpdateProgress {
