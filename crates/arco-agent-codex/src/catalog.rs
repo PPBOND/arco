@@ -52,6 +52,7 @@ impl Catalog {
             permissions,
             ..Self::default()
         };
+        catalog.add_manual(&app.manual_models);
         if let Some(response) = modes {
             catalog.modes = array(&response["data"]).to_vec();
         }
@@ -75,6 +76,20 @@ impl Catalog {
         Ok(catalog)
     }
 
+    fn add_manual(&mut self, ids: &[String]) {
+        for id in ids {
+            if crate::valid_model_id(id)
+                && !self.models.iter().any(|m| model_id(m) == Some(id.as_str()))
+            {
+                // Never fabricate reasoning levels, context limits or service tiers.
+                self.models.push(
+                    json!({"id":id,"model":id,"arcoManual":true,"displayName":format!("{id} · Manual"),
+                    "description":"Added locally. Availability depends on the provider."}),
+                );
+            }
+        }
+    }
+
     fn model(&self, selected: &BTreeMap<String, String>) -> Option<&Value> {
         match selected.get("model") {
             Some(model) => self
@@ -89,11 +104,15 @@ impl Catalog {
         let model = self.model(selected);
         let models = self.models.iter().filter_map(|model| {
             let id = model_id(model)?;
-            Some(choice(
+            let mut option = choice(
                 id,
                 model["displayName"].as_str().unwrap_or(id),
                 string(model, "description"),
-            ))
+            );
+            if model["arcoManual"] == true {
+                option.group = Some("Manual".into());
+            }
+            Some(option)
         });
         let efforts = model
             .into_iter()
@@ -485,6 +504,28 @@ fn launch_browser(url: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn manual_ids_cannot_override_native_models_or_claim_speed_tiers() {
+        let mut catalog = Catalog {
+            models: vec![json!({"id":"native","displayName":"Native"})],
+            ..Default::default()
+        };
+        catalog.add_manual(&[
+            "native".into(),
+            "other:model".into(),
+            "other:model".into(),
+            "bad model".into(),
+        ]);
+        assert_eq!(catalog.models.len(), 2);
+        assert_eq!(catalog.models[0]["displayName"], "Native");
+        assert!(catalog.speeds(Some(&catalog.models[1])).is_empty());
+        assert!(
+            catalog
+                .validate("model", "other:model", &BTreeMap::new())
+                .is_ok()
+        );
+    }
 
     #[test]
     fn service_tier_ids_remain_native_and_belong_to_the_effective_model() {

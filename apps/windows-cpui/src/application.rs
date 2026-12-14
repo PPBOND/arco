@@ -1544,6 +1544,7 @@ impl Conversation {
                     }
                     "settings-custom" => self.custom_agents_saved(value),
                     "settings-write" => {
+                        self.codex_manager.rescan();
                         self.fetch("settings.get", json!({}), "settings");
                         if self.product.settings_page.as_deref() == Some("agents") {
                             self.fetch("agents.list", json!({}), "agents");

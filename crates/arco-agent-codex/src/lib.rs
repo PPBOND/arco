@@ -28,7 +28,7 @@ use serde_json::{Value, json};
 use session::Live;
 use tokio::sync::Mutex as AsyncMutex;
 
-pub use binary::resolve_binary;
+pub use binary::{installed_binaries, resolve_binary};
 pub use mapping::{image_content, recorded_file_change, user_content};
 
 const SOURCE_KINDS: &[&str] = &[
@@ -44,6 +44,15 @@ const SOURCE_KINDS: &[&str] = &[
     "unknown",
 ];
 const TIMEOUT: Duration = Duration::from_secs(60);
+
+pub fn valid_model_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id.as_bytes()[0].is_ascii_alphanumeric()
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_./:".contains(&b))
+}
 
 type HomeLookup = Arc<dyn Fn(&str) -> Result<Option<PathBuf>> + Send + Sync>;
 
@@ -615,6 +624,7 @@ struct AppState {
 const MODEL_TTL: Duration = Duration::from_secs(30);
 
 struct App {
+    manual_models: Vec<String>,
     prepared_models: AsyncMutex<Option<(std::time::Instant, Vec<Value>)>>,
     peer: Peer,
     version: OnceLock<String>,
@@ -765,6 +775,18 @@ fn threads_started_under_the_former_name_still_count_as_arco() {
 }
 impl App {
     async fn start(mut spawn: SpawnSpec) -> Result<Arc<Self>> {
+        // This per-agent override belongs to Arco. Do not pass it to the CLI.
+        let manual_models = spawn
+            .env
+            .remove(std::ffi::OsStr::new("ARCO_CODEX_MODELS"))
+            .and_then(|v| v.into_string().ok())
+            .unwrap_or_default()
+            .split(',')
+            .map(str::trim)
+            .filter(|s| valid_model_id(s))
+            .take(32)
+            .map(str::to_owned)
+            .collect();
         spawn.args.insert(0, "app-server".into());
         let log = WireLog::default().multiplexed().with_filter(|text| {
             if !text.contains("\"userCode\"") && !text.contains("\"authUrl\"") {
@@ -784,6 +806,7 @@ impl App {
         let (peer, incoming) = Peer::new_ordered(process, stdout, Version::Bare);
         let app = Arc::new(Self {
             peer,
+            manual_models,
             prepared_models: AsyncMutex::default(),
             version: OnceLock::new(),
             state: Mutex::default(),

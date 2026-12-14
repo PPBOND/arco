@@ -555,6 +555,20 @@ impl Index {
             .map_err(internal)
     }
 
+    #[cfg(feature = "codex")]
+    pub(crate) fn forget_cli_options(&self, agent: &str) -> Result<()> {
+        // A profile's thread IDs are prefixed by its exact agent ID and a colon.
+        self.0
+            .lock()
+            .unwrap()
+            .execute(
+                "DELETE FROM thread_options WHERE thread >= ?1 AND thread < ?2",
+                params![format!("{agent}:"), format!("{agent};")],
+            )
+            .map_err(internal)?;
+        Ok(())
+    }
+
     /// The options a thread's live session last reported, shown while no agent runs for it.
     pub(crate) fn thread_options(&self, id: &str) -> Result<Option<StoredThreadOptions>> {
         let conn = self.foreground();

@@ -50,6 +50,15 @@ fn main() {
         return;
     }
     let mode = std::env::args().nth(1);
+    #[cfg(feature = "codex")]
+    if mode.as_deref() == Some("--codex-manager-fixture") {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(codex::manager());
+        return;
+    }
     let review_browser = mode.as_deref() == Some("--workspace-review-fixture");
     let reopen = mode.as_deref() == Some("--workspace-review-reopen");
     let fixture_root = if review_browser || reopen {

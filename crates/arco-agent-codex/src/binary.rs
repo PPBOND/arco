@@ -21,6 +21,25 @@ pub fn resolve_binary(configured: Option<&Path>) -> Option<PathBuf> {
     found.or_else(desktop)
 }
 
+/// Enumerate the same launchers as automatic detection without executing candidates.
+pub fn installed_binaries() -> Vec<PathBuf> {
+    let index = path_index();
+    let mut binaries = Vec::new();
+    for path in index
+        .candidates(EXE)
+        .chain(env::var_os("APPDATA").map(|home| PathBuf::from(home).join("npm").join(EXE)))
+        .chain(index.candidates("codex.cmd").filter(|_| cfg!(windows)))
+        .filter_map(|p| resolve(&p))
+        .chain(desktop())
+    {
+        let canonical = path.canonicalize().unwrap_or(path);
+        if !binaries.contains(&canonical) {
+            binaries.push(canonical);
+        }
+    }
+    binaries
+}
+
 fn resolve(path: &Path) -> Option<PathBuf> {
     let name = path.file_name()?.to_str()?;
     if (!cfg!(windows)

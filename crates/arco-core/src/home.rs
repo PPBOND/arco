@@ -53,6 +53,8 @@ pub(crate) struct State {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub conversation_store: Option<String>,
     pub projects: BTreeMap<String, ProjectOverlay>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub codex_cli: BTreeMap<String, serde_json::Value>,
     pub options: BTreeMap<String, AgentOptionsResult>,
     pub prefs: BTreeMap<String, serde_json::Value>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]

@@ -16,6 +16,7 @@ const NATIVE_ID: &str = "01a07c95-7d45-7983-a759-ad414c92947e";
 const THREAD_ID: &str = "codex:01a07c95-7d45-7983-a759-ad414c92947e";
 
 pub async fn exercise() {
+    manager().await;
     let temp = tempfile::tempdir().unwrap();
     let mut spec = SpawnSpec::new(env::current_exe().unwrap());
     spec.env.insert(
@@ -237,6 +238,102 @@ pub async fn exercise() {
     println!("Codex rollback WebSocket fixture passed");
 }
 
+pub async fn manager() {
+    use arco_core::service::codex_cli::Change;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("arco");
+    fs::create_dir(&root).unwrap();
+    let setup = |v: &str| {
+        let dir = temp.path().join("versions").join(v).join("bin");
+        fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join(if cfg!(windows) { "codex.exe" } else { "codex" });
+        if v == "2.0.0" {
+            fs::write(&exe, b"not executable").unwrap();
+        } else {
+            fs::copy(env::current_exe().unwrap(), &exe).unwrap();
+        }
+        exe
+    };
+    let first = setup("1.0.0");
+    let second = setup("1.1.0");
+    let bad = setup("2.0.0");
+    let profile = temp.path().join("profile");
+    fs::create_dir(&profile).unwrap();
+    let config = json!({"agents":{"codex":{"enabled":true,"binaryPath":first,
+        "env":{"CODEX_HOME":profile,"ARCO_FAKE_CODEX_REMAINING":temp.path().join("count"),"ARCO_MANAGER_FIXTURE":"1"}}}});
+    fs::write(root.join("config.json"), config.to_string()).unwrap();
+    let home = Home::open(root, temp.path().to_owned()).unwrap();
+    let core = Core::new(
+        home,
+        Registry::from_settings(&serde_json::from_value(config.clone()).unwrap()).unwrap(),
+    );
+    let mut view = core.codex_cli_snapshot("codex".into()).await.unwrap();
+    let lookup = |exe: &std::path::Path| {
+        view.installed
+            .iter()
+            .find(|i| i.path.canonicalize().unwrap() == exe.canonicalize().unwrap())
+            .unwrap()
+            .path
+            .clone()
+    };
+    let second = lookup(&second);
+    let bad = lookup(&bad);
+    view = core
+        .switch_codex_cli("codex".into(), view.configured, Change::Pin(second.clone()))
+        .await
+        .unwrap();
+    assert_eq!(view.current.as_ref(), Some(&second));
+    assert!(
+        core.switch_codex_cli("codex".into(), view.configured.clone(), Change::Pin(bad))
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        core.codex_cli_snapshot("codex".into())
+            .await
+            .unwrap()
+            .current
+            .as_ref(),
+        Some(&second)
+    );
+    view = core
+        .switch_codex_cli(
+            "codex".into(),
+            view.configured,
+            Change::Models("local/model".into()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(view.manual, "local/model");
+    let result = core
+        .registry()
+        .get("codex")
+        .unwrap()
+        .options(None, &Default::default())
+        .await
+        .unwrap();
+    assert!(
+        result
+            .options
+            .iter()
+            .any(|o| o.id == "model" && o.choices.iter().any(|m| m.value == "local/model"))
+    );
+    let restored = core
+        .switch_codex_cli("codex".into(), view.configured, Change::Rollback)
+        .await
+        .unwrap();
+    assert_eq!(
+        restored.current.unwrap().canonicalize().unwrap(),
+        first.canonicalize().unwrap()
+    );
+    assert_eq!(
+        core.home.settings().agents["codex"].env["CODEX_HOME"],
+        profile.to_string_lossy()
+    );
+    core.shutdown().await;
+    println!("CLI discovery, switch, failed candidate, manual model and rollback passed");
+}
+
 pub fn fake() {
     let saved = env::var_os("ARCO_FAKE_CODEX_REMAINING").unwrap();
     let mut remaining = fs::read_to_string(&saved).map_or(2, |value| value.parse().unwrap());
@@ -255,6 +352,10 @@ pub fn fake() {
             "initialized" => continue,
             "account/read" => json!({"account": {"type": "chatgpt"}}),
             "account/rateLimits/read" | "configRequirements/read" | "config/read" => json!({}),
+            "model/list" if env::var_os("ARCO_MANAGER_FIXTURE").is_some() => {
+                assert!(env::var_os("ARCO_CODEX_MODELS").is_none());
+                json!({"data":[{"id":"fixture","model":"fixture","isDefault":true}]})
+            }
             "thread/list" | "model/list" | "collaborationMode/list" | "permissionProfile/list" => {
                 json!({"data": []})
             }

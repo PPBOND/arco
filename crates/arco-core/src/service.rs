@@ -14,6 +14,10 @@ use arco_proto::{rpc::*, *};
 use serde_json::Value;
 use tokio::sync::{Mutex, Notify, broadcast, watch};
 
+#[cfg(feature = "codex")]
+#[path = "codex_cli.rs"]
+pub mod codex_cli;
+
 use crate::{
     bad_request, files, git,
     home::{AgentState, Home},
@@ -64,6 +68,8 @@ type MentionCache = BTreeMap<
 >;
 
 pub struct Core {
+    #[cfg(feature = "codex")]
+    cli_switch: Mutex<()>,
     registry: RwLock<Arc<Registry>>,
     pub(crate) registry_changed: watch::Sender<()>,
     theme: watch::Sender<WindowTheme>,
@@ -173,6 +179,8 @@ impl Core {
         }
         let external_rate_limits = rate_limits::load(home.root()).unwrap_or_default();
         let core = Arc::new(Self {
+            #[cfg(feature = "codex")]
+            cli_switch: Mutex::new(()),
             ledger_store: crate::conversation::Ledger::deferred(&home),
             mention_cache: Default::default(),
             home,
@@ -1807,6 +1815,20 @@ impl Core {
                     crate::voice::validate_settings(&previous.voice, &current.voice)?;
                     let voice_changed =
                         crate::voice::engine_changed(&previous.voice, &current.voice);
+                    #[cfg(feature = "codex")]
+                    if agents_changed {
+                        for id in previous.agents.keys().chain(current.agents.keys()) {
+                            if (id == "codex" || crate::registry::is_codex_profile(id))
+                                && previous.agents.get(id) != current.agents.get(id)
+                                && self.sessions.codex_busy(id)
+                            {
+                                return Err(AgentError::new(
+                                    ErrorCode::Busy,
+                                    "Wait for active Codex work before editing its launch settings",
+                                ));
+                            }
+                        }
+                    }
                     let replacement = agents_changed
                         .then(|| self.registry().reconfigure(previous, current))
                         .transpose()?;

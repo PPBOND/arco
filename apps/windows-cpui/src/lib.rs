@@ -8,6 +8,7 @@ mod catalogue;
 mod chat;
 mod chrome;
 mod code_view;
+mod codex_manager;
 mod colors;
 mod completions;
 mod continuity;
@@ -137,6 +138,7 @@ enum ExitAction {
 
 #[derive(Default)]
 struct Conversation {
+    codex_manager: codex_manager::Manager,
     quit_check: quit::Check,
     core: std::sync::Weak<arco_core::Core>,
     core_runtime: Option<tokio::runtime::Handle>,
@@ -2523,6 +2525,7 @@ impl App for Conversation {
             ui.request_repaint();
             return;
         }
+        self.poll_codex_manager(ui);
         self.auth_focus(ui);
         if self.backend.is_none() {
             self.backend = Some(Backend::start(ui.waker(), true));

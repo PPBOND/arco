@@ -785,6 +785,7 @@ impl Conversation {
         }
         if refresh {
             self.product.codex_profiles = Default::default();
+            self.codex_manager.rescan();
             self.fetch("agents.refresh", json!({}), "agents");
         }
         match current {

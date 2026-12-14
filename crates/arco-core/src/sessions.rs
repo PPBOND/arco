@@ -470,6 +470,70 @@ impl Sessions {
             .collect()
     }
 
+    #[cfg(feature = "codex")]
+    pub(crate) fn forget_cli_options(&self, id: &str) {
+        for thread in self.snapshot() {
+            let mut state = thread.state.lock().unwrap();
+            if state.summary.agent_id == id && state.session.is_none() {
+                state.options.clear();
+                state.options_live = false;
+                state.commands.clear();
+            }
+        }
+    }
+
+    #[cfg(feature = "codex")]
+    pub(crate) fn codex_busy(&self, id: &str) -> bool {
+        self.snapshot().into_iter().any(|thread| {
+            let state = thread.state.lock().unwrap();
+            if state.summary.agent_id != id {
+                return false;
+            }
+            if state.has_work()
+                || thread.reservation.load(Ordering::Acquire) != 0
+                || thread.operations.try_lock().is_err()
+            {
+                return true;
+            }
+            let live = state.session.is_some();
+            drop(state);
+            live && thread.switch_background_count() > 0
+        })
+    }
+
+    #[cfg(feature = "codex")]
+    pub(crate) async fn prepare_cli_switch(&self, id: &str) -> Result<bool> {
+        let threads = self.snapshot();
+        let mut idle = Vec::new();
+        for thread in &threads {
+            {
+                let state = thread.state.lock().unwrap();
+                if state.summary.agent_id != id {
+                    continue;
+                }
+                if state.has_work() || thread.reservation.load(Ordering::Acquire) != 0 {
+                    return Ok(false);
+                }
+                if state.session.is_none() {
+                    continue;
+                }
+            }
+            let Ok(operation) = thread.operations.try_lock() else {
+                return Ok(false);
+            };
+            if thread.switch_background_count() > 0 {
+                return Ok(false);
+            }
+            idle.push((thread, operation));
+        }
+        for (thread, _guard) in idle {
+            thread
+                .release_inner(false, Some(Duration::ZERO), true)
+                .await?;
+        }
+        Ok(!self.has_live(id))
+    }
+
     pub(crate) fn has_live(&self, agent_id: &str) -> bool {
         self.0.lock().unwrap().values().any(|thread| {
             let state = thread.state.lock().unwrap();
@@ -3170,7 +3234,20 @@ impl Thread {
         session.map_or(0, |session| session.background_processes())
     }
 
+    fn switch_background_count(&self) -> usize {
+        let session = self.state.lock().unwrap().session.clone();
+        session.map_or(0, |session| session.exit_background_count().unwrap_or(1))
+    }
+
     async fn release(&self, force: bool, idle: Option<Duration>) -> Result<()> {
+        self.release_inner(force, idle, false).await
+    }
+    async fn release_inner(
+        &self,
+        force: bool,
+        idle: Option<Duration>,
+        switching: bool,
+    ) -> Result<()> {
         let core = self.core();
         let automatic = idle.is_some_and(|idle| !idle.is_zero());
         let agent_id = {
@@ -3189,7 +3266,11 @@ impl Thread {
         } else {
             None
         };
-        let background = self.background_processes();
+        let background = if switching {
+            self.switch_background_count()
+        } else {
+            self.background_processes()
+        };
         if idle.is_some() && background > 0 {
             if automatic {
                 return Ok(());
@@ -3224,6 +3305,7 @@ impl Thread {
             (session, state.summary.id.clone(), generation)
         };
         let reason = match (force, idle) {
+            _ if switching => "CLI switch",
             (true, _) => "shutdown",
             (false, Some(idle)) if idle.is_zero() => "history edit",
             (false, Some(_)) => "idle",
@@ -5391,6 +5473,32 @@ mod tests {
         );
         Sessions::trim(&mut threads, seen + DORMANT_IDLE, &HashSet::new());
         assert!(threads.is_empty());
+    }
+
+    #[cfg(feature = "codex")]
+    #[test]
+    fn changing_cli_waits_for_own_turn_requests_and_queued_messages() {
+        let sessions = Sessions::default();
+        let thread = dormant("busy", 10, Instant::now());
+        sessions
+            .0
+            .lock()
+            .unwrap()
+            .insert("codex:busy".into(), thread.clone());
+        assert!(!sessions.codex_busy("codex"));
+        for status in [ThreadStatus::Running, ThreadStatus::AwaitingInput] {
+            thread.state.lock().unwrap().status = status;
+            assert!(sessions.codex_busy("codex"));
+            assert!(!sessions.codex_busy("codex-second"));
+        }
+        thread.state.lock().unwrap().status = ThreadStatus::Idle;
+        thread.state.lock().unwrap().queue.push_back(QueuedMessage {
+            id: "held".into(),
+            content: vec![],
+        });
+        assert!(sessions.codex_busy("codex"));
+        thread.state.lock().unwrap().queue.clear();
+        assert!(!sessions.codex_busy("codex"));
     }
 
     #[test]

@@ -22,6 +22,16 @@ The embedded desktop overlaps agent startup with typing a nonempty draft. The hi
 
 The adapters fall back to the usual launch path if preparation is unavailable. A send failure never triggers a second send through this mechanism. Run the three adapter fixtures and the native first-send test in a disposable environment to check the handoff without live prompts.
 
+## Codex versions on Windows
+
+With the embedded core, open **Settings → Agents → Codex → CLI & models**. The version next to the agent comes from the running app server. The list under **Versions and advanced settings** shows paths and local package metadata. A CXPalm build number identifies its distribution, not a Codex CLI version.
+
+- **Scan** looks for local installations. **Follow newer local versions** is opt-in. It considers the system resolver and Arco-managed installs. Other detected executables require an explicit selection. Choosing an installation or rolling back pins it for that agent.
+- **Check for updates** requests the stable platform version from npm. **Install & switch** downloads the official platform package and checks its SHA-512 before extracting it into a per-version directory under `ARCO_HOME/codex-cli`. Existing versions and the system PATH are preserved.
+- **Refresh models** probes a new app server and requires a native model list. If the probe fails, the old selection remains in place. Busy profiles defer activation until their turns, requests, queues and background work finish. Waiting can be cancelled and is local to the running desktop. Idle threads resume on demand after activation.
+- **Additional model IDs** accepts up to 32 identifiers separated by commas. Arco stores these in the agent's `ARCO_CODEX_MODELS` override and removes the override before starting the CLI. Native choices win duplicates. Manual entries grant no access and add no synthetic reasoning or speed choices.
+- The desktop checks for local changes about every two minutes. A changed binary, root `config.toml` or referenced `model_catalog_json` triggers revalidation. A catalog older than the executable is a hint, not proof of missing models. Arco leaves the original TOML and catalog files intact.
+
 ## Window and tray
 
 With an embedded core, **Keep running when the window closes** in **Settings → General** takes effect immediately. The core saves it as `closeToTray` in `config.json`. The tray's **Open Arco** action restores the window. **Quit** stops the core and exits. On macOS, selecting Arco in the Dock also restores its window.

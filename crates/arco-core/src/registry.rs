@@ -136,6 +136,27 @@ impl Registry {
         self
     }
 
+    #[cfg(feature = "codex")]
+    pub(crate) fn exclusive(&self, id: &str) -> Option<tokio::sync::OwnedRwLockWriteGuard<()>> {
+        self.agents.get(id)?.access.clone().try_write_owned().ok()
+    }
+
+    /// Adopt only the candidate that has already passed its app-server probe.
+    #[cfg(feature = "codex")]
+    pub(crate) fn replace_one(&self, id: &str, candidate: &Self) -> (Self, Self) {
+        let mut next = Self {
+            agents: self.agents.clone(),
+            history_paths: self.history_paths.clone(),
+        };
+        let mut retired = Self::default();
+        let old = next
+            .agents
+            .insert(id.into(), candidate.agents[id].clone())
+            .expect("registered agent");
+        retired.agents.insert(id.into(), old);
+        (next, retired)
+    }
+
     pub(crate) fn reconfigure(
         &self,
         previous: &Settings,

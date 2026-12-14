@@ -561,7 +561,10 @@ impl Conversation {
                                     .w_fill()
                                     .selectable();
                             }
-                            if let Some(path) = &agent.path {
+                            if let Some(path) = &agent.path
+                                && agent.id != "codex"
+                                && !is_codex_profile(&agent.id)
+                            {
                                 ui.text(path)
                                     .text_size(11.)
                                     .mono()
@@ -631,6 +634,15 @@ impl Conversation {
                         });
                     });
                 }
+                if agent.id == "codex" || is_codex_profile(&agent.id) {
+                    row_divider(ui);
+                    self.codex_manager.panel(
+                        ui,
+                        agent,
+                        read_only || !enabled,
+                        assets::language(&self.product.prefs).starts_with("zh"),
+                    );
+                }
                 row_divider(ui);
                 let title = format!(
                     "{} · {} · {}",
@@ -681,6 +693,10 @@ impl Conversation {
                     .join("\n")
             });
         let mut editable_env = config["env"].clone();
+        let codex = agent.id == "codex" || is_codex_profile(&agent.id);
+        if codex && let Some(vars) = editable_env.as_object_mut() {
+            vars.remove("ARCO_CODEX_MODELS");
+        }
         if is_codex_profile(&agent.id)
             && let Some(vars) = editable_env.as_object_mut()
         {
@@ -747,6 +763,13 @@ impl Conversation {
                         if let Some(home) = config["env"]["CODEX_HOME"].as_str() {
                             env.insert("CODEX_HOME".into(), home.to_owned());
                         }
+                    }
+                    if codex {
+                        env.remove("ARCO_CODEX_MODELS");
+                        if let Some(ids) = config["env"]["ARCO_CODEX_MODELS"].as_str() {
+                            env.insert("ARCO_CODEX_MODELS".into(), ids.to_owned());
+                        }
+                        self.codex_manager.rescan();
                     }
                     let path = (!binary.trim().is_empty()).then(|| binary.trim());
                     self.save_agent_config(
