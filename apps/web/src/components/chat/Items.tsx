@@ -26,7 +26,7 @@ import {
   WrenchIcon,
   XIcon,
 } from "~/components/icons";
-import { memo, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { client } from "~/api/client";
 import type { ItemOf, Question, ToolKind } from "~/api/types";
 import { htmlLangTag, type Translate, useLang, useT } from "~/i18n";
@@ -118,6 +118,32 @@ function CollapsibleUserText({ itemId, text }: { itemId: string; text: string })
   );
 }
 
+type Answer = { question: string; answer: string };
+
+function questionReply(text: string): Answer[] | null {
+  const start = "<send_user_message_question_reply>";
+  const end = "</send_user_message_question_reply>";
+  if (text.length < start.length + end.length || text.length > 256 * 1024) return null;
+  const trimmed = text.trimStart();
+  if (!trimmed.startsWith(start)) return null;
+  const envelope = trimmed.trimEnd();
+  if (!envelope.endsWith(end) || new TextEncoder().encode(text).length > 256 * 1024) return null;
+  try {
+    const rows: unknown = JSON.parse(envelope.slice(start.length, -end.length));
+    if (!Array.isArray(rows) || !rows.length || rows.length > 64) return null;
+    for (const row of rows) {
+      if (!row || typeof row.question !== "string" || typeof row.answer !== "string" || !row.answer.trim()
+        || typeof row.questionItemId !== "string" || Object.keys(row).length !== 3) return null;
+      const id: unknown = JSON.parse(row.questionItemId);
+      if (!Array.isArray(id) || id.length !== 3 || id[0] !== "request_user_input_async" || typeof id[1] !== "string"
+        || !id[1] || !Number.isInteger(id[2]) || id[2] < 0 || id[2] > 0xffffffff) return null;
+    }
+    return rows;
+  } catch {
+    return null;
+  }
+}
+
 export const UserMessage = memo(function UserMessage({
   item,
   onEdit,
@@ -130,6 +156,7 @@ export const UserMessage = memo(function UserMessage({
   const t = useT();
   const [copied, setCopied] = useState(false);
   const text = item.content.map((block) => (block.type === "text" ? block.text : "")).join("\n");
+  const answers = useMemo(() => item.content.length === 1 ? questionReply(text) : null, [text, item.content.length]);
   const images = item.content.filter((block) => block.type === "image");
   const files = item.content.filter((block) => block.type === "file");
   return (
@@ -142,7 +169,20 @@ export const UserMessage = memo(function UserMessage({
           })}
         </div>
       ) : null}
-      {text ? (
+      {answers ? (
+        <div className="chat-prose flex w-full min-w-0 items-start gap-3 rounded-xl bg-foreground/[0.045] px-4 py-3.5 dark:bg-foreground/[0.09] text-sm leading-[1.55]">
+          <CircleCheckIcon className="mt-0.5 size-4 shrink-0 text-success" />
+          <div className="min-w-0 flex-1">
+            <div className="text-[0.93em] font-medium">{t("request.answered")}</div>
+            {answers.map((entry, index) => (
+              <div key={index} data-find-text className="mt-2 whitespace-pre-wrap [overflow-wrap:anywhere]">
+                {entry.question && <div className="mb-0.5 text-[0.93em] text-muted-foreground">{entry.question}</div>}
+                <div>{entry.answer}</div>
+              </div>
+            ))}
+          </div>
+        </div>
+      ) : text ? (
         <div className="min-w-0 max-w-[80%] rounded-2xl bg-message px-4 py-2.5 text-message-foreground">
           <CollapsibleUserText itemId={item.id} text={text} />
           {files.length > 0 ? (
@@ -167,7 +207,8 @@ export const UserMessage = memo(function UserMessage({
           className="size-5"
           aria-label={t("common.copy")}
           onClick={() => {
-            void copyText(text).then(() => {
+            const visible = answers ? answers.flatMap(({ question, answer }) => [question, answer]).filter(Boolean).join("\n") : text;
+            void copyText(visible).then(() => {
               setCopied(true);
               setTimeout(() => setCopied(false), 1200);
             });
@@ -196,7 +237,7 @@ export const UserMessage = memo(function UserMessage({
 
 export const AgentMessage = memo(function AgentMessage({ item, source }: { item: ItemOf<"agent_message">; source: object }) {
   return (
-    <div data-find-text data-agent-passage className="min-w-0 px-0.5 text-sm leading-relaxed text-foreground">
+    <div data-find-text data-agent-passage className="chat-answer min-w-0 px-0.5 text-sm leading-relaxed">
       {item.text ? (item.streaming
         ? <StreamingMarkdown text={item.text} source={source} append={streamText(item)} className="streaming" />
         : <Markdown text={item.text} previewImages />) : null}

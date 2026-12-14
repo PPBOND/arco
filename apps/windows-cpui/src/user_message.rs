@@ -4,6 +4,123 @@ use crate::assets;
 use cpui::{FontKind, Ui};
 use std::collections::HashMap;
 
+/// Presentation only. History, edits, and agent requests keep the original message.
+#[derive(Clone, Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Answer {
+    #[serde(rename = "questionItemId", deserialize_with = "question_id")]
+    _id: (),
+    pub question: String,
+    pub answer: String,
+}
+
+fn question_id<'de, D: serde::Deserializer<'de>>(de: D) -> Result<(), D::Error> {
+    use serde::{Deserialize, de::Error};
+    let key = String::deserialize(de)?;
+    let (tool, item, _): (String, String, u32) =
+        serde_json::from_str(&key).map_err(D::Error::custom)?;
+    if tool != "request_user_input_async" || item.is_empty() {
+        return Err(D::Error::custom("unknown question reference"));
+    }
+    Ok(())
+}
+
+pub(crate) fn answers(text: &str) -> Option<Vec<Answer>> {
+    // Only a complete envelope qualifies. Keep pasted examples and malformed JSON verbatim.
+    const OPEN: &str = "<send_user_message_question_reply>";
+    const CLOSE: &str = "</send_user_message_question_reply>";
+    if text.len() > 256 * 1024 || text.len() < OPEN.len() + CLOSE.len() {
+        return None;
+    }
+    let body = text
+        .trim_start()
+        .strip_prefix(OPEN)?
+        .trim_end()
+        .strip_suffix(CLOSE)?;
+    let rows: Vec<Answer> = serde_json::from_str(body).ok()?;
+    (!rows.is_empty() && rows.len() <= 64 && rows.iter().all(|r| !r.answer.trim().is_empty()))
+        .then_some(rows)
+}
+
+pub(crate) fn copy_text(text: &str) -> std::borrow::Cow<'_, str> {
+    match answers(text) {
+        Some(rows) => rows
+            .into_iter()
+            .flat_map(|r| [r.question, r.answer])
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n")
+            .into(),
+        None => text.into(),
+    }
+}
+
+pub(crate) fn answered_card(ui: &mut Ui<'_>, rows: &[Answer], owner: Option<(&str, u64, usize)>) {
+    let theme = ui.theme();
+    let (size, font) = assets::chat_style();
+    let label_size = (size * 0.93).max(11.);
+    let bg = theme
+        .background
+        .mix(theme.foreground, if theme.is_dark() { 0.09 } else { 0.045 });
+    let muted = theme.muted_foreground.mix(theme.foreground, 0.14);
+    let check = assets::icon_color_at(
+        ui,
+        "circle-check",
+        false,
+        crate::work_header::token("success"),
+        16.,
+    );
+    ui.row()
+        .w_fill()
+        .items_start()
+        .px(16)
+        .py(14)
+        .gap(11)
+        .bg(bg)
+        .rounded(11)
+        .clip_children()
+        .children(|ui| {
+            ui.column().pt(2).children(|ui| {
+                ui.image(&check).size(16, 16);
+            });
+            ui.column().w_fill().gap(8).children(|ui| {
+                ui.text(assets::t("request.answered"))
+                    .font_medium()
+                    .text_size(label_size)
+                    .line_height(label_size * 1.5);
+                for (i, pair) in rows.iter().enumerate() {
+                    ui.column().w_fill().gap(3).children(|ui| {
+                        for (offset, text) in [&pair.question, &pair.answer].into_iter().enumerate()
+                        {
+                            if text.is_empty() {
+                                continue;
+                            }
+                            let draw = |ui: &mut Ui<'_>| {
+                                let px = if offset == 0 { label_size } else { size };
+                                ui.text(text)
+                                    .w_fill()
+                                    .font(font)
+                                    .text_size(px)
+                                    .line_height(px * 1.55)
+                                    .text_color(if offset == 0 { muted } else { theme.foreground })
+                                    .selectable();
+                            };
+                            if let Some((group, ordinal, part)) = owner {
+                                ui.selection_block(
+                                    ("conversation", group),
+                                    [ordinal, part as u64, (2 * i + offset) as u64],
+                                    draw,
+                                );
+                            } else {
+                                draw(ui);
+                            }
+                        }
+                    });
+                }
+            });
+        });
+}
+
 /// The original folds a message to 176 pixels (`max-h-44`)...
 pub(crate) const FOLDED: f32 = 176.;
 /// ...once it is more than 12 pixels taller; folding less would hide less than the fold takes.

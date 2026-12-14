@@ -147,6 +147,14 @@ impl View<'_> {
                 if matches!(row.block.content(), Block::TurnEnd) {
                     return;
                 }
+                if let Block::Answered(rows) = row.block.content() {
+                    user_message::answered_card(
+                        ui,
+                        rows,
+                        Some((self.group, row.ordinal, row.part)),
+                    );
+                    return;
+                }
                 if let Block::CodeFold(hidden) = row.block.content() {
                     let size = if preamble {
                         12.
@@ -223,11 +231,7 @@ impl View<'_> {
                                 )
                             })
                     } else {
-                        let mut theme = ui.theme();
-                        if preamble {
-                            theme.foreground = theme.muted_foreground;
-                        }
-                        ui.with_theme(theme, |ui| {
+                        let mut paint = |ui: &mut Ui<'_>| {
                             ui.selection_block(
                                 ("conversation", self.group),
                                 [row.ordinal, row.part as u64, 0],
@@ -314,7 +318,23 @@ impl View<'_> {
                                     )
                                 },
                             )
-                        })
+                        };
+                        // Keep code, attachments, and user bubbles in the existing
+                        // theme without allocating a nested theme scope per row.
+                        let mut theme = ui.theme();
+                        if preamble {
+                            theme.foreground = theme.muted_foreground;
+                        } else {
+                            let fade = match row.block.content() {
+                                Block::Table(_, true) => 0.30,
+                                Block::Table(_, false) => 0.18,
+                                Block::Paragraph(..) | Block::Live(_) if theme.is_dark() => 0.06,
+                                Block::Paragraph(..) | Block::Live(_) => 0.12,
+                                _ => return paint(ui),
+                            };
+                            theme.foreground = theme.foreground.mix(theme.background, fade);
+                        }
+                        ui.with_theme(theme, paint)
                     }
                 };
                 let mut action = None;
@@ -370,6 +390,10 @@ impl View<'_> {
                 return 0.;
             }
             return crate::document::block_gap(previous_block, current_block);
+        }
+        // An answered card already has the user action strip below it.
+        if matches!(previous_block.content(), Block::Answered(_)) {
+            return 0.;
         }
         if matches!(current_block.content(), Block::TurnEnd) {
             return 6.;

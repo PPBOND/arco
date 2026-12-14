@@ -931,7 +931,9 @@ try {
     await send("Page.reload");
     await waitFor(() => evaluate(`document.querySelector("textarea")?.value === ${JSON.stringify(retryPrompt)}`),
       "pending send draft restored after reload");
-    await click('button[aria-label="Send"]');
+    // The original send is running. Wait for the restored thread's running
+    // composer before retrying, rather than racing its transient idle state.
+    await click('button[aria-label="Queue message"]');
     await waitFor(() => evaluate(`document.querySelector("textarea")?.value === ""`), "acknowledged retry");
     assert.equal(await evaluate(`document.body.innerText.includes("Queued")`), false,
       "retry must not queue another copy of the accepted message");

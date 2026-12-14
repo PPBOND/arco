@@ -23,6 +23,18 @@ impl Header<'_> {
         label: impl FnOnce(&mut Ui<'_>),
         trailing: impl FnOnce(&mut Ui<'_>),
     ) -> Response {
+        self.render(ui, label, trailing, false)
+    }
+    pub fn summary(self, ui: &mut Ui<'_>, label: impl FnOnce(&mut Ui<'_>)) -> Response {
+        self.render(ui, label, |_| {}, true)
+    }
+    fn render(
+        self,
+        ui: &mut Ui<'_>,
+        label: impl FnOnce(&mut Ui<'_>),
+        trailing: impl FnOnce(&mut Ui<'_>),
+        summary: bool,
+    ) -> Response {
         let scale = ui.theme().text_scale;
         let wide = ui.window_size().0 >= 640.;
         let mut label_width = None;
@@ -33,26 +45,53 @@ impl Header<'_> {
                 .gap(6)
                 .items_center()
                 .children(|ui| {
+                    let disclosure = |ui: &mut Ui<'_>| {
+                        if let Some(expanded) = self.expanded {
+                            let color = token("iconMuted").alpha(0.7);
+                            let arrow = assets::icon_color_at(
+                                ui,
+                                if expanded {
+                                    "chevron-down"
+                                } else {
+                                    "chevron-right"
+                                },
+                                false,
+                                color,
+                                12. * scale,
+                            );
+                            ui.column()
+                                .size(16. * scale, 16. * scale)
+                                .center()
+                                .children(|ui| {
+                                    ui.image(&arrow).size(12. * scale, 12. * scale);
+                                });
+                        }
+                    };
+                    if summary {
+                        disclosure(ui);
+                    }
                     ui.column()
                         .size(24. * scale, 24. * scale)
+                        .when(summary, |box_| box_.rounded(7).border(1, token("border")))
                         .center()
                         .children(|ui| {
                             if self.spinning {
                                 ui.spinner().size(14. * scale);
                             } else {
+                                let px = if summary { 13. } else { 16. } * scale;
                                 let icon = assets::icon_color_at(
                                     ui,
                                     self.icon,
                                     false,
                                     self.icon_color,
-                                    16. * scale,
+                                    px,
                                 );
-                                ui.image(&icon).size(16. * scale, 16. * scale);
+                                ui.image(&icon).size(px, px);
                             }
                         });
                     ui.column().w_fill().children(|ui| {
                         label(ui);
-                        // An empty strip the pointer passes through, only to learn the width.
+                        // A hit-testable column would capture presses intended for the disclosure.
                         let strip = ui.canvas(cpui::Sizing::FILL, 0).pointer_events_none();
                         label_width = Some(strip.paint(|_| {}).rect().w);
                     });
@@ -69,38 +108,21 @@ impl Header<'_> {
                             .tabular_nums(true)
                             .text_color(color);
                     }
-                    if let Some(expanded) = self.expanded {
-                        let color = token("iconMuted").alpha(0.7);
-                        let arrow = assets::icon_color_at(
-                            ui,
-                            if expanded {
-                                "chevron-down"
-                            } else {
-                                "chevron-right"
-                            },
-                            false,
-                            color,
-                            12. * scale,
-                        );
-                        ui.column()
-                            .size(16. * scale, 16. * scale)
-                            .center()
-                            .children(|ui| {
-                                ui.image(&arrow).size(12. * scale, 12. * scale);
-                            });
+                    if !summary {
+                        disclosure(ui);
                     }
                 });
         });
         let hint = self.hint.unwrap_or(self.name);
         let tip = match self.clock {
-            Some(clock) => format!("{hint} · {clock}"),
-            None => hint.to_owned(),
+            Some(clock) => std::borrow::Cow::Owned(format!("{hint} · {clock}")),
+            None => std::borrow::Cow::Borrowed(hint),
         };
         // A tooltip that repeats a label in full is noise; it shows only what the row cuts off or
         // abbreviates, such as the later lines of a command.
         let font = cpui::Font::ui(ui.theme().text_size(14.));
         let cut = label_width.is_none_or(|w| ui.font_system().measure(font, self.shown) > w + 0.5);
-        let abbreviated = !self.shown.contains(self.name);
+        let abbreviated = self.shown != self.name && !self.shown.contains(self.name);
         if cut || abbreviated || (self.clock.is_some() && !wide) {
             ui.tooltip(&response, tip);
         } else {

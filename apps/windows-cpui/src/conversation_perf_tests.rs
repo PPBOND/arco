@@ -1057,3 +1057,96 @@ fn snapshot_selection_actions() {
         bounds.height()
     );
 }
+
+#[test]
+fn answered_questions_render_as_readable_history() {
+    let question = "这套工具支持 Windows、macOS 和 Linux。你希望如何安装？";
+    let answer = "先预演迁移，再共享个人技能，保留各端特例。";
+    let data = serde_json::json!([{
+        "questionItemId": r#"["request_user_input_async","call_history",0]"#,
+        "question":question, "answer":answer
+    }]);
+    let envelope =
+        format!("<send_user_message_question_reply>\n{data}\n</send_user_message_question_reply>");
+    let message = item(
+        1,
+        1,
+        ItemKind::UserMessage {
+            content: vec![ContentBlock::Text {
+                text: envelope.clone(),
+            }],
+        },
+    );
+    let reply = item(2, 1, ItemKind::AgentMessage {
+        text: "已完成优化。**Codex、Claude Code、agy 现在共用一套个人技能库**，三个客户端均已识别全部 91 个技能。\n\n**一、提示词优化效果**\n\n| 优化对象 | 优化前 | 优化后 | 降幅 |\n| --- | ---: | ---: | ---: |\n| 91 个个人技能描述 | 7,334 | 1,528 | 79% |\n| 91 个个人技能入口 | 223,357 | 93,068 | 58% |\n| 36 个工程仓库技能入口 | 77,462 | 20,313 | 74% |\n| Codex 全局提示词 | 1,288 | 626 | 51% |\n\n迁移完成后，仍可在各客户端单独配置例外。".into(),streaming:false
+    });
+    for (width, dark, name) in [
+        (1152., false, "chat-light"),
+        (1152., true, "chat-dark"),
+        (390., false, "chat-narrow"),
+    ] {
+        let mut app = loaded(&[message.clone(), reply.clone()]);
+        app.product.prefs = json!({"language":"zh","theme":if dark{"dark"}else{"light"},"chatFontSize":14.0,"sidebarCollapsed":width < 680.});
+        let mut bench = Bench::new(app, false);
+        bench.ctx = Context::new(Theme {
+            motion: 0.,
+            ..if dark { Theme::dark() } else { Theme::light() }
+        });
+        bench.target = Offscreen::with_fonts(
+            width,
+            930.,
+            SCALE,
+            &assets::fonts(&bench.page.0.product.prefs),
+        )
+        .unwrap();
+        if width < 680. {
+            // A narrow conversation is a pane in a split, not a full desktop window.
+            struct Pane(Conversation);
+            impl App for Pane {
+                fn ui(&mut self, ui: &mut Ui<'_>) {
+                    assets::set_current(&self.0.product.prefs, ui.theme().is_dark());
+                    ui.column().fill().children(|ui| self.0.conversation(ui));
+                }
+            }
+            let mut pane = Pane(std::mem::take(&mut bench.page.0));
+            for _ in 0..8 {
+                bench.ctx.frame(&mut bench.target, &mut pane);
+            }
+            bench.page.0 = pane.0;
+        } else {
+            bench.settle(24, None);
+        }
+        bench.snapshot(name);
+        let nodes = bench.ctx.accessibility().nodes;
+        for label in [question, answer] {
+            let node = nodes
+                .iter()
+                .find(|(_, n)| n.value() == Some(label))
+                .expect("visible question and response");
+            let bounds = node.1.bounds().unwrap();
+            assert!(
+                bounds.x0 >= 0. && bounds.x1 <= f64::from(width) + 1.,
+                "{bounds:?}"
+            );
+        }
+        assert!(
+            !nodes
+                .iter()
+                .any(|(_, n)| n.value().is_some_and(|s| s.contains("questionItemId")))
+        );
+    }
+    assert_eq!(
+        user_message::copy_text(&envelope),
+        format!("{question}\n{answer}")
+    );
+    for text in [
+        format!("example {envelope}"),
+        envelope.replace("call_history", ""),
+        envelope.replace("request_user_input_async", "other"),
+        envelope.replace("questionItemId", "unknown"),
+        envelope.replace("[{", "[null,{"),
+    ] {
+        assert!(user_message::answers(&text).is_none());
+        assert_eq!(user_message::copy_text(&text), text);
+    }
+}

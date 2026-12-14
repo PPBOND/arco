@@ -111,6 +111,7 @@ fn signature(timeline: &Timeline) -> Vec<(u64, usize, String)> {
                 Block::InlineImage { path, alt } => format!("image:{path}:{alt}"),
                 Block::Live(text) => format!("live:{text}"),
                 Block::User(text) => format!("user:{text}"),
+                Block::Answered(rows) => format!("answered:{rows:?}"),
                 Block::Note(text) => format!("note:{text}"),
                 Block::Notice(level, text) => format!("notice:{level:?}:{text}"),
                 Block::Thought(text) => format!("thought:{text}"),

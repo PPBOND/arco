@@ -5,6 +5,7 @@ import { cn } from "~/lib/utils";
 
 export function WorkLogRow({
   icon,
+  summary = false,
   label,
   trailing,
   expanded,
@@ -13,6 +14,7 @@ export function WorkLogRow({
   className,
 }: {
   icon?: ReactNode;
+  summary?: boolean;
   label: ReactNode;
   trailing?: ReactNode;
   expanded?: boolean;
@@ -45,7 +47,7 @@ export function WorkLogRow({
           {icon ? (
             <span className="relative w-6 shrink-0 leading-0">
               <span className="inline-block size-6 overflow-hidden align-[calc(0.5cap_-_0.75rem)]">
-                <span className="flex size-full items-center justify-center text-icon-muted">{icon}</span>
+                <span className={cn("flex size-full items-center justify-center text-icon-muted", summary && "rounded-[7px] border border-border")}>{icon}</span>
               </span>
             </span>
           ) : null}
@@ -53,7 +55,7 @@ export function WorkLogRow({
         </div>
         {trailing}
         {interactive ? (
-          <span className="flex size-4 shrink-0 items-center justify-center" aria-hidden>
+          <span className={cn("flex size-4 shrink-0 items-center justify-center", summary && "order-first")} aria-hidden>
             <ChevronRightIcon
               className={cn(
                 "size-3 shrink-0 text-icon-muted opacity-70 transition-transform duration-200",

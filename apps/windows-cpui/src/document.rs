@@ -101,6 +101,7 @@ pub enum Block<I = Rc<RefCell<Picture>>> {
     },
     Paragraph(ParagraphRuns, f32),
     User(String),
+    Answered(Vec<crate::user_message::Answer>),
     CodeHeader(String, String),
     Highlighted(Vec<Run>),
     /// The control under a long settled code block: the number of lines it hides, or 0 once
@@ -624,6 +625,7 @@ pub(crate) fn localize(block: PreparedBlock) -> Block {
         }
         Block::Paragraph(runs, size) => Block::Paragraph(runs, size),
         Block::User(text) => Block::User(text),
+        Block::Answered(rows) => Block::Answered(rows),
         Block::CodeHeader(language, text) => Block::CodeHeader(language, text),
         Block::Highlighted(runs) => Block::Highlighted(runs),
         Block::CodeFold(hidden) => Block::CodeFold(hidden),
@@ -779,7 +781,10 @@ pub(crate) fn prepare(kind: ItemKind) -> Vec<PreparedBlock> {
             context
                 .into_iter()
                 .chain(content.into_iter().map(|part| match part {
-                    ContentBlock::Text { text } => Block::User(text),
+                    ContentBlock::Text { text } => match crate::user_message::answers(&text) {
+                        Some(rows) => Block::Answered(rows),
+                        None => Block::User(text),
+                    },
                     ContentBlock::Image {
                         mime_type,
                         data,

@@ -94,6 +94,7 @@ fn detach(block: Block) -> crate::document::PreparedBlock {
         }
         Block::Paragraph(runs, size) => Block::Paragraph(runs, size),
         Block::User(text) => Block::User(text),
+        Block::Answered(rows) => Block::Answered(rows),
         Block::CodeHeader(language, text) => Block::CodeHeader(language, text),
         Block::Highlighted(runs) => Block::Highlighted(runs),
         Block::CodeFold(hidden) => Block::CodeFold(hidden),
@@ -302,6 +303,14 @@ fn visit_cells(
         }
         Block::Live(text) => visit(0, text.trim_end_matches(['\r', '\n'])),
         Block::User(text) => visit(0, &crate::user_message::visible_text(text)),
+        Block::Answered(rows) => {
+            for (i, row) in rows.iter().enumerate() {
+                if !row.question.is_empty() {
+                    visit(i * 2, &row.question);
+                }
+                visit(i * 2 + 1, &row.answer);
+            }
+        }
         Block::Note(text) | Block::Formula(text) => visit(0, text),
         Block::Notice(_, text) => visit(0, &crate::single_line(text)),
         Block::Thought(text) if thought => visit(0, text),
@@ -325,7 +334,13 @@ impl SelectionCells {
             visit_cells(&row.block, false, &mut scratch, |cell, text| {
                 if let Some((ordinal, part)) = previous {
                     if (ordinal, part) == (row.ordinal, row.part) {
-                        result.text.push('\t');
+                        result
+                            .text
+                            .push(if matches!(row.block.content(), Block::Answered(_)) {
+                                '\n'
+                            } else {
+                                '\t'
+                            });
                     } else if ordinal != row.ordinal
                         || !row
                             .block
@@ -670,7 +685,11 @@ impl Timeline {
                     };
                     if let Some((ordinal, part)) = previous {
                         if (ordinal, part) == (row.ordinal, row.part) {
-                            text.push('\t');
+                            text.push(if matches!(row.block.content(), Block::Answered(_)) {
+                                '\n'
+                            } else {
+                                '\t'
+                            });
                         } else if ordinal != row.ordinal
                             || !row
                                 .block
@@ -781,6 +800,10 @@ impl Timeline {
                 Block::Highlighted(runs) => count_runs(runs),
                 Block::Table(cells, _) => cells.iter().map(|runs| count_runs(runs)).sum(),
                 Block::User(text) | Block::Live(text) => count(text),
+                Block::Answered(rows) => rows
+                    .iter()
+                    .map(|r| count(&r.question) + count(&r.answer))
+                    .sum(),
                 _ => 0,
             };
             if occurrence < found {

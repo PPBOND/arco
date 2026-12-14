@@ -29,6 +29,15 @@ pub(crate) fn markup_with_line<R>(
     line: f32,
     draw: impl FnOnce(&mut Ui<'_>) -> R,
 ) -> R {
+    // With no list or quote there is no indent budget to measure. The
+    // parent already constrains the row, including in a narrow split.
+    if layout.path.is_empty() {
+        return ui
+            .column()
+            .w_fill()
+            .pt(layout.before.unwrap_or(0.) + layout.inner_before)
+            .children(draw);
+    }
     let theme = ui.theme();
     let mut quiet = theme;
     quiet.foreground = theme.muted_foreground;

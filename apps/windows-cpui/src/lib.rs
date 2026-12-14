@@ -2086,6 +2086,7 @@ fn paint_block_sized(
                 return Some(PaintAction::Link(link));
             }
         }
+        Block::Answered(rows) => user_message::answered_card(ui, rows, None),
         Block::User(text) => {
             return user_message::bubble(ui, text, size, font, None).map(PaintAction::Link);
         }

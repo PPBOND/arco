@@ -54,6 +54,13 @@ fn block(budget: &mut Budget, mut block: &Block) -> Option<()> {
                 runs(budget, cell)?;
             }
         }
+        Block::Answered(rows) => {
+            slots::<crate::user_message::Answer>(budget, rows.capacity())?;
+            for row in rows {
+                budget.string(&row.question)?;
+                budget.string(&row.answer)?;
+            }
+        }
         Block::CodeHeader(language, text) => {
             budget.string(language)?;
             budget.string(text)?;

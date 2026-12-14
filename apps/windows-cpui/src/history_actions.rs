@@ -398,7 +398,7 @@ fn message_row(
                             .iter()
                             .filter_map(|part| {
                                 if let ContentBlock::Text { text } = part {
-                                    Some(text.as_str())
+                                    Some(crate::user_message::copy_text(text))
                                 } else {
                                     None
                                 }

@@ -644,19 +644,23 @@ html[data-code-wrap="true"] .code-wrap-line {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
-.chat-markdown-table {
-  overflow-x: auto;
-  border: 1px solid var(--border);
-  border-radius: 0.5rem;
+.chat-answer {
+  color: color-mix(in srgb, var(--foreground) 88%, var(--background));
 }
-/* The prose `overflow-wrap: anywhere` would let a column shrink to one character, and CJK text
-   breaks between any two characters anyway, so every column keeps a short phrase's width and a
-   table that cannot fit scrolls instead. */
+.chat-answer .chat-markdown {
+  line-height: 1.7;
+}
+.chat-markdown-table {
+  max-width: 100%;
+  overflow-x: auto;
+  scrollbar-width: thin;
+}
+/* Short tables keep related columns together. Wide tables scroll within the message. */
 .chat-markdown table {
-  width: 100%;
+  width: fit-content;
   border-collapse: collapse;
   overflow-wrap: normal;
-  font-size: var(--chat-code-size, 0.9em);
+  font-size: 0.94em;
 }
 .chat-math-inline {
   position: relative;
@@ -699,10 +703,23 @@ html[data-code-wrap="true"] .code-wrap-line {
 .chat-markdown th,
 .chat-markdown td {
   min-width: 6em;
-  padding: 0.4rem 0.75rem;
+  padding: 0.5rem 0.75rem;
   text-align: start;
   vertical-align: top;
-  border-bottom: 1px solid var(--border);
+  font-variant-numeric: tabular-nums;
+  border-bottom: 1px solid color-mix(in srgb, var(--border) 65%, transparent);
+}
+.chat-markdown :is(th, td):first-child {
+  padding-inline-start: 0;
+}
+@media (max-width: 480px) {
+  .chat-markdown :is(th, td) {
+    padding-inline: 0.45rem;
+    text-wrap: balance;
+  }
+  .chat-markdown :is(th, td):last-child {
+    padding-inline-end: 0;
+  }
 }
 .chat-markdown td code {
   white-space: nowrap;
@@ -711,8 +728,12 @@ html[data-code-wrap="true"] .code-wrap-line {
   border-bottom: 0;
 }
 .chat-markdown th {
-  font-weight: 600;
-  background: var(--muted);
+  font-weight: 500;
+  color: color-mix(in srgb, var(--foreground) 70%, var(--background));
+  border-bottom-color: var(--border);
+}
+.chat-markdown tbody tr:hover {
+  background: color-mix(in srgb, var(--muted) 60%, transparent);
 }
 .chat-markdown mark,
 .search-snippet mark {

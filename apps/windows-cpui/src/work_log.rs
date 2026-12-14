@@ -967,7 +967,15 @@ pub(crate) fn group(
         hint: None,
         name: &label,
         shown: &label,
-        icon: "layers",
+        icon: if stats.commands > 0 {
+            "square-terminal"
+        } else if stats.edits > 0 {
+            "file-pen"
+        } else if stats.web > 0 {
+            "globe"
+        } else {
+            "layers"
+        },
         spinning: false,
         icon_color: crate::work_header::token(if stats.failed > 0 {
             "error"
@@ -977,23 +985,19 @@ pub(crate) fn group(
         expanded: Some(expanded),
         clock: None,
     }
-    .show(
-        ui,
-        |ui| {
-            ui.rich_text::<()>(|rich| {
-                for (text, color, mono) in &parts {
-                    let span = rich.text(text).text_color(*color);
-                    if *mono {
-                        span.mono().text_size(12.).tabular_nums(true);
-                    }
+    .summary(ui, |ui| {
+        ui.rich_text::<()>(|rich| {
+            for (text, color, mono) in &parts {
+                let span = rich.text(text).text_color(*color);
+                if *mono {
+                    span.mono().text_size(12.).tabular_nums(true);
                 }
-            })
-            .text_size(14.)
-            .line_height(22.75)
-            .w_fill()
-            .truncate();
-        },
-        |_| {},
-    )
+            }
+        })
+        .text_size(14.)
+        .line_height(22.75)
+        .w_fill()
+        .truncate();
+    })
     .clicked()
 }

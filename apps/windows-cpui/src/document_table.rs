@@ -179,10 +179,7 @@ fn widths(preferred: &[f32], minimum: f32, available: f32) -> Vec<f32> {
         return Vec::new();
     }
     if total <= available {
-        preferred
-            .iter()
-            .map(|width| width + (available - total) / count)
-            .collect()
+        preferred.to_vec()
     } else {
         let room = (available - minimum * count).max(0.);
         let excess = total - minimum * count;
@@ -353,9 +350,6 @@ pub(crate) fn row(
         .px(1)
         .pt(if first { 1. } else { 0. })
         .pb(1)
-        .bg(assets::color(&palette["border"]))
-        .rounded_t(if first { 8. } else { 0. })
-        .rounded_b(if last { 8. } else { 0. })
         .clip_children()
         .children(|ui| {
             let (_, response) = ui
@@ -375,9 +369,7 @@ pub(crate) fn row(
                         .w(content_width)
                         .gap(0)
                         .items_stretch()
-                        .bg(if header { muted } else { background })
-                        .rounded_t(if first { 7. } else { 0. })
-                        .rounded_b(if last { 7. } else { 0. })
+                        .bg(background)
                         // A body row under the pointer is tinted, so the eye keeps its line
                         // across wide columns.
                         .when(!header, |row| {
@@ -410,21 +402,40 @@ pub(crate) fn row(
                             }
                         });
                 });
-            let actual = ui.scroll_offset(&response);
-            let previous = f32::from_bits(layout.observed.load(Ordering::Relaxed));
-            let mut state = layout.table.state.lock().unwrap();
-            let laid_out = ui.scroll_metrics(&response).is_some();
-            if laid_out && previous.is_finite() && (actual - previous).abs() > 0.1 {
-                state.offset = actual;
-                ui.request_repaint();
+            // Keep a stable viewport while individual cells finish measuring.
+            // Only a table that actually overflows needs shared scroll state.
+            if content_width > available + 0.5 {
+                let actual = ui.scroll_offset(&response);
+                let previous = f32::from_bits(layout.observed.load(Ordering::Relaxed));
+                let mut state = layout.table.state.lock().unwrap();
+                let laid_out = ui.scroll_metrics(&response).is_some();
+                if laid_out && previous.is_finite() && (actual - previous).abs() > 0.1 {
+                    state.offset = actual;
+                    ui.request_repaint();
+                }
+                if !laid_out || (actual - state.offset).abs() > 0.1 {
+                    ui.set_scroll_offset(&response, state.offset);
+                }
+                layout
+                    .observed
+                    .store(state.offset.to_bits(), Ordering::Relaxed);
+                drop(state);
             }
-            if !laid_out || (actual - state.offset).abs() > 0.1 {
-                ui.set_scroll_offset(&response, state.offset);
+            if !last {
+                let border = assets::color(&palette["border"]);
+                ui.row()
+                    .absolute()
+                    .left(1)
+                    .bottom(0)
+                    .w(content_width.min(available))
+                    .h(1)
+                    .bg(if header {
+                        border
+                    } else {
+                        assets::color(&palette["background"]).mix(border, 0.64)
+                    })
+                    .children(|_| {});
             }
-            layout
-                .observed
-                .store(state.offset.to_bits(), Ordering::Relaxed);
-            drop(state);
             if !first {
                 return;
             }
@@ -449,8 +460,8 @@ pub(crate) fn row(
 mod tests {
     use super::*;
     #[test]
-    fn columns_share_the_available_width_keep_six_em_minima_and_scroll_when_they_cannot_fit() {
-        assert_eq!(widths(&[120., 240.], 100., 400.), [140., 260.]);
+    fn columns_fit_the_content_keep_six_em_minima_and_scroll_when_they_cannot_fit() {
+        assert_eq!(widths(&[120., 240.], 100., 400.), [120., 240.]);
         assert_eq!(widths(&[120., 240.], 100., 270.), [108.75, 161.25]);
         assert_eq!(widths(&[120., 240.], 100., 180.), [100., 100.]);
         assert!(widths(&[], 100., 180.).is_empty());

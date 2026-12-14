@@ -1,4 +1,4 @@
-import { ArrowDownIcon, LayersIcon } from "~/components/icons";
+import { ArrowDownIcon, FilePenIcon, GlobeIcon, LayersIcon, TerminalIcon } from "~/components/icons";
 import { Fragment, memo, type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ContentBlock, Item, ItemOf, RewindFilesResult } from "~/api/types";
 import { type MessageKey, type Translate, useT } from "~/i18n";
@@ -453,28 +453,39 @@ function plural(t: Translate, n: number, one: MessageKey, many: MessageKey) {
   return n === 1 ? t(one) : t(many, { n });
 }
 
-function workSummary(items: Item[], t: Translate): ReactNode[] {
-  const tools = items.filter((item): item is ItemOf<"tool_call"> => item.type === "tool_call");
-  const count = (kinds: string[]) => tools.filter((tool) => kinds.includes(tool.kind)).length;
-  const read = count(["read", "search"]);
-  const edits = tools.filter((tool) => ["edit", "delete", "move"].includes(tool.kind));
-  const commands = count(["execute"]);
-  const web = count(["fetch", "mcp"]);
-  let additions = 0;
-  let deletions = 0;
-  for (const tool of edits) {
-    const stats = diffStats(tool.content);
-    additions += stats.additions;
-    deletions += stats.deletions;
+function workSummary(items: Item[], live: boolean, t: Translate) {
+  const count = live ? items.length - 1 : items.length;
+  let failed = 0, read = 0, edits = 0, commands = 0, web = 0, additions = 0, deletions = 0;
+  for (let i = 0; i < count; i++) {
+    const tool = items[i]!;
+    if (tool.type !== "tool_call") continue;
+    if (tool.status === "failed") failed++;
+    if (tool.kind === "execute") commands++;
+    else if (tool.kind === "read" || tool.kind === "search") read++;
+    else if (tool.kind === "fetch" || tool.kind === "mcp") web++;
+    else if (tool.kind === "edit" || tool.kind === "delete" || tool.kind === "move") {
+      edits++;
+      if (!live) {
+        const stats = diffStats(tool.content);
+        additions += stats.additions;
+        deletions += stats.deletions;
+      }
+    }
   }
-  const parts: ReactNode[] = [plural(t, items.length, "group.workedOne", "group.worked")];
-  const failure = failureSummary(items, t);
-  if (failure) parts.push(failure);
-  if (read) parts.push(plural(t, read, "group.readOne", "group.read"));
-  if (edits.length)
-    parts.push(
+  const Icon = commands ? TerminalIcon : edits ? FilePenIcon : web ? GlobeIcon : LayersIcon;
+  const parts: ReactNode[] = [live
+    ? plural(t, count, "group.completedOne", "group.completed")
+    : plural(t, count, "group.workedOne", "group.worked")];
+  if (failed) parts.push(
+    <span key="failed" className="text-destructive-foreground">
+      {plural(t, failed, "group.failedOne", "group.failed")}
+    </span>,
+  );
+  if (!live) {
+    if (read) parts.push(plural(t, read, "group.readOne", "group.read"));
+    if (edits) parts.push(
       <span key="edits">
-        {plural(t, edits.length, "group.editedOne", "group.edited")}
+        {plural(t, edits, "group.editedOne", "group.edited")}
         {additions + deletions > 0 ? (
           <span className="ms-1 font-mono text-xs tabular-nums">
             (<span className="text-diff-addition-foreground">+{additions}</span>{" "}
@@ -483,28 +494,10 @@ function workSummary(items: Item[], t: Translate): ReactNode[] {
         ) : null}
       </span>,
     );
-  if (commands) parts.push(plural(t, commands, "group.ranOne", "group.ran"));
-  if (web) parts.push(plural(t, web, "group.webOne", "group.web"));
-  return parts;
-}
-
-function failedCount(items: Item[]) {
-  return items.filter((item) => item.type === "tool_call" && item.status === "failed").length;
-}
-
-/** The icon keeps a failure visible even where a narrow row truncates the count. */
-function groupIcon(failed: number) {
-  return <LayersIcon className={cn("size-4", failed > 0 && "text-error")} />;
-}
-
-function failureSummary(items: Item[], t: Translate): ReactNode {
-  const failed = failedCount(items);
-  if (!failed) return null;
-  return (
-    <span key="failed" className="text-destructive-foreground">
-      {plural(t, failed, "group.failedOne", "group.failed")}
-    </span>
-  );
+    if (commands) parts.push(plural(t, commands, "group.ranOne", "group.ran"));
+    if (web) parts.push(plural(t, web, "group.webOne", "group.web"));
+  }
+  return { Icon, failed, parts };
 }
 
 function GroupItems({ items, threadId }: { items: Item[]; threadId: string }) {
@@ -538,42 +531,13 @@ const WorkGroup = memo(function WorkGroup({ items, live, threadId }: { items: It
     );
   }
 
-  if (live) {
-    const done = items.slice(0, -1);
-    const current = items.at(-1)!;
-    const failure = failureSummary(done, t);
-    return (
-      <div data-work-group="live">
-        <WorkLogRow
-          icon={groupIcon(failedCount(done))}
-          expanded={open}
-          onToggle={() => setOpen(!open)}
-          label={
-            <span className="text-secondary-label">
-              {plural(t, done.length, "group.completedOne", "group.completed")}
-              {failure ? (
-                <>
-                  <span className="text-muted-foreground/60"> · </span>
-                  {failure}
-                </>
-              ) : null}
-            </span>
-          }
-        >
-          {open ? <GroupItems items={done} threadId={threadId} /> : null}
-        </WorkLogRow>
-        <div data-item-id={current.id}>
-          <ItemView item={current} threadId={threadId} />
-        </div>
-      </div>
-    );
-  }
-
-  const parts = workSummary(items, t);
+  const { Icon, failed, parts } = workSummary(items, live, t);
+  const current = live ? items.at(-1) : undefined;
   return (
-    <div data-work-group="done">
+    <div data-work-group={live ? "live" : "done"}>
       <WorkLogRow
-        icon={groupIcon(failedCount(items))}
+        summary
+        icon={<Icon className={cn("size-3.5", failed > 0 && "text-error")} />}
         expanded={open}
         onToggle={() => setOpen(!open)}
         label={
@@ -587,8 +551,13 @@ const WorkGroup = memo(function WorkGroup({ items, live, threadId }: { items: It
           </span>
         }
       >
-        {open ? <GroupItems items={items} threadId={threadId} /> : null}
+        {open ? <GroupItems items={live ? items.slice(0, -1) : items} threadId={threadId} /> : null}
       </WorkLogRow>
+      {current && (
+        <div data-item-id={current.id}>
+          <ItemView item={current} threadId={threadId} />
+        </div>
+      )}
     </div>
   );
 });
