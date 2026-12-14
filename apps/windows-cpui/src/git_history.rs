@@ -263,7 +263,7 @@ impl History {
             self.error = "The history response has no snapshot.".into();
             return;
         };
-        if start != request.start || start % PAGE != 0 {
+        if start != request.start || !start.is_multiple_of(PAGE) {
             self.error = "The history response does not match its requested page.".into();
             return;
         }

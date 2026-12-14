@@ -431,10 +431,10 @@ impl Conversation {
                     });
                 }
                 let mut metadata = Vec::new();
-                if agent.rate_limits_external {
-                    if let Some(source) = &agent.rate_limits_source {
-                        metadata.push(source.clone());
-                    }
+                if agent.rate_limits_external
+                    && let Some(source) = &agent.rate_limits_source
+                {
+                    metadata.push(source.clone());
                 }
                 if let Some(updated) = agent.rate_limits_updated_at {
                     let age = now.saturating_sub(updated);
@@ -444,10 +444,10 @@ impl Conversation {
                         assets::t("usage.updated").replace("{time}", &limit_span(age))
                     });
                 }
-                if !agent.rate_limits_external {
-                    if let Some(provider) = &agent.auth.provider {
-                        metadata.push(assets::t("usage.viaLocal").replace("{provider}", provider));
-                    }
+                if !agent.rate_limits_external
+                    && let Some(provider) = &agent.auth.provider
+                {
+                    metadata.push(assets::t("usage.viaLocal").replace("{provider}", provider));
                 }
                 if !metadata.is_empty() {
                     ui.text(metadata.join(" · ")).text_sm().muted().w_fill();

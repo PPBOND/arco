@@ -148,12 +148,11 @@ pub fn remember(
         set(danger, &option.id, None);
         if let Some(project) = project
             && let Some(projects) = memory.get_mut("dangerByProject")
+            && let Some(options) = projects.get_mut(&project)
         {
-            if let Some(options) = projects.get_mut(&project) {
-                set(options, &option.id, None);
-                if options.as_object().is_some_and(Map::is_empty) {
-                    object(projects).remove(&project);
-                }
+            set(options, &option.id, None);
+            if options.as_object().is_some_and(Map::is_empty) {
+                object(projects).remove(&project);
             }
         }
         let generic = object(memory).entry("options").or_insert_with(|| json!({}));
@@ -468,10 +467,10 @@ mod tests {
             "",
         );
         assert_eq!(
-            saved(&prefs, "agent", r"\\?\c:\work", &[mode.clone()])["mode"],
+            saved(&prefs, "agent", r"\\?\c:\work", std::slice::from_ref(&mode))["mode"],
             "bypass"
         );
-        assert!(saved(&prefs, "agent", r"C:\Other", &[mode.clone()]).is_empty());
+        assert!(saved(&prefs, "agent", r"C:\Other", std::slice::from_ref(&mode)).is_empty());
         prefs["agentOptions"] =
             remember(&prefs, "agent", r"C:\Work", &mode, "safe", Some("safe"), "");
         assert!(saved(&prefs, "agent", r"C:\Work", &[mode]).is_empty());

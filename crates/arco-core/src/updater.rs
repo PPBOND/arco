@@ -147,10 +147,10 @@ fn github_client() -> Result<reqwest::Client> {
 pub async fn release_notes(version: &str) -> Option<String> {
     static CACHE: std::sync::Mutex<Option<(String, String)>> = std::sync::Mutex::new(None);
     let version = normalize_version(version).to_owned();
-    if let Some((cached, notes)) = CACHE.lock().unwrap().as_ref() {
-        if *cached == version {
-            return Some(notes.clone());
-        }
+    if let Some((cached, notes)) = CACHE.lock().unwrap().as_ref()
+        && *cached == version
+    {
+        return Some(notes.clone());
     }
     let fetch = async {
         let response = github_client()
@@ -397,7 +397,9 @@ mod tests {
         let tricky = "## What's new\r\n- Run it:\r\n```sh\r\n# example\r\necho '<details>'\r\n```\r\n- See https://github.com/o/r/compare/a...b for the diff.\r\n### Downloads\r\n- setup.exe\r\n## Other\r\n- skipped";
         assert_eq!(
             release_highlights(tricky).as_deref(),
-            Some("- Run it:\n```sh\n# example\necho '<details>'\n```\n- See https://github.com/o/r/compare/a...b for the diff.")
+            Some(
+                "- Run it:\n```sh\n# example\necho '<details>'\n```\n- See https://github.com/o/r/compare/a...b for the diff."
+            )
         );
         assert_eq!(
             release_highlights(
@@ -406,8 +408,7 @@ mod tests {
             .as_deref(),
             Some("- one")
         );
-        let unfilled =
-            "## What's changed\n\n<!-- List the user-visible changes here. -->\n\n## Downloads\n| a | b |";
+        let unfilled = "## What's changed\n\n<!-- List the user-visible changes here. -->\n\n## Downloads\n| a | b |";
         assert_eq!(release_highlights(unfilled), None);
         let chinese = "## 更新内容\n\n- 修复会话切换。\n\n## 下载\n- 安装包";
         assert_eq!(

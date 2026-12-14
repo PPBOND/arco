@@ -1,11 +1,11 @@
 use std::collections::BTreeMap;
 
-use arco_agent_api::{jsonrpc::Id, ItemDraft, Result};
+use arco_agent_api::{ItemDraft, Result, jsonrpc::Id};
 use arco_proto::{
     InteractionRequest, ItemKind, PermissionOption, PermissionOptionKind, Question, QuestionChoice,
     RequestBody, RequestResolution,
 };
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 
 use crate::{
     bad_request,

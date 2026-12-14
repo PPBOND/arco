@@ -10,10 +10,10 @@ use std::{collections::HashMap, ops::Range};
 use arco_agent_api::Result;
 use arco_proto::rpc::{GitLogResult, GitLogScope, GitRefKind, GitRefLabel};
 use gix::{
+    ObjectId,
     bstr::ByteSlice,
     refs::{Category, TargetRef},
     traverse::commit::{self as walk, Info},
-    ObjectId,
 };
 use sha2::{Digest, Sha256};
 
@@ -70,7 +70,7 @@ pub(super) fn snapshot(repo: &gix::Repository, scope: GitLogScope) -> Result<Str
             TargetRef::Symbolic(name) => hash.update(name.as_bstr()),
         }
     }
-    Ok(format!("{:x}", hash.finalize())[..32].to_owned())
+    Ok(faster_hex::hex_string(&hash.finalize())[..32].to_owned())
 }
 
 /// Labels for every branch, remote branch and tag that points at a commit, plus a detached HEAD.
@@ -200,10 +200,10 @@ impl Walk {
             self.ids.push(info.id);
             added += 1;
         }
-        if self.ids.len() >= ROW_LIMIT {
-            if let Some(mut commits) = self.commits.take() {
-                self.truncated = commits.next().is_some();
-            }
+        if self.ids.len() >= ROW_LIMIT
+            && let Some(mut commits) = self.commits.take()
+        {
+            self.truncated = commits.next().is_some();
         }
         Ok(())
     }

@@ -1,6 +1,5 @@
 use cpui::{AppControl, Bitmap, Options, Waker, Window};
 use std::{
-    io::Cursor,
     path::Path,
     sync::{Arc, Weak, mpsc},
 };
@@ -146,14 +145,11 @@ impl Shell {
         let Some(menu) = self.menu.take() else {
             return Ok(());
         };
-        let mut reader = png::Decoder::new(Cursor::new(include_bytes!(
+        let tray = resvg::tiny_skia::Pixmap::decode_png(include_bytes!(
             "../../desktop/src-tauri/icons/32x32.png"
-        )))
-        .read_info()?;
-        let mut rgba = vec![0; reader.output_buffer_size().unwrap_or(4096)];
-        let info = reader.next_frame(&mut rgba)?;
-        rgba.truncate(info.buffer_size());
-        let icon = tray_icon::Icon::from_rgba(rgba, info.width, info.height)?;
+        ))?;
+        let (width, height) = (tray.width(), tray.height());
+        let icon = tray_icon::Icon::from_rgba(crate::assets::straight_rgba(tray), width, height)?;
         self._tray = Some(
             TrayIconBuilder::new()
                 .with_tooltip(crate::desktop_state::instance_title(
@@ -211,12 +207,12 @@ impl Shell {
             .unwrap_or_default()
     }
     pub fn remove_notification(&self, id: &str) {
-        if let Some(Ok(notifications)) = &self.notifications {
-            if notifications.tickets.cancel(id) {
-                let _ = notifications
-                    .sender
-                    .send(NotificationCommand::Remove(id.into()));
-            }
+        if let Some(Ok(notifications)) = &self.notifications
+            && notifications.tickets.cancel(id)
+        {
+            let _ = notifications
+                .sender
+                .send(NotificationCommand::Remove(id.into()));
         }
     }
     pub fn set_language(&mut self, language: &'static str) {
@@ -473,13 +469,8 @@ pub fn options() -> Options {
     .centered()
     .decorations(false)
     .app_id("io.github.eveningstudy.arco")
-    .icon(
-        Bitmap::from_png(include_bytes!("../../desktop/src-tauri/icons/128x128.png"))
-            .expect("bundled icon"),
-    )
-    .font(cpui::FontSpec::Bytes(include_bytes!(
-        "../../../.orchestra/cpui-sdk/assets/fonts/Inter-Regular.ttf"
-    )))
+    .icon(Bitmap::from_png(crate::assets::APP_MARK).expect("bundled icon"))
+    .font(cpui::FontSpec::Bytes(crate::assets::INTER_REGULAR))
     .locale(crate::assets::locale(&serde_json::Value::Null))
 }
 

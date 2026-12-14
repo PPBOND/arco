@@ -23,6 +23,12 @@ pub mod workspace;
 
 pub use service::{Core, WindowTheme};
 
+/// Lowercase SHA-256 used by persisted file names and content fingerprints.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    faster_hex::hex_string(&Sha256::digest(bytes))
+}
+
 fn internal(error: impl std::fmt::Display) -> AgentError {
     AgentError::new(ErrorCode::Internal, error.to_string())
 }

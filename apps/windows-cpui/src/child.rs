@@ -143,8 +143,7 @@ impl Directory {
     fn refresh(
         &mut self,
         parent: &str,
-        clock: u64,
-        generation: u64,
+        (clock, generation): (u64, u64),
         started: u64,
         changes: &HashMap<String, u64>,
         catalog: &[arco_proto::ThreadSummary],
@@ -429,16 +428,15 @@ impl Conversation {
         if let ThreadEvent::Summary { thread } = &event {
             self.upsert(vec![thread.clone()]);
         }
-        if let ThreadEvent::ItemAdded { item } | ThreadEvent::ItemUpdated { item } = &event {
-            if let arco_proto::ItemKind::Request(request) = &item.kind
-                && request.resolution.is_some()
-            {
-                self.child
-                    .clear_error(ErrorKind::Response(request.request_id.clone()));
-                self.product
-                    .question_drafts
-                    .remove(&(self.child.id.clone(), item.id.clone()));
-            }
+        if let ThreadEvent::ItemAdded { item } | ThreadEvent::ItemUpdated { item } = &event
+            && let arco_proto::ItemKind::Request(request) = &item.kind
+            && request.resolution.is_some()
+        {
+            self.child
+                .clear_error(ErrorKind::Response(request.request_id.clone()));
+            self.product
+                .question_drafts
+                .remove(&(self.child.id.clone(), item.id.clone()));
         }
         if self.child.event(seq, event) {
             self.reload_child();
@@ -719,8 +717,7 @@ impl Conversation {
         if let Some(parent) = &self.child.list {
             self.child.directory.refresh(
                 parent,
-                self.product.catalog_clock,
-                self.generation,
+                (self.product.catalog_clock, self.generation),
                 self.child.directory_started,
                 &self.product.catalog_changes,
                 &self.catalog,
@@ -835,8 +832,7 @@ impl Conversation {
                 let parent = parent.clone();
                 self.child.directory.refresh(
                     &parent,
-                    self.product.catalog_clock,
-                    self.generation,
+                    (self.product.catalog_clock, self.generation),
                     self.child.directory_started,
                     &self.product.catalog_changes,
                     &self.catalog,
@@ -979,6 +975,7 @@ impl Conversation {
                 let actions = &child.timeline.actions;
                 let rows = &child.timeline.rows;
                 let caps = crate::history_actions::Caps {
+                    has_more: child.has_more,
                     running: work_projection::running(summary),
                     ..Default::default()
                 };
@@ -1047,22 +1044,14 @@ impl Conversation {
                                     PaintAction::Link(target) => link = Some(target),
                                 }
                             }
-                            if let work_projection::Visible::Item { ordinal, .. } = visible {
-                                if rows
+                            if let work_projection::Visible::Item { ordinal, .. } = visible
+                                && rows
                                     .get(position + 1)
                                     .is_none_or(|next| next.ordinal != ordinal)
-                                {
-                                    let _ = crate::history_actions::row_with_message(
-                                        ui,
-                                        actions,
-                                        projection,
-                                        ordinal,
-                                        child.has_more,
-                                        &caps,
-                                        0.,
-                                        &body,
-                                    );
-                                }
+                            {
+                                let _ = crate::history_actions::row_with_message(
+                                    ui, actions, projection, ordinal, &caps, 0., &body,
+                                );
                             }
                             if at + 1 == projection.len() + more {
                                 ui.column().h(32).children(|_| {});

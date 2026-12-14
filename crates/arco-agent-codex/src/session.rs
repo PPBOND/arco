@@ -5,22 +5,22 @@ use std::{
 };
 
 use arco_agent_api::{
-    async_trait, jsonrpc::Id, output_speed, AgentError, EventSink, ItemDraft, Result, Session,
-    SessionEvent, WireLog,
+    AgentError, EventSink, ItemDraft, Result, Session, SessionEvent, WireLog, async_trait,
+    jsonrpc::Id, output_speed,
 };
 use arco_proto::{
-    rpc::ErrorCode, ConfigOption, ContentBlock, ItemKind, RateLimit, RequestResolution,
-    ThreadStatus, ThreadUsage, ToolContent,
+    ConfigOption, ContentBlock, ItemKind, RateLimit, RequestResolution, ThreadStatus, ThreadUsage,
+    ToolContent, rpc::ErrorCode,
 };
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::sync::Mutex as AsyncMutex;
 
 use crate::{
-    bad_request,
-    catalog::{approval_value, Catalog},
+    App, bad_request,
+    catalog::{Catalog, approval_value},
     interaction::{self, Pending},
     mapping::{self, array, string},
-    transport_error, unavailable, App,
+    transport_error, unavailable,
 };
 
 pub(crate) struct Live {
@@ -383,28 +383,27 @@ impl Live {
         if state.closed || self.sink.is_closed() {
             return false;
         }
-        if method == "item/commandExecution/requestApproval" && params["command"].is_null() {
-            if let ItemKind::Request(request) = &mut pending.item.kind {
-                let item = request
-                    .call_id
-                    .as_deref()
-                    .and_then(|id| state.items.get(id));
-                if let Some(ItemDraft {
-                    kind: ItemKind::ToolCall(tool),
+        if method == "item/commandExecution/requestApproval"
+            && params["command"].is_null()
+            && let ItemKind::Request(request) = &mut pending.item.kind
+        {
+            let item = request
+                .call_id
+                .as_deref()
+                .and_then(|id| state.items.get(id));
+            if let Some(ItemDraft {
+                kind: ItemKind::ToolCall(tool),
+                ..
+            }) = item
+                && let Some(ToolContent::Terminal {
+                    command: Some(command),
                     ..
-                }) = item
-                {
-                    if let Some(ToolContent::Terminal {
-                        command: Some(command),
-                        ..
-                    }) = tool.content.first()
-                    {
-                        request.detail = Some(match request.detail.take() {
-                            Some(reason) => format!("{reason}\n\n{command}"),
-                            None => command.clone(),
-                        });
-                    }
-                }
+                }) = tool.content.first()
+            {
+                request.detail = Some(match request.detail.take() {
+                    Some(reason) => format!("{reason}\n\n{command}"),
+                    None => command.clone(),
+                });
             }
         }
         self.emit(SessionEvent::Item(pending.item.clone()));
@@ -518,12 +517,11 @@ impl Live {
                 if let Some(item) = state
                     .items
                     .get_mut(params["itemId"].as_str().unwrap_or_default())
+                    && let ItemKind::ToolCall(tool) = &mut item.kind
                 {
-                    if let ItemKind::ToolCall(tool) = &mut item.kind {
-                        tool.locations = mapping::locations(&params["changes"]);
-                        tool.content = mapping::diffs(&params["changes"]);
-                        self.emit(SessionEvent::Item(item.clone()));
-                    }
+                    tool.locations = mapping::locations(&params["changes"]);
+                    tool.content = mapping::diffs(&params["changes"]);
+                    self.emit(SessionEvent::Item(item.clone()));
                 }
             }
             "item/plan/delta" => {
@@ -593,13 +591,13 @@ impl Live {
 
     fn item_update(&self, state: &mut State, raw: &Value, turn: Option<&str>, started: bool) {
         let Some(mut item) = mapping::item(raw, turn, started) else {
-            if !started && raw["type"] == "agentMessage" {
-                if let Some(mut item) = raw["id"].as_str().and_then(|id| state.items.remove(id)) {
-                    if let ItemKind::AgentMessage { streaming, .. } = &mut item.kind {
-                        *streaming = false;
-                        self.emit(SessionEvent::Item(item));
-                    }
-                }
+            if !started
+                && raw["type"] == "agentMessage"
+                && let Some(mut item) = raw["id"].as_str().and_then(|id| state.items.remove(id))
+                && let ItemKind::AgentMessage { streaming, .. } = &mut item.kind
+            {
+                *streaming = false;
+                self.emit(SessionEvent::Item(item));
             }
             return;
         };
@@ -848,18 +846,17 @@ impl Session for Live {
             self.emit(SessionEvent::Usage(state.usage.clone()));
             state.active.clone()
         };
-        if let Some(turn) = active {
-            if let Err(error) = self
+        if let Some(turn) = active
+            && let Err(error) = self
                 .app
                 .call(
                     "turn/interrupt",
                     json!({"threadId": self.id, "turnId": turn}),
                 )
                 .await
-            {
-                self.state.lock().unwrap().cancelling = false;
-                return Err(error);
-            }
+        {
+            self.state.lock().unwrap().cancelling = false;
+            return Err(error);
         }
         Ok(())
     }

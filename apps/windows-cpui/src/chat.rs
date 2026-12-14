@@ -345,7 +345,6 @@ impl Conversation {
                             .clicked()
                         {
                             ui.close_popover();
-                            return;
                         }
                     });
                 ui.separator();
@@ -2839,10 +2838,10 @@ impl Conversation {
                     });
             });
         draft_changed |= remove_review.is_some() || remove_attachment.is_some();
-        if let Some(id) = remove_review {
-            if let Some(notes) = self.product.reviews.get_mut(&selected) {
-                notes.retain(|note| note.note.id != id);
-            }
+        if let Some(id) = remove_review
+            && let Some(notes) = self.product.reviews.get_mut(&selected)
+        {
+            notes.retain(|note| note.note.id != id);
         }
         if let Some(index) = remove_attachment {
             attachments.remove(index);
@@ -3249,14 +3248,14 @@ impl Conversation {
                                 changed = Some((option.id.clone(), value));
                             }
                         }
-                        if !chip.new && options.is_empty() {
-                            if ui
+                        if !chip.new
+                            && options.is_empty()
+                            && ui
                                 .menu_item(assets::t("composer.loadOptions"))
                                 .disabled(chip.loading)
                                 .clicked()
-                            {
-                                self.load_options(true);
-                            }
+                        {
+                            self.load_options(true);
                         }
                         if chip.new {
                             ui.separator();
@@ -4061,6 +4060,94 @@ impl Conversation {
     }
 }
 
+/// Request controls are shared by the main dock and an inspector's timeline.
+pub(crate) fn request_form(
+    ui: &mut Ui<'_>,
+    key: (String, String),
+    request: &arco_proto::InteractionRequest,
+    forms: &mut std::collections::HashMap<(String, String), crate::application::AnswerDraft>,
+    disabled: bool,
+) -> Option<RequestResolution> {
+    let mut resolution = None;
+    ui.global_key(("request-form", &key), |ui| {
+        ui.card()
+            .w_fill()
+            .mx(16)
+            .p(16)
+            .gap(8)
+            .disabled(disabled)
+            .children(|ui| {
+                ui.text(&request.title).font_medium().selectable();
+                // A long command or patch scrolls inside the card, so the title and the choices
+                // stay in view.
+                if let Some(detail) = &request.detail {
+                    ui.scroll().w_fill().max_h(240).children(|ui| {
+                        ui.text(detail).w_fill().selectable();
+                    });
+                }
+                match &request.body {
+                    RequestBody::Permission { options } => {
+                        ui.row().w_fill().gap(8).flex_wrap().children(|ui| {
+                            for option in options {
+                                if ui.button(&option.label).clicked() {
+                                    resolution = Some(RequestResolution::Selected {
+                                        option_id: option.id.clone(),
+                                    });
+                                }
+                            }
+                        });
+                    }
+                    RequestBody::Questions { questions } => {
+                        let mut draft = forms.remove(&key).unwrap_or_default();
+                        for question in questions {
+                            ui.text(&question.text).w_fill();
+                            let chosen = draft.selected.entry(question.id.clone()).or_default();
+                            for choice in &question.choices {
+                                let mut value = chosen.contains(&choice.label);
+                                if ui.checkbox(&mut value, &choice.label).changed() {
+                                    if !question.multi_select {
+                                        chosen.clear();
+                                    }
+                                    if value {
+                                        chosen.push(choice.label.clone());
+                                    } else {
+                                        chosen.retain(|s| s != &choice.label);
+                                    }
+                                }
+                                if let Some(description) = &choice.description {
+                                    ui.text(description).text_sm().muted();
+                                }
+                            }
+                            if question.allow_free_text {
+                                ui.text_input(draft.free.entry(question.id.clone()).or_default())
+                                    .placeholder(crate::assets::t("request.otherPlaceholder"))
+                                    .w_fill();
+                            }
+                        }
+                        let answers = question_answers(questions, &draft.selected, &draft.free);
+                        if ui
+                            .button(crate::assets::t("request.submit"))
+                            .disabled(answers.is_none())
+                            .clicked()
+                            && let Some(answers) = answers
+                        {
+                            resolution = Some(RequestResolution::Answered { answers });
+                        }
+                        if ui
+                            .button(crate::assets::t("common.cancel"))
+                            .ghost()
+                            .clicked()
+                        {
+                            resolution = Some(RequestResolution::Cancelled);
+                        }
+                        forms.insert(key.clone(), draft);
+                    }
+                }
+            });
+    });
+    resolution
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4247,7 +4334,11 @@ mod tests {
         assert_eq!((chip.model, chip.settings.as_slice()), (Some(0), &[1][..]));
         assert!(chip.contains(1));
         assert_eq!(composer_style::switch_parts(&speed), Some((0, 1)));
-        assert!(composer_style::chip(&[speed.clone()]).settings.is_empty());
+        assert!(
+            composer_style::chip(std::slice::from_ref(&speed))
+                .settings
+                .is_empty()
+        );
         // Three tiers join it too, as segments rather than a switch.
         let tiers = option("serviceTier", Other, &["default", "flex", "priority"]);
         assert_eq!(composer_style::switch_parts(&tiers), None);
@@ -4444,92 +4535,4 @@ mod tests {
         selected.clear();
         assert!(question_answers(&questions, &selected, &free).is_none());
     }
-}
-
-/// Request controls are shared by the main dock and an inspector's timeline.
-pub(crate) fn request_form(
-    ui: &mut Ui<'_>,
-    key: (String, String),
-    request: &arco_proto::InteractionRequest,
-    forms: &mut std::collections::HashMap<(String, String), crate::application::AnswerDraft>,
-    disabled: bool,
-) -> Option<RequestResolution> {
-    let mut resolution = None;
-    ui.global_key(("request-form", &key), |ui| {
-        ui.card()
-            .w_fill()
-            .mx(16)
-            .p(16)
-            .gap(8)
-            .disabled(disabled)
-            .children(|ui| {
-                ui.text(&request.title).font_medium().selectable();
-                // A long command or patch scrolls inside the card, so the title and the choices
-                // stay in view.
-                if let Some(detail) = &request.detail {
-                    ui.scroll().w_fill().max_h(240).children(|ui| {
-                        ui.text(detail).w_fill().selectable();
-                    });
-                }
-                match &request.body {
-                    RequestBody::Permission { options } => {
-                        ui.row().w_fill().gap(8).flex_wrap().children(|ui| {
-                            for option in options {
-                                if ui.button(&option.label).clicked() {
-                                    resolution = Some(RequestResolution::Selected {
-                                        option_id: option.id.clone(),
-                                    });
-                                }
-                            }
-                        });
-                    }
-                    RequestBody::Questions { questions } => {
-                        let mut draft = forms.remove(&key).unwrap_or_default();
-                        for question in questions {
-                            ui.text(&question.text).w_fill();
-                            let chosen = draft.selected.entry(question.id.clone()).or_default();
-                            for choice in &question.choices {
-                                let mut value = chosen.contains(&choice.label);
-                                if ui.checkbox(&mut value, &choice.label).changed() {
-                                    if !question.multi_select {
-                                        chosen.clear();
-                                    }
-                                    if value {
-                                        chosen.push(choice.label.clone());
-                                    } else {
-                                        chosen.retain(|s| s != &choice.label);
-                                    }
-                                }
-                                if let Some(description) = &choice.description {
-                                    ui.text(description).text_sm().muted();
-                                }
-                            }
-                            if question.allow_free_text {
-                                ui.text_input(draft.free.entry(question.id.clone()).or_default())
-                                    .placeholder(crate::assets::t("request.otherPlaceholder"))
-                                    .w_fill();
-                            }
-                        }
-                        let answers = question_answers(questions, &draft.selected, &draft.free);
-                        if ui
-                            .button(crate::assets::t("request.submit"))
-                            .disabled(answers.is_none())
-                            .clicked()
-                            && let Some(answers) = answers
-                        {
-                            resolution = Some(RequestResolution::Answered { answers });
-                        }
-                        if ui
-                            .button(crate::assets::t("common.cancel"))
-                            .ghost()
-                            .clicked()
-                        {
-                            resolution = Some(RequestResolution::Cancelled);
-                        }
-                        forms.insert(key.clone(), draft);
-                    }
-                }
-            });
-    });
-    resolution
 }

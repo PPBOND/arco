@@ -5,22 +5,22 @@ use std::{
     io::{self, Write},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, Ordering},
         Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant, SystemTime},
 };
 
 use arco_agent_api::{
-    process::{Process, SpawnSpec},
     AgentError, Result, WireLog,
+    process::{Process, SpawnSpec},
 };
 use arco_proto::{
+    RawDirection, RawEntry,
     rpc::{
         ErrorCode, ServerEvent, VoiceCleanupResult, VoiceModelInfo, VoiceSettings, VoiceStatus,
         VoiceTranscribeParams, VoiceTranscribeResult,
     },
-    RawDirection, RawEntry,
 };
 use base64::Engine;
 use futures_util::StreamExt;
@@ -369,10 +369,10 @@ impl VoiceManager {
         if needs_model {
             downloads.push((&model.asr, dir.clone()));
         }
-        if let Some(punctuation) = &model.punctuation {
-            if needs_model || find_punctuation_model(&dir).is_none() {
-                downloads.push((punctuation, dir.join("punct")));
-            }
+        if let Some(punctuation) = &model.punctuation
+            && (needs_model || find_punctuation_model(&dir).is_none())
+        {
+            downloads.push((punctuation, dir.join("punct")));
         }
         let total_bytes = downloads.iter().map(|(asset, _)| asset.bytes).sum();
         let client = reqwest::Client::builder()
@@ -434,13 +434,12 @@ impl VoiceManager {
     }
 
     pub(crate) async fn evict_idle(&self, max_idle: Duration) {
-        if let Ok(mut warm) = self.warm.try_lock() {
-            if warm
+        if let Ok(mut warm) = self.warm.try_lock()
+            && warm
                 .as_ref()
                 .is_some_and(|engine| engine.last_used.elapsed() >= max_idle)
-            {
-                *warm = None;
-            }
+        {
+            *warm = None;
         }
     }
 
@@ -455,23 +454,22 @@ impl VoiceManager {
         let Some((key, files)) = warm_key(&root, &settings, language) else {
             return;
         };
-        if let Ok(mut guard) = self.warm.try_lock() {
-            if let Some(existing) = guard.as_mut() {
-                if existing.key == key {
-                    existing.last_used = Instant::now();
-                    return;
-                }
-            }
+        if let Ok(mut guard) = self.warm.try_lock()
+            && let Some(existing) = guard.as_mut()
+            && existing.key == key
+        {
+            existing.last_used = Instant::now();
+            return;
         }
         let warm = Arc::clone(&self.warm);
         let asset_guard = Arc::new(asset_guard);
         tokio::spawn(async move {
             let mut guard = warm.lock_owned().await;
-            if let Some(existing) = guard.as_mut() {
-                if existing.key == key {
-                    existing.last_used = Instant::now();
-                    return;
-                }
+            if let Some(existing) = guard.as_mut()
+                && existing.key == key
+            {
+                existing.last_used = Instant::now();
+                return;
             }
             *guard = None;
             let guard_ref = Arc::clone(&asset_guard);
@@ -760,12 +758,12 @@ fn warm_key(
 
 pub(crate) fn validate_settings(previous: &VoiceSettings, voice: &VoiceSettings) -> Result<()> {
     model_preset(voice.model_id.as_deref())?;
-    if let Some(language) = voice.language.as_deref() {
-        if normalize_language(Some(language)).is_none() {
-            return Err(bad_request(format!(
-                "Unsupported voice language: {language}"
-            )));
-        }
+    if let Some(language) = voice.language.as_deref()
+        && normalize_language(Some(language)).is_none()
+    {
+        return Err(bad_request(format!(
+            "Unsupported voice language: {language}"
+        )));
     }
     if voice.terms != previous.terms && voice.terms.len() > MAX_TERMS {
         return Err(bad_request(format!(
@@ -931,7 +929,7 @@ where
     }
     tmp.as_file().sync_all().map_err(internal)?;
 
-    let digest = format!("{:x}", hasher.finalize());
+    let digest = faster_hex::hex_string(&hasher.finalize());
     if !digest.eq_ignore_ascii_case(asset.sha256) {
         return Err(internal(format!(
             "SHA-256 verification failed for {} (expected {}, got {digest})",
@@ -1021,10 +1019,10 @@ async fn transcribe_endpoint(
             format!("Voice endpoint returned HTTP {status}: {}", body.trim()),
         ));
     }
-    if let Ok(value) = serde_json::from_str::<serde_json::Value>(&body) {
-        if let Some(text) = value["text"].as_str() {
-            return Ok(text.to_owned());
-        }
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(&body)
+        && let Some(text) = value["text"].as_str()
+    {
+        return Ok(text.to_owned());
     }
     Ok(body)
 }
@@ -1435,10 +1433,10 @@ async fn punctuate(_root: &Path, runtime: &Runtime, dir: &Path, text: String) ->
         "--".into(),
         text.as_str().into(),
     ];
-    if let Ok(log) = run_engine(spec).await {
-        if let Some(punctuated) = parse_punctuation_output(&log.snapshot()) {
-            return punctuated;
-        }
+    if let Ok(log) = run_engine(spec).await
+        && let Some(punctuated) = parse_punctuation_output(&log.snapshot())
+    {
+        return punctuated;
     }
     text
 }
@@ -1535,12 +1533,11 @@ fn parse_sherpa_output(log: &WireLog) -> String {
 fn parse_sherpa_lines<'a>(lines: impl DoubleEndedIterator<Item = &'a str>) -> String {
     for line in lines.rev() {
         let line = line.trim();
-        if let Some(start) = line.find('{') {
-            if let Ok(value) = serde_json::from_str::<serde_json::Value>(&line[start..]) {
-                if let Some(text) = value["text"].as_str() {
-                    return text.to_owned();
-                }
-            }
+        if let Some(start) = line.find('{')
+            && let Ok(value) = serde_json::from_str::<serde_json::Value>(&line[start..])
+            && let Some(text) = value["text"].as_str()
+        {
+            return text.to_owned();
         }
     }
     String::new()
@@ -1889,10 +1886,12 @@ mod tests {
         fold_legacy_terms(&mut voice);
         assert_eq!(voice.terms, ["Kiro", "维尔 = Arco"]);
         assert!(voice.replacements.is_empty());
-        assert!(serde_json::to_value(&voice)
-            .unwrap()
-            .get("replacements")
-            .is_none());
+        assert!(
+            serde_json::to_value(&voice)
+                .unwrap()
+                .get("replacements")
+                .is_none()
+        );
     }
 
     #[test]
@@ -1938,8 +1937,11 @@ mod tests {
         assert!(prompt.starts_with(CLEANUP_PROMPT));
         assert!(!prompt.contains("hesitation"));
         settings.remove_fillers = true;
-        assert!(cleanup_prompt(&settings, &terms)
-            .contains("\nRemove hesitation sounds such as um, uh, 嗯 and 呃.\nSpell these terms"));
+        assert!(
+            cleanup_prompt(&settings, &terms).contains(
+                "\nRemove hesitation sounds such as um, uh, 嗯 and 呃.\nSpell these terms"
+            )
+        );
         settings.remove_fillers = false;
         assert!(prompt.ends_with(
             "Spell these terms exactly like this: Arco, Claude\n\nUse simplified Chinese."
@@ -1954,7 +1956,13 @@ mod tests {
             Some("用 pnpm 装依赖")
         );
         assert_eq!(plausible_cleanup("fix the bug", ""), None);
-        assert_eq!(plausible_cleanup("帮我看看这个报错是什么意思", "这个报错的意思是：你的依赖版本冲突了，需要把 lock 文件删掉，然后重新安装一遍所有依赖，再运行测试确认问题已经解决。"), None);
+        assert_eq!(
+            plausible_cleanup(
+                "帮我看看这个报错是什么意思",
+                "这个报错的意思是：你的依赖版本冲突了，需要把 lock 文件删掉，然后重新安装一遍所有依赖，再运行测试确认问题已经解决。"
+            ),
+            None
+        );
         assert_eq!(
             plausible_cleanup(
                 "把第一段到第五段全部重写一遍，保持原来的意思，但是语气要更正式一些",
@@ -1966,7 +1974,7 @@ mod tests {
 
     #[tokio::test]
     async fn cleanup_sends_the_transcript_to_the_local_model_and_reapplies_replacements() {
-        use axum::{routing::post, Json, Router};
+        use axum::{Json, Router, routing::post};
         let seen = Arc::new(Mutex::new(None::<serde_json::Value>));
         let captured = Arc::clone(&seen);
         let app = Router::new().route(
@@ -2004,10 +2012,12 @@ mod tests {
         assert_eq!(body["model"], "qwen3:4b");
         assert_eq!(body["temperature"], 0);
         assert_eq!(body["messages"][1]["content"], "嗯用 clog 改一下 read me");
-        assert!(body["messages"][0]["content"]
-            .as_str()
-            .unwrap()
-            .contains("Spell these terms exactly like this: Claude, Claude Code"));
+        assert!(
+            body["messages"][0]["content"]
+                .as_str()
+                .unwrap()
+                .contains("Spell these terms exactly like this: Claude, Claude Code")
+        );
 
         settings.cleanup_url = Some(format!("http://{address}/missing"));
         let error = manager.cleanup(&settings, "原文".into()).await.unwrap_err();

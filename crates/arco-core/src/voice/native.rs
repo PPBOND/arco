@@ -1,5 +1,5 @@
 use std::{
-    ffi::{c_char, CStr, CString},
+    ffi::{CStr, CString, c_char},
     path::{Path, PathBuf},
     ptr::null,
 };
@@ -585,15 +585,15 @@ impl NativeEngine {
             return Ok(cleaned);
         }
 
-        if let (Some(add_punct), Some(free_text)) = (self.add_punct, self.free_text) {
-            if let Ok(input) = CString::new(cleaned.as_str()) {
-                let ptr = unsafe { add_punct(self.punct, input.as_ptr()) };
-                if !ptr.is_null() {
-                    let punctuated = unsafe { CStr::from_ptr(ptr).to_string_lossy().into_owned() };
-                    unsafe { free_text(ptr) };
-                    if !punctuated.trim().is_empty() && !punctuated.contains('\u{fffd}') {
-                        return Ok(punctuated);
-                    }
+        if let (Some(add_punct), Some(free_text)) = (self.add_punct, self.free_text)
+            && let Ok(input) = CString::new(cleaned.as_str())
+        {
+            let ptr = unsafe { add_punct(self.punct, input.as_ptr()) };
+            if !ptr.is_null() {
+                let punctuated = unsafe { CStr::from_ptr(ptr).to_string_lossy().into_owned() };
+                unsafe { free_text(ptr) };
+                if !punctuated.trim().is_empty() && !punctuated.contains('\u{fffd}') {
+                    return Ok(punctuated);
                 }
             }
         }

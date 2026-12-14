@@ -14,18 +14,17 @@ use std::{
 };
 
 use arco_agent_api::{
-    async_trait, gateway_origin,
+    Agent, AgentError, AgentOptions, EventSink, Result, Session, SessionPage, StartRequest,
+    Transcript, WireLog, async_trait, gateway_origin,
     jsonrpc::{self, Incoming, Peer, RemoteError, Version},
     process::{Process, SpawnSpec},
-    Agent, AgentError, AgentOptions, EventSink, Result, Session, SessionPage, StartRequest,
-    Transcript, WireLog,
 };
 use arco_proto::{
-    rpc::{AuthenticateResult, ErrorCode},
     AgentAuth, AgentCapabilities, AgentInfo, AgentKind, AuthMethod, AuthState,
     HistoryEditCapabilities, ItemKind, MentionTarget, RateLimit,
+    rpc::{AuthenticateResult, ErrorCode},
 };
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use session::Live;
 use tokio::sync::Mutex as AsyncMutex;
 

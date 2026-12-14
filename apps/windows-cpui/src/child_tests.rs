@@ -236,8 +236,7 @@ fn directory_resync_replaces_members_and_drops_late_pages() {
     );
     app.child.directory.refresh(
         "parent",
-        app.product.catalog_clock,
-        app.generation,
+        (app.product.catalog_clock, app.generation),
         app.child.directory_started,
         &app.product.catalog_changes,
         &app.catalog,
@@ -303,7 +302,7 @@ fn old_live_updates_do_not_skip_unloaded_history_in_either_view() {
         true,
     ))
     .unwrap();
-    app.update_model(crate::Update::Opened(app.generation, opened));
+    app.update_model(crate::Update::opened(app.generation, opened));
     app.finish_history_for_test();
     app.set_item(answer("old", 10, "old update"));
     assert_eq!(app.history_before, Some(801));
@@ -380,7 +379,7 @@ fn directory_call_cache_is_invalidated_when_the_primary_timeline_is_rebuilt() {
     });
     app.child
         .directory
-        .refresh("parent", 1, 1, 0, &HashMap::new(), &[], &app.timeline);
+        .refresh("parent", (1, 1), 0, &HashMap::new(), &[], &app.timeline);
     assert_eq!(app.child.directory.calls["child"].1, "first");
     let mut timeline = Timeline::default();
     timeline.set(Item {
@@ -393,7 +392,7 @@ fn directory_call_cache_is_invalidated_when_the_primary_timeline_is_rebuilt() {
     assert_eq!(app.timeline.tool_revision, timeline.tool_revision);
     app.child
         .directory
-        .refresh("parent", 1, 2, 0, &HashMap::new(), &[], &timeline);
+        .refresh("parent", (1, 2), 0, &HashMap::new(), &[], &timeline);
     assert_eq!(app.child.directory.calls["child"].1, "second");
 }
 

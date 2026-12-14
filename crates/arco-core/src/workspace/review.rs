@@ -14,8 +14,8 @@ use arco_proto::rpc::{
 use sha2::{Digest, Sha256};
 
 use super::{
-    contained_path, has_git_component, open_preview_file, preview_relative, read_file,
-    relative_path, Capture, Repository, TEXT_LIMIT,
+    Capture, Repository, TEXT_LIMIT, contained_path, has_git_component, open_preview_file,
+    preview_relative, read_file, relative_path,
 };
 use crate::bad_request;
 
@@ -178,7 +178,7 @@ pub(crate) fn fingerprint(parts: &[&[u8]]) -> String {
         hash.update((part.len() as u64).to_le_bytes());
         hash.update(part);
     }
-    format!("{:x}", hash.finalize())
+    faster_hex::hex_string(&hash.finalize())
 }
 
 pub(crate) fn tree_directory(root: &Path, raw: &str) -> Result<PathBuf> {
@@ -448,19 +448,18 @@ impl Repository {
                 .await?;
             result.rows = Vec::new();
             let result = Arc::new(result);
-            if let Some(inputs) = inputs {
-                if review_inputs(self.root(), &params.path, params.old_path.as_deref()).as_ref()
+            if let Some(inputs) = inputs
+                && review_inputs(self.root(), &params.path, params.old_path.as_deref()).as_ref()
                     == Some(&inputs)
-                {
-                    *cache.review.lock().await = Some(CachedReview {
-                        root: self.root().to_owned(),
-                        head: commit.clone(),
-                        requested_path: params.path.clone(),
-                        requested_old_path: params.old_path.clone(),
-                        inputs,
-                        result: result.clone(),
-                    });
-                }
+            {
+                *cache.review.lock().await = Some(CachedReview {
+                    root: self.root().to_owned(),
+                    head: commit.clone(),
+                    requested_path: params.path.clone(),
+                    requested_old_path: params.old_path.clone(),
+                    inputs,
+                    result: result.clone(),
+                });
             }
             result
         };

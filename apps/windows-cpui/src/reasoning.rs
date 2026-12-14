@@ -145,22 +145,10 @@ impl Thought {
         *self = fresh;
     }
     fn parse(&mut self) {
-        if self.content.is_none() {
-            let mut content = Timeline::default();
-            content.set(Item {
-                id: BODY_ID.into(),
-                ordinal: 0,
-                ts: None,
-                turn_id: None,
-                kind: ItemKind::AgentMessage {
-                    text: self.source.clone(),
-                    streaming: self.streaming,
-                },
-            });
-            self.content = Some(Box::new(content));
-            self.consumed = self.source.len();
-        } else if self.consumed < self.source.len() {
-            let content = self.content.as_mut().unwrap();
+        if let Some(content) = &mut self.content {
+            if self.consumed >= self.source.len() {
+                return;
+            }
             if !content.has_stream(BODY_ID) {
                 content.set(Item {
                     id: BODY_ID.into(),
@@ -174,6 +162,20 @@ impl Thought {
                 });
             }
             content.delta(BODY_ID, &self.source[self.consumed..]);
+            self.consumed = self.source.len();
+        } else {
+            let mut content = Timeline::default();
+            content.set(Item {
+                id: BODY_ID.into(),
+                ordinal: 0,
+                ts: None,
+                turn_id: None,
+                kind: ItemKind::AgentMessage {
+                    text: self.source.clone(),
+                    streaming: self.streaming,
+                },
+            });
+            self.content = Some(Box::new(content));
             self.consumed = self.source.len();
         }
     }

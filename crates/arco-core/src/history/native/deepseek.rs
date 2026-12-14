@@ -11,7 +11,7 @@ use arco_proto::{
 };
 use serde_json::Value;
 
-use super::{blank, insert_file, uuid, Inventory};
+use super::{Inventory, blank, insert_file, uuid};
 use crate::internal;
 
 const MAX_LINE: u64 = 8 * 1024 * 1024;
@@ -369,18 +369,18 @@ fn parse(path: &Path, id: &str, items: bool) -> io::Result<(SessionRecord, Trans
             .items
             .push(history_notice("Some DSH history could not be read."));
     }
-    if record.title == id {
-        if let Some(preview) = &record.preview {
-            record.title = preview
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ")
-                .chars()
-                .take(80)
-                .collect();
-            if record.title.is_empty() {
-                record.title = id.into();
-            }
+    if record.title == id
+        && let Some(preview) = &record.preview
+    {
+        record.title = preview
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(80)
+            .collect();
+        if record.title.is_empty() {
+            record.title = id.into();
         }
     }
     if let Some(updated) = updated {
@@ -498,17 +498,16 @@ impl Timeline {
                 if let Some(index) = message["toolCallId"]
                     .as_str()
                     .and_then(|id| self.items.get(&format!("tool:{id}")))
+                    && let ItemKind::ToolCall(tool) = &mut self.transcript.items[*index].kind
                 {
-                    if let ItemKind::ToolCall(tool) = &mut self.transcript.items[*index].kind {
-                        tool.status = if message["isError"] == true {
-                            ToolStatus::Failed
-                        } else {
-                            ToolStatus::Completed
-                        };
-                        tool.content = text_parts(&message["content"], "text")
-                            .map(|text| ToolContent::Text { text: text.into() })
-                            .collect();
-                    }
+                    tool.status = if message["isError"] == true {
+                        ToolStatus::Failed
+                    } else {
+                        ToolStatus::Completed
+                    };
+                    tool.content = text_parts(&message["content"], "text")
+                        .map(|text| ToolContent::Text { text: text.into() })
+                        .collect();
                 }
             }
             "turn/end" => {
@@ -520,10 +519,10 @@ impl Timeline {
                         .rev()
                         .take_while(|item| item.turn_id.as_deref() == Some(&turn))
                     {
-                        if let ItemKind::ToolCall(tool) = &mut item.kind {
-                            if matches!(tool.status, ToolStatus::Pending | ToolStatus::InProgress) {
-                                tool.status = ToolStatus::Failed;
-                            }
+                        if let ItemKind::ToolCall(tool) = &mut item.kind
+                            && matches!(tool.status, ToolStatus::Pending | ToolStatus::InProgress)
+                        {
+                            tool.status = ToolStatus::Failed;
                         }
                     }
                     let duration = ts

@@ -147,7 +147,7 @@ impl Conversation {
                 let response = ui.with_theme(theme, |ui| {
                     ui.row().size(28, 28).gap(0).children(|ui| {
                         let response = ui
-                            .button(&label)
+                            .button(label)
                             .icon(&icon)
                             .icon_size(16.)
                             .icon_only()
@@ -158,7 +158,7 @@ impl Conversation {
                             } else {
                                 cpui::ButtonVariant::Ghost
                             })
-                            .tooltip(&label)
+                            .tooltip(label)
                             .response();
                         if badge {
                             ui.column()
@@ -487,10 +487,10 @@ fn grid(
     {
         let lines = wheel_lines(&mut tab.wheel, ui.input().scroll, height);
         if tab.alt_screen && tab.exited.is_none() {
-            if let Some(bytes) = wheel_keys(lines, tab.app_cursor) {
-                if let Err(e) = tab.input(bytes, false) {
-                    *error = e.to_string();
-                }
+            if let Some(bytes) = wheel_keys(lines, tab.app_cursor)
+                && let Err(e) = tab.input(bytes, false)
+            {
+                *error = e.to_string();
             }
         } else {
             scroll = scroll.saturating_sub(lines).clamp(-5000, 5000);
@@ -700,10 +700,9 @@ fn grid(
             crate::assets::t("common.copy"),
             selected,
             false,
-        ) {
-            if let Some(text) = tab.session.as_ref().and_then(Session::selection_text) {
-                ui.copy_text(text);
-            }
+        ) && let Some(text) = tab.session.as_ref().and_then(Session::selection_text)
+        {
+            ui.copy_text(text);
         }
         if crate::assets::context_action(
             ui,
@@ -711,13 +710,12 @@ fn grid(
             crate::assets::t("common.paste"),
             tab.exited.is_none() && tab.session.is_some(),
             false,
-        ) {
-            if let Some(text) = ui.clipboard_text() {
-                if let Err(e) = tab.input(text, true) {
-                    *error = e.to_string();
-                }
-                ui.request_repaint_after(std::time::Duration::ZERO);
+        ) && let Some(text) = ui.clipboard_text()
+        {
+            if let Err(e) = tab.input(text, true) {
+                *error = e.to_string();
             }
+            ui.request_repaint_after(std::time::Duration::ZERO);
         }
         ui.menu_separator();
         if crate::assets::context_action(
@@ -732,13 +730,15 @@ fn grid(
         }
     });
     let input_blocked = blocked || ui.has_overlay();
-    if !input_blocked && let Some(ime) = ui.ime_on(&response) {
-        if !ime.text().is_empty() && tab.exited.is_none() {
-            if let Err(e) = tab.input(ime.text().into(), ime.pasted()) {
-                *error = e.to_string();
-            }
-            ui.request_repaint_after(std::time::Duration::ZERO);
+    if !input_blocked
+        && let Some(ime) = ui.ime_on(&response)
+        && !ime.text().is_empty()
+        && tab.exited.is_none()
+    {
+        if let Err(e) = tab.input(ime.text().into(), ime.pasted()) {
+            *error = e.to_string();
         }
+        ui.request_repaint_after(std::time::Duration::ZERO);
     }
     if ui.is_focused(&response) && ui.input().preedit.is_empty() && !input_blocked {
         for shortcut in ui.input().shortcuts.clone() {
@@ -774,10 +774,10 @@ fn grid(
                 continue;
             }
             let bytes = shortcut_bytes(shortcut, tab.app_cursor);
-            if let Some(bytes) = bytes {
-                if let Err(e) = tab.input(bytes, false) {
-                    *error = e.to_string();
-                }
+            if let Some(bytes) = bytes
+                && let Err(e) = tab.input(bytes, false)
+            {
+                *error = e.to_string();
             }
         }
     }
@@ -1492,17 +1492,21 @@ mod tests {
     fn closing_tabs_keeps_the_selected_session_identity() {
         for (selected, closed, expected) in [(1, 0, 2), (1, 2, 2), (1, 1, 3), (2, 2, 2), (0, 2, 1)]
         {
-            let mut terminals = Terminals::default();
-            terminals.tabs = vec![tab(1), tab(2), tab(3)];
-            terminals.selected = selected;
+            let mut terminals = Terminals {
+                tabs: vec![tab(1), tab(2), tab(3)],
+                selected,
+                ..Default::default()
+            };
             terminals.close_tab(closed);
             assert_eq!(terminals.tabs[terminals.selected].id, expected);
         }
     }
     #[test]
     fn hidden_terminals_drain_late_connection_results_without_restoring_closed_tabs() {
-        let mut terminals = Terminals::default();
-        terminals.tabs = vec![tab(1), tab(2)];
+        let mut terminals = Terminals {
+            tabs: vec![tab(1), tab(2)],
+            ..Default::default()
+        };
         terminals.close_tab(0);
         terminals.open = false;
         terminals

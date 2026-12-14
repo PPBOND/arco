@@ -229,7 +229,7 @@ impl Terminals {
                                 } else {
                                     "panel-right-open"
                                 },
-                                &label,
+                                label,
                             ) {
                                 self.preferences
                                     .push(("sshSessionList", serde_json::json!(!list)));
@@ -308,7 +308,7 @@ impl Terminals {
                                 });
                             });
                         self.host_menu_open = host_menu_open;
-                        if header_button(ui, "x", &assets::t("ssh.close")) {
+                        if header_button(ui, "x", assets::t("ssh.close")) {
                             if let Some(tab) = self.tabs.get(self.selected) {
                                 close = Some(tab.id);
                             } else {
@@ -629,7 +629,7 @@ mod tests {
         let viewport = d.app.0.ssh.tabs[0].viewport.unwrap();
         assert!((viewport.w - 704.).abs() < 0.1, "{viewport:?}");
         let switch = assets::t("ssh.switchHost");
-        d.click(Role::Button, &switch);
+        d.click(Role::Button, switch);
         d.frame();
         // Last matching button is in the session menu above the side list.
         let row = d
@@ -644,7 +644,7 @@ mod tests {
         assert_eq!(d.app.0.ssh.tabs[0].error, "first error");
         assert!(d.app.0.ssh.tabs[1].error.is_empty());
         let hide = assets::t("ssh.hideSessions");
-        d.click(Role::Button, &hide);
+        d.click(Role::Button, hide);
         d.frame();
         assert_eq!(d.app.0.product.prefs["sshSessionList"], false);
         let viewport = d.app.0.ssh.tabs[1].viewport.unwrap();

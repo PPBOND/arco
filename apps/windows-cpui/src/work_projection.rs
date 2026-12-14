@@ -268,15 +268,17 @@ impl Projection {
                 self.change_user(ordinal, record.turn.as_deref(), true);
             }
         }
-        if before.as_ref().is_some_and(|r| r.end) && !record.end {
-            if let Some(boundary) = ordinal.checked_add(1) {
-                self.remove_boundary(boundary, false);
-            }
+        if before.as_ref().is_some_and(|r| r.end)
+            && !record.end
+            && let Some(boundary) = ordinal.checked_add(1)
+        {
+            self.remove_boundary(boundary, false);
         }
-        if record.end && !before.as_ref().is_some_and(|r| r.end) {
-            if let Some(boundary) = ordinal.checked_add(1) {
-                self.insert_boundary(boundary, false);
-            }
+        if record.end
+            && !before.as_ref().is_some_and(|r| r.end)
+            && let Some(boundary) = ordinal.checked_add(1)
+        {
+            self.insert_boundary(boundary, false);
         }
         self.refresh_turn(ordinal);
         let fold =
@@ -693,19 +695,19 @@ impl Projection {
             .is_some_and(|(_, s)| !s.header() || s.expanded || s.live && ordinal == s.end)
     }
     pub fn expand(&mut self, ordinal: u64) {
-        if let Some((start, mut span)) = self.spans.floor(ordinal).map(|(n, s)| (n, s.clone())) {
-            if span.header() {
-                span.expanded = true;
-                self.spans.insert(start, span);
-            }
+        if let Some((start, mut span)) = self.spans.floor(ordinal).map(|(n, s)| (n, s.clone()))
+            && span.header()
+        {
+            span.expanded = true;
+            self.spans.insert(start, span);
         }
     }
     pub fn toggle(&mut self, start: u64) {
-        if let Some(mut span) = self.spans.get(start).cloned() {
-            if span.header() {
-                span.expanded = !span.expanded;
-                self.spans.insert(start, span);
-            }
+        if let Some(mut span) = self.spans.get(start).cloned()
+            && span.header()
+        {
+            span.expanded = !span.expanded;
+            self.spans.insert(start, span);
         }
     }
 }
@@ -908,7 +910,7 @@ mod tests {
     }
     fn check(p: &Projection, items: &BTreeMap<u64, Item>, running: bool) {
         let (folded, keys) = reference(items, running);
-        for (&ordinal, _) in items {
+        for &ordinal in items.keys() {
             assert_eq!(
                 p.records.get(ordinal).unwrap().folded,
                 folded.contains(&ordinal),
@@ -1253,7 +1255,7 @@ mod render_tests {
     fn opened_fixture(items: Vec<Item>, has_more: bool) -> Fixture {
         let mut fixture = fixture();
         let thread = fixture.0.product.thread.clone().unwrap();
-        fixture.0.update_model(crate::backend::Update::Opened(
+        fixture.0.update_model(crate::backend::Update::opened(
             fixture.0.generation,
             arco_proto::rpc::ThreadOpenResult {
                 thread,
@@ -1438,7 +1440,7 @@ mod render_tests {
         let thread = f.0.product.thread.clone().unwrap();
         f.0.bookmarks.insert("fixture".into(), (1, usize::MAX, 0.));
         f.0.open("fixture".into());
-        f.0.update_model(crate::backend::Update::Opened(
+        f.0.update_model(crate::backend::Update::opened(
             f.0.generation,
             arco_proto::rpc::ThreadOpenResult {
                 thread,

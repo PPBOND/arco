@@ -425,14 +425,14 @@ fn redact_stderr_line(line: &str) -> String {
     for token in line.split_inclusive(char::is_whitespace) {
         let trimmed = token.trim_end();
         let ws = &token[trimmed.len()..];
-        if let Some((prefix, rest)) = trimmed.split_once("://") {
-            if let Some((_, host_part)) = rest.split_once('@') {
-                out.push_str(prefix);
-                out.push_str("://[redacted]@");
-                out.push_str(host_part);
-                out.push_str(ws);
-                continue;
-            }
+        if let Some((prefix, rest)) = trimmed.split_once("://")
+            && let Some((_, host_part)) = rest.split_once('@')
+        {
+            out.push_str(prefix);
+            out.push_str("://[redacted]@");
+            out.push_str(host_part);
+            out.push_str(ws);
+            continue;
         }
         if let Some((key, _)) = trimmed.split_once('=') {
             let upper = key.trim_start_matches('-').to_ascii_uppercase();

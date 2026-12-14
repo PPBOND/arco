@@ -307,7 +307,7 @@ checksum = "33ca55ee147b1926dbea904f50fe4902494e97bc742205abbbf10c709e43815f"
 
 [[package]]
 name = "arco-agent-acp"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "arco-agent-api",
  "arco-proto",
@@ -322,7 +322,7 @@ dependencies = [
 
 [[package]]
 name = "arco-agent-api"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "arco-proto",
  "async-trait",
@@ -333,12 +333,12 @@ dependencies = [
  "tokio",
  "url",
  "windows-sys 0.61.2",
- "winreg 0.55.0",
+ "winreg",
 ]
 
 [[package]]
 name = "arco-agent-claude"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "arco-agent-api",
  "arco-proto",
@@ -352,7 +352,7 @@ dependencies = [
 
 [[package]]
 name = "arco-agent-codex"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "arco-agent-api",
  "arco-proto",
@@ -364,7 +364,7 @@ dependencies = [
 
 [[package]]
 name = "arco-cli"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "arco-agent-api",
  "arco-core",
@@ -378,7 +378,7 @@ dependencies = [
 
 [[package]]
 name = "arco-core"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "arc-swap",
  "arco-agent-acp",
@@ -390,6 +390,7 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "bzip2-rs",
+ "faster-hex",
  "futures-util",
  "getrandom 0.3.4",
  "gix",
@@ -406,20 +407,20 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
- "sha2 0.10.9",
+ "sha2 0.11.1",
  "subtle",
  "tar",
  "tempfile",
  "tokio",
  "tokio-tungstenite",
  "windows-sys 0.61.2",
- "winreg 0.55.0",
+ "winreg",
  "zstd",
 ]
 
 [[package]]
 name = "arco-desktop"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "anyhow",
  "arco-agent-api",
@@ -445,7 +446,7 @@ dependencies = [
 
 [[package]]
 name = "arco-proto"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -454,7 +455,7 @@ dependencies = [
 
 [[package]]
 name = "arco-ssh-terminal"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "alacritty_terminal",
  "serde",
@@ -465,7 +466,7 @@ dependencies = [
 
 [[package]]
 name = "arco-store-antigravity"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "arco-agent-api",
  "arco-proto",
@@ -476,14 +477,14 @@ dependencies = [
 
 [[package]]
 name = "arco-store-sqlite"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "rusqlite",
 ]
 
 [[package]]
 name = "arco-windows-cpui"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "anyhow",
  "arco-agent-api",
@@ -499,14 +500,12 @@ dependencies = [
  "imbl",
  "latex-rust",
  "minisign-verify",
- "png 0.18.1",
  "pulldown-cmark",
  "reqwest",
  "resvg",
  "rfd",
  "serde",
  "serde_json",
- "sha2 0.10.9",
  "syntect",
  "tokio",
  "tokio-tungstenite",
@@ -1380,15 +1379,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f8f80099a98041a3d1622845c271458a2d73e688351bf3cb999266764b81d48"
 
 [[package]]
-name = "core_maths"
-version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "77745e017f5edba1a9c1d854f6f3a52dac8a12dd5af5d2f54aecf61e43d80d30"
-dependencies = [
- "libm",
-]
-
-[[package]]
 name = "cpufeatures"
 version = "0.2.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1408,13 +1398,13 @@ dependencies = [
 
 [[package]]
 name = "cpui"
-version = "0.1.4"
+version = "0.3.0"
 dependencies = [
  "accesskit",
  "accesskit_winit",
  "cpui-icons",
  "cpui-render",
- "gif 0.14.2",
+ "gif",
  "icu_segmenter",
  "image-webp",
  "jni 0.22.4",
@@ -1435,16 +1425,16 @@ dependencies = [
  "windows-sys 0.59.0",
  "winit",
  "x11rb",
- "zune-jpeg 0.5.15",
+ "zune-jpeg",
 ]
 
 [[package]]
 name = "cpui-icons"
-version = "0.1.4"
+version = "0.3.0"
 
 [[package]]
 name = "cpui-notify"
-version = "0.1.4"
+version = "0.3.0"
 dependencies = [
  "async-channel",
  "block2 0.6.2",
@@ -1457,13 +1447,13 @@ dependencies = [
 
 [[package]]
 name = "cpui-render"
-version = "0.1.4"
+version = "0.3.0"
 dependencies = [
  "fontconfig",
  "harfrust",
  "libc",
  "memmap2",
- "miniz_oxide 0.8.9",
+ "miniz_oxide 0.9.1",
  "ndk",
  "objc2 0.6.5",
  "objc2-core-foundation",
@@ -1473,10 +1463,13 @@ dependencies = [
  "objc2-quartz-core 0.3.2",
  "skrifa 0.50.0",
  "softbuffer",
+ "sys-locale",
  "unicode-bidi",
  "unicode-properties",
  "unicode-segmentation",
  "wasm-bindgen",
+ "wayland-backend",
+ "wayland-client",
  "web-sys",
  "web-time",
  "windows-sys 0.59.0",
@@ -1915,46 +1908,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "drm"
-version = "0.14.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "80bc8c5c6c2941f70a55c15f8d9f00f9710ebda3ffda98075f996a0e6c92756f"
-dependencies = [
- "bitflags 2.13.2",
- "bytemuck",
- "drm-ffi",
- "drm-fourcc",
- "libc",
- "rustix 0.38.44",
-]
-
-[[package]]
-name = "drm-ffi"
-version = "0.9.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "51a91c9b32ac4e8105dec255e849e0d66e27d7c34d184364fb93e469db08f690"
-dependencies = [
- "drm-sys",
- "rustix 1.1.6",
-]
-
-[[package]]
-name = "drm-fourcc"
-version = "2.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0aafbcdb8afc29c1a7ee5fbe53b5d62f4565b35a042a662ca9fecd0b54dae6f4"
-
-[[package]]
-name = "drm-sys"
-version = "0.8.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ecc8e1361066d91f5ffccff060a3c3be9c3ecde15be2959c1937595f7a82a9f8"
-dependencies = [
- "libc",
- "linux-raw-sys 0.9.4",
-]
-
-[[package]]
 name = "dtoa"
 version = "1.0.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1998,7 +1951,7 @@ dependencies = [
  "rustc_version",
  "toml 1.2.2+spec-1.1.0",
  "vswhom",
- "winreg 0.56.0",
+ "winreg",
 ]
 
 [[package]]
@@ -2223,29 +2176,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0d0e1eb4148faaf675053b7299bc5b4c041c8c0c724cf77844d6be8dd0ac5b9d"
 dependencies = [
  "yeslogic-fontconfig-sys",
-]
-
-[[package]]
-name = "fontconfig-parser"
-version = "0.5.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "371ed091fc542446597d799cc6fe2839f763edd49b89208b4cad2973674452dd"
-dependencies = [
- "roxmltree 0.21.2",
-]
-
-[[package]]
-name = "fontdb"
-version = "0.23.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "457e789b3d1202543297a350643cf459f836cade38934e7a4cf6a39e7cde2905"
-dependencies = [
- "fontconfig-parser",
- "log",
- "memmap2",
- "slotmap",
- "tinyvec",
- "ttf-parser",
 ]
 
 [[package]]
@@ -2537,16 +2467,6 @@ dependencies = [
  "r-efi 6.0.0",
  "rand_core 0.10.1",
  "wasm-bindgen",
-]
-
-[[package]]
-name = "gif"
-version = "0.13.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4ae047235e33e2829703574b54fdec96bfbad892062d97fed2f76022287de61b"
-dependencies = [
- "color_quant",
- "weezl",
 ]
 
 [[package]]
@@ -3091,7 +3011,7 @@ dependencies = [
  "gix-error",
  "gix-trace",
  "gix-validate",
- "winreg 0.56.0",
+ "winreg",
 ]
 
 [[package]]
@@ -4479,12 +4399,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "libm"
-version = "0.2.16"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
-
-[[package]]
 name = "libredox"
 version = "0.1.25"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4537,12 +4451,6 @@ name = "linux-raw-sys"
 version = "0.4.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d26c52dbd32dccf2d10cac7725f8eae5296885fb5703b261f7d0a0739ec807ab"
-
-[[package]]
-name = "linux-raw-sys"
-version = "0.9.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cd945864f07fe9f5371a27ad7b52a172b4b499999f1d97574c9fa68373937e12"
 
 [[package]]
 name = "linux-raw-sys"
@@ -6230,15 +6138,12 @@ version = "0.45.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a8928798c0a55e03c9ca6c4c6846f76377427d2c1e1f7e6de3c06ae57942df43"
 dependencies = [
- "gif 0.13.3",
- "image-webp",
  "log",
  "pico-args",
  "rgb",
  "svgtypes",
  "tiny-skia",
  "usvg",
- "zune-jpeg 0.4.21",
 ]
 
 [[package]]
@@ -6299,15 +6204,6 @@ name = "roxmltree"
 version = "0.20.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6c20b6793b5c2fa6553b250154b78d6d0db37e72700ae35fad9387a46f487c97"
-
-[[package]]
-name = "roxmltree"
-version = "0.21.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9da7f59328b09405b181fee1018925fad50f157afb43c0c0f5c522c256dd5907"
-dependencies = [
- "memchr",
-]
 
 [[package]]
 name = "rusqlite"
@@ -6453,24 +6349,6 @@ name = "rustversion"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
-
-[[package]]
-name = "rustybuzz"
-version = "0.20.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fd3c7c96f8a08ee34eff8857b11b49b07d71d1c3f4e88f8a88d4c9e9f90b1702"
-dependencies = [
- "bitflags 2.13.2",
- "bytemuck",
- "core_maths",
- "log",
- "smallvec",
- "ttf-parser",
- "unicode-bidi-mirroring",
- "unicode-ccc",
- "unicode-properties",
- "unicode-script",
-]
 
 [[package]]
 name = "ryu"
@@ -6976,15 +6854,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 
 [[package]]
-name = "slotmap"
-version = "1.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bdd58c3c93c3d278ca835519292445cb4b0d4dc59ccfdf7ceadaab3f8aeb4038"
-dependencies = [
- "version_check",
-]
-
-[[package]]
 name = "smallvec"
 version = "1.16.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7054,7 +6923,6 @@ checksum = "aac18da81ebbf05109ab275b157c22a653bb3c12cf884450179942f81bcbf6c3"
 dependencies = [
  "as-raw-xcb-connection",
  "bytemuck",
- "drm",
  "fastrand",
  "js-sys",
  "memmap2",
@@ -8233,9 +8101,6 @@ name = "ttf-parser"
 version = "0.25.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d2df906b07856748fa3f6e0ad0cbaa047052d4a7dd609e231c4f72cee8c36f31"
-dependencies = [
- "core_maths",
-]
 
 [[package]]
 name = "tungstenite"
@@ -8305,22 +8170,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5c1cb5db39152898a79168971543b1cb5020dff7fe43c8dc468b0885f5e29df5"
 
 [[package]]
-name = "unicode-bidi-mirroring"
-version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5dfa6e8c60bb66d49db113e0125ee8711b7647b5579dc7f5f19c42357ed039fe"
-
-[[package]]
 name = "unicode-bom"
 version = "2.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7eec5d1121208364f6793f7d2e222bf75a915c19557537745b195b253dd64217"
-
-[[package]]
-name = "unicode-ccc"
-version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ce61d488bcdc9bc8b5d1772c404828b17fc481c0a582b5581e95fb233aef503e"
 
 [[package]]
 name = "unicode-ident"
@@ -8344,22 +8197,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "993ad287eb20e8ba755312801cfe1413e0f25d604075863acaddca10b04c1833"
 
 [[package]]
-name = "unicode-script"
-version = "0.5.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aa04c955db05429d464c74d495c1ee677e1866e783a4c3747f9c0cef7756cabf"
-
-[[package]]
 name = "unicode-segmentation"
 version = "1.13.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c6f5d3c3b1bf09027a88a6bc961fc00497d651009560b5463668dc81b0fa87a8"
-
-[[package]]
-name = "unicode-vo"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b1d386ff53b415b7fe27b50bb44679e2cc4660272694b7b6f3326d8480823a94"
 
 [[package]]
 name = "unicode-width"
@@ -8407,21 +8248,16 @@ dependencies = [
  "base64 0.22.1",
  "data-url",
  "flate2",
- "fontdb",
  "imagesize",
  "kurbo",
  "log",
  "pico-args",
- "roxmltree 0.20.0",
- "rustybuzz",
+ "roxmltree",
  "simplecss",
  "siphasher",
  "strict-num",
  "svgtypes",
  "tiny-skia-path",
- "unicode-bidi",
- "unicode-script",
- "unicode-vo",
  "xmlwriter",
 ]
 
@@ -9273,16 +9109,6 @@ dependencies = [
 
 [[package]]
 name = "winreg"
-version = "0.55.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cb5a765337c50e9ec252c2069be9bf91c7df47afb103b642ba3a53bf8101be97"
-dependencies = [
- "cfg-if",
- "windows-sys 0.59.0",
-]
-
-[[package]]
-name = "winreg"
 version = "0.56.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7d6f32a0ff4a9f6f01231eb2059cc85479330739333e0e58cadf03b6af2cca10"
@@ -9796,24 +9622,9 @@ dependencies = [
 
 [[package]]
 name = "zune-core"
-version = "0.4.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3f423a2c17029964870cfaabb1f13dfab7d092a62a29a89264f4d36990ca414a"
-
-[[package]]
-name = "zune-core"
 version = "0.5.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c1a65ee146f41cb456b005bc898af3ab1495ded4ee61ac3637103f40ccacac18"
-
-[[package]]
-name = "zune-jpeg"
-version = "0.4.21"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "29ce2c8a9384ad323cf564b67da86e21d3cfdff87908bc1223ed5c99bc792713"
-dependencies = [
- "zune-core 0.4.12",
-]
 
 [[package]]
 name = "zune-jpeg"
@@ -9821,7 +9632,7 @@ version = "0.5.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "27bc9d5b815bc103f142aa054f561d9187d191692ec7c2d1e2b4737f8dbd7296"
 dependencies = [
- "zune-core 0.5.4",
+ "zune-core",
 ]
 
 [[package]]

@@ -16,94 +16,6 @@ pub struct FontPicker {
     checked: HashMap<(String, bool), bool>,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::test_driver::Driver;
-    use cpui::{App, Key, accesskit::Role};
-    use serde_json::json;
-
-    struct Picker {
-        fonts: FontPicker,
-        prefs: Value,
-    }
-    impl App for Picker {
-        fn ui(&mut self, ui: &mut Ui<'_>) {
-            assets::set_current(&self.prefs, false);
-            ui.column().w(260).children(|ui| {
-                if let Some(value) = self.fonts.control(ui, &self.prefs, "fontSans", false) {
-                    self.prefs["fontSans"] = json!(value);
-                }
-            });
-        }
-    }
-    fn picker(value: &str, failed: bool) -> Driver<Picker> {
-        let fonts = FontPicker {
-            choices: [
-                vec![
-                    (String::new(), String::new()),
-                    ("Consolas".into(), "Consolas".into()),
-                ],
-                vec![],
-            ],
-            error: failed.then(|| "Unavailable".into()),
-            ..Default::default()
-        };
-        Driver::new(Picker {
-            fonts,
-            prefs: json!({"fontSans":value,"language":"en"}),
-        })
-    }
-    #[test]
-    fn a_font_missing_from_the_menu_can_be_entered_with_outer_whitespace() {
-        assert!(crate::fonts::native_family_available("Arial", false));
-        for failed in [false, true] {
-            let mut d = picker("", failed);
-            let field = d.first(Role::ComboBox);
-            d.click_node(&field);
-            d.type_text("  Arial  ");
-            d.frame();
-            assert!(
-                d.nodes()
-                    .iter()
-                    .any(|(_, n)| n.role() == Role::ListBoxOption
-                        && n.label() == Some("Save “Arial”"))
-            );
-            d.key(Key::Enter);
-            assert_eq!(d.app.prefs["fontSans"], "Arial");
-        }
-    }
-    #[test]
-    fn reset_stays_available_while_font_listing_loads_or_fails() {
-        for failed in [false, true] {
-            let mut d = picker("cOnSoLaS", failed);
-            let (_tx, rx) = mpsc::channel();
-            if !failed {
-                d.app.fonts.pending = Some(rx);
-            }
-            d.frame();
-            assert!(
-                !d.nodes()
-                    .iter()
-                    .any(|(_, n)| n.label() == Some(assets::t("settings.fontInvalid")))
-            );
-            d.click(Role::Button, assets::t("composer.resetDefault"));
-            assert_eq!(d.app.prefs["fontSans"], "");
-        }
-    }
-    #[test]
-    fn an_unavailable_custom_font_cannot_replace_the_saved_family() {
-        let mut d = picker("Consolas", false);
-        let field = d.first(Role::ComboBox);
-        d.click_node(&field);
-        d.type_text("not-an-installed-arco-font");
-        d.frame();
-        d.key(Key::Enter);
-        assert_eq!(d.app.prefs["fontSans"], "Consolas");
-        assert!(d.app.fonts.invalid[0]);
-    }
-}
-
 impl FontPicker {
     pub fn poll(&mut self, ui: &Ui<'_>) {
         if !self.requested {
@@ -252,5 +164,93 @@ impl FontPicker {
             }
         }
         (value != before).then_some(value)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_driver::Driver;
+    use cpui::{App, Key, accesskit::Role};
+    use serde_json::json;
+
+    struct Picker {
+        fonts: FontPicker,
+        prefs: Value,
+    }
+    impl App for Picker {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            assets::set_current(&self.prefs, false);
+            ui.column().w(260).children(|ui| {
+                if let Some(value) = self.fonts.control(ui, &self.prefs, "fontSans", false) {
+                    self.prefs["fontSans"] = json!(value);
+                }
+            });
+        }
+    }
+    fn picker(value: &str, failed: bool) -> Driver<Picker> {
+        let fonts = FontPicker {
+            choices: [
+                vec![
+                    (String::new(), String::new()),
+                    ("Consolas".into(), "Consolas".into()),
+                ],
+                vec![],
+            ],
+            error: failed.then(|| "Unavailable".into()),
+            ..Default::default()
+        };
+        Driver::new(Picker {
+            fonts,
+            prefs: json!({"fontSans":value,"language":"en"}),
+        })
+    }
+    #[test]
+    fn a_font_missing_from_the_menu_can_be_entered_with_outer_whitespace() {
+        assert!(crate::fonts::native_family_available("Arial", false));
+        for failed in [false, true] {
+            let mut d = picker("", failed);
+            let field = d.first(Role::ComboBox);
+            d.click_node(&field);
+            d.type_text("  Arial  ");
+            d.frame();
+            assert!(
+                d.nodes()
+                    .iter()
+                    .any(|(_, n)| n.role() == Role::ListBoxOption
+                        && n.label() == Some("Save “Arial”"))
+            );
+            d.key(Key::Enter);
+            assert_eq!(d.app.prefs["fontSans"], "Arial");
+        }
+    }
+    #[test]
+    fn reset_stays_available_while_font_listing_loads_or_fails() {
+        for failed in [false, true] {
+            let mut d = picker("cOnSoLaS", failed);
+            let (_tx, rx) = mpsc::channel();
+            if !failed {
+                d.app.fonts.pending = Some(rx);
+            }
+            d.frame();
+            assert!(
+                !d.nodes()
+                    .iter()
+                    .any(|(_, n)| n.label() == Some(assets::t("settings.fontInvalid")))
+            );
+            d.click(Role::Button, assets::t("composer.resetDefault"));
+            assert_eq!(d.app.prefs["fontSans"], "");
+        }
+    }
+    #[test]
+    fn an_unavailable_custom_font_cannot_replace_the_saved_family() {
+        let mut d = picker("Consolas", false);
+        let field = d.first(Role::ComboBox);
+        d.click_node(&field);
+        d.type_text("not-an-installed-arco-font");
+        d.frame();
+        d.key(Key::Enter);
+        assert_eq!(d.app.prefs["fontSans"], "Consolas");
+        assert!(d.app.fonts.invalid[0]);
     }
 }

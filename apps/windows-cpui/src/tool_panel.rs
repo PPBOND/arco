@@ -114,7 +114,7 @@ impl Diff {
             let parts = if independent_pieces(text) {
                 chunks(text, 4096)
             } else {
-                vec![0..text.len()]
+                std::iter::once(0..text.len()).collect()
             };
             for part in parts {
                 let start = row.text.start + part.start;
@@ -382,7 +382,7 @@ impl Diff {
                                             ui.key(piece.text.start, |ui| {
                                                 ui.column().w(piece.width).children(|ui| {
                                                     ui.selection_block(
-                                                        &selection,
+                                                        selection,
                                                         [i as u64, piece.text.start as u64, 0],
                                                         |ui| {
                                                             paint(
@@ -405,7 +405,7 @@ impl Diff {
                                         }
                                     });
                                 } else {
-                                    ui.selection_block(&selection, [i as u64, 0, 0], |ui| {
+                                    ui.selection_block(selection, [i as u64, 0, 0], |ui| {
                                         paint(
                                             ui,
                                             &mut self.code,
@@ -439,7 +439,7 @@ impl Diff {
         if self.code.width > before {
             ui.request_repaint_after(std::time::Duration::ZERO);
         }
-        if let Some(range) = ui.take_selection_copy(&selection) {
+        if let Some(range) = ui.take_selection_copy(selection) {
             ui.copy_text(copy(&self.text, rows, range));
         }
     }

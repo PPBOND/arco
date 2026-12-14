@@ -504,7 +504,7 @@ mod tests {
         );
         assert!(app.product.pending.is_empty());
         app.reset_catalogue(vec![thread("a", "idle")], app.product.catalog_clock);
-        app.update_model(crate::backend::Update::Event(
+        app.update_model(crate::backend::Update::event(
             arco_proto::rpc::ServerEvent::ThreadsUpserted {
                 threads: vec![thread("a", "awaiting_input")],
             },

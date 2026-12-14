@@ -4,7 +4,7 @@ Start with [AGENTS.md](AGENTS.md) for the product rules and a map of the code. R
 
 ## Prepare a checkout
 
-Use Git, Node.js 24, pnpm 10 and a stable Rust toolchain with rustfmt and Clippy. The native Windows workspace requires Rust 1.99 or newer. Use PowerShell 7 on Windows. See the [desktop guide](docs/desktop.md) for platform dependencies.
+Use Git, Node.js 24, pnpm 10 and a stable Rust toolchain with rustfmt and Clippy. All Arco packages require Rust 1.100 or newer. Use PowerShell 7 on Windows. See the [desktop guide](docs/desktop.md) for platform dependencies.
 
 Run these commands from the repository root on the build host. The SDK script verifies the pinned CPUI source and patches. Cargo needs these local paths to resolve the desktop dependency graph, even for some commands that target other packages.
 

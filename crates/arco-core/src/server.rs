@@ -13,16 +13,16 @@ use arco_proto::rpc::{
     ErrorCode, HelloParams, RpcError, RpcRequest, ServerEvent, ThreadItemsResult, ThreadOpenResult,
 };
 use axum::{
+    Json, Router,
     body::Body,
     extract::{
-        ws::{Message, WebSocket, WebSocketUpgrade},
         Request, State,
+        ws::{Message, WebSocket, WebSocketUpgrade},
     },
-    http::{header, uri::Authority, HeaderMap, HeaderValue, Method, StatusCode, Uri},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header, uri::Authority},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
-    Json, Router,
 };
 use serde_json::json;
 use tokio::{
@@ -30,7 +30,7 @@ use tokio::{
     sync::{broadcast, mpsc, watch},
 };
 
-use crate::{internal, Core};
+use crate::{Core, internal};
 
 mod auth;
 mod lan;
@@ -384,7 +384,7 @@ async fn bind_loopback(port: Option<u16>) -> io::Result<TcpListener> {
                     io::ErrorKind::AddrInUse | io::ErrorKind::PermissionDenied
                 ) =>
             {
-                continue
+                continue;
             }
             result => return result,
         }
@@ -510,6 +510,25 @@ async fn handshake(
     }
 }
 
+// Assign cancellation in receive order, before the scheduler can reorder
+// workers. A device must never interrupt a different socket or a CLI read.
+#[derive(Default)]
+struct InteractiveSearch(arco_agent_api::blocking::Cancellation);
+
+impl InteractiveSearch {
+    fn replace(&mut self) -> arco_agent_api::blocking::Cancellation {
+        self.0.cancel();
+        self.0 = Default::default();
+        self.0.clone()
+    }
+}
+
+impl Drop for InteractiveSearch {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
 struct PendingOpen {
     request_id: u64,
     read: Option<tokio::task::AbortHandle>,
@@ -587,6 +606,7 @@ async fn websocket(mut socket: Socket, state: Arc<HttpState>, host: RequestHost)
     connection.presence = Some(presence.id());
     let mut requests = tokio::task::JoinSet::new();
     let mut pending_opens = HashMap::new();
+    let mut interactive_search = InteractiveSearch::default();
     let mut active_requests = HashSet::new();
     let mut cancelled_reads = HashSet::new();
     let invalidated = client.invalidated(&state, state.auth.changes());
@@ -621,13 +641,12 @@ async fn websocket(mut socket: Socket, state: Arc<HttpState>, host: RequestHost)
                         let self_revoke = request.method == "remote.revokeDevice"
                             && request.params["deviceId"] == client.device_key();
                         let thread_id = request.params["threadId"].as_str().map(str::to_owned);
-                        if matches!(request.method.as_str(), "threads.open" | "threads.close") {
-                            if let Some(id) = &thread_id {
+                        if matches!(request.method.as_str(), "threads.open" | "threads.close")
+                            && let Some(id) = &thread_id {
                                 outgoing.extend(supersede_open(
                                     &mut pending_opens, &mut active_requests, &mut cancelled_reads, id,
                                 ));
                             }
-                        }
                         if self_revoke || matches!(request.method.as_str(), "threads.close" | "prefs.set" | "app.presence") {
                             let response = rpc::dispatch(&state, &client, &mut connection, request).await;
                             self_revoked = self_revoke && response.error.is_none();
@@ -650,9 +669,12 @@ async fn websocket(mut socket: Socket, state: Arc<HttpState>, host: RequestHost)
                             let subscription = opened.clone();
                             let state = state.clone();
                             let client = client.clone();
+                            let search_cancel = (request.method == "search.threads" && request.params["interactive"] == true)
+                                .then(|| interactive_search.replace());
                             let task = requests.spawn(async move {
                                 let mut request_connection = rpc::Connection::default();
                                 request_connection.hello = true;
+                                request_connection.search_cancel = search_cancel;
                                 let reply = dispatch_reply(&state, &client, &mut request_connection, request).await;
                                 (reply.id(), DesktopFrame::Reply(reply), request_connection, opened)
                             });
@@ -788,13 +810,12 @@ async fn static_ui(State(state): State<Arc<HttpState>>, request: Request) -> Res
     if let Some(root) = &state.web_dir {
         if let Ok(root) = tokio::fs::canonicalize(root).await {
             for name in [target, "index.html"] {
-                if let Ok(path) = tokio::fs::canonicalize(root.join(name)).await {
-                    if path.starts_with(&root) {
-                        if let Ok(bytes) = tokio::fs::read(path).await {
-                            asset = Some((name, Body::from(bytes)));
-                            break;
-                        }
-                    }
+                if let Ok(path) = tokio::fs::canonicalize(root.join(name)).await
+                    && path.starts_with(&root)
+                    && let Ok(bytes) = tokio::fs::read(path).await
+                {
+                    asset = Some((name, Body::from(bytes)));
+                    break;
                 }
             }
         }
@@ -837,7 +858,7 @@ fn embedded(name: &str) -> Option<(&str, Body)> {
 mod desktop_tests {
     use super::*;
     use arco_agent_api::{
-        async_trait, Agent, AgentOptions, EventSink, Session, SessionPage, StartRequest, Transcript,
+        Agent, AgentOptions, EventSink, Session, SessionPage, StartRequest, Transcript, async_trait,
     };
     use arco_proto::rpc::ServerEvent;
     use serde_json::Value;
@@ -1255,10 +1276,12 @@ mod desktop_tests {
         let connector = DesktopConnector::new(state).unwrap();
         let mut connection = connector.connect();
         hello(&mut connection).await;
-        assert!(connection
-            .send("x".repeat(MAX_MESSAGE_BYTES + 1))
-            .await
-            .is_err());
+        assert!(
+            connection
+                .send("x".repeat(MAX_MESSAGE_BYTES + 1))
+                .await
+                .is_err()
+        );
         let projects = request(&mut connection, 2, "projects.list", json!({})).await;
         assert_eq!(projects["result"]["projects"], json!([]));
     }
@@ -1504,10 +1527,10 @@ mod desktop_tests {
     async fn desktop_reply(connection: &mut DesktopConnection, id: u64) -> DesktopReply {
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
-                if let DesktopFrame::Reply(reply) = connection.recv().await.unwrap() {
-                    if reply.id() == id {
-                        return reply;
-                    }
+                if let DesktopFrame::Reply(reply) = connection.recv().await.unwrap()
+                    && reply.id() == id
+                {
+                    return reply;
                 }
             }
         })
@@ -1704,4 +1727,20 @@ mod port_tests {
         stop.send(()).unwrap();
         serving.await.unwrap().unwrap();
     }
+}
+
+#[test]
+fn interactive_search_cancels_only_the_same_socket_and_stops_on_disconnect() {
+    use arco_agent_api::blocking::cancelled;
+    let mut first = InteractiveSearch::default();
+    let mut second = InteractiveSearch::default();
+    let old = first.replace();
+    let other = second.replace();
+    let latest = first.replace();
+    assert!(old.scope(cancelled));
+    assert!(!latest.scope(cancelled));
+    drop(first);
+    assert!(latest.scope(cancelled));
+    assert!(!other.scope(cancelled));
+    assert!(!cancelled());
 }

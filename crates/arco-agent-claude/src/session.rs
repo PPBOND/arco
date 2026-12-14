@@ -6,19 +6,19 @@ use std::{
 };
 
 use arco_agent_api::{
+    AgentError, AgentOptions, EventSink, ItemDraft, Result, Session, SessionEvent, WireLog,
     async_trait, output_speed,
     process::{Process, SpawnSpec, Stdout},
-    AgentError, AgentOptions, EventSink, ItemDraft, Result, Session, SessionEvent, WireLog,
 };
 use arco_proto::{
-    rpc::{ErrorCode, RewindFilesResult},
     ConfigCategory, ConfigChoice, ConfigOption, ContentBlock, InteractionRequest, ItemKind,
     NoticeLevel, PermissionOption, PermissionOptionKind, Question, QuestionChoice, RateLimit,
     RequestBody, RequestResolution, SlashCommand, StopReason, ThreadStatus, ThreadUsage,
     TokenUsage,
+    rpc::{ErrorCode, RewindFilesResult},
 };
-use serde_json::{json, Value};
-use tokio::sync::{oneshot, Mutex as AsyncMutex};
+use serde_json::{Value, json};
+use tokio::sync::{Mutex as AsyncMutex, oneshot};
 
 use crate::{bad_request, events::Timeline, history, io_error, string, uuid};
 
@@ -214,10 +214,10 @@ impl ClaudeSession {
                     Duration::from_secs(15),
                 )
                 .await;
-            if let Err(error) = applied {
-                if !error.message.starts_with("Unsupported control request") {
-                    return Err(error);
-                }
+            if let Err(error) = applied
+                && !error.message.starts_with("Unsupported control request")
+            {
+                return Err(error);
             }
         }
         let state = self.state.lock().unwrap();
@@ -2088,11 +2088,13 @@ mod tests {
             &serde_json::json!({"type": "result", "subtype": "success", "fast_mode_state": "on"}),
             &mut events,
         );
-        assert!(events
-            .iter()
-            .any(|event| matches!(event, SessionEvent::Options(options)
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, SessionEvent::Options(options)
             if options.iter().any(|option| option.id == "speed"
-                && option.choices[1].description.is_none()))));
+                && option.choices[1].description.is_none())))
+        );
         state.speed.clear();
         state.initialize["fast_mode_disabled_reason"] = serde_json::Value::Null;
         state.initialize["fast_mode_state"] = "on".into();

@@ -10,7 +10,7 @@ use std::{
 };
 
 use arco_proto::{ItemKind, ToolContent, ToolKind};
-use arco_store_antigravity::{sqlite::open_readonly, steps::UNKNOWN_STEP_PREFIX, Store};
+use arco_store_antigravity::{Store, sqlite::open_readonly, steps::UNKNOWN_STEP_PREFIX};
 
 fn gemini_dir() -> PathBuf {
     let home = std::env::var_os("USERPROFILE")

@@ -1,11 +1,11 @@
 use std::collections::BTreeMap;
 
-use arco_agent_api::{jsonrpc::RemoteError, AgentError, Result};
+use arco_agent_api::{AgentError, Result, jsonrpc::RemoteError};
 use arco_proto::{
-    rpc::ErrorCode, InteractionRequest, PermissionOption, PermissionOptionKind, Question,
-    QuestionChoice, RequestBody, RequestResolution,
+    InteractionRequest, PermissionOption, PermissionOptionKind, Question, QuestionChoice,
+    RequestBody, RequestResolution, rpc::ErrorCode,
 };
-use serde_json::{json, Map, Number, Value};
+use serde_json::{Map, Number, Value, json};
 
 use crate::mapping::{array, string};
 
@@ -361,8 +361,10 @@ mod tests {
         params["_meta"]["kiro"]["consent"]["triggeringResource"] = Value::Null;
         let (protocol, request) =
             Interaction::parse(PERMISSION, &params, "p".into(), true).unwrap();
-        assert!(protocol
-            .reply(&request.body, &selection("always-accept"))
-            .is_err());
+        assert!(
+            protocol
+                .reply(&request.body, &selection("always-accept"))
+                .is_err()
+        );
     }
 }

@@ -32,20 +32,11 @@ impl App for Page {
                         "",
                     );
                 });
-            row_with_message(
-                ui,
-                &self.index,
-                &self.projection,
-                1,
-                false,
-                &self.caps,
-                0.,
-                &body,
-            );
+            row_with_message(ui, &self.index, &self.projection, 1, &self.caps, 0., &body);
             ui.text("Answer neighbor")
                 .w_fill()
                 .text_size(assets::chat_style().0);
-            row(ui, &self.index, &self.projection, 3, false, &self.caps, 0.);
+            row(ui, &self.index, &self.projection, 3, &self.caps, 0.);
             ui.button("Footer neighbor").small();
         });
     }

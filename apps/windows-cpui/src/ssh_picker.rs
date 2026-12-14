@@ -286,7 +286,7 @@ impl Terminals {
                         ui.text(if busy {
                             assets::t("ssh.connecting")
                         } else {
-                            "Esc".into()
+                            "Esc"
                         })
                         .text_sm()
                         .muted();
@@ -412,18 +412,15 @@ impl Terminals {
                                         choose = Some((row.target.clone(), ui.input().shift));
                                     }
                                     if !row.typed && selected {
-                                        if header_button(
-                                            ui,
-                                            "pencil",
-                                            &assets::t("ssh.changeLogin"),
-                                        ) {
+                                        if header_button(ui, "pencil", assets::t("ssh.changeLogin"))
+                                        {
                                             choose = Some((row.target.clone(), true));
                                         }
                                         if row.removable
                                             && header_button(
                                                 ui,
                                                 "trash-2",
-                                                &assets::t("ssh.removeHost"),
+                                                assets::t("ssh.removeHost"),
                                             )
                                         {
                                             forget = Some(row.target.clone());
@@ -528,7 +525,7 @@ impl Terminals {
                 .gap(8)
                 .items_center()
                 .children(|ui| {
-                    if header_button(ui, "arrow-left", &assets::t("ssh.backToHosts")) {
+                    if header_button(ui, "arrow-left", assets::t("ssh.backToHosts")) {
                         self.picker.form = None;
                         self.password.clear();
                         self.picker.error.clear();
@@ -589,7 +586,7 @@ impl Terminals {
                                 .max_length(1023)
                                 .w_fill()
                                 .placeholder(if saved {
-                                    "••••••••".into()
+                                    "••••••••"
                                 } else {
                                     assets::t("ssh.password")
                                 })
@@ -631,11 +628,7 @@ impl Terminals {
                             let label = if self.identity.is_empty() {
                                 assets::t("ssh.defaultIdentity")
                             } else {
-                                self.identity
-                                    .rsplit(['/', '\\'])
-                                    .next()
-                                    .unwrap_or("")
-                                    .into()
+                                self.identity.rsplit(['/', '\\']).next().unwrap_or("")
                             };
                             ui.text(label)
                                 .text_sm()
@@ -644,7 +637,7 @@ impl Terminals {
                                 .w_fill()
                                 .tooltip(&self.identity);
                             if !self.identity.is_empty()
-                                && header_button(ui, "x", &assets::t("ssh.clearIdentity"))
+                                && header_button(ui, "x", assets::t("ssh.clearIdentity"))
                             {
                                 self.identity.clear();
                             }
@@ -689,19 +682,17 @@ impl Terminals {
                     theme.control_height_sm = 28.;
                     theme.font_size_sm = 14.;
                     let response = ui.with_theme(theme, |ui| {
-                        let response = ui
-                            .button(assets::t(if busy {
-                                "ssh.connecting"
-                            } else {
-                                "ssh.connect"
-                            }))
-                            .small()
-                            .primary()
-                            .icon_end(&icon)
-                            .icon_size(16.)
-                            .disabled(self.tabs.len() >= 8)
-                            .response();
-                        response
+                        ui.button(assets::t(if busy {
+                            "ssh.connecting"
+                        } else {
+                            "ssh.connect"
+                        }))
+                        .small()
+                        .primary()
+                        .icon_end(&icon)
+                        .icon_size(16.)
+                        .disabled(self.tabs.len() >= 8)
+                        .response()
                     });
                     if !self.password_auth && std::mem::take(&mut self.picker.focus) {
                         ui.focus(&response);
@@ -898,11 +889,11 @@ mod tests {
         assert_eq!(app.product.prefs["sshRecent"], serde_json::json!(["saved"]));
         let mut saved = Vec::new();
         while let Ok(command) = commands.try_recv() {
-            if let crate::backend::Command::Rpc(id, method, params) = command {
-                if method == "prefs.set" {
-                    saved.push(params);
-                    app.receive_reply(id, serde_json::json!({}));
-                }
+            if let crate::backend::Command::Rpc(id, method, params) = command
+                && method == "prefs.set"
+            {
+                saved.push(params);
+                app.receive_reply(id, serde_json::json!({}));
             }
         }
         assert_eq!(saved.len(), 2);

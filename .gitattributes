@@ -2,5 +2,5 @@
 *.png binary
 *.ico binary
 *.icns binary
-third_party/cpui/*.patch whitespace=-blank-at-eol
+third_party/cpui/*.patch whitespace=-blank-at-eol,-blank-at-eof
 docs/evidence/windows-cpui/**/*.log whitespace=-blank-at-eof

@@ -5,10 +5,10 @@ use std::{
 };
 
 use arco_proto::{
-    rpc::{AuthenticateResult, ErrorCode, RewindFilesResult, RpcError},
     AgentInfo, ConfigCategory, ConfigOption, ContentBlock, HistoryEditCapabilities, ItemKind,
     MentionTarget, RequestResolution, SlashCommand, ThreadSource, ThreadStatus, ThreadUsage,
     ToolStatus,
+    rpc::{AuthenticateResult, ErrorCode, RewindFilesResult, RpcError},
 };
 use tokio::sync::mpsc;
 
@@ -81,7 +81,10 @@ impl WriteTarget {
                 .as_ref()
                 .is_some_and(|expected| owned_access(options) != *expected)
         {
-            return Err(AgentError::new(ErrorCode::BadRequest,"Live model or access differs from the approved destination. Select the model again."));
+            return Err(AgentError::new(
+                ErrorCode::BadRequest,
+                "Live model or access differs from the approved destination. Select the model again.",
+            ));
         }
         Ok(())
     }

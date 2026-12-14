@@ -1,6 +1,6 @@
 use std::{path::PathBuf, process::ExitCode};
 
-use arco_core::{home::Home, registry::Registry, server::Server, Core};
+use arco_core::{Core, home::Home, registry::Registry, server::Server};
 use arco_proto::rpc::{AuthenticateParams, SearchParams, ThreadsListParams};
 use clap::{Parser, Subcommand};
 
@@ -89,10 +89,8 @@ async fn run(cli: Cli) -> Result<()> {
             }
             let url = server.local_url();
             println!("{url}");
-            if open {
-                if let Err(error) = open::that_detached(&url) {
-                    eprintln!("Could not open browser: {error}");
-                }
+            if open && let Err(error) = open::that_detached(&url) {
+                eprintln!("Could not open browser: {error}");
             }
             server.serve(shutdown()).await?;
             return Ok(());
@@ -183,6 +181,8 @@ async fn list_threads(
         for hit in core
             .search_threads(
                 SearchParams {
+                    interactive: None,
+                    titles_only: None,
                     query,
                     limit: Some(500),
                     include_hidden: None,

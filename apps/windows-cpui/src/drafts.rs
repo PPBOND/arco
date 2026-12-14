@@ -3,7 +3,6 @@ use crate::{Conversation, application::Pending};
 use arco_proto::ContentBlock;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fs::{self, OpenOptions},
@@ -18,7 +17,7 @@ const IMAGE_DIR: &str = "images";
 const IMAGE_REF: &str = "arco-draft-image:";
 
 fn digest(data: &str) -> String {
-    format!("{:x}", Sha256::digest(data.as_bytes()))
+    arco_core::sha256_hex(data.as_bytes())
 }
 
 /// Image bytes shared between the composer and the writer, so a text edit never copies or rewrites them.
@@ -323,7 +322,7 @@ struct Deferred {
     command: crate::backend::Command,
 }
 fn filename(key: &str) -> String {
-    format!("{:x}.json", Sha256::digest(key.as_bytes()))
+    format!("{}.json", digest(key))
 }
 #[derive(Default)]
 struct Load {
@@ -818,16 +817,19 @@ fn pending_writes(
     for key in keys {
         let mut patch = pending.remove(&key).unwrap();
         let name = filename(&key);
-        let protected = if journal.blocked.contains_key(&name) {
-            match root.join(&name).symlink_metadata() {
+        let protected = if let std::collections::btree_map::Entry::Occupied(mut blocked) =
+            journal.blocked.entry(name)
+        {
+            let name = blocked.key();
+            match root.join(name).symlink_metadata() {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    journal.blocked.remove(&name);
+                    blocked.remove();
                     recovered.push((key.clone(), None));
                     None
                 }
-                _ => match record(root, &name) {
+                _ => match record(root, name) {
                     Ok(file) => {
-                        journal.blocked.remove(&name);
+                        blocked.remove();
                         journal.observe(&key, &file.draft);
                         journal
                             .images
@@ -836,7 +838,7 @@ fn pending_writes(
                         None
                     }
                     Err(error) => {
-                        journal.blocked.insert(name, error.clone());
+                        blocked.insert(error.clone());
                         Some(error)
                     }
                 },
@@ -1231,10 +1233,10 @@ impl Conversation {
                 self.product.draft_store.load_error = error;
             }
             Reply::Barrier(id) => {
-                if let Some((expected, ready)) = &mut self.product.draft_store.shutdown_barrier {
-                    if *expected == id {
-                        *ready = true;
-                    }
+                if let Some((expected, ready)) = &mut self.product.draft_store.shutdown_barrier
+                    && *expected == id
+                {
+                    *ready = true;
                 }
             }
             Reply::Failed {
@@ -1627,10 +1629,10 @@ impl Conversation {
                             draft.replies.clone(),
                         ));
                     let mut params = params.clone();
-                    if let Some(content) = params["content"].as_array_mut() {
-                        if *method != "conversations.submit" {
-                            content.retain(|part| part["type"] != "text");
-                        }
+                    if let Some(content) = params["content"].as_array_mut()
+                        && *method != "conversations.submit"
+                    {
+                        content.retain(|part| part["type"] != "text");
                     }
                     draft.attempt = Some(Attempt {
                         method: (*method).into(),
@@ -1910,7 +1912,7 @@ mod tests {
             usage: Default::default(),
             queue: vec![],
         };
-        app.update_model(crate::backend::Update::Opened(app.generation, result));
+        app.update_model(crate::backend::Update::opened(app.generation, result));
         app.finish_history_for_test();
         app.poll_drafts(cpui::Waker::new(|| {}));
     }
@@ -2176,7 +2178,7 @@ mod tests {
         let params = serde_json::json!({"threadId":key,"target":target,"content":content,"clientMessageId":"r1"});
         save(
             &fixture.0,
-            key.into(),
+            key,
             &Saved {
                 target: Some(serde_json::from_value(target).unwrap()),
                 text: "newer draft".into(),
@@ -2207,7 +2209,7 @@ mod tests {
         let key = "codex:中文:/unsafe\\name";
         save(
             &fixture.0,
-            key.into(),
+            key,
             &Saved {
                 text: "before".into(),
                 ..Default::default()
@@ -2217,7 +2219,7 @@ mod tests {
         .unwrap();
         save(
             &fixture.0,
-            "other".into(),
+            "other",
             &Saved {
                 text: "keep".into(),
                 ..Default::default()
@@ -2227,7 +2229,7 @@ mod tests {
         .unwrap();
         save(
             &fixture.0,
-            key.into(),
+            key,
             &Saved {
                 text: "after 中文".into(),
                 attachments: vec![ContentBlock::Image {

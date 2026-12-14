@@ -1,9 +1,9 @@
 use std::{borrow::Cow, collections::HashSet, io::Read};
 
-use arco_agent_api::{codex_internal_source, codex_web_source, ItemDraft, Transcript};
+use arco_agent_api::{ItemDraft, Transcript, codex_internal_source, codex_web_source};
 use arco_proto::{
-    rpc::ThreadItemsResult, ContentBlock, Item, ItemKind, StopReason, ThreadUsage, TokenUsage,
-    ToolCall, ToolContent, ToolKind, ToolStatus,
+    ContentBlock, Item, ItemKind, StopReason, ThreadUsage, TokenUsage, ToolCall, ToolContent,
+    ToolKind, ToolStatus, rpc::ThreadItemsResult,
 };
 use arco_store_antigravity::sqlite::open_readonly_cancellable;
 use rusqlite::{Connection, OptionalExtension, Row};
@@ -87,21 +87,21 @@ pub(super) fn inventory(root: &Path, profile: bool) -> Result<Inventory> {
                 .push(format!("{}: {error}", path.display())),
         }
     }
-    if let Some(path) = db.history {
-        if let Err(error) = read_projection_inventory(&path, &mut inventory.files) {
-            inventory
-                .errors
-                .push(format!("{}: {error}", path.display()));
-        }
+    if let Some(path) = db.history
+        && let Err(error) = read_projection_inventory(&path, &mut inventory.files)
+    {
+        inventory
+            .errors
+            .push(format!("{}: {error}", path.display()));
     }
     for name in ["codex.db", "codex-dev.db"] {
         let path = root.join("sqlite").join(name);
-        if path.is_file() {
-            if let Err(error) = read_catalog(&path, &mut inventory.files) {
-                inventory
-                    .errors
-                    .push(format!("{}: {error}", path.display()));
-            }
+        if path.is_file()
+            && let Err(error) = read_catalog(&path, &mut inventory.files)
+        {
+            inventory
+                .errors
+                .push(format!("{}: {error}", path.display()));
         }
     }
     inventory.files.retain(|id, _| !web_ids.contains(id));
@@ -700,10 +700,11 @@ fn read_rollouts(parts: &[PathBuf], id: &str, include_items: bool) -> Result<Tra
         if !include_items {
             for event in json_lines::<UsageEvent>(path)? {
                 let event = event?;
-                if event.r#type == "event_msg" && event.payload.r#type == "token_count" {
-                    if let Some(snapshot) = rollout_usage(&event.payload.info) {
-                        usage = snapshot;
-                    }
+                if event.r#type == "event_msg"
+                    && event.payload.r#type == "token_count"
+                    && let Some(snapshot) = rollout_usage(&event.payload.info)
+                {
+                    usage = snapshot;
                 }
             }
             continue;
@@ -777,17 +778,17 @@ fn read_rollouts(parts: &[PathBuf], id: &str, include_items: bool) -> Result<Tra
                     continue;
                 }
                 Some("patch_apply_end") if row["type"] == "event_msg" => {
-                    if payload["success"] == true {
-                        if let Some(item) = string(payload, "call_id").and_then(|id| {
+                    if payload["success"] == true
+                        && let Some(item) = string(payload, "call_id").and_then(|id| {
                             arco_agent_codex::recorded_file_change(
                                 id,
                                 string(payload, "turn_id").or_else(|| active_turn.clone()),
                                 ts,
                                 &payload["changes"],
                             )
-                        }) {
-                            upsert_rollout_item(&mut items, &mut positions, item);
-                        }
+                        })
+                    {
+                        upsert_rollout_item(&mut items, &mut positions, item);
                     }
                     continue;
                 }
@@ -945,8 +946,8 @@ fn upsert_rollout_item(
         let ts = item.ts;
         item.ts = previous.ts.or(ts);
         if let ItemKind::ToolCall(tool) = &mut item.kind {
-            if let ItemKind::ToolCall(old) = &previous.kind {
-                if let (
+            if let ItemKind::ToolCall(old) = &previous.kind
+                && let (
                     Some(ToolContent::Terminal { command, cwd, .. }),
                     Some(ToolContent::Terminal {
                         command: old_command,
@@ -954,13 +955,12 @@ fn upsert_rollout_item(
                         ..
                     }),
                 ) = (tool.content.first_mut(), old.content.first())
-                {
-                    if command.is_none() {
-                        command.clone_from(old_command);
-                    }
-                    if cwd.is_none() {
-                        cwd.clone_from(old_cwd);
-                    }
+            {
+                if command.is_none() {
+                    command.clone_from(old_command);
+                }
+                if cwd.is_none() {
+                    cwd.clone_from(old_cwd);
                 }
             }
             if tool.status != ToolStatus::InProgress {
@@ -1068,23 +1068,22 @@ fn projection_item(row: &Row<'_>, defer: bool) -> Result<Option<ItemDraft>> {
         .map_err(internal)?;
     // Most rows are plain answers. Avoid a dynamic map and its field-name
     // allocations. The common decoder below still handles every other shape.
-    if raw.len() < crate::sessions::INLINE_OUTPUT_BYTES && raw.contains("\"agentMessage\"") {
-        if let Ok(header) = serde_json::from_str::<SearchHeader<'_>>(raw) {
-            if header.kind == "agentMessage"
-                && !header.id.trim().is_empty()
-                && !header.text.trim().is_empty()
-            {
-                return Ok(Some(ItemDraft {
-                    id: header.id.into_owned(),
-                    ts: row.get(2).map_err(internal)?,
-                    turn_id: row.get(1).map_err(internal)?,
-                    kind: ItemKind::AgentMessage {
-                        text: header.text.into_owned(),
-                        streaming: false,
-                    },
-                }));
-            }
-        }
+    if raw.len() < crate::sessions::INLINE_OUTPUT_BYTES
+        && raw.contains("\"agentMessage\"")
+        && let Ok(header) = serde_json::from_str::<SearchHeader<'_>>(raw)
+        && header.kind == "agentMessage"
+        && !header.id.trim().is_empty()
+        && !header.text.trim().is_empty()
+    {
+        return Ok(Some(ItemDraft {
+            id: header.id.into_owned(),
+            ts: row.get(2).map_err(internal)?,
+            turn_id: row.get(1).map_err(internal)?,
+            kind: ItemKind::AgentMessage {
+                text: header.text.into_owned(),
+                streaming: false,
+            },
+        }));
     }
     let summary = defer.then(|| command_summary(raw)).flatten();
     let omitted = summary.is_some();
@@ -1104,25 +1103,22 @@ fn projection_item(row: &Row<'_>, defer: bool) -> Result<Option<ItemDraft>> {
         kind: ItemKind::ToolCall(tool),
         ..
     }) = &mut draft
+        && defer
+        && matches!(
+            tool.status,
+            ToolStatus::Completed | ToolStatus::Failed | ToolStatus::Cancelled
+        )
     {
-        if defer
-            && matches!(
-                tool.status,
-                ToolStatus::Completed | ToolStatus::Failed | ToolStatus::Cancelled
-            )
-        {
-            for block in &mut tool.content {
-                if let ToolContent::Terminal {
-                    output,
-                    output_deferred,
-                    ..
-                } = block
-                {
-                    if omitted || output.len() > crate::sessions::INLINE_OUTPUT_BYTES {
-                        *output = String::new();
-                        *output_deferred = Some(true);
-                    }
-                }
+        for block in &mut tool.content {
+            if let ToolContent::Terminal {
+                output,
+                output_deferred,
+                ..
+            } = block
+                && (omitted || output.len() > crate::sessions::INLINE_OUTPUT_BYTES)
+            {
+                *output = String::new();
+                *output_deferred = Some(true);
             }
         }
     }
@@ -1153,10 +1149,9 @@ fn projected_item(
                 .as_array()?
                 .iter()
                 .filter_map(|part| {
-                    if include_attachments {
-                        if let Some(block) = arco_agent_codex::user_content(part) {
-                            return Some(block);
-                        }
+                    if include_attachments && let Some(block) = arco_agent_codex::user_content(part)
+                    {
+                        return Some(block);
                     }
                     string(part, "text").map(|text| ContentBlock::Text { text })
                 })
@@ -1360,10 +1355,12 @@ mod tests {
         .unwrap();
         let transcript = read_rollouts(&[path], "thread", true).unwrap();
         assert_eq!(transcript.items.len(), 5);
-        assert!(transcript
-            .items
-            .iter()
-            .all(|item| item.turn_id.as_deref() == Some("turn-1")));
+        assert!(
+            transcript
+                .items
+                .iter()
+                .all(|item| item.turn_id.as_deref() == Some("turn-1"))
+        );
         let ItemKind::ToolCall(first) = &transcript.items[1].kind else {
             panic!("Missing legacy patch");
         };
@@ -1526,9 +1523,11 @@ mod tests {
             r#"{"type":"event_msg","payload":{"type":"user_message","message":"new"}}"#,
         )
         .unwrap();
-        assert!(fallback(root.path(), id, Some(Vec::new()), false)
-            .unwrap()
-            .is_none());
+        assert!(
+            fallback(root.path(), id, Some(Vec::new()), false)
+                .unwrap()
+                .is_none()
+        );
         let next = inventory(root.path(), false).unwrap();
         assert_eq!(next.files[id].paths, vec![path]);
         assert_ne!(first.files[id].mark, next.files[id].mark);
@@ -1542,9 +1541,11 @@ mod tests {
         token.scope(|| {
             token.cancel();
             assert!(databases(root.path()).is_err());
-            assert!(ProjectionCache::default()
-                .find(root.path(), "missing", "test")
-                .is_err());
+            assert!(
+                ProjectionCache::default()
+                    .find(root.path(), "missing", "test")
+                    .is_err()
+            );
         });
     }
 

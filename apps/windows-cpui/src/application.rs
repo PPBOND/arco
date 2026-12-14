@@ -173,692 +173,6 @@ pub struct AnswerDraft {
 #[path = "option_refresh_tests.rs"]
 mod option_refresh_tests;
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn raw_receipts_and_failures_stay_with_their_thread() {
-        let mut app = Conversation::default();
-        app.selected = "a".into();
-        app.fetch("threads.raw", json!({"threadId":"a","limit":2000}), "raw");
-        let old = app.product.next;
-        app.open("b".into());
-        app.receive_reply(
-            old,
-            json!({"entries":[{"ts":1,"direction":"stderr","text":"old"}]}),
-        );
-        assert!(app.product.raw.entries.is_empty());
-        app.fetch("threads.raw", json!({"threadId":"b","limit":2000}), "raw");
-        app.product.raw.loading = true;
-        app.receive_reply(app.product.next, json!({"entries":[{"ts":42,"direction":"sent","text":"current"}],"cursor":"next","prefixLen":0,"retained":2000}));
-        assert!(!app.product.raw.loading);
-        assert_eq!(app.product.raw.entries[0].entry.ts, 42);
-        assert_eq!(
-            app.product.raw.entries[0].entry.direction,
-            arco_proto::RawDirection::Sent
-        );
-        assert_eq!(app.product.raw.cursor.as_deref(), Some("next"));
-        app.fetch("threads.raw", json!({"threadId":"b","limit":2000}), "raw");
-        let old = app.product.next;
-        app.new_thread(None);
-        app.reject_reply(old, "fixture".into(), "old failure".into());
-        assert!(app.product.raw.entries.is_empty() && app.product.raw.cursor.is_none());
-        assert!(app.product.raw.dirty);
-        assert_ne!(app.status, "old failure");
-    }
-    #[test]
-    fn a_send_receipt_removes_only_the_attachments_it_carried() {
-        let image = |data: &str| ContentBlock::Image {
-            mime_type: "image/png".into(),
-            data: Some(data.into()),
-            uri: None,
-        };
-        let mut app = Conversation::default();
-        app.selected = "a".into();
-        app.product
-            .attachments
-            .insert("a".into(), vec![image("A"), image("A"), image("B")]);
-        app.product.pending_sends.insert("a".into());
-        app.rpc(
-            "threads.send",
-            json!({"threadId":"a"}),
-            Pending::Sent {
-                thread: "a".into(),
-                text: String::new(),
-                attachments: vec![image("A")],
-                reviews: vec![],
-                replies: vec![],
-                method: "threads.send",
-                params: json!({"threadId":"a"}),
-                generation: app.generation,
-            },
-        );
-        app.receive_reply(app.product.next, json!({}));
-        assert_eq!(app.product.attachments["a"], vec![image("A"), image("B")]);
-        assert!(!app.product.pending_sends.contains("a"));
-    }
-    #[test]
-    fn resolved_questions_clear_only_the_matching_thread_and_item_on_every_ingress() {
-        for ingress in 0..3 {
-            let mut app = Conversation::default();
-            app.selected = "a".into();
-            for (thread, item) in [("a", "turn1:n:1"), ("a", "turn2:n:1"), ("b", "turn1:n:1")] {
-                app.product.question_drafts.insert(
-                    (thread.into(), item.into()),
-                    AnswerDraft {
-                        selected: BTreeMap::from([("choice".into(), vec![thread.into()])]),
-                        free: HashMap::from([("choice".into(), item.into())]),
-                    },
-                );
-            }
-            let item = arco_proto::Item {
-                id: "turn1:n:1".into(),
-                ordinal: 1,
-                ts: None,
-                turn_id: Some("turn1".into()),
-                kind: arco_proto::ItemKind::Request(arco_proto::InteractionRequest {
-                    request_id: "n:1".into(),
-                    call_id: None,
-                    title: "Choose".into(),
-                    detail: None,
-                    body: arco_proto::RequestBody::Questions { questions: vec![] },
-                    resolution: Some(arco_proto::RequestResolution::Cancelled),
-                }),
-            };
-            match ingress {
-                0 => app.event(1, arco_proto::ThreadEvent::ItemUpdated { item }),
-                1 => app.update_model(crate::backend::Update::Earlier(
-                    app.generation,
-                    arco_proto::rpc::ThreadItemsResult {
-                        items: vec![item],
-                        has_more: false,
-                    },
-                )),
-                _ => {
-                    let thread = serde_json::from_value(json!({"id":"a","nativeId":"a","agentId":"codex","title":"a","cwd":"C:/work","source":"cli","status":"idle","updatedAt":0,"live":false,"resumable":true,"childCount":0,"archived":false})).unwrap();
-                    app.update_model(crate::backend::Update::Opened(
-                        app.generation,
-                        arco_proto::rpc::ThreadOpenResult {
-                            thread,
-                            items: vec![item],
-                            has_more: false,
-                            seq: 1,
-                            options: vec![],
-                            commands: vec![],
-                            usage: ThreadUsage::default(),
-                            queue: vec![],
-                        },
-                    ));
-                }
-            }
-            app.finish_history_for_test();
-            assert!(
-                !app.product
-                    .question_drafts
-                    .contains_key(&("a".into(), "turn1:n:1".into()))
-            );
-            assert_eq!(
-                app.product.question_drafts[&("a".into(), "turn2:n:1".into())].selected["choice"],
-                ["a"]
-            );
-            assert_eq!(
-                app.product.question_drafts[&("b".into(), "turn1:n:1".into())].free["choice"],
-                "turn1:n:1"
-            );
-            assert!(
-                !app.product
-                    .question_drafts
-                    .contains_key(&("a".into(), "turn3:n:1".into()))
-            );
-        }
-    }
-    fn agent(id: &str) -> AgentInfo {
-        serde_json::from_value(json!({"id":id,"name":id,"kind":"codex","installed":true,"auth":{"state":"ok","methods":[]},"capabilities":{"imageInput":true,"midTurnInput":true,"resume":true,"listSessions":true}})).unwrap()
-    }
-    #[test]
-    fn new_targets_restore_after_either_startup_reply_order() {
-        for agents_first in [true, false] {
-            let mut app = Conversation::default();
-            app.fetch("prefs.get", json!({}), "prefs");
-            let prefs_id = app.product.next;
-            app.fetch("agents.list", json!({}), "agents");
-            let agents_id = app.product.next;
-            let prefs = json!({"prefs":{"lastAgent":"b","lastProject":"C:/work"}});
-            let agents = json!({"agents":[agent("a"),agent("b")]});
-            if agents_first {
-                app.receive_reply(agents_id, agents);
-                app.receive_reply(prefs_id, prefs);
-            } else {
-                app.receive_reply(prefs_id, prefs);
-                app.receive_reply(agents_id, agents);
-            }
-            assert_eq!(app.product.agent, "b");
-            assert_eq!(app.product.cwd, "C:/work");
-            assert!(
-                app.product
-                    .new_options
-                    .target_matches("b", "C:/work", None, false)
-            );
-        }
-    }
-    #[test]
-    fn default_selection_skips_an_installed_agent_with_a_detection_error() {
-        let mut app = Conversation::default();
-        app.product.ready = true;
-        app.product.prefs = json!({"lastAgent":"broken"});
-        let mut broken = agent("broken");
-        broken.error = Some("Unsupported binary".into());
-        app.product.agents = vec![broken, agent("working")];
-        app.restore_new_target();
-        assert_eq!(app.product.agent, "working");
-        assert_eq!(app.product.usable_agents().count(), 1);
-    }
-    #[test]
-    fn initial_option_errors_and_timeouts_block_sends_until_retried_or_defaults_are_chosen() {
-        for code in ["invalid_params", "not_installed", "delivery_unknown"] {
-            let mut app = Conversation::default();
-            app.product.ready = true;
-            app.product.connected = true;
-            app.product.new_thread_open = true;
-            app.product.agent = "agent".into();
-            app.product.agents = vec![agent("agent")];
-            app.product.cwd = "C:/missing".into();
-            app.drafts.insert(String::new(), "verbatim text".into());
-            app.load_options(false);
-            let request = app.product.next;
-            app.reject_reply(request, code.into(), "Could not load options".into());
-            assert_eq!(
-                app.product.new_options.failure(),
-                Some("Could not load options")
-            );
-            assert!(!app.product.new_options.unavailable());
-            assert!(!app.composer_enabled());
-            app.send_draft();
-            assert!(app.product.pending_sends.is_empty());
-            assert_eq!(app.drafts[""], "verbatim text");
-            app.load_options(true);
-            assert!(app.product.new_options.fetching());
-            assert!(app.product.new_options.failure().is_none());
-            let retry = app.product.next;
-            app.receive_reply(
-                retry,
-                json!({"options":[],"commands":[],"needsSession":false}),
-            );
-            assert!(app.composer_enabled());
-            assert!(
-                app.product
-                    .new_options
-                    .submitted(&app.product.options)
-                    .is_empty()
-            );
-        }
-    }
-    #[test]
-    fn malformed_initial_options_can_use_explicit_defaults_but_never_bypass_agent_availability() {
-        for unavailable in 0..4 {
-            let mut app = Conversation::default();
-            app.product.ready = true;
-            app.product.connected = true;
-            app.product.new_thread_open = true;
-            app.product.agent = "agent".into();
-            let mut available = agent("agent");
-            match unavailable {
-                1 => available.installed = false,
-                2 => available.error = Some("Unsupported binary".into()),
-                3 => available.auth.state = arco_proto::AuthState::Required,
-                _ => {}
-            }
-            app.product.agents = vec![available];
-            app.drafts.insert(String::new(), "verbatim text".into());
-            app.load_options(false);
-            let request = app.product.next;
-            app.receive_reply(request, json!({"options":"invalid","commands":[]}));
-            assert!(app.product.new_options.failure().is_some());
-            assert!(!app.composer_enabled());
-            app.product.new_options.use_default();
-            app.send_draft();
-            assert_eq!(app.product.pending_sends.contains(""), unavailable == 0);
-            if unavailable == 0 {
-                assert!(
-                    matches!(&app.product.pending[&app.product.next],Pending::Sent{params,..} if params["options"]==json!({})&&params["content"]==json!([{"type":"text","text":"verbatim text"}]))
-                );
-            } else {
-                assert!(app.product.pending.is_empty());
-            }
-        }
-    }
-    #[test]
-    fn choosing_a_font_preset_clears_the_previous_numeric_override() {
-        let mut app = Conversation::default();
-        app.product.prefs = json!({"chatFontSize":15.5});
-        app.pref("fontScale", json!("xlarge"));
-        assert!(app.product.prefs["chatFontSize"].is_null());
-        assert_eq!(assets::chat_size(&app.product.prefs), 17.);
-    }
-    #[test]
-    fn an_unconfirmed_model_reply_cannot_send_a_different_model_implicitly() {
-        let mut app = Conversation::default();
-        app.product.ready = true;
-        app.product.connected = true;
-        app.product.agent = "agent".into();
-        app.product.agents = vec![agent("agent")];
-        app.product.prefs = json!({"agentOptions":{"agent":{"model":"b"}}});
-        app.product.options=serde_json::from_value(json!([{"id":"model","name":"Model","category":"model","currentValue":"a","choices":[{"value":"a","name":"A","danger":false},{"value":"b","name":"B","danger":false}]}])).unwrap();
-        app.product.new_options.begin("agent", "", None, false);
-        app.product.new_options.accept(
-            &app.product.prefs,
-            "agent",
-            "",
-            &mut app.product.options,
-            false,
-        );
-        app.fetch("agents.options", json!({}), "options");
-        let id = app.product.next;
-        app.receive_reply(id, json!({"options":[],"commands":[],"needsSession":true}));
-        app.drafts.insert(String::new(), "verbatim text".into());
-        app.send_draft();
-        assert!(app.product.pending.is_empty());
-        assert!(app.product.new_options.unavailable());
-        app.product.new_options.use_default();
-        app.send_draft();
-        assert!(
-            matches!(&app.product.pending[&app.product.next],Pending::Sent{params,..} if params["options"]==json!({})&&params["content"]==json!([{"type":"text","text":"verbatim text"}]))
-        );
-    }
-    fn pending(thread: &str) -> Pending {
-        Pending::Sent {
-            thread: thread.into(),
-            text: format!("draft {thread}"),
-            attachments: Vec::new(),
-            reviews: Vec::new(),
-            replies: Vec::new(),
-            method: "threads.send",
-            params: json!({"threadId":thread,"clientMessageId":format!("receipt-{thread}")}),
-            generation: 0,
-        }
-    }
-    #[test]
-    fn recovered_handoff_is_never_part_of_the_plain_draft() {
-        let mut app = Conversation::default();
-        let context = format!(
-            "{}[\"provider\",\"assistant\",\"previous\"]\n\n",
-            arco_proto::conversation::HANDOFF_HEADER
-        );
-        app.restore_held_body(
-            "thread",
-            vec![ContentBlock::Text {
-                text: " exact ".into(),
-            }],
-            Some(context.clone()),
-        );
-        assert_eq!(app.drafts["thread"], " exact ");
-        assert_eq!(app.product.recovered_context["thread"], context);
-    }
-
-    #[test]
-    fn held_draft_retains_interleaved_blocks_and_exact_whitespace() {
-        let mut app = Conversation::default();
-        app.selected = "thread".into();
-        app.product.connected = true;
-        let body = vec![
-            ContentBlock::Text {
-                text: "  first\r\n".into(),
-            },
-            ContentBlock::File {
-                path: "x".into(),
-                name: None,
-            },
-            ContentBlock::Text {
-                text: "second  ".into(),
-            },
-        ];
-        app.restore_held_body("thread", body.clone(), None);
-        app.send_draft();
-        let Pending::Sent { params, .. } = &app.product.pending[&app.product.next] else {
-            panic!("missing send")
-        };
-        assert_eq!(params["content"], json!(body));
-    }
-
-    #[test]
-    fn stale_takeover_requests_a_preview_without_reusing_consent() {
-        let mut app = Conversation::default();
-        let mut request = pending("chat");
-        if let Pending::Sent { method, params, .. } = &mut request {
-            *method = "conversations.submit";
-            *params = json!({
-                "threadId":"chat", "clientMessageId":"old", "approval":"expired",
-                "allowAccessChange":true, "allowTransfer":true, "handoff":"old text",
-                "content":[{"type":"text","text":"  draft  "}]
-            });
-        }
-        app.product.pending.insert(7, request);
-        app.product.pending_sends.insert("chat".into());
-        app.reject_reply(
-            7,
-            "busy".into(),
-            "Review refreshed context before sending".into(),
-        );
-        assert!(!app.product.pending_sends.contains("chat"));
-        let Pending::RoutePreview(thread, body) = &app.product.pending[&app.product.next] else {
-            panic!("expected a fresh preview");
-        };
-        assert_eq!(thread, "chat");
-        assert_eq!(
-            body,
-            &json!({"threadId":"chat","content":[{"type":"text","text":"  draft  "}]})
-        );
-    }
-    #[test]
-    fn a_background_acknowledgement_keeps_the_current_send_locked() {
-        let mut app = Conversation::default();
-        app.product.connected = true;
-        app.selected = "b".into();
-        for (id, thread) in [(1, "a"), (2, "b")] {
-            app.product.pending.insert(id, pending(thread));
-            app.product.pending_sends.insert(thread.into());
-            app.drafts.insert(thread.into(), format!("draft {thread}"));
-        }
-        app.receive_reply(1, json!({}));
-        assert!(app.product.pending_sends.contains("b"));
-        assert_eq!(app.drafts.get("b").unwrap(), "draft b");
-        let count = app.product.pending.len();
-        app.send_draft();
-        assert_eq!(app.product.pending.len(), count);
-    }
-    #[test]
-    fn takeover_receipts_preserve_ambiguous_and_rejected_drafts() {
-        for phase in [
-            "unknown",
-            "dispatching",
-            "held",
-            "queued",
-            "cancelled",
-            "rejected",
-            "superseded",
-            "possible",
-            "confirmed",
-            "settled",
-            "missing",
-            "wrong",
-        ] {
-            let mut app = Conversation::default();
-            let mut request = pending("chat");
-            if let Pending::Sent { method, .. } = &mut request {
-                *method = "conversations.submit";
-            }
-            app.product.pending.insert(7, request);
-            app.product.pending_sends.insert("chat".into());
-            app.drafts.insert("chat".into(), "draft chat".into());
-            let receipt = if phase == "wrong" {
-                "other"
-            } else {
-                "receipt-chat"
-            };
-            let mut value = json!({"thread":{"id":"claude:t","agentId":"claude","nativeId":"t","title":"Test","updatedAt":1,"source":"cli","status":"idle","live":true,"resumable":true,"childCount":0,"archived":false},
-                "op":{"operationId":receipt,"conversationId":"chat","revision":1,"phase":if phase=="wrong"{"confirmed"}else{phase},"reasons":[]}});
-            if phase == "missing" {
-                value.as_object_mut().unwrap().remove("op");
-            }
-            app.receive_reply(7, value);
-            let accepted = matches!(phase, "possible" | "confirmed" | "settled");
-            assert_eq!(app.drafts.contains_key("chat"), !accepted, "{phase}");
-            assert_eq!(
-                app.product.recovery.contains_key("chat"),
-                !accepted && !matches!(phase, "cancelled" | "rejected"),
-                "{phase}"
-            );
-        }
-    }
-
-    #[test]
-    fn invalid_send_results_retain_the_draft_and_original_delivery_receipt() {
-        for (method, value) in [
-            ("threads.send", Value::Null),
-            ("threads.send", json!([])),
-            ("threads.start", json!({})),
-        ] {
-            let mut app = Conversation::default();
-            let mut request = pending("chat");
-            if let Pending::Sent {
-                method: current, ..
-            } = &mut request
-            {
-                *current = method;
-            }
-            app.product.pending.insert(7, request);
-            app.product.pending_sends.insert("chat".into());
-            app.drafts.insert("chat".into(), "draft chat".into());
-            app.receive_reply(7, value);
-            assert_eq!(app.drafts["chat"], "draft chat");
-            assert_eq!(
-                app.product.recovery["chat"].1["clientMessageId"],
-                "receipt-chat"
-            );
-            assert!(!app.product.pending_sends.contains("chat"));
-        }
-    }
-    #[test]
-    fn attachment_fallback_is_visible_and_stays_with_the_picker_owner() {
-        for result in [
-            Value::Null,
-            json!({"path":"spec.txt","resolvedPath":"C:/spec.txt","sizeBytes":1,"content":{"kind":"text","text":"x","truncated":false}}),
-            json!({"path":"spec.txt","resolvedPath":"C:/spec.txt","sizeBytes":1,"content":{"kind":"image","mimeType":"image/png","base64":"opaque"}}),
-        ] {
-            let mut app = Conversation::default();
-            app.selected = "elsewhere".into();
-            app.drafts.insert("chat".into(), "review this".into());
-            app.product.pending.insert(
-                1,
-                Pending::Attachment {
-                    thread: "chat".into(),
-                    path: "spec.txt".into(),
-                    inline_images: false,
-                },
-            );
-            app.receive_reply(1, result);
-            assert_eq!(app.drafts["chat"], "review this @spec.txt ");
-            assert!(app.product.mentioned["chat"].contains("spec.txt"));
-            assert!(!app.drafts.contains_key("elsewhere"));
-            assert!(
-                app.product
-                    .attachments
-                    .get("chat")
-                    .is_none_or(Vec::is_empty)
-            );
-        }
-    }
-    #[test]
-    fn a_core_failure_retains_each_unconfirmed_receipt_without_resending() {
-        let mut app = Conversation::default();
-        app.selected = "a".into();
-        app.drafts.insert("a".into(), "draft a".into());
-        for (id, thread) in [(1, "a"), (2, "b")] {
-            app.product.pending.insert(id, pending(thread));
-            app.product.pending_sends.insert(thread.into());
-        }
-        app.update_model(crate::backend::Update::Stopped("disconnected".into()));
-        assert_eq!(app.product.recovery.len(), 2);
-        assert!(app.product.pending_sends.is_empty());
-        app.product.connected = true;
-        app.send_draft();
-        assert!(app.product.pending.is_empty());
-        assert_eq!(app.drafts["a"], "draft a");
-        assert_eq!(app.product.recovery["a"].1["clientMessageId"], "receipt-a");
-    }
-    #[test]
-    fn changing_bypass_scope_reloads_the_draft_without_stale_danger_flags() {
-        let mut app = Conversation::default();
-        app.product.ready = true;
-        app.product.agent = "agent".into();
-        app.product.cwd = "C:/work".into();
-        app.product.agents = vec![agent("agent")];
-        app.product.prefs = json!({"bypassMemoryScope":"global","agentOptions":{"agent":{"danger":{"mode":"bypass"}}}});
-        let base:Vec<ConfigOption>=serde_json::from_value(json!([{"id":"mode","name":"Permissions","category":"mode","currentValue":"safe","choices":[{"value":"safe","name":"Safe","danger":false},{"value":"bypass","name":"Bypass","danger":true}]}])).unwrap();
-        app.product.options = base.clone();
-        app.product
-            .new_options
-            .begin("agent", "C:/work", None, true);
-        app.product.new_options.accept(
-            &app.product.prefs,
-            "agent",
-            "C:/work",
-            &mut app.product.options,
-            false,
-        );
-        assert_eq!(app.product.new_options.selected["mode"], "bypass");
-        app.pref("bypassMemoryScope", json!("project"));
-        assert!(app.product.new_options.selected.is_empty());
-        assert!(app.product.new_options.loading());
-        app.receive_reply(
-            app.product.next,
-            json!({"options":base,"commands":[],"needsSession":false}),
-        );
-        assert!(
-            app.product
-                .new_options
-                .submitted(&app.product.options)
-                .is_empty()
-        );
-    }
-    #[test]
-    fn late_option_results_cannot_replace_a_newer_model_selection() {
-        let mut app = Conversation::default();
-        app.fetch("agents.options", json!({}), "options");
-        let old = app.product.next;
-        app.fetch("agents.options", json!({}), "options");
-        let new = app.product.next;
-        let result = |name: &str| json!({"options":[{"id":"model","name":"Model","category":"model","currentValue":name,"choices":[]}],"commands":[]});
-        app.receive_reply(new, result("new"));
-        app.receive_reply(old, result("old"));
-        assert_eq!(app.product.options[0].current_value, "new");
-        app.fetch("agents.options", json!({}), "options");
-        let old = app.product.next;
-        app.generation += 1;
-        app.receive_reply(old, result("wrong thread"));
-        assert_eq!(app.product.options[0].current_value, "new");
-    }
-    #[test]
-    fn image_attachments_use_the_file_preview_wire_contract() {
-        let mut app = Conversation::default();
-        app.product.pending.insert(
-            1,
-            Pending::Attachment {
-                thread: "chat".into(),
-                path: "photo.png".into(),
-                inline_images: true,
-            },
-        );
-        let file = arco_proto::rpc::WorkspaceFileResult {
-            path: "photo.png".into(),
-            resolved_path: "C:/photo.png".into(),
-            size_bytes: 4,
-            content: arco_proto::rpc::FilePreviewContent::Image {
-                mime_type: "image/png".into(),
-                base64: "data".into(),
-            },
-            review: None,
-        };
-        app.receive_reply(1, json!(file));
-        assert!(
-            matches!(&app.product.attachments["chat"][0],ContentBlock::Image{mime_type,data:Some(data),..} if mime_type=="image/png"&&data=="data")
-        );
-    }
-    #[test]
-    fn a_confirmed_fork_opens_its_returned_thread() {
-        let mut app = Conversation::default();
-        app.selected = "original".into();
-        app.action("threads.fork", json!({"threadId":"original"}));
-        let thread:ThreadSummary=serde_json::from_value(json!({"id":"codex:fork","agentId":"codex","nativeId":"fork","title":"Fork","updatedAt":0,"source":"cli","status":"idle","live":false,"resumable":true,"childCount":0,"archived":false})).unwrap();
-        app.receive_reply(app.product.next, json!({"thread":thread}));
-        assert_eq!(app.selected, "codex:fork");
-        assert!(app.opening);
-    }
-    #[test]
-    fn device_sign_in_retains_the_native_code_for_the_dialog() {
-        let mut app = Conversation::default();
-        app.action(
-            "agents.authenticate",
-            json!({"agentId":"codex","methodId":"device"}),
-        );
-        app.receive_reply(
-            app.product.next,
-            json!(arco_proto::rpc::AuthenticateResult {
-                message: Some("Sign in".into()),
-                url: None,
-                code: Some("CODE".into())
-            }),
-        );
-        assert_eq!(
-            app.product.auth.as_ref().unwrap().code.as_deref(),
-            Some("CODE")
-        );
-    }
-    #[test]
-    fn an_uncertain_queue_edit_restores_content_into_the_existing_draft() {
-        let mut app = Conversation::default();
-        app.drafts.insert("chat".into(), "existing".into());
-        app.product.pending.insert(
-            1,
-            Pending::EditQueue {
-                thread: "chat".into(),
-                queue_id: "queued".into(),
-                content: vec![ContentBlock::Text {
-                    text: "queued text".into(),
-                }],
-            },
-        );
-        app.reject_reply(1, "delivery_unknown".into(), "Connection lost".into());
-        assert_eq!(app.drafts["chat"], "existing\nqueued text");
-        assert!(app.product.pending.is_empty());
-    }
-    #[test]
-    fn recovering_the_original_send_keeps_a_newer_draft_and_attachments() {
-        let mut app = Conversation::default();
-        let image = |data: &str| ContentBlock::Image {
-            mime_type: "image/png".into(),
-            data: Some(data.into()),
-            uri: None,
-        };
-        let params = json!({"threadId":"chat","clientMessageId":"receipt-a","content":[ContentBlock::Text{text:"A".into()},image("A")]});
-        app.product
-            .recovery
-            .insert("chat".into(), ("threads.send", params.clone()));
-        app.drafts.insert("chat".into(), "B".into());
-        app.product
-            .attachments
-            .insert("chat".into(), vec![image("B")]);
-        assert!(app.recover_send("chat".into(), "threads.send", params));
-        let id = app.product.next;
-        assert!(
-            matches!(&app.product.pending[&id],Pending::Sent{text,attachments,params,..} if text=="A"&&attachments==&vec![image("A")]&&params["recoverOnly"]==true)
-        );
-        app.receive_reply(id, json!({}));
-        assert_eq!(app.drafts["chat"], "B");
-        assert_eq!(app.product.attachments["chat"], [image("B")]);
-    }
-    #[test]
-    fn stopping_the_core_preserves_an_unconfirmed_queue_edit() {
-        let mut app = Conversation::default();
-        app.product.connected = true;
-        app.product.next = 1;
-        app.fetch("settings.update", json!({}), "settings-write");
-        app.product.pending.insert(
-            1,
-            Pending::EditQueue {
-                thread: "chat".into(),
-                queue_id: "q".into(),
-                content: vec![ContentBlock::Text {
-                    text: "kept".into(),
-                }],
-            },
-        );
-        app.update_model(crate::backend::Update::Stopped("Core stopped".into()));
-        assert_eq!(app.drafts["chat"], "kept");
-        assert!(app.product.pending.is_empty());
-    }
-}
-
 pub struct Product {
     pub notices: crate::notices::Notices,
     pub history_edit: crate::history_actions::Edit,
@@ -1758,14 +1072,14 @@ impl Conversation {
                 }
             }
             Pending::RoutePreview(thread, params) => {
-                if let Some(selection) = self.product.routes.get_mut(&thread) {
-                    if json!(selection.target) == params["target"] {
-                        selection.allow_access = false;
-                        selection.allow_transfer = false;
-                        selection.approved_sources.clear();
-                        selection.review_opened = false;
-                        selection.preview = serde_json::from_value(value).ok().map(|v| (params, v));
-                    }
+                if let Some(selection) = self.product.routes.get_mut(&thread)
+                    && json!(selection.target) == params["target"]
+                {
+                    selection.allow_access = false;
+                    selection.allow_transfer = false;
+                    selection.approved_sources.clear();
+                    selection.review_opened = false;
+                    selection.preview = serde_json::from_value(value).ok().map(|v| (params, v));
                 }
             }
             Pending::WorkspaceFiles { cwd, read } => {
@@ -2356,14 +1670,13 @@ impl Conversation {
                         }
                     }
                     "search-item" if generation == self.generation => {
-                        if let Some((item, needle)) = self.search_jump.take() {
-                            if let Some(ordinal) = value["matches"]
+                        if let Some((item, needle)) = self.search_jump.take()
+                            && let Some(ordinal) = value["matches"]
                                 .as_array()
                                 .and_then(|rows| rows.iter().find(|r| r["itemId"] == item))
                                 .and_then(|r| r["ordinal"].as_u64())
-                            {
-                                self.reveal_search_item(ordinal, &needle);
-                            }
+                        {
+                            self.reveal_search_item(ordinal, &needle);
                         }
                     }
                     "find" => {
@@ -3552,10 +2865,10 @@ impl Conversation {
                         ui.close_dialog("recover-send");
                     }
                     if history {
-                        if let Some((_, old)) = self.product.recovery.remove(&thread) {
-                            if let Some(id) = old["clientMessageId"].as_str() {
-                                self.product.review_receipts.remove(id);
-                            }
+                        if let Some((_, old)) = self.product.recovery.remove(&thread)
+                            && let Some(id) = old["clientMessageId"].as_str()
+                        {
+                            self.product.review_receipts.remove(id);
                         }
                         self.mark_draft(&thread);
                         ui.close_dialog("recover-send");
@@ -3567,5 +2880,691 @@ impl Conversation {
                     }
                 });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn raw_receipts_and_failures_stay_with_their_thread() {
+        let mut app = Conversation::default();
+        app.selected = "a".into();
+        app.fetch("threads.raw", json!({"threadId":"a","limit":2000}), "raw");
+        let old = app.product.next;
+        app.open("b".into());
+        app.receive_reply(
+            old,
+            json!({"entries":[{"ts":1,"direction":"stderr","text":"old"}]}),
+        );
+        assert!(app.product.raw.entries.is_empty());
+        app.fetch("threads.raw", json!({"threadId":"b","limit":2000}), "raw");
+        app.product.raw.loading = true;
+        app.receive_reply(app.product.next, json!({"entries":[{"ts":42,"direction":"sent","text":"current"}],"cursor":"next","prefixLen":0,"retained":2000}));
+        assert!(!app.product.raw.loading);
+        assert_eq!(app.product.raw.entries[0].entry.ts, 42);
+        assert_eq!(
+            app.product.raw.entries[0].entry.direction,
+            arco_proto::RawDirection::Sent
+        );
+        assert_eq!(app.product.raw.cursor.as_deref(), Some("next"));
+        app.fetch("threads.raw", json!({"threadId":"b","limit":2000}), "raw");
+        let old = app.product.next;
+        app.new_thread(None);
+        app.reject_reply(old, "fixture".into(), "old failure".into());
+        assert!(app.product.raw.entries.is_empty() && app.product.raw.cursor.is_none());
+        assert!(app.product.raw.dirty);
+        assert_ne!(app.status, "old failure");
+    }
+    #[test]
+    fn a_send_receipt_removes_only_the_attachments_it_carried() {
+        let image = |data: &str| ContentBlock::Image {
+            mime_type: "image/png".into(),
+            data: Some(data.into()),
+            uri: None,
+        };
+        let mut app = Conversation::default();
+        app.selected = "a".into();
+        app.product
+            .attachments
+            .insert("a".into(), vec![image("A"), image("A"), image("B")]);
+        app.product.pending_sends.insert("a".into());
+        app.rpc(
+            "threads.send",
+            json!({"threadId":"a"}),
+            Pending::Sent {
+                thread: "a".into(),
+                text: String::new(),
+                attachments: vec![image("A")],
+                reviews: vec![],
+                replies: vec![],
+                method: "threads.send",
+                params: json!({"threadId":"a"}),
+                generation: app.generation,
+            },
+        );
+        app.receive_reply(app.product.next, json!({}));
+        assert_eq!(app.product.attachments["a"], vec![image("A"), image("B")]);
+        assert!(!app.product.pending_sends.contains("a"));
+    }
+    #[test]
+    fn resolved_questions_clear_only_the_matching_thread_and_item_on_every_ingress() {
+        for ingress in 0..3 {
+            let mut app = Conversation::default();
+            app.selected = "a".into();
+            for (thread, item) in [("a", "turn1:n:1"), ("a", "turn2:n:1"), ("b", "turn1:n:1")] {
+                app.product.question_drafts.insert(
+                    (thread.into(), item.into()),
+                    AnswerDraft {
+                        selected: BTreeMap::from([("choice".into(), vec![thread.into()])]),
+                        free: HashMap::from([("choice".into(), item.into())]),
+                    },
+                );
+            }
+            let item = arco_proto::Item {
+                id: "turn1:n:1".into(),
+                ordinal: 1,
+                ts: None,
+                turn_id: Some("turn1".into()),
+                kind: arco_proto::ItemKind::Request(arco_proto::InteractionRequest {
+                    request_id: "n:1".into(),
+                    call_id: None,
+                    title: "Choose".into(),
+                    detail: None,
+                    body: arco_proto::RequestBody::Questions { questions: vec![] },
+                    resolution: Some(arco_proto::RequestResolution::Cancelled),
+                }),
+            };
+            match ingress {
+                0 => app.event(1, arco_proto::ThreadEvent::ItemUpdated { item }),
+                1 => app.update_model(crate::backend::Update::Earlier(
+                    app.generation,
+                    arco_proto::rpc::ThreadItemsResult {
+                        items: vec![item],
+                        has_more: false,
+                    },
+                )),
+                _ => {
+                    let thread = serde_json::from_value(json!({"id":"a","nativeId":"a","agentId":"codex","title":"a","cwd":"C:/work","source":"cli","status":"idle","updatedAt":0,"live":false,"resumable":true,"childCount":0,"archived":false})).unwrap();
+                    app.update_model(crate::backend::Update::opened(
+                        app.generation,
+                        arco_proto::rpc::ThreadOpenResult {
+                            thread,
+                            items: vec![item],
+                            has_more: false,
+                            seq: 1,
+                            options: vec![],
+                            commands: vec![],
+                            usage: ThreadUsage::default(),
+                            queue: vec![],
+                        },
+                    ));
+                }
+            }
+            app.finish_history_for_test();
+            assert!(
+                !app.product
+                    .question_drafts
+                    .contains_key(&("a".into(), "turn1:n:1".into()))
+            );
+            assert_eq!(
+                app.product.question_drafts[&("a".into(), "turn2:n:1".into())].selected["choice"],
+                ["a"]
+            );
+            assert_eq!(
+                app.product.question_drafts[&("b".into(), "turn1:n:1".into())].free["choice"],
+                "turn1:n:1"
+            );
+            assert!(
+                !app.product
+                    .question_drafts
+                    .contains_key(&("a".into(), "turn3:n:1".into()))
+            );
+        }
+    }
+    fn agent(id: &str) -> AgentInfo {
+        serde_json::from_value(json!({"id":id,"name":id,"kind":"codex","installed":true,"auth":{"state":"ok","methods":[]},"capabilities":{"imageInput":true,"midTurnInput":true,"resume":true,"listSessions":true}})).unwrap()
+    }
+    #[test]
+    fn new_targets_restore_after_either_startup_reply_order() {
+        for agents_first in [true, false] {
+            let mut app = Conversation::default();
+            app.fetch("prefs.get", json!({}), "prefs");
+            let prefs_id = app.product.next;
+            app.fetch("agents.list", json!({}), "agents");
+            let agents_id = app.product.next;
+            let prefs = json!({"prefs":{"lastAgent":"b","lastProject":"C:/work"}});
+            let agents = json!({"agents":[agent("a"),agent("b")]});
+            if agents_first {
+                app.receive_reply(agents_id, agents);
+                app.receive_reply(prefs_id, prefs);
+            } else {
+                app.receive_reply(prefs_id, prefs);
+                app.receive_reply(agents_id, agents);
+            }
+            assert_eq!(app.product.agent, "b");
+            assert_eq!(app.product.cwd, "C:/work");
+            assert!(
+                app.product
+                    .new_options
+                    .target_matches("b", "C:/work", None, false)
+            );
+        }
+    }
+    #[test]
+    fn default_selection_skips_an_installed_agent_with_a_detection_error() {
+        let mut app = Conversation::default();
+        app.product.ready = true;
+        app.product.prefs = json!({"lastAgent":"broken"});
+        let mut broken = agent("broken");
+        broken.error = Some("Unsupported binary".into());
+        app.product.agents = vec![broken, agent("working")];
+        app.restore_new_target();
+        assert_eq!(app.product.agent, "working");
+        assert_eq!(app.product.usable_agents().count(), 1);
+    }
+    #[test]
+    fn initial_option_errors_and_timeouts_block_sends_until_retried_or_defaults_are_chosen() {
+        for code in ["invalid_params", "not_installed", "delivery_unknown"] {
+            let mut app = Conversation::default();
+            app.product.ready = true;
+            app.product.connected = true;
+            app.product.new_thread_open = true;
+            app.product.agent = "agent".into();
+            app.product.agents = vec![agent("agent")];
+            app.product.cwd = "C:/missing".into();
+            app.drafts.insert(String::new(), "verbatim text".into());
+            app.load_options(false);
+            let request = app.product.next;
+            app.reject_reply(request, code.into(), "Could not load options".into());
+            assert_eq!(
+                app.product.new_options.failure(),
+                Some("Could not load options")
+            );
+            assert!(!app.product.new_options.unavailable());
+            assert!(!app.composer_enabled());
+            app.send_draft();
+            assert!(app.product.pending_sends.is_empty());
+            assert_eq!(app.drafts[""], "verbatim text");
+            app.load_options(true);
+            assert!(app.product.new_options.fetching());
+            assert!(app.product.new_options.failure().is_none());
+            let retry = app.product.next;
+            app.receive_reply(
+                retry,
+                json!({"options":[],"commands":[],"needsSession":false}),
+            );
+            assert!(app.composer_enabled());
+            assert!(
+                app.product
+                    .new_options
+                    .submitted(&app.product.options)
+                    .is_empty()
+            );
+        }
+    }
+    #[test]
+    fn malformed_initial_options_can_use_explicit_defaults_but_never_bypass_agent_availability() {
+        for unavailable in 0..4 {
+            let mut app = Conversation::default();
+            app.product.ready = true;
+            app.product.connected = true;
+            app.product.new_thread_open = true;
+            app.product.agent = "agent".into();
+            let mut available = agent("agent");
+            match unavailable {
+                1 => available.installed = false,
+                2 => available.error = Some("Unsupported binary".into()),
+                3 => available.auth.state = arco_proto::AuthState::Required,
+                _ => {}
+            }
+            app.product.agents = vec![available];
+            app.drafts.insert(String::new(), "verbatim text".into());
+            app.load_options(false);
+            let request = app.product.next;
+            app.receive_reply(request, json!({"options":"invalid","commands":[]}));
+            assert!(app.product.new_options.failure().is_some());
+            assert!(!app.composer_enabled());
+            app.product.new_options.use_default();
+            app.send_draft();
+            assert_eq!(app.product.pending_sends.contains(""), unavailable == 0);
+            if unavailable == 0 {
+                assert!(
+                    matches!(&app.product.pending[&app.product.next],Pending::Sent{params,..} if params["options"]==json!({})&&params["content"]==json!([{"type":"text","text":"verbatim text"}]))
+                );
+            } else {
+                assert!(app.product.pending.is_empty());
+            }
+        }
+    }
+    #[test]
+    fn choosing_a_font_preset_clears_the_previous_numeric_override() {
+        let mut app = Conversation::default();
+        app.product.prefs = json!({"chatFontSize":15.5});
+        app.pref("fontScale", json!("xlarge"));
+        assert!(app.product.prefs["chatFontSize"].is_null());
+        assert_eq!(assets::chat_size(&app.product.prefs), 17.);
+    }
+    #[test]
+    fn an_unconfirmed_model_reply_cannot_send_a_different_model_implicitly() {
+        let mut app = Conversation::default();
+        app.product.ready = true;
+        app.product.connected = true;
+        app.product.agent = "agent".into();
+        app.product.agents = vec![agent("agent")];
+        app.product.prefs = json!({"agentOptions":{"agent":{"model":"b"}}});
+        app.product.options=serde_json::from_value(json!([{"id":"model","name":"Model","category":"model","currentValue":"a","choices":[{"value":"a","name":"A","danger":false},{"value":"b","name":"B","danger":false}]}])).unwrap();
+        app.product.new_options.begin("agent", "", None, false);
+        app.product.new_options.accept(
+            &app.product.prefs,
+            "agent",
+            "",
+            &mut app.product.options,
+            false,
+        );
+        app.fetch("agents.options", json!({}), "options");
+        let id = app.product.next;
+        app.receive_reply(id, json!({"options":[],"commands":[],"needsSession":true}));
+        app.drafts.insert(String::new(), "verbatim text".into());
+        app.send_draft();
+        assert!(app.product.pending.is_empty());
+        assert!(app.product.new_options.unavailable());
+        app.product.new_options.use_default();
+        app.send_draft();
+        assert!(
+            matches!(&app.product.pending[&app.product.next],Pending::Sent{params,..} if params["options"]==json!({})&&params["content"]==json!([{"type":"text","text":"verbatim text"}]))
+        );
+    }
+    fn pending(thread: &str) -> Pending {
+        Pending::Sent {
+            thread: thread.into(),
+            text: format!("draft {thread}"),
+            attachments: Vec::new(),
+            reviews: Vec::new(),
+            replies: Vec::new(),
+            method: "threads.send",
+            params: json!({"threadId":thread,"clientMessageId":format!("receipt-{thread}")}),
+            generation: 0,
+        }
+    }
+    #[test]
+    fn recovered_handoff_is_never_part_of_the_plain_draft() {
+        let mut app = Conversation::default();
+        let context = format!(
+            "{}[\"provider\",\"assistant\",\"previous\"]\n\n",
+            arco_proto::conversation::HANDOFF_HEADER
+        );
+        app.restore_held_body(
+            "thread",
+            vec![ContentBlock::Text {
+                text: " exact ".into(),
+            }],
+            Some(context.clone()),
+        );
+        assert_eq!(app.drafts["thread"], " exact ");
+        assert_eq!(app.product.recovered_context["thread"], context);
+    }
+
+    #[test]
+    fn held_draft_retains_interleaved_blocks_and_exact_whitespace() {
+        let mut app = Conversation::default();
+        app.selected = "thread".into();
+        app.product.connected = true;
+        let body = vec![
+            ContentBlock::Text {
+                text: "  first\r\n".into(),
+            },
+            ContentBlock::File {
+                path: "x".into(),
+                name: None,
+            },
+            ContentBlock::Text {
+                text: "second  ".into(),
+            },
+        ];
+        app.restore_held_body("thread", body.clone(), None);
+        app.send_draft();
+        let Pending::Sent { params, .. } = &app.product.pending[&app.product.next] else {
+            panic!("missing send")
+        };
+        assert_eq!(params["content"], json!(body));
+    }
+
+    #[test]
+    fn stale_takeover_requests_a_preview_without_reusing_consent() {
+        let mut app = Conversation::default();
+        let mut request = pending("chat");
+        if let Pending::Sent { method, params, .. } = &mut request {
+            *method = "conversations.submit";
+            *params = json!({
+                "threadId":"chat", "clientMessageId":"old", "approval":"expired",
+                "allowAccessChange":true, "allowTransfer":true, "handoff":"old text",
+                "content":[{"type":"text","text":"  draft  "}]
+            });
+        }
+        app.product.pending.insert(7, request);
+        app.product.pending_sends.insert("chat".into());
+        app.reject_reply(
+            7,
+            "busy".into(),
+            "Review refreshed context before sending".into(),
+        );
+        assert!(!app.product.pending_sends.contains("chat"));
+        let Pending::RoutePreview(thread, body) = &app.product.pending[&app.product.next] else {
+            panic!("expected a fresh preview");
+        };
+        assert_eq!(thread, "chat");
+        assert_eq!(
+            body,
+            &json!({"threadId":"chat","content":[{"type":"text","text":"  draft  "}]})
+        );
+    }
+    #[test]
+    fn a_background_acknowledgement_keeps_the_current_send_locked() {
+        let mut app = Conversation::default();
+        app.product.connected = true;
+        app.selected = "b".into();
+        for (id, thread) in [(1, "a"), (2, "b")] {
+            app.product.pending.insert(id, pending(thread));
+            app.product.pending_sends.insert(thread.into());
+            app.drafts.insert(thread.into(), format!("draft {thread}"));
+        }
+        app.receive_reply(1, json!({}));
+        assert!(app.product.pending_sends.contains("b"));
+        assert_eq!(app.drafts.get("b").unwrap(), "draft b");
+        let count = app.product.pending.len();
+        app.send_draft();
+        assert_eq!(app.product.pending.len(), count);
+    }
+    #[test]
+    fn takeover_receipts_preserve_ambiguous_and_rejected_drafts() {
+        for phase in [
+            "unknown",
+            "dispatching",
+            "held",
+            "queued",
+            "cancelled",
+            "rejected",
+            "superseded",
+            "possible",
+            "confirmed",
+            "settled",
+            "missing",
+            "wrong",
+        ] {
+            let mut app = Conversation::default();
+            let mut request = pending("chat");
+            if let Pending::Sent { method, .. } = &mut request {
+                *method = "conversations.submit";
+            }
+            app.product.pending.insert(7, request);
+            app.product.pending_sends.insert("chat".into());
+            app.drafts.insert("chat".into(), "draft chat".into());
+            let receipt = if phase == "wrong" {
+                "other"
+            } else {
+                "receipt-chat"
+            };
+            let mut value = json!({"thread":{"id":"claude:t","agentId":"claude","nativeId":"t","title":"Test","updatedAt":1,"source":"cli","status":"idle","live":true,"resumable":true,"childCount":0,"archived":false},
+                "op":{"operationId":receipt,"conversationId":"chat","revision":1,"phase":if phase=="wrong"{"confirmed"}else{phase},"reasons":[]}});
+            if phase == "missing" {
+                value.as_object_mut().unwrap().remove("op");
+            }
+            app.receive_reply(7, value);
+            let accepted = matches!(phase, "possible" | "confirmed" | "settled");
+            assert_eq!(app.drafts.contains_key("chat"), !accepted, "{phase}");
+            assert_eq!(
+                app.product.recovery.contains_key("chat"),
+                !accepted && !matches!(phase, "cancelled" | "rejected"),
+                "{phase}"
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_send_results_retain_the_draft_and_original_delivery_receipt() {
+        for (method, value) in [
+            ("threads.send", Value::Null),
+            ("threads.send", json!([])),
+            ("threads.start", json!({})),
+        ] {
+            let mut app = Conversation::default();
+            let mut request = pending("chat");
+            if let Pending::Sent {
+                method: current, ..
+            } = &mut request
+            {
+                *current = method;
+            }
+            app.product.pending.insert(7, request);
+            app.product.pending_sends.insert("chat".into());
+            app.drafts.insert("chat".into(), "draft chat".into());
+            app.receive_reply(7, value);
+            assert_eq!(app.drafts["chat"], "draft chat");
+            assert_eq!(
+                app.product.recovery["chat"].1["clientMessageId"],
+                "receipt-chat"
+            );
+            assert!(!app.product.pending_sends.contains("chat"));
+        }
+    }
+    #[test]
+    fn attachment_fallback_is_visible_and_stays_with_the_picker_owner() {
+        for result in [
+            Value::Null,
+            json!({"path":"spec.txt","resolvedPath":"C:/spec.txt","sizeBytes":1,"content":{"kind":"text","text":"x","truncated":false}}),
+            json!({"path":"spec.txt","resolvedPath":"C:/spec.txt","sizeBytes":1,"content":{"kind":"image","mimeType":"image/png","base64":"opaque"}}),
+        ] {
+            let mut app = Conversation::default();
+            app.selected = "elsewhere".into();
+            app.drafts.insert("chat".into(), "review this".into());
+            app.product.pending.insert(
+                1,
+                Pending::Attachment {
+                    thread: "chat".into(),
+                    path: "spec.txt".into(),
+                    inline_images: false,
+                },
+            );
+            app.receive_reply(1, result);
+            assert_eq!(app.drafts["chat"], "review this @spec.txt ");
+            assert!(app.product.mentioned["chat"].contains("spec.txt"));
+            assert!(!app.drafts.contains_key("elsewhere"));
+            assert!(
+                app.product
+                    .attachments
+                    .get("chat")
+                    .is_none_or(Vec::is_empty)
+            );
+        }
+    }
+    #[test]
+    fn a_core_failure_retains_each_unconfirmed_receipt_without_resending() {
+        let mut app = Conversation::default();
+        app.selected = "a".into();
+        app.drafts.insert("a".into(), "draft a".into());
+        for (id, thread) in [(1, "a"), (2, "b")] {
+            app.product.pending.insert(id, pending(thread));
+            app.product.pending_sends.insert(thread.into());
+        }
+        app.update_model(crate::backend::Update::Stopped("disconnected".into()));
+        assert_eq!(app.product.recovery.len(), 2);
+        assert!(app.product.pending_sends.is_empty());
+        app.product.connected = true;
+        app.send_draft();
+        assert!(app.product.pending.is_empty());
+        assert_eq!(app.drafts["a"], "draft a");
+        assert_eq!(app.product.recovery["a"].1["clientMessageId"], "receipt-a");
+    }
+    #[test]
+    fn changing_bypass_scope_reloads_the_draft_without_stale_danger_flags() {
+        let mut app = Conversation::default();
+        app.product.ready = true;
+        app.product.agent = "agent".into();
+        app.product.cwd = "C:/work".into();
+        app.product.agents = vec![agent("agent")];
+        app.product.prefs = json!({"bypassMemoryScope":"global","agentOptions":{"agent":{"danger":{"mode":"bypass"}}}});
+        let base:Vec<ConfigOption>=serde_json::from_value(json!([{"id":"mode","name":"Permissions","category":"mode","currentValue":"safe","choices":[{"value":"safe","name":"Safe","danger":false},{"value":"bypass","name":"Bypass","danger":true}]}])).unwrap();
+        app.product.options = base.clone();
+        app.product
+            .new_options
+            .begin("agent", "C:/work", None, true);
+        app.product.new_options.accept(
+            &app.product.prefs,
+            "agent",
+            "C:/work",
+            &mut app.product.options,
+            false,
+        );
+        assert_eq!(app.product.new_options.selected["mode"], "bypass");
+        app.pref("bypassMemoryScope", json!("project"));
+        assert!(app.product.new_options.selected.is_empty());
+        assert!(app.product.new_options.loading());
+        app.receive_reply(
+            app.product.next,
+            json!({"options":base,"commands":[],"needsSession":false}),
+        );
+        assert!(
+            app.product
+                .new_options
+                .submitted(&app.product.options)
+                .is_empty()
+        );
+    }
+    #[test]
+    fn late_option_results_cannot_replace_a_newer_model_selection() {
+        let mut app = Conversation::default();
+        app.fetch("agents.options", json!({}), "options");
+        let old = app.product.next;
+        app.fetch("agents.options", json!({}), "options");
+        let new = app.product.next;
+        let result = |name: &str| json!({"options":[{"id":"model","name":"Model","category":"model","currentValue":name,"choices":[]}],"commands":[]});
+        app.receive_reply(new, result("new"));
+        app.receive_reply(old, result("old"));
+        assert_eq!(app.product.options[0].current_value, "new");
+        app.fetch("agents.options", json!({}), "options");
+        let old = app.product.next;
+        app.generation += 1;
+        app.receive_reply(old, result("wrong thread"));
+        assert_eq!(app.product.options[0].current_value, "new");
+    }
+    #[test]
+    fn image_attachments_use_the_file_preview_wire_contract() {
+        let mut app = Conversation::default();
+        app.product.pending.insert(
+            1,
+            Pending::Attachment {
+                thread: "chat".into(),
+                path: "photo.png".into(),
+                inline_images: true,
+            },
+        );
+        let file = arco_proto::rpc::WorkspaceFileResult {
+            path: "photo.png".into(),
+            resolved_path: "C:/photo.png".into(),
+            size_bytes: 4,
+            content: arco_proto::rpc::FilePreviewContent::Image {
+                mime_type: "image/png".into(),
+                base64: "data".into(),
+            },
+            review: None,
+        };
+        app.receive_reply(1, json!(file));
+        assert!(
+            matches!(&app.product.attachments["chat"][0],ContentBlock::Image{mime_type,data:Some(data),..} if mime_type=="image/png"&&data=="data")
+        );
+    }
+    #[test]
+    fn a_confirmed_fork_opens_its_returned_thread() {
+        let mut app = Conversation::default();
+        app.selected = "original".into();
+        app.action("threads.fork", json!({"threadId":"original"}));
+        let thread:ThreadSummary=serde_json::from_value(json!({"id":"codex:fork","agentId":"codex","nativeId":"fork","title":"Fork","updatedAt":0,"source":"cli","status":"idle","live":false,"resumable":true,"childCount":0,"archived":false})).unwrap();
+        app.receive_reply(app.product.next, json!({"thread":thread}));
+        assert_eq!(app.selected, "codex:fork");
+        assert!(app.opening);
+    }
+    #[test]
+    fn device_sign_in_retains_the_native_code_for_the_dialog() {
+        let mut app = Conversation::default();
+        app.action(
+            "agents.authenticate",
+            json!({"agentId":"codex","methodId":"device"}),
+        );
+        app.receive_reply(
+            app.product.next,
+            json!(arco_proto::rpc::AuthenticateResult {
+                message: Some("Sign in".into()),
+                url: None,
+                code: Some("CODE".into())
+            }),
+        );
+        assert_eq!(
+            app.product.auth.as_ref().unwrap().code.as_deref(),
+            Some("CODE")
+        );
+    }
+    #[test]
+    fn an_uncertain_queue_edit_restores_content_into_the_existing_draft() {
+        let mut app = Conversation::default();
+        app.drafts.insert("chat".into(), "existing".into());
+        app.product.pending.insert(
+            1,
+            Pending::EditQueue {
+                thread: "chat".into(),
+                queue_id: "queued".into(),
+                content: vec![ContentBlock::Text {
+                    text: "queued text".into(),
+                }],
+            },
+        );
+        app.reject_reply(1, "delivery_unknown".into(), "Connection lost".into());
+        assert_eq!(app.drafts["chat"], "existing\nqueued text");
+        assert!(app.product.pending.is_empty());
+    }
+    #[test]
+    fn recovering_the_original_send_keeps_a_newer_draft_and_attachments() {
+        let mut app = Conversation::default();
+        let image = |data: &str| ContentBlock::Image {
+            mime_type: "image/png".into(),
+            data: Some(data.into()),
+            uri: None,
+        };
+        let params = json!({"threadId":"chat","clientMessageId":"receipt-a","content":[ContentBlock::Text{text:"A".into()},image("A")]});
+        app.product
+            .recovery
+            .insert("chat".into(), ("threads.send", params.clone()));
+        app.drafts.insert("chat".into(), "B".into());
+        app.product
+            .attachments
+            .insert("chat".into(), vec![image("B")]);
+        assert!(app.recover_send("chat".into(), "threads.send", params));
+        let id = app.product.next;
+        assert!(
+            matches!(&app.product.pending[&id],Pending::Sent{text,attachments,params,..} if text=="A"&&attachments==&vec![image("A")]&&params["recoverOnly"]==true)
+        );
+        app.receive_reply(id, json!({}));
+        assert_eq!(app.drafts["chat"], "B");
+        assert_eq!(app.product.attachments["chat"], [image("B")]);
+    }
+    #[test]
+    fn stopping_the_core_preserves_an_unconfirmed_queue_edit() {
+        let mut app = Conversation::default();
+        app.product.connected = true;
+        app.product.next = 1;
+        app.fetch("settings.update", json!({}), "settings-write");
+        app.product.pending.insert(
+            1,
+            Pending::EditQueue {
+                thread: "chat".into(),
+                queue_id: "q".into(),
+                content: vec![ContentBlock::Text {
+                    text: "kept".into(),
+                }],
+            },
+        );
+        app.update_model(crate::backend::Update::Stopped("Core stopped".into()));
+        assert_eq!(app.drafts["chat"], "kept");
+        assert!(app.product.pending.is_empty());
     }
 }

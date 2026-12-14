@@ -717,7 +717,7 @@ impl Conversation {
             let mut selected = current;
             let response = ui.column().w_fill().children(|ui| {
                 ui.with_theme(item, |ui| {
-                    ui.sidebar_item(&mut selected, page, &label)
+                    ui.sidebar_item(&mut selected, page, label)
                         .icon(&icon)
                         .response()
                 })
@@ -728,7 +728,7 @@ impl Conversation {
             if compact {
                 let font = cpui::Font::ui(item.font_size * item.text_scale);
                 let room = response.rect().w - item.spacing * 4. - item.font_size - 2.;
-                assets::tooltip_if_clipped(ui, &response, &label, font, room);
+                assets::tooltip_if_clipped(ui, &response, label, font, room);
             }
             if response.changed() || response.clicked() {
                 self.product.settings_page = Some(page.into());
@@ -928,7 +928,7 @@ impl Conversation {
 
         let label = assets::t("native.uiZoom");
         row(ui, "native.uiZoom", None, |ui| {
-            if number_control(ui, &mut value, 0.8..=1.5, Some((0.05, 2)), &label) {
+            if number_control(ui, &mut value, 0.8..=1.5, Some((0.05, 2)), label) {
                 self.pref("uiZoom", json!(value));
             }
         });
@@ -977,7 +977,7 @@ impl Conversation {
                         if ui.with_theme(choice_theme(ui), |ui| {
                             ui.segmented(&mut choice)
                                 .inset(2.)
-                                .aria_label(&label)
+                                .aria_label(label)
                                 .children(|group| {
                                     for days in PRESETS {
                                         let name = if days == 0 {
@@ -1080,7 +1080,7 @@ impl Conversation {
                 Some("settings.idleReleaseHint"),
                 |ui| {
                     let label = assets::t("settings.idleRelease");
-                    if number_control(ui, &mut minutes, 0..=1440, None, &label) {
+                    if number_control(ui, &mut minutes, 0..=1440, None, label) {
                         self.setting("idleReleaseMinutes", json!(minutes));
                     }
                 },
@@ -1679,7 +1679,7 @@ impl Conversation {
         sub_title(ui, assets::t("voice.terms"), false);
         group(ui, |ui| {
             let hint = assets::t("voice.termsHint");
-            field(ui, None, Some(&hint), |ui| {
+            field(ui, None, Some(hint), |ui| {
                 let terms = self
                     .product
                     .fields
@@ -1859,7 +1859,7 @@ impl Conversation {
                     let port = remote["port"].as_u64().unwrap_or(4180);
                     let hint = assets::t("settings.remoteProxyTarget")
                         .replace("{target}", &format!("http://127.0.0.1:{port}"));
-                    field(ui, Some(&name), Some(&hint), |ui| {
+                    field(ui, Some(name), Some(&hint), |ui| {
                         let proxy = self
                             .product
                             .fields
@@ -2178,11 +2178,7 @@ fn update_status(update: &Value, prefs: &Value, busy: bool) -> String {
             _ => {
                 let downloaded = progress["downloadedBytes"].as_u64().unwrap_or(0) as u128;
                 let total = progress["totalBytes"].as_u64().unwrap_or(0) as u128;
-                let percent = if total > 0 {
-                    (downloaded * 100 / total).min(100)
-                } else {
-                    0
-                };
+                let percent = (downloaded * 100).checked_div(total).unwrap_or(0).min(100);
                 assets::text(prefs, "update.downloading").replace("{percent}", &percent.to_string())
             }
         };

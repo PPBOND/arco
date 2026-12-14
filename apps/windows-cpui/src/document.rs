@@ -59,13 +59,47 @@ pub struct Markup {
     pub(crate) table: Option<crate::document_table::RowLayout>,
 }
 
+/// Keep small paragraphs in their existing vector. A large single run can
+/// also back the original answer when Markdown preserved every byte.
+#[derive(Clone)]
+pub enum ParagraphRuns {
+    Inline(Vec<Run>),
+    Shared(std::sync::Arc<Run>),
+}
+impl From<Vec<Run>> for ParagraphRuns {
+    fn from(mut runs: Vec<Run>) -> Self {
+        if runs.len() == 1 && runs[0].text.len() >= 1024 {
+            Self::Shared(std::sync::Arc::new(runs.pop().unwrap()))
+        } else {
+            Self::Inline(runs)
+        }
+    }
+}
+impl std::ops::Deref for ParagraphRuns {
+    type Target = [Run];
+    fn deref(&self) -> &[Run] {
+        match self {
+            Self::Inline(runs) => runs,
+            Self::Shared(run) => std::slice::from_ref(run),
+        }
+    }
+}
+impl ParagraphRuns {
+    pub(super) fn first_mut(&mut self) -> Option<&mut Run> {
+        match self {
+            Self::Inline(runs) => runs.first_mut(),
+            Self::Shared(run) => Some(std::sync::Arc::make_mut(run)),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub enum Block<I = Rc<RefCell<Picture>>> {
     Markup {
         layout: Markup,
         block: Box<Block<I>>,
     },
-    Paragraph(Vec<Run>, f32),
+    Paragraph(ParagraphRuns, f32),
     User(String),
     CodeHeader(String, String),
     Highlighted(Vec<Run>),
@@ -77,7 +111,7 @@ pub enum Block<I = Rc<RefCell<Picture>>> {
     Rule,
     TurnEnd,
     Thought(String),
-    Table(Vec<Vec<Run>>, bool),
+    Table(std::sync::Arc<[Vec<Run>]>, bool),
     Formula(String),
     Image(I),
     InlineImage {
@@ -328,21 +362,27 @@ pub(crate) fn file_link_label<'a>(label: &'a str, path: &'a str) -> &'a str {
 }
 
 pub(crate) fn block_gap<I>(previous: &Block<I>, current: &Block<I>) -> f32 {
-    if let Some(markup) = current.markup() {
-        if let Some(marker) = markup.markers.last() {
-            if let Some(Indent::List { id, .. }) = markup.path.get(marker.path) {
-                if previous.markup().is_some_and(|previous| previous.path.iter().any(|entry| matches!(entry, Indent::List { id: previous, .. } if previous == id))) { return 4.; }
-                if previous.markup().is_some_and(|previous| {
-                    previous
-                        .path
-                        .iter()
-                        .any(|entry| matches!(entry, Indent::List { .. }))
-                        && markup.path.len() > previous.path.len()
-                        && markup.path.starts_with(&previous.path)
-                }) {
-                    return 4.;
-                }
-            }
+    if let Some(markup) = current.markup()
+        && let Some(marker) = markup.markers.last()
+        && let Some(Indent::List { id, .. }) = markup.path.get(marker.path)
+    {
+        if previous.markup().is_some_and(|previous| {
+            previous
+                .path
+                .iter()
+                .any(|entry| matches!(entry, Indent::List { id: previous, .. } if previous == id))
+        }) {
+            return 4.;
+        }
+        if previous.markup().is_some_and(|previous| {
+            previous
+                .path
+                .iter()
+                .any(|entry| matches!(entry, Indent::List { .. }))
+                && markup.path.len() > previous.path.len()
+                && markup.path.starts_with(&previous.path)
+        }) {
+            return 4.;
         }
     }
     let margin = |block: &Block<I>, top| match block.content() {
@@ -471,7 +511,7 @@ fn settle_markup<I>(blocks: &mut [Block<I>]) {
 pub enum Picture {
     Encoded { mime: String, data: String },
     Still(Bitmap),
-    Playing(AnimatedGif, Instant),
+    Playing(Box<AnimatedGif>, Instant),
     Loading(image_worker::Pending, Option<Bitmap>),
     Invalid,
 }
@@ -713,9 +753,13 @@ pub(crate) fn toggle_code<I>(blocks: &mut Vec<Block<I>>, fold: usize) -> Option<
     Some(header)
 }
 
+pub(crate) fn prepare_answer(text: &str) -> Vec<PreparedBlock> {
+    markdown_impl(text, false, None).0
+}
+
 pub(crate) fn prepare(kind: ItemKind) -> Vec<PreparedBlock> {
     match kind {
-        ItemKind::AgentMessage { text, .. } => markdown_impl(&text, false, None).0,
+        ItemKind::AgentMessage { text, .. } => prepare_answer(&text),
         ItemKind::UserMessage { mut content } => {
             let mut context = None;
             if let Some(ContentBlock::Text { text }) = content.first_mut()
@@ -899,7 +943,7 @@ fn markdown_impl<I>(
                  structure: &mut Structure| {
         // A list item that holds only an image puts its marker beside the preview.
         if !runs.is_empty() || (!structure.markers.is_empty() && previews.is_empty()) {
-            out.push(structure.wrap(Block::Paragraph(std::mem::take(runs), size)));
+            out.push(structure.wrap(Block::Paragraph(std::mem::take(runs).into(), size)));
         }
         let mut seen = std::collections::HashSet::new();
         for (path, alt) in std::mem::take(previews) {
@@ -1093,7 +1137,7 @@ fn markdown_impl<I>(
             Event::Start(Tag::TableHead) => header = true,
             Event::End(TagEnd::TableCell) => cells.push(std::mem::take(&mut runs)),
             Event::End(TagEnd::TableHead | TagEnd::TableRow) => {
-                out.push(structure.wrap(Block::Table(std::mem::take(&mut cells), header)));
+                out.push(structure.wrap(Block::Table(std::mem::take(&mut cells).into(), header)));
                 flush(&mut runs, &mut out, size, &mut previews, &mut structure);
                 header = false;
             }

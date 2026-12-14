@@ -234,7 +234,7 @@ fn devin_desktop() -> Option<PathBuf> {
 
 #[cfg(all(feature = "acp", windows))]
 fn devin_install_locations() -> Vec<PathBuf> {
-    use winreg::{enums::*, RegKey};
+    use winreg::{RegKey, enums::*};
 
     let path = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall";
     let mut roots = Vec::new();
@@ -251,12 +251,12 @@ fn devin_install_locations() -> Vec<PathBuf> {
                 let Ok(display) = entry.get_value::<String, _>("DisplayName") else {
                     continue;
                 };
-                if display.to_ascii_lowercase().starts_with("devin") {
-                    if let Ok(location) = entry.get_value::<String, _>("InstallLocation") {
-                        let root = PathBuf::from(location.trim().trim_matches('"'));
-                        if root.is_absolute() {
-                            roots.push(root);
-                        }
+                if display.to_ascii_lowercase().starts_with("devin")
+                    && let Ok(location) = entry.get_value::<String, _>("InstallLocation")
+                {
+                    let root = PathBuf::from(location.trim().trim_matches('"'));
+                    if root.is_absolute() {
+                        roots.push(root);
                     }
                 }
             }

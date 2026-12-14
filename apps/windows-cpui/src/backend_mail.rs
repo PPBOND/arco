@@ -67,15 +67,17 @@ fn payload_size<T: serde::Serialize>(value: &T) -> usize {
 
 fn weight(update: &Update) -> usize {
     let bytes = match update {
-        Update::Event(ServerEvent::Thread {
-            thread_id,
-            event: ThreadEvent::TextDelta { item_id, delta },
-            ..
-        }) => thread_id
-            .len()
-            .saturating_add(item_id.len())
-            .saturating_add(delta.len()),
-        Update::Event(event) => payload_size(event),
+        Update::Event(event) => match event.as_ref() {
+            ServerEvent::Thread {
+                thread_id,
+                event: ThreadEvent::TextDelta { item_id, delta },
+                ..
+            } => thread_id
+                .len()
+                .saturating_add(item_id.len())
+                .saturating_add(delta.len()),
+            other => payload_size(other),
+        },
         Update::Opened(..) | Update::Earlier(..) => MAX_BYTES,
         Update::More(threads, cursor, _) => payload_size(&(threads, cursor)),
         Update::Connected(info) => payload_size(info),
@@ -121,11 +123,12 @@ impl Sender {
         if state.closed {
             return Some(false);
         }
-        if let Some(Update::Event(ServerEvent::Thread {
-            thread_id,
-            seq,
-            event: ThreadEvent::TextDelta { item_id, delta },
-        })) = update.as_ref()
+        if let Some(Update::Event(event)) = update.as_ref()
+            && let ServerEvent::Thread {
+                thread_id,
+                seq,
+                event: ThreadEvent::TextDelta { item_id, delta },
+            } = event.as_ref()
         {
             if state.resync {
                 return Some(false);
@@ -136,23 +139,26 @@ impl Sender {
                 state.resync = true;
                 state
                     .entries
-                    .push_back((Update::Event(ServerEvent::AppResync {}), 0));
+                    .push_back((Update::event(ServerEvent::AppResync {}), 0));
                 return Some(true);
             }
-            if let Some((Update::Deltas(run), charge)) = state.entries.back_mut() {
-                if run.append(thread_id, item_id, *seq, delta) {
-                    // Charge for retained text and offsets, not for discarded duplicate IDs.
-                    let extra = delta.len() + std::mem::size_of::<usize>();
-                    *charge += extra;
-                    state.bytes += extra;
-                    return Some(true);
-                }
+            if let Some((Update::Deltas(run), charge)) = state.entries.back_mut()
+                && run.append(thread_id, item_id, *seq, delta)
+            {
+                // Charge for retained text and offsets, not for discarded duplicate IDs.
+                let extra = delta.len() + std::mem::size_of::<usize>();
+                *charge += extra;
+                state.bytes += extra;
+                return Some(true);
             }
-            let Some(Update::Event(ServerEvent::Thread {
+            let Some(Update::Event(event)) = update.take() else {
+                unreachable!()
+            };
+            let ServerEvent::Thread {
                 thread_id,
                 seq,
                 event: ThreadEvent::TextDelta { item_id, delta },
-            })) = update.take()
+            } = Arc::unwrap_or_clone(event)
             else {
                 unreachable!()
             };
@@ -210,13 +216,15 @@ impl Receiver {
             return Err(mpsc::TryRecvError::Empty);
         };
         state.bytes -= cost;
-        if matches!(update, Update::Event(ServerEvent::AppResync {})) && cost == 0 {
+        if cost == 0
+            && matches!(&update, Update::Event(event) if matches!(event.as_ref(), ServerEvent::AppResync {}))
+        {
             state.resync = false;
         }
         drop(state);
         self.0.room.notify_waiters();
         match update {
-            Update::Deltas(run) if run.ends.len() == 1 => Ok(Update::Event(ServerEvent::Thread {
+            Update::Deltas(run) if run.ends.len() == 1 => Ok(Update::event(ServerEvent::Thread {
                 thread_id: run.thread,
                 seq: run.first,
                 event: ThreadEvent::TextDelta {
@@ -250,7 +258,7 @@ impl Drop for Receiver {
 mod tests {
     use super::*;
     fn delta(seq: u64, text: &str) -> Update {
-        Update::Event(ServerEvent::Thread {
+        Update::event(ServerEvent::Thread {
             thread_id: "t".into(),
             seq,
             event: ThreadEvent::TextDelta {
@@ -276,7 +284,7 @@ mod tests {
         assert!(matches!(rx.try_recv(), Ok(Update::Reply(12, _))));
         assert!(matches!(
             rx.try_recv(),
-            Ok(Update::Event(ServerEvent::Thread { seq: 10, .. }))
+            Ok(Update::Event(event)) if matches!(event.as_ref(), ServerEvent::Thread { seq: 10, .. })
         ));
     }
     #[tokio::test]
@@ -293,14 +301,14 @@ mod tests {
         );
         assert!(matches!(
             rx.try_recv(),
-            Ok(Update::Event(ServerEvent::AppResync {}))
+            Ok(Update::Event(event)) if matches!(event.as_ref(), ServerEvent::AppResync {})
         ));
         assert!(matches!(rx.try_recv(), Ok(Update::Reply(4, _))));
         assert!(rx.try_recv().is_err());
         assert!(tx.send(delta(100, "next")).await);
         assert!(matches!(
             rx.try_recv(),
-            Ok(Update::Event(ServerEvent::Thread { seq: 100, .. }))
+            Ok(Update::Event(event)) if matches!(event.as_ref(), ServerEvent::Thread { seq: 100, .. })
         ));
     }
     #[tokio::test]

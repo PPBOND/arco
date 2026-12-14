@@ -747,10 +747,10 @@ impl Tool {
                     }
                 }
                 View::Diff(diff) => {
-                    if diff.show(ui, (&group, "content", i, id), options) {
-                        if let ToolContent::Diff { path, .. } = &self.call.content[i] {
-                            result.open_file = Some(path.clone());
-                        }
+                    if diff.show(ui, (&group, "content", i, id), options)
+                        && let ToolContent::Diff { path, .. } = &self.call.content[i]
+                    {
+                        result.open_file = Some(path.clone());
                     }
                 }
                 View::Image(image) => {

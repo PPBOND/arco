@@ -15,12 +15,15 @@ use std::{
     time::{Duration, Instant},
 };
 
+// Each row is immutable once attached. Layout, copy and painting share its runs.
+type Cells = Arc<[Vec<Run>]>;
+
 #[derive(Clone)]
 pub(crate) struct RowLayout {
     table: Arc<Table>,
     row: usize,
     observed: Arc<AtomicU32>,
-    _preview: Option<Arc<Vec<Vec<Run>>>>,
+    _preview: Option<Arc<Cells>>,
 }
 
 struct Table {
@@ -31,7 +34,7 @@ struct Table {
 struct Cell {
     column: usize,
     header: bool,
-    runs: Vec<Run>,
+    row: Cells,
 }
 
 #[derive(Default)]
@@ -40,7 +43,7 @@ struct State {
     rows: usize,
     offset: f32,
     measured: Option<Measured>,
-    provisional: Option<(usize, Weak<Vec<Vec<Run>>>)>,
+    provisional: Option<(usize, Weak<Cells>)>,
 }
 
 struct Measured {
@@ -75,7 +78,7 @@ impl RowLayout {
             }
         };
         for entry in &state.cells {
-            cell(entry.column, &entry.runs);
+            cell(entry.column, &entry.row[entry.column]);
         }
         if let Some((row, preview)) = &state.provisional
             && *row == state.rows
@@ -152,11 +155,11 @@ fn append_to<I>(table: &Arc<Table>, blocks: &mut [Block<I>], body_only: bool) {
             continue;
         }
         let row = state.rows;
-        for (column, runs) in cells.iter().enumerate() {
+        for column in 0..cells.len() {
             state.cells.push(Cell {
                 column,
                 header: *header,
-                runs: runs.clone(),
+                row: cells.clone(),
             });
         }
         state.rows += 1;
@@ -200,7 +203,7 @@ fn widths(preferred: &[f32], minimum: f32, available: f32) -> Vec<f32> {
 fn measure_cell(ui: &Ui<'_>, cell: &Cell, size: f32, font: FontKind, math: &mut Math) -> f32 {
     let mut width = 0.;
     let mut line: f32 = 0.;
-    for run in &cell.runs {
+    for run in &cell.row[cell.column] {
         if run.math
             && let Some(image) = math.get(
                 &run.text,
@@ -309,7 +312,7 @@ fn measured_widths(
         let numbered = state
             .cells
             .first()
-            .and_then(|c| c.runs.first())
+            .and_then(|c| c.row[c.column].first())
             .is_some_and(|run| run.annotation);
         let min = if numbered {
             minimum.min((available / measured.widths.len().max(1) as f32).max(size * 4. + 20.))
@@ -477,6 +480,11 @@ mod tests {
         let state = original.table.state.lock().unwrap();
         assert_eq!(state.rows, 257);
         assert_eq!(state.cells.len(), 514);
+        let Block::Table(cells, _) = header[1].content() else {
+            unreachable!()
+        };
+        assert!(Arc::ptr_eq(cells, &state.cells[2].row));
+        assert!(Arc::ptr_eq(cells, &state.cells[3].row));
         assert_eq!(original.table.align, [Alignment::Left, Alignment::Right]);
         drop(state);
         let text = original.copy_text();

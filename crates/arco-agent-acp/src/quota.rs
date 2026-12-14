@@ -7,8 +7,8 @@ use std::{
 };
 
 use arco_agent_api::{
-    process::{Process, SpawnSpec},
     WireLog,
+    process::{Process, SpawnSpec},
 };
 use arco_proto::RateLimit;
 use serde_json::Value;
@@ -62,10 +62,10 @@ impl QuotaReader {
     /// `max_age`, so an agent without the command is not started again by every caller.
     pub(crate) async fn read(&self, spec: &SpawnSpec, max_age: Duration) -> Option<Reading> {
         let _running = self.running.lock().await;
-        if let Some((at, last)) = self.last.lock().unwrap().as_ref() {
-            if at.elapsed() < max_age {
-                return last.clone();
-            }
+        if let Some((at, last)) = self.last.lock().unwrap().as_ref()
+            && at.elapsed() < max_age
+        {
+            return last.clone();
         }
         let mut spec = spec.clone();
         spec.args = self.command.args.iter().map(Into::into).collect();

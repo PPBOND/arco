@@ -6,14 +6,14 @@ use std::{
     time::Duration,
 };
 
-use arco_agent_api::{process::SpawnSpec, Agent, SessionEvent, StartRequest};
+use arco_agent_api::{Agent, SessionEvent, StartRequest, process::SpawnSpec};
 use arco_agent_claude::ClaudeAgent;
 use arco_proto::{
-    rpc::ErrorCode, ContentBlock, ItemKind, NoticeLevel, RawDirection, RequestResolution,
-    StopReason, ThreadSource, ThreadStatus, ToolContent, ToolKind, ToolStatus,
+    ContentBlock, ItemKind, NoticeLevel, RawDirection, RequestResolution, StopReason, ThreadSource,
+    ThreadStatus, ToolContent, ToolKind, ToolStatus, rpc::ErrorCode,
 };
-use serde_json::{json, Value};
-use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
+use serde_json::{Value, json};
+use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
 const PROMPT: &str = "  Original prompt: \"你好\"\r\n\n  ";
 const ID: &str = "00c02626-cafe-4abc-baba-000010000019";
@@ -43,7 +43,8 @@ fn main() {
         .iter()
         .any(|arg| matches!(arg.as_str(), "--ignored" | "--list"))
     {
-        env::remove_var("CLAUDE_CODE_DISABLE_FILE_CHECKPOINTING");
+        // SAFETY: this standalone fixture has not started its runtime or any threads.
+        unsafe { env::remove_var("CLAUDE_CODE_DISABLE_FILE_CHECKPOINTING") };
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -72,15 +73,19 @@ async fn test() {
         .await
         .unwrap()
         .options;
-    assert!(options
-        .iter()
-        .any(|option| option.id == "effort" && option.current_value == "low"));
-    assert!(options.iter().any(|option| option.id == "mode"
-        && option.current_value == "default"
-        && option
-            .choices
+    assert!(
+        options
             .iter()
-            .any(|choice| choice.value == "default")));
+            .any(|option| option.id == "effort" && option.current_value == "low")
+    );
+    assert!(options.iter().any(|option| {
+        option.id == "mode"
+            && option.current_value == "default"
+            && option
+                .choices
+                .iter()
+                .any(|choice| choice.value == "default")
+    }));
     let info = agent.info().await;
     assert_eq!(info.auth.account.as_deref(), Some("Claude Pro"));
     assert_eq!(info.auth.provider.as_deref(), Some("Vertex AI"));
@@ -140,10 +145,12 @@ async fn test() {
     // The first initialize fails before any prompt. A real send can still start normally.
     let fail = other.join("warm-session-id");
     fs::write(&fail, "reject").unwrap();
-    assert!(agent
-        .warm_draft(Some(&other), None, &options)
-        .await
-        .is_err());
+    assert!(
+        agent
+            .warm_draft(Some(&other), None, &options)
+            .await
+            .is_err()
+    );
     let (sink, _events) = unbounded_channel();
     let cold = std::time::Instant::now();
     let retry = agent
@@ -288,7 +295,7 @@ async fn test() {
                     ItemKind::Request(request)
                         if request.request_id == step && request.resolution.is_none() =>
                     {
-                        break
+                        break;
                     }
                     ItemKind::Request(request) if request.resolution.is_some() => resolved = true,
                     _ => {}
@@ -432,12 +439,14 @@ async fn test() {
         session.side_question("no answer").await.unwrap_err().code,
         ErrorCode::Internal
     );
-    assert!(session
-        .set_option("model", "haiku")
-        .await
-        .unwrap()
-        .iter()
-        .any(|option| option.current_value == "haiku"));
+    assert!(
+        session
+            .set_option("model", "haiku")
+            .await
+            .unwrap()
+            .iter()
+            .any(|option| option.current_value == "haiku")
+    );
     session.set_option("mode", "plan").await.unwrap();
     session.send(vec![text("interrupt me")]).await.unwrap();
     session.interrupt().await.unwrap();
@@ -568,31 +577,39 @@ async fn test() {
     expected.extend(["--resume", ID, "--effort", "low"]);
     assert_eq!(spawn["args"], json!(expected));
     assert_eq!(spawn["cwd"], json!(original));
-    assert!(resumed
-        .current_options()
-        .unwrap()
-        .iter()
-        .any(|option| option.id == "mode" && option.current_value == "default"));
-    assert!(resumed
-        .set_option("mode", "bypassPermissions")
-        .await
-        .unwrap()
-        .iter()
-        .any(|option| option.id == "mode" && option.current_value == "bypassPermissions"));
-    assert!(resumed
-        .set_option("effort", "high")
-        .await
-        .unwrap()
-        .iter()
-        .any(|option| option.id == "effort" && option.current_value == "high"));
+    assert!(
+        resumed
+            .current_options()
+            .unwrap()
+            .iter()
+            .any(|option| option.id == "mode" && option.current_value == "default")
+    );
+    assert!(
+        resumed
+            .set_option("mode", "bypassPermissions")
+            .await
+            .unwrap()
+            .iter()
+            .any(|option| option.id == "mode" && option.current_value == "bypassPermissions")
+    );
+    assert!(
+        resumed
+            .set_option("effort", "high")
+            .await
+            .unwrap()
+            .iter()
+            .any(|option| option.id == "effort" && option.current_value == "high")
+    );
     assert_eq!(resumed.wire_log().snapshot()[0], log[0]);
     assert!(info.capabilities.fork.whole);
     assert!(info.capabilities.fork.at_turn);
     let (sink, _events) = unbounded_channel();
-    assert!(agent
-        .fork(ID, Some(temp.path()), Some("turn-1"), sink)
-        .await
-        .is_err());
+    assert!(
+        agent
+            .fork(ID, Some(temp.path()), Some("turn-1"), sink)
+            .await
+            .is_err()
+    );
     for turn_id in [None, anchor.turn_id.as_deref()] {
         let (sink, _events) = unbounded_channel();
         let forked = agent

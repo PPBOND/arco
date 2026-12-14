@@ -15,18 +15,18 @@ use std::{
 };
 
 use windows_sys::Win32::{
-    Foundation::{GetLastError, ERROR_ALREADY_EXISTS, ERROR_NOT_FOUND, HANDLE, WAIT_OBJECT_0},
+    Foundation::{ERROR_ALREADY_EXISTS, ERROR_NOT_FOUND, GetLastError, HANDLE, WAIT_OBJECT_0},
     Security::Credentials::{
-        CredDeleteW, CredEnumerateW, CredFree, CredReadW, CredWriteW, CREDENTIALW, CRED_PERSIST,
-        CRED_PERSIST_LOCAL_MACHINE, CRED_PERSIST_SESSION, CRED_TYPE_GENERIC,
+        CRED_PERSIST, CRED_PERSIST_LOCAL_MACHINE, CRED_PERSIST_SESSION, CRED_TYPE_GENERIC,
+        CREDENTIALW, CredDeleteW, CredEnumerateW, CredFree, CredReadW, CredWriteW,
     },
     System::{
         Console::{
-            AttachConsole, FreeConsole, GetConsoleMode, ReadConsoleW, SetConsoleCtrlHandler,
-            SetConsoleMode, WriteConsoleW, ATTACH_PARENT_PROCESS, ENABLE_ECHO_INPUT,
-            ENABLE_LINE_INPUT, ENABLE_PROCESSED_INPUT,
+            ATTACH_PARENT_PROCESS, AttachConsole, ENABLE_ECHO_INPUT, ENABLE_LINE_INPUT,
+            ENABLE_PROCESSED_INPUT, FreeConsole, GetConsoleMode, ReadConsoleW,
+            SetConsoleCtrlHandler, SetConsoleMode, WriteConsoleW,
         },
-        Threading::{CreateEventW, OpenEventW, WaitForSingleObject, CREATE_NO_WINDOW},
+        Threading::{CREATE_NO_WINDOW, CreateEventW, OpenEventW, WaitForSingleObject},
     },
 };
 use zeroize::{Zeroize, Zeroizing};
@@ -276,25 +276,25 @@ fn password_answer(session: &str, prompt: &str) -> Option<Zeroizing<String>> {
         .and_then(|expected| destination_login(expected, prompt));
     let key = login.and_then(|_| env::var(CREDENTIAL).ok());
     let remember = env::var_os(REMEMBER).is_some();
-    if let (Some(login), Some(key)) = (login, &key) {
-        if take_ticket(session) {
-            let saved = read_password(key, login);
-            if !remember {
-                delete_password(key);
-            }
-            if saved.is_some() {
-                return saved;
-            }
+    if let (Some(login), Some(key)) = (login, &key)
+        && take_ticket(session)
+    {
+        let saved = read_password(key, login);
+        if !remember {
+            delete_password(key);
+        }
+        if saved.is_some() {
+            return saved;
         }
     }
     let terminal = Terminal::attach()?;
     let password = terminal
         .read_line(prompt, false)
         .filter(|password| valid_password(password))?;
-    if let (true, Some(login), Some(key)) = (remember, login, &key) {
-        if !write_password(key, login, &password, CRED_PERSIST_LOCAL_MACHINE) {
-            terminal.write("Arco could not save this password in Windows Credential Manager.\n");
-        }
+    if let (true, Some(login), Some(key)) = (remember, login, &key)
+        && !write_password(key, login, &password, CRED_PERSIST_LOCAL_MACHINE)
+    {
+        terminal.write("Arco could not save this password in Windows Credential Manager.\n");
     }
     Some(password)
 }
@@ -509,7 +509,7 @@ mod tests {
         let key = format!("Arco Test/{}", std::process::id());
         let secret = "synthetic-test-口令";
         let written = write_password(&key, "unit-test", secret, CRED_PERSIST_SESSION);
-        let result = read_password(&key, "unit-test").is_some_and(|value| &*value == secret);
+        let result = read_password(&key, "unit-test").is_some_and(|value| *value == secret);
         let different_login = read_password(&key, "Unit-test");
         let removed = unsafe { CredDeleteW(wide(&key).as_ptr(), CRED_TYPE_GENERIC, 0) } != 0;
         assert!(written && result && removed);

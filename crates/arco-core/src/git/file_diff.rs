@@ -3,12 +3,12 @@
 use arco_agent_api::Result;
 use arco_proto::rpc::{GitCommitDiffResult, GitReviewRow, GitReviewRowKind};
 use gix::{
+    ObjectId,
     bstr::ByteSlice,
     diff::{
-        blob::{sources::byte_lines, Diff, Hunk, InternedInput},
+        blob::{Diff, Hunk, InternedInput, sources::byte_lines},
         tree_with_rewrites::Change,
     },
-    ObjectId,
 };
 
 use super::{commit, is_binary};
@@ -49,11 +49,12 @@ pub(super) fn diff(
                 .map_err(internal)?;
             let mut old = read(repo, &base, old_path.as_deref().unwrap_or(&path))?;
             // Blame knows only the path in the commit; a file that is new there may be a rename.
-            if old_path.is_none() && matches!(old, Side::Missing) {
-                if let Some(source) = rename_source(repo, &base, &tree, &path)? {
-                    old = read(repo, &base, &source)?;
-                    old_path = Some(source);
-                }
+            if old_path.is_none()
+                && matches!(old, Side::Missing)
+                && let Some(source) = rename_source(repo, &base, &tree, &path)?
+            {
+                old = read(repo, &base, &source)?;
+                old_path = Some(source);
             }
             old
         }

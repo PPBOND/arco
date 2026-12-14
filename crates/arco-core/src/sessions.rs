@@ -2,8 +2,8 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     path::Path,
     sync::{
-        atomic::{AtomicU64, Ordering},
         Arc, Mutex, Weak,
+        atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -12,9 +12,9 @@ use arco_agent_api::{
     AgentError, ItemDraft, Result, Session, SessionEvent, StartRequest, Transcript,
 };
 use arco_proto::{rpc::*, *};
-use tokio::sync::{mpsc, Mutex as AsyncMutex};
+use tokio::sync::{Mutex as AsyncMutex, mpsc};
 
-use crate::{bad_request, internal, live_index, not_found, now, page_limit, Core};
+use crate::{Core, bad_request, internal, live_index, not_found, now, page_limit};
 
 const DORMANT_THREADS: usize = 64;
 pub(crate) const INLINE_OUTPUT_BYTES: usize = 8 * 1024;
@@ -616,23 +616,21 @@ impl Core {
                 .read_history_page(&snapshot.thread, u64::MAX, limit, true)
                 .await
                 .ok_or_else(|| bad_request("Member history unavailable"))?;
-            if early && page.has_more {
-                if let Some(head) = self
+            if early
+                && page.has_more
+                && let Some(head) = self
                     .read_history_page(&snapshot.thread, 129, 128, true)
                     .await
-                {
-                    let first = page.items.first().map_or(u64::MAX, |item| item.ordinal);
-                    let mut items: Vec<_> = head
-                        .items
-                        .into_iter()
-                        .filter(|i| {
-                            i.ordinal < first && matches!(i.kind, ItemKind::UserMessage { .. })
-                        })
-                        .take(4)
-                        .collect();
-                    items.append(&mut page.items);
-                    page.items = items;
-                }
+            {
+                let first = page.items.first().map_or(u64::MAX, |item| item.ordinal);
+                let mut items: Vec<_> = head
+                    .items
+                    .into_iter()
+                    .filter(|i| i.ordinal < first && matches!(i.kind, ItemKind::UserMessage { .. }))
+                    .take(4)
+                    .collect();
+                items.append(&mut page.items);
+                page.items = items;
             }
             // Only expand a few specific failed rows, never the entire terminal history.
             let mut remaining = 4;
@@ -648,16 +646,13 @@ impl Core {
                 if let Some(raw) = self
                     .read_history_page(&snapshot.thread, item.ordinal.saturating_add(1), 1, false)
                     .await
-                {
-                    if let Some(full) = raw
+                    && let Some(full) = raw
                         .items
                         .first()
                         .filter(|v| v.ordinal == item.ordinal && v.id == item.id)
-                    {
-                        if let Some(sample) = handoff_item(full) {
-                            *item = sample;
-                        }
-                    }
+                    && let Some(sample) = handoff_item(full)
+                {
+                    *item = sample;
                 }
             }
             let (items, partial) = project_handoff(&page.items, limit, early);
@@ -752,8 +747,8 @@ impl Core {
     ) -> Result<ThreadItemsResult> {
         let defer = params.defer_terminal_output == Some(true);
         self.check_thread_visible(&params.thread_id)?;
-        if let Some(thread) = self.sessions.get(&params.thread_id) {
-            if let Some(page) = thread
+        if let Some(thread) = self.sessions.get(&params.thread_id)
+            && let Some(page) = thread
                 .read_page(
                     params.before,
                     page_limit(params.limit, 200, 2000),
@@ -761,9 +756,8 @@ impl Core {
                     defer,
                 )
                 .await?
-            {
-                return Ok(page);
-            }
+        {
+            return Ok(page);
         }
         self.thread(&params.thread_id).await?.items(
             params.before,
@@ -783,12 +777,11 @@ impl Core {
                 let state = thread.state.lock().unwrap();
                 state.paged_history.then(|| state.summary.clone())
             };
-            if let Some(summary) = summary {
-                if let Some(result) = self.find_history_projection(&summary, &params.query).await {
-                    if thread.state.lock().unwrap().paged_history {
-                        return Ok(result);
-                    }
-                }
+            if let Some(summary) = summary
+                && let Some(result) = self.find_history_projection(&summary, &params.query).await
+                && thread.state.lock().unwrap().paged_history
+            {
+                return Ok(result);
             }
         }
         let thread = self.thread(&params.thread_id).await?;
@@ -932,14 +925,13 @@ impl Core {
             self.home
                 .log(&format!("Could not save thread choices: {error}"));
         }
-        if let Some(options) = session.initial_options() {
-            if let Err(error) = self
+        if let Some(options) = session.initial_options()
+            && let Err(error) = self
                 .remember_initial_options(&params.agent_id, &cwd, options)
                 .await
-            {
-                self.home
-                    .log(&format!("Could not cache new session options: {error}"));
-            }
+        {
+            self.home
+                .log(&format!("Could not cache new session options: {error}"));
         }
         let (cached, _) = self.cached_thread_options(&summary);
         let mut state = Timeline::new(summary.clone());
@@ -1577,28 +1569,28 @@ impl Thread {
                 if thread.core.upgrade().is_none() || !thread.handle(generation, event) {
                     return;
                 }
-                if let Some(end) = proof {
-                    if let Some(core) = thread.core.upgrade() {
-                        let managed = {
-                            let state = thread.state.lock().unwrap();
-                            core.managed_thread(&state.summary.id) || state.managed
-                        };
-                        if managed {
-                            let snapshot = thread.meter_snapshot(8, true).0;
-                            let actor = thread.clone();
-                            let preceding = breakdown.take();
-                            tokio::spawn(async move {
-                                if let Some(job) = preceding {
-                                    let _ = job.await;
-                                }
-                                // Wait for the receipt transaction, then let stop pass before I/O.
-                                drop(actor.operations.lock().await);
-                                if core.native_confirmation(snapshot, end).await.is_err() {
-                                    core.home
-                                        .log("Could not reconcile native turn confirmation");
-                                }
-                            });
-                        }
+                if let Some(end) = proof
+                    && let Some(core) = thread.core.upgrade()
+                {
+                    let managed = {
+                        let state = thread.state.lock().unwrap();
+                        core.managed_thread(&state.summary.id) || state.managed
+                    };
+                    if managed {
+                        let snapshot = thread.meter_snapshot(8, true).0;
+                        let actor = thread.clone();
+                        let preceding = breakdown.take();
+                        tokio::spawn(async move {
+                            if let Some(job) = preceding {
+                                let _ = job.await;
+                            }
+                            // Wait for the receipt transaction, then let stop pass before I/O.
+                            drop(actor.operations.lock().await);
+                            if core.native_confirmation(snapshot, end).await.is_err() {
+                                core.home
+                                    .log("Could not reconcile native turn confirmation");
+                            }
+                        });
                     }
                 }
                 if thread.ready_to_send() {
@@ -1606,10 +1598,10 @@ impl Thread {
                     tokio::spawn(async move { thread.send_queued().await });
                 }
             }
-            if let Some(thread) = thread.upgrade() {
-                if thread.core.upgrade().is_some() {
-                    thread.handle(generation, SessionEvent::Closed { error: None });
-                }
+            if let Some(thread) = thread.upgrade()
+                && thread.core.upgrade().is_some()
+            {
+                thread.handle(generation, SessionEvent::Closed { error: None });
             }
         });
     }
@@ -1822,12 +1814,13 @@ impl Thread {
                 )
             })
             .await;
-        if let Err(error) = &result {
-            if change.is_none() && error.code == ErrorCode::NotResumable {
-                let mut state = self.state.lock().unwrap();
-                state.summary.resumable = false;
-                state.changed(&core);
-            }
+        if let Err(error) = &result
+            && change.is_none()
+            && error.code == ErrorCode::NotResumable
+        {
+            let mut state = self.state.lock().unwrap();
+            state.summary.resumable = false;
+            state.changed(&core);
         }
         let session = result?;
         if session.native_id() != summary.native_id {
@@ -2345,10 +2338,8 @@ impl Thread {
                 self.remove_queue_entry(&mut state, queue_id, device, discard)?,
             )
         };
-        if removed {
-            if let Some(seq) = seq {
-                self.core().queued_transition(seq, None).await?;
-            }
+        if removed && let Some(seq) = seq {
+            self.core().queued_transition(seq, None).await?;
         }
         Ok(removed)
     }
@@ -2426,14 +2417,13 @@ impl Thread {
             .send_now(&core, session, content, false)
             .await
             .map(|_| true);
-        if let Some(seq) = seq {
-            if core
+        if let Some(seq) = seq
+            && core
                 .settle_native(seq, &result, false, None, None, None)
                 .await
                 .is_err()
-            {
-                core.home.log("Steer receipt requires reconciliation");
-            }
+        {
+            core.home.log("Steer receipt requires reconciliation");
         }
         if let Err(error) = result {
             let mut state = self.state.lock().unwrap();
@@ -2752,12 +2742,12 @@ impl Thread {
         let core = self.core();
         {
             let mut state = self.state.lock().unwrap();
-            if state.generation == generation {
-                if let Some(event) = state.resolve(&params.request_id, params.resolution) {
-                    state.emit(&core, event);
-                    state.update_status();
-                    state.changed(&core);
-                }
+            if state.generation == generation
+                && let Some(event) = state.resolve(&params.request_id, params.resolution)
+            {
+                state.emit(&core, event);
+                state.update_status();
+                state.changed(&core);
             }
         }
         if self.ready_to_send() {
@@ -3207,12 +3197,12 @@ impl Thread {
                     )
                 })
         };
-        if let Some((session, id, generation, activity)) = log {
-            if self.persist_log(&self.core(), &id, &session, generation) {
-                let mut state = self.state.lock().unwrap();
-                if state.generation == generation {
-                    state.raw_saved_at = Some(activity);
-                }
+        if let Some((session, id, generation, activity)) = log
+            && self.persist_log(&self.core(), &id, &session, generation)
+        {
+            let mut state = self.state.lock().unwrap();
+            if state.generation == generation {
+                state.raw_saved_at = Some(activity);
             }
         }
     }
@@ -3758,28 +3748,27 @@ impl Timeline {
         for mut draft in drafts {
             if let Some(existing) = self.by_id.get(&draft.id).map(|&index| &self.items[index]) {
                 draft.ts = draft.ts.or(existing.ts);
-                if self.summary.agent_id == "deepseek" {
-                    if let (ItemKind::ToolCall(stored), ItemKind::ToolCall(live)) =
+                if self.summary.agent_id == "deepseek"
+                    && let (ItemKind::ToolCall(stored), ItemKind::ToolCall(live)) =
                         (&mut draft.kind, &existing.kind)
-                    {
-                        let mut merged = live.clone();
-                        if !matches!(
-                            live.status,
-                            arco_proto::ToolStatus::Completed | arco_proto::ToolStatus::Failed
-                        ) {
-                            merged.status = stored.status;
-                        }
-                        if merged.input.is_none() {
-                            merged.input = stored.input.take();
-                        }
-                        if merged.output.is_none() {
-                            merged.output = stored.output.take();
-                        }
-                        if merged.content.is_empty() {
-                            std::mem::swap(&mut merged.content, &mut stored.content);
-                        }
-                        *stored = merged;
+                {
+                    let mut merged = live.clone();
+                    if !matches!(
+                        live.status,
+                        arco_proto::ToolStatus::Completed | arco_proto::ToolStatus::Failed
+                    ) {
+                        merged.status = stored.status;
                     }
+                    if merged.input.is_none() {
+                        merged.input = stored.input.take();
+                    }
+                    if merged.output.is_none() {
+                        merged.output = stored.output.take();
+                    }
+                    if merged.content.is_empty() {
+                        std::mem::swap(&mut merged.content, &mut stored.content);
+                    }
+                    *stored = merged;
                 }
                 if let (
                     ItemKind::TurnEnd {
@@ -3993,11 +3982,11 @@ impl Timeline {
         from_history: bool,
         emit: bool,
     ) -> Option<ThreadEvent> {
-        if let ItemKind::ToolCall(call) = &draft.kind {
-            if !call.child_thread_ids.is_empty() {
-                self.native_children
-                    .insert(call.call_id.clone(), call.child_thread_ids.clone());
-            }
+        if let ItemKind::ToolCall(call) = &draft.kind
+            && !call.child_thread_ids.is_empty()
+        {
+            self.native_children
+                .insert(call.call_id.clone(), call.child_thread_ids.clone());
         }
         self.decorate(&mut draft.kind);
         let next = self.items.len();
@@ -4586,9 +4575,11 @@ mod tests {
         ]);
         assert_eq!(user_count(&state), 2);
         assert_eq!(events.len(), 2);
-        assert!(events
-            .iter()
-            .all(|event| matches!(event, ThreadEvent::ItemUpdated { .. })));
+        assert!(
+            events
+                .iter()
+                .all(|event| matches!(event, ThreadEvent::ItemUpdated { .. }))
+        );
         assert_eq!(state.items[0].id, "local-user:1");
         assert_eq!(state.items[0].turn_id.as_deref(), Some("turn-1"));
     }
@@ -4901,9 +4892,11 @@ mod tests {
             assert!(search.find("a", 1, text).is_some());
             assert!(search.may_match_json(&serde_json::to_string(text).unwrap()));
         }
-        assert!(MessageSearch::new("key")
-            .unwrap()
-            .may_match_json(r#""\u006bey""#));
+        assert!(
+            MessageSearch::new("key")
+                .unwrap()
+                .may_match_json(r#""\u006bey""#)
+        );
     }
 
     #[test]
@@ -5301,11 +5294,13 @@ mod tests {
         assert!(!sessions.has_active_work());
         thread.state.lock().unwrap().side_questions = 1;
         assert!(sessions.has_active_work());
-        assert!(!thread
-            .state
-            .lock()
-            .unwrap()
-            .can_release_idle(Duration::ZERO));
+        assert!(
+            !thread
+                .state
+                .lock()
+                .unwrap()
+                .can_release_idle(Duration::ZERO)
+        );
     }
 
     struct RefusingSession;
@@ -5430,11 +5425,12 @@ mod tests {
         let thread = Arc::new(Thread::new(&core, state));
         let s = thread.snapshot(Some(1));
         assert!(!core.managed_thread(&s.thread.id));
-        assert!(core
-            .admit_native((s.clone(), 0), &[], None, false)
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            core.admit_native((s.clone(), 0), &[], None, false)
+                .await
+                .unwrap()
+                .is_none()
+        );
         core.admit_model_change(
             s,
             &ThreadSetOptionParams {

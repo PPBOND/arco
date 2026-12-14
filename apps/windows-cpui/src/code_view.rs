@@ -39,7 +39,10 @@ impl CodeView {
             ready: crate::workspace::spare_cores()
                 .then(|| highlight_in_background(text, language))
                 .flatten(),
-            ..Default::default()
+            #[cfg(test)]
+            on_demand: 0,
+            #[cfg(test)]
+            on_demand_time: Default::default(),
         };
     }
     pub(crate) fn line(&mut self, text: &str, language: &str) -> &[Run] {
@@ -359,6 +362,17 @@ pub(crate) fn copy<'a>(
     out
 }
 
+// Preserve whole-line shaping for scripts with joining or bidi reordering.
+pub(crate) fn independent_pieces(text: &str) -> bool {
+    text.chars().all(|c| {
+        c.is_ascii()
+            || matches!(c,
+        '\u{2e80}'..='\u{a4cf}' | '\u{ac00}'..='\u{d7af}' |
+        '\u{f900}'..='\u{faff}' | '\u{fe10}'..='\u{fe4f}' |
+        '\u{ff00}'..='\u{ffef}' | '\u{20000}'..='\u{323af}')
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -474,15 +488,4 @@ mod tests {
             "文 alpha\n\n尾行"
         );
     }
-}
-
-// Preserve whole-line shaping for scripts with joining or bidi reordering.
-pub(crate) fn independent_pieces(text: &str) -> bool {
-    text.chars().all(|c| {
-        c.is_ascii()
-            || matches!(c,
-        '\u{2e80}'..='\u{a4cf}' | '\u{ac00}'..='\u{d7af}' |
-        '\u{f900}'..='\u{faff}' | '\u{fe10}'..='\u{fe4f}' |
-        '\u{ff00}'..='\u{ffef}' | '\u{20000}'..='\u{323af}')
-    })
 }

@@ -13,7 +13,7 @@ pub(crate) mod model;
 pub enum Row {
     Heading(String),
     Project(String, String, bool, usize, Option<model::Mark>),
-    Thread(ThreadSummary, usize, u8, Option<String>, bool),
+    Thread(Box<ThreadSummary>, usize, u8, Option<String>, bool),
     More(
         String,
         usize,
@@ -687,9 +687,8 @@ impl Conversation {
                                 if item(ui,"pin",assets::t(if thread.pinned{"thread.unpin"}else{"thread.pin"}),true,false){self.action("threads.update",json!({"threadId":thread.id,"pinned":!thread.pinned}));}
                                 if item(ui,if thread.archived{"rotate-ccw"}else{"archive"},assets::t(if thread.archived{"thread.unarchive"}else{"thread.archive"}),true,false){self.action("threads.update",json!({"threadId":thread.id,"archived":!thread.archived}));}
                                 ui.menu_separator();
-                                if let Some(parent)=&thread.parent{
-                                    if item(ui,"corner-down-left",assets::t("thread.parent"),true,false){self.open(parent.thread_id.clone());}
-                                }
+                                if let Some(parent)=&thread.parent
+                                    && item(ui,"corner-down-left",assets::t("thread.parent"),true,false){self.open(parent.thread_id.clone());}
                                 if item(ui,"layers",assets::t("drawer.child"),thread.child_count>0,false){self.toggle_children(&thread.id);}
                                 if item(ui,"git-fork",assets::t("thread.fork"),can_fork,false){self.action("threads.fork",json!({"threadId":thread.id}));}
                                 if item(ui,"unplug",assets::t("thread.detach"),idle&&thread.live,false){self.action("threads.detach",json!({"threadId":thread.id}));}

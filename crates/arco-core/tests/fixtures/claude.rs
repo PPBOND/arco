@@ -6,11 +6,11 @@ use std::{
 };
 
 use arco_agent_claude::ClaudeAgent;
-use arco_core::{home::Home, registry::Registry, server::Server, Core};
-use serde_json::{json, Value};
+use arco_core::{Core, home::Home, registry::Registry, server::Server};
+use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
-use crate::{hello, http, Client};
+use crate::{Client, hello, http};
 
 const NATIVE_ID: &str = "00c02626-cafe-4abc-baba-000010000020";
 const THREAD_ID: &str = "claude:00c02626-cafe-4abc-baba-000010000020";

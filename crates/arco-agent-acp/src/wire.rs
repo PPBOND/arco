@@ -1,20 +1,20 @@
 use std::{
     collections::{HashMap, VecDeque},
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex, Weak,
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
 
 use arco_agent_api::{
+    AgentError, Result, WireLog,
     jsonrpc::{Error, Id, RemoteError},
     process::{Process, SpawnSpec, Stdout},
-    AgentError, Result, WireLog,
 };
-use arco_proto::{rpc::ErrorCode, AuthState};
-use serde_json::{json, Value};
-use tokio::sync::{oneshot, Mutex as AsyncMutex};
+use arco_proto::{AuthState, rpc::ErrorCode};
+use serde_json::{Value, json};
+use tokio::sync::{Mutex as AsyncMutex, oneshot};
 
 use crate::session::AcpSession;
 
@@ -414,30 +414,29 @@ pub(crate) fn agent_error(error: Error) -> AgentError {
 }
 
 pub(crate) fn session_error(error: Error, agent: &str, id: &str) -> AgentError {
-    if let Error::Remote(remote) = &error {
-        if let Some(data) = remote.data.as_ref().filter(|_| agent == "devin") {
-            let kind = data.get("cognition.ai/errorKind").and_then(Value::as_str);
-            let code = match (remote.code, kind) {
-                (-32015, Some("session_locked")) => Some(ErrorCode::Busy),
-                (-32016, Some("session_not_found")) => Some(ErrorCode::NotFound),
-                (-32603, _)
-                    if data
-                        .as_str()
-                        .and_then(|detail| {
-                            detail.strip_prefix(
-                                "session initialization failed: Failed to lock session '",
-                            )
-                        })
-                        .and_then(|detail| detail.split_once("':"))
-                        .is_some_and(|(locked, _)| locked == id) =>
-                {
-                    Some(ErrorCode::Busy)
-                }
-                _ => None,
-            };
-            if let Some(code) = code {
-                return AgentError::new(code, error.to_string());
+    if let Error::Remote(remote) = &error
+        && let Some(data) = remote.data.as_ref().filter(|_| agent == "devin")
+    {
+        let kind = data.get("cognition.ai/errorKind").and_then(Value::as_str);
+        let code = match (remote.code, kind) {
+            (-32015, Some("session_locked")) => Some(ErrorCode::Busy),
+            (-32016, Some("session_not_found")) => Some(ErrorCode::NotFound),
+            (-32603, _)
+                if data
+                    .as_str()
+                    .and_then(|detail| {
+                        detail
+                            .strip_prefix("session initialization failed: Failed to lock session '")
+                    })
+                    .and_then(|detail| detail.split_once("':"))
+                    .is_some_and(|(locked, _)| locked == id) =>
+            {
+                Some(ErrorCode::Busy)
             }
+            _ => None,
+        };
+        if let Some(code) = code {
+            return AgentError::new(code, error.to_string());
         }
     }
     agent_error(error)

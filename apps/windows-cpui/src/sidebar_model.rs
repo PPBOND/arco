@@ -170,7 +170,7 @@ fn push_thread(
                     .get(&path_key(thread.cwd.as_deref().unwrap_or("")))
                     .map(|(_, label)| label.clone());
                 out.push(Row::Thread(
-                    thread.clone(),
+                    Box::new(thread.clone()),
                     depth,
                     slot,
                     context,

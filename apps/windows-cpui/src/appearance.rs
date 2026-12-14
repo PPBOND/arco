@@ -38,7 +38,9 @@ fn noise_pixels() -> Vec<u8> {
 
 fn grain_pixels(noise: &[u8], dark: bool) -> Vec<u8> {
     noise
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .flat_map(|pixel| {
             let value = f32::from(pixel[0]) / 255.;
             let (shade, alpha) = if !dark {
@@ -135,7 +137,7 @@ mod tests {
         for dark in [false, true] {
             let pixels = grain_pixels(&noise, dark);
             let mut opacity = std::collections::BTreeSet::new();
-            for pixel in pixels.chunks_exact(4) {
+            for pixel in pixels.as_chunks::<4>().0 {
                 assert!(pixel[3] <= if dark { 9 } else { 8 });
                 assert!(pixel[..3] == [0, 0, 0] || pixel[..3] == [255, 255, 255]);
                 opacity.insert(pixel[3]);

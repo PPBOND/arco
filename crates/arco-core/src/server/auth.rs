@@ -11,23 +11,23 @@ use arco_proto::rpc::{
     TailscaleStatus,
 };
 use axum::{
-    extract::{ConnectInfo, State},
-    http::{header, uri::Authority, HeaderMap, HeaderValue, StatusCode},
-    response::{IntoResponse, Response},
     Json,
+    extract::{ConnectInfo, State},
+    http::{HeaderMap, HeaderValue, StatusCode, header, uri::Authority},
+    response::{IntoResponse, Response},
 };
 use serde::Deserialize;
 use serde_json::json;
-use tokio::sync::{watch, Mutex as AsyncMutex};
+use tokio::sync::{Mutex as AsyncMutex, watch};
 
 use super::{
+    HttpState, RequestHost,
     lan::LanServer,
     tailscale::{Serve, Tailscale},
-    HttpState, RequestHost,
 };
 use crate::{
     bad_request,
-    home::{device_token_hash, equal, secret, Device, Home},
+    home::{Device, Home, device_token_hash, equal, secret},
     not_found, now,
 };
 
@@ -265,10 +265,10 @@ impl Auth {
 
     /// Tailscale may be installed while Arco runs, so a miss is looked up again.
     fn tailscale(&self) -> Option<&Tailscale> {
-        if self.tailscale.get().is_none() {
-            if let Some(found) = Tailscale::find() {
-                let _ = self.tailscale.set(found);
-            }
+        if self.tailscale.get().is_none()
+            && let Some(found) = Tailscale::find()
+        {
+            let _ = self.tailscale.set(found);
         }
         self.tailscale.get()
     }
@@ -439,15 +439,11 @@ impl Auth {
             self.changes.send_replace(());
         }
         // Clients of the methods that went away are already rejected; now stop serving them.
-        if !keep_lan {
-            if let Some(owned) = lan.take() {
-                owned.stop().await;
-            }
+        if !keep_lan && let Some(owned) = lan.take() {
+            owned.stop().await;
         }
-        if !keep_serve {
-            if let Some(owned) = serve.take() {
-                owned.process.kill().await.map_err(crate::internal)?;
-            }
+        if !keep_serve && let Some(owned) = serve.take() {
+            owned.process.kill().await.map_err(crate::internal)?;
         }
         Ok(())
     }

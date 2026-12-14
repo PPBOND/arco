@@ -248,19 +248,22 @@ fn history_pages_follow_git_date_order() {
     assert_eq!(head.id, ids["M2"]);
     assert_eq!(head.subject, "M2");
     assert_eq!(head.author_name, "Arco Test");
-    assert!(head
-        .refs
-        .iter()
-        .any(|label| label.name == "main" && label.kind == GitRefKind::Branch && label.current));
+    assert!(
+        head.refs
+            .iter()
+            .any(|label| label.name == "main" && label.kind == GitRefKind::Branch && label.current)
+    );
     let tagged = pages
         .iter()
         .flat_map(|page| page.commits.iter())
         .find(|commit| commit.id == ids["B"])
         .unwrap();
-    assert!(tagged
-        .refs
-        .iter()
-        .any(|label| label.name == "v1" && label.kind == GitRefKind::Tag));
+    assert!(
+        tagged
+            .refs
+            .iter()
+            .any(|label| label.name == "v1" && label.kind == GitRefKind::Tag)
+    );
 
     // A page in the middle reads the kept rows and lays out the same lanes as the full walk.
     let middle = log(&caches, &repo, GitLogScope::Head, None, 4, 3);
@@ -759,9 +762,10 @@ fn blame_reads_attributes_from_the_index_when_the_work_tree_copy_is_missing() {
         assert!(f.git(&["ls-files", "-s", attributes]).starts_with(mode));
         fs::remove_file(f.dir.join(attributes)).unwrap();
         f.write(file, SECOND_CRLF);
-        assert!(f
-            .git(&["check-attr", "text", "--", file])
-            .contains("text: unset"));
+        assert!(
+            f.git(&["check-attr", "text", "--", file])
+                .contains("text: unset")
+        );
         let expected = porcelain_blame(&f, file);
         assert_eq!(expected[1].0, ZERO, "{attributes} {mode}");
         let repo = f.repo();
@@ -1056,10 +1060,12 @@ fn unborn_shallow_and_linked_worktrees() {
     let shallow = Repo::open(&clone).unwrap().unwrap();
     let pages = all_rows(&caches, &shallow, GitLogScope::Head, None, 10);
     assert_eq!(pages[0].commits.len(), 2);
-    assert!(pages[0].graph[1]
-        .lines
-        .iter()
-        .all(|line| line.part == GitGraphPart::Top));
+    assert!(
+        pages[0].graph[1]
+            .lines
+            .iter()
+            .all(|line| line.part == GitGraphPart::Top)
+    );
     let history = all_rows(&caches, &shallow, GitLogScope::Head, Some("draft.txt"), 10);
     assert_eq!(history[0].commits.len(), 2);
 

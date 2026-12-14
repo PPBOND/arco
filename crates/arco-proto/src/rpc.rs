@@ -660,6 +660,12 @@ pub struct SearchParams {
     pub include_hidden: Option<bool>,
     /// Include automated or internal background sessions (`ThreadSummary.internal`). Default false.
     pub include_internal: Option<bool>,
+    // Supersede the previous interactive search on this connection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interactive: Option<bool>,
+    // Return only title matches for a quick preview.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub titles_only: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]

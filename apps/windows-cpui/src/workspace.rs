@@ -113,7 +113,7 @@ pub struct Workspace {
     pub(crate) note_drag: Option<String>,
     // The gutter cell of the selection's last line, where its comment form opens; set by each
     // frame that shows that line.
-    pub(crate) note_anchor: Option<cpui::Rect>,
+    pub(crate) note_anchor: Option<cpui::Response>,
     pub(crate) note_blocked: bool,
     note_attempt: Option<(Value, String)>,
     pub lane: u16,
@@ -493,7 +493,7 @@ fn format_bytes(n: u64) -> String {
         return format!("{} {unit}", (n * 2 + div) / (2 * div));
     }
     let tenths = (n * 20 + div) / (2 * div);
-    if tenths % 10 == 0 {
+    if tenths.is_multiple_of(10) {
         format!("{} {unit}", tenths / 10)
     } else {
         format!("{}.{} {unit}", tenths / 10, tenths % 10)
@@ -1090,10 +1090,10 @@ impl Conversation {
             Detail::File { .. } => &mut self.workspace.file["review"],
             _ => return,
         };
-        if let Some(notes) = target["notes"].as_array_mut() {
-            if !notes.iter().any(|note| note["id"] == value["id"]) {
-                notes.push(value);
-            }
+        if let Some(notes) = target["notes"].as_array_mut()
+            && !notes.iter().any(|note| note["id"] == value["id"])
+        {
+            notes.push(value);
         }
         self.workspace.note_marks.rebuild(target);
         self.workspace.note_attempt = None;
@@ -1195,7 +1195,7 @@ impl Conversation {
         let title = if self.workspace.tab == "files" {
             assets::t("files.title")
         } else {
-            "Git".into()
+            "Git"
         };
         let width = ui.window_size().0.min(512.);
         ui.sheet("workspace-inspector")
@@ -1351,12 +1351,12 @@ impl Conversation {
                 theme.muted = assets::color(&assets::current_palette()["accent"]);
                 let label = assets::t("common.close");
                 if ui.with_theme(theme, |ui| {
-                    ui.button(&label)
+                    ui.button(label)
                         .icon(&close)
                         .icon_size(20.)
                         .icon_only()
                         .ghost()
-                        .tooltip(&label)
+                        .tooltip(label)
                         .clicked()
                 }) {
                     self.workspace.open = false;
@@ -1663,14 +1663,14 @@ impl Conversation {
                     theme.control_height_sm = 20.;
                     theme.muted = assets::color(&palette["accent"]);
                     let clicked = ui.with_theme(theme, |ui| {
-                        ui.button(&label)
+                        ui.button(label)
                             .icon(&icon)
                             .icon_only()
                             .icon_size(12.)
                             .ghost()
                             .small()
                             .w(20)
-                            .tooltip(&label)
+                            .tooltip(label)
                             .clicked()
                     });
                     if clicked {
@@ -1750,8 +1750,8 @@ impl Conversation {
                         self.workspace.actual = !self.workspace.actual;
                     }
                 } else if matches!(detail, Detail::File { .. } | Detail::WorktreeReview) {
-                    if matches!(detail, Detail::File { .. }) {
-                        if ui
+                    if matches!(detail, Detail::File { .. })
+                        && ui
                             .button(if self.workspace.source {
                                 assets::t("preview.rendered")
                             } else {
@@ -1760,9 +1760,8 @@ impl Conversation {
                             .ghost()
                             .small()
                             .clicked()
-                        {
-                            self.workspace.source = !self.workspace.source;
-                        }
+                    {
+                        self.workspace.source = !self.workspace.source;
                     }
                     if ui
                         .button(assets::t("git.fileHistory"))
@@ -2010,6 +2009,7 @@ impl Conversation {
                         .icon_only()
                         .ghost()
                         .small()
+                        .tooltip(assets::t("thread.more"))
                         .response();
                     ui.dropdown_menu(&more).children(|ui| {
                         let action_0 = assets::icon(ui, "history", false);
@@ -2720,7 +2720,7 @@ impl Conversation {
         // Web GitReview: `max(3, digits)ch` of the code font plus `px-2` on each side.
         let digit = self.mono_digit_width(ui, code_theme.font_size_sm);
         let number_width = decimal_digits(last as usize).max(3) as f32 * digit + 16.;
-        let content_width = (!wrap).then(|| self.workspace.code.width + 2. * number_width + 32.);
+        let content_width = (!wrap).then_some(self.workspace.code.width + 2. * number_width + 32.);
         let generation = self.workspace.detail_revision;
         let selection_generation = (generation, self.workspace.context_rows);
         let language = self
@@ -2739,13 +2739,12 @@ impl Conversation {
         let list=crate::code_view::preview_scrollbar(ui.list(rows.len()+1).estimated_row_height_px(pitch).fill());
         let list=match content_width {Some(width)=>list.content_width(width),None=>list};
         let list=list.show(|ui,i| {
-            if let Some(gap)=self.workspace.gaps.get(&i).cloned() {
-                if expand_strip(ui,self.workspace.context_pending||self.workspace.context_rows>=4000){
+            if let Some(gap)=self.workspace.gaps.get(&i).cloned()
+                && expand_strip(ui,self.workspace.context_pending||self.workspace.context_rows>=4000){
                     let count=gap["count"].as_u64().unwrap_or(100).min(100).min(4000-self.workspace.context_rows as u64) as u32;
                     self.workspace.context_pending=true;
                     self.rpc("workspace.gitReviewContext",json!({"cwd":self.workspace.cwd,"path":self.workspace.path,"oldPath":self.workspace.old_path,"snapshot":review["snapshot"],"oldLine":gap["oldLine"],"newLine":gap["newLine"],"count":count}),Pending::Context{generation:self.workspace.detail_revision,snapshot:review["snapshot"].as_str().unwrap_or("").into(),old_line:gap["oldLine"].as_u64().unwrap_or(0) as u32,new_line:gap["newLine"].as_u64().unwrap_or(0) as u32,count});
                 }
-            }
             if i==rows.len(){return;}
             let row=&rows[i];let p=assets::current_palette();
             let text = row["text"].as_str().unwrap_or("");
@@ -2796,6 +2795,17 @@ impl Conversation {
         }
         self.workspace.review = review;
     }
+}
+/// Reading Markdown temporarily borrows a quarter of the visible chat width.
+pub(crate) fn markdown_split(available: f32, ordinary: f32, manual: Option<f32>) -> f32 {
+    manual
+        .unwrap_or(ordinary * 0.75)
+        .clamp(320., (available - 341.).max(320.))
+}
+pub fn chat_width(available: f32, max: f32, saved: Option<f32>) -> f32 {
+    saved
+        .unwrap_or_else(|| (available.min(max) * 0.5).max(320.))
+        .clamp(320., (available - 340.).max(320.))
 }
 
 #[cfg(test)]
@@ -3104,6 +3114,7 @@ mod tests {
         impl cpui::App for Page {
             fn ui(&mut self, ui: &mut Ui<'_>) {
                 self.0.source_ui(ui);
+                self.0.review_composer(ui);
             }
         }
         let mut app = Conversation::default();
@@ -3124,6 +3135,11 @@ mod tests {
             &format!("{} · 3–4", assets::t("review.add")),
         );
         assert_eq!(d.app.0.workspace.selection, Some(("source".into(), 3, 4)));
+        d.app.0.workspace.note = "unsent review".into();
+        d.key(cpui::Key::Escape);
+        d.frame();
+        assert!(d.app.0.workspace.selection.is_none());
+        assert_eq!(d.app.0.workspace.note, "unsent review");
     }
     #[test]
     fn file_history_and_blame_paths_are_relative_to_the_repository_not_thread_subdirectory() {
@@ -4372,15 +4388,4 @@ mod tests {
             report.join("\n")
         );
     }
-}
-/// Reading Markdown temporarily borrows a quarter of the visible chat width.
-pub(crate) fn markdown_split(available: f32, ordinary: f32, manual: Option<f32>) -> f32 {
-    manual
-        .unwrap_or(ordinary * 0.75)
-        .clamp(320., (available - 341.).max(320.))
-}
-pub fn chat_width(available: f32, max: f32, saved: Option<f32>) -> f32 {
-    saved
-        .unwrap_or_else(|| (available.min(max) * 0.5).max(320.))
-        .clamp(320., (available - 340.).max(320.))
 }

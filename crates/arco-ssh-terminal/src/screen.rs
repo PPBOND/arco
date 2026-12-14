@@ -1,9 +1,9 @@
 use std::{
     cell::Cell,
     sync::{
+        Arc,
         atomic::{AtomicU32, Ordering},
         mpsc::SyncSender,
-        Arc,
     },
     time::{Duration, Instant},
 };
@@ -13,7 +13,7 @@ use alacritty_terminal::{
     grid::{Dimensions, Scroll},
     index::{Column, Line, Point, Side},
     selection::{Selection, SelectionType},
-    term::{cell::Flags, color::Colors, Config, Term, TermDamage, TermMode},
+    term::{Config, Term, TermDamage, TermMode, cell::Flags, color::Colors},
     vte::ansi::{Color, CursorShape, NamedColor, Processor, Rgb, Timeout},
 };
 use serde::Serialize;
@@ -253,13 +253,13 @@ impl Screen {
             SelectionKind::Line => SelectionType::Lines,
         };
         let mut selection = Selection::new(kind, self.selection_point(row, column), side(right));
-        if kind != SelectionType::Simple {
-            if let Some(range) = selection.to_range(&self.term) {
-                // Freeze resolved boundaries to avoid rescanning a soft-wrapped word
-                // on every output or scroll frame.
-                selection = Selection::new(SelectionType::Simple, range.start, Side::Left);
-                selection.update(range.end, Side::Right);
-            }
+        if kind != SelectionType::Simple
+            && let Some(range) = selection.to_range(&self.term)
+        {
+            // Freeze resolved boundaries to avoid rescanning a soft-wrapped word
+            // on every output or scroll frame.
+            selection = Selection::new(SelectionType::Simple, range.start, Side::Left);
+            selection.update(range.end, Side::Right);
         }
         let changed = self.term.selection.as_ref() != Some(&selection);
         self.term.selection = Some(selection);
@@ -423,11 +423,7 @@ impl Screen {
 }
 
 fn side(right: bool) -> Side {
-    if right {
-        Side::Right
-    } else {
-        Side::Left
-    }
+    if right { Side::Right } else { Side::Left }
 }
 
 fn spans<'a>(
@@ -471,14 +467,15 @@ fn spans<'a>(
             cell.zerowidth().unwrap_or_default()
         };
         let ascii = ch.is_ascii() && marks.is_empty() && width == 1;
-        if ascii && ascii_run {
-            if let Some(span) = spans.last_mut() {
-                if span.0 + span.1 == col && (span.2, span.3, span.4) == (fg, bg, style) {
-                    span.1 += 1;
-                    span.5.push(ch);
-                    continue;
-                }
-            }
+        if ascii
+            && ascii_run
+            && let Some(span) = spans.last_mut()
+            && span.0 + span.1 == col
+            && (span.2, span.3, span.4) == (fg, bg, style)
+        {
+            span.1 += 1;
+            span.5.push(ch);
+            continue;
         }
         ascii_run = ascii;
         if ch == ' ' && marks.is_empty() && bg == default_bg && style & 12 == 0 {

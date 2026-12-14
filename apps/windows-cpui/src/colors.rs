@@ -338,13 +338,15 @@ pub fn import(raw: &str) -> Result<Value, String> {
             result["overrides"][mode] = overrides;
         }
     }
-    if t3 && data["appearance"].is_null() && data["variants"].is_null() {
-        if let Some(bg) = result["light"]["background"].as_str().and_then(css) {
-            if luminance(bg) < 0.2 {
-                result.as_object_mut().unwrap().remove("light");
-            } else {
-                result.as_object_mut().unwrap().remove("dark");
-            }
+    if t3
+        && data["appearance"].is_null()
+        && data["variants"].is_null()
+        && let Some(bg) = result["light"]["background"].as_str().and_then(css)
+    {
+        if luminance(bg) < 0.2 {
+            result.as_object_mut().unwrap().remove("light");
+        } else {
+            result.as_object_mut().unwrap().remove("dark");
         }
     }
     let (light, dark) = (result["light"].is_object(), result["dark"].is_object());

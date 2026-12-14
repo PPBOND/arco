@@ -3,18 +3,18 @@ use std::{
     io,
     process::ExitStatus,
     sync::{
-        atomic::{AtomicU64, Ordering},
         Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
     },
 };
 
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Number, Value};
+use serde_json::{Number, Value, json};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::{
-    process::{Process, Stdout},
     WireLog,
+    process::{Process, Stdout},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,10 +42,10 @@ pub struct RemoteError {
 impl std::fmt::Display for RemoteError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "JSON-RPC error {}: {}", self.code, self.message)?;
-        if let Some(detail) = self.data.as_ref().and_then(format_error_data) {
-            if !self.message.contains(&detail) {
-                write!(f, " ({detail})")?;
-            }
+        if let Some(detail) = self.data.as_ref().and_then(format_error_data)
+            && !self.message.contains(&detail)
+        {
+            write!(f, " ({detail})")?;
         }
         Ok(())
     }

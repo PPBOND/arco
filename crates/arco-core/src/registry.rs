@@ -4,8 +4,8 @@ use std::{
     collections::BTreeMap,
     path::PathBuf,
     sync::{
-        atomic::{AtomicBool, Ordering},
         Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -14,8 +14,8 @@ use tokio::sync::{OwnedRwLockReadGuard, RwLock};
 
 use arco_agent_api::{Agent, AgentError, Result};
 use arco_proto::{
-    rpc::{ErrorCode, Settings},
     AgentAuth, AgentCapabilities, AgentInfo, AgentKind, AuthState,
+    rpc::{ErrorCode, Settings},
 };
 
 const WARM_IDLE: Duration = Duration::from_secs(60);
@@ -663,11 +663,11 @@ fn built_ins(
                 agent = agent.with_quota(command);
             }
             #[cfg(feature = "antigravity-store")]
-            if builtin.id == "antigravity" {
-                if let Some(home) = std::env::home_dir() {
-                    agents.push(Arc::new(antigravity::Antigravity::new(agent, home)));
-                    continue;
-                }
+            if builtin.id == "antigravity"
+                && let Some(home) = std::env::home_dir()
+            {
+                agents.push(Arc::new(antigravity::Antigravity::new(agent, home)));
+                continue;
             }
             agents.push(Arc::new(agent));
         }

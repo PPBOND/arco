@@ -12,10 +12,10 @@ use std::{
 };
 
 use arco_agent_api::{AgentError, Result, SessionRecord, Transcript};
-use arco_proto::{rpc::ErrorCode, ThreadSource};
+use arco_proto::{ThreadSource, rpc::ErrorCode};
 use rusqlite::{Connection, OptionalExtension};
 
-use crate::wire::{timestamp_ms, Msg};
+use crate::wire::{Msg, timestamp_ms};
 
 pub mod steps;
 #[cfg(test)]
@@ -227,10 +227,10 @@ fn read_summaries(path: &Path) -> rusqlite::Result<HashMap<String, Summary>> {
             String::new(),
             |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
             |id, parent| {
-                if let Some(summary) = out.get_mut(&id) {
-                    if let Some(parent) = parent.filter(|parent| !parent.is_empty()) {
-                        summary.parent = Some(parent);
-                    }
+                if let Some(summary) = out.get_mut(&id)
+                    && let Some(parent) = parent.filter(|parent| !parent.is_empty())
+                {
+                    summary.parent = Some(parent);
                 }
             },
         )?;

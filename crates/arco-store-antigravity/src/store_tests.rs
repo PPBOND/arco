@@ -10,9 +10,9 @@ use std::{
 use arco_proto::{
     ContentBlock, ItemKind, NoticeLevel, ThreadSource, ToolContent, ToolKind, ToolStatus,
 };
-use rusqlite::{params, Connection};
+use rusqlite::{Connection, params};
 
-use crate::{steps::UNKNOWN_STEP_PREFIX, wire::enc::Enc, Store};
+use crate::{Store, steps::UNKNOWN_STEP_PREFIX, wire::enc::Enc};
 
 const T0: i64 = 1_790_000_000_000;
 

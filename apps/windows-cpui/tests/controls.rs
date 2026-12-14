@@ -1,6 +1,10 @@
 #[path = "../../../.orchestra/cpui-sdk/crates/cpui/tests/integration/common.rs"]
 #[allow(dead_code)]
 mod common;
+#[path = "../../../.orchestra/cpui-sdk/crates/cpui/tests/integration/interaction.rs"]
+mod interaction;
+#[path = "../../../.orchestra/cpui-sdk/crates/cpui/tests/integration/partial.rs"]
+mod partial;
 #[path = "../../../.orchestra/cpui-sdk/crates/cpui/tests/integration/pointer_dnd.rs"]
 mod pointer_dnd;
 #[path = "../../../.orchestra/cpui-sdk/crates/cpui/tests/integration/popups.rs"]
@@ -11,9 +15,14 @@ mod resizable;
 mod rounded_clip;
 #[path = "../../../.orchestra/cpui-sdk/crates/cpui/tests/integration/table_selection.rs"]
 mod table_selection;
+#[path = "../../../.orchestra/cpui-sdk/crates/cpui/tests/integration/zoom.rs"]
+mod zoom;
 
-use common::Driver;
+#[path = "../src/test_driver.rs"]
+#[allow(dead_code)]
+mod test_driver;
 use cpui::{App, Color, Theme, Ui, accesskit::Role};
+use test_driver::Driver;
 
 struct RoundedHit {
     radius: [f32; 4],
@@ -304,7 +313,7 @@ fn dragging_over_either_header_edge_never_scrolls_toward_the_table_bottom() {
         d.frame();
         let before = d.app.offset;
         assert!(before > 0.);
-        d.ctx.input.pointer = Some(common::center(&d.node(Role::Button, "drag source")));
+        d.ctx.input.pointer = Some(test_driver::center(&d.node(Role::Button, "drag source")));
         (d.ctx.input.pressed, d.ctx.input.down) = (true, true);
         d.frame();
         let y = if bottom {
@@ -498,7 +507,7 @@ fn sized_unlabelled_switches_keep_exact_tracks_and_pointer_activation() {
         );
     }
     let before = d.r.snapshot().pixels.clone();
-    let at = common::center(&d.node(Role::Switch, "small"));
+    let at = test_driver::center(&d.node(Role::Switch, "small"));
     d.ctx.input.pointer = Some(at);
     (d.ctx.input.pressed, d.ctx.input.down) = (true, true);
     d.frame();

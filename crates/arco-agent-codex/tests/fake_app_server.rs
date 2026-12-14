@@ -7,13 +7,13 @@ use std::{
     time::Duration,
 };
 
-use arco_agent_api::{process::SpawnSpec, Agent, SessionEvent, StartRequest};
+use arco_agent_api::{Agent, SessionEvent, StartRequest, process::SpawnSpec};
 use arco_agent_codex::CodexAgent;
 use arco_proto::{
     AuthState, ContentBlock, ItemKind, RateLimit, RequestBody, RequestResolution, StopReason,
     ThreadSource, ThreadStatus, ToolContent, ToolKind, ToolStatus,
 };
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 fn main() {
@@ -489,9 +489,11 @@ async fn test_adapter() {
         [("default", "Standard"), ("priority", "Fast")]
     );
     assert_eq!(speed.choices[1].description.as_deref(), Some("2x speed"));
-    assert!(options
-        .iter()
-        .any(|option| option.id == "model" && option.choices.len() == 2));
+    assert!(
+        options
+            .iter()
+            .any(|option| option.id == "model" && option.choices.len() == 2)
+    );
     assert!(
         options.iter().all(|option| option.id != "serviceTier"),
         "a model without service tiers offers no speed choice"
@@ -500,15 +502,19 @@ async fn test_adapter() {
         && option.current_value == ":read-only"
         && option.choices.len() == 2
         && option.choices[0].name == "Read only"));
-    assert!(options.iter().any(|option| option.id == "approvalPolicy"
-        && option.current_value == "on-request"
-        && option
-            .choices
+    assert!(options.iter().any(|option| {
+        option.id == "approvalPolicy"
+            && option.current_value == "on-request"
+            && option
+                .choices
+                .iter()
+                .any(|choice| choice.value == "never" && choice.danger)
+    }));
+    assert!(
+        options
             .iter()
-            .any(|choice| choice.value == "never" && choice.danger)));
-    assert!(options
-        .iter()
-        .any(|option| option.id == "mode" && option.current_value == "default"));
+            .any(|option| option.id == "mode" && option.current_value == "default")
+    );
     let cwd = PathBuf::from("scratch");
     let (sink, mut events) = mpsc::unbounded_channel();
     let first = agent
@@ -564,13 +570,15 @@ async fn test_adapter() {
     let raw = first.wire_log().snapshot();
     assert_eq!(raw[0].direction, arco_proto::RawDirection::Spawn);
     for method in ["initialize", "thread/start", "turn/start"] {
-        assert!(raw
-            .iter()
-            .any(|entry| entry.text.contains(&format!("\"method\":\"{method}\""))));
+        assert!(
+            raw.iter()
+                .any(|entry| entry.text.contains(&format!("\"method\":\"{method}\"")))
+        );
     }
-    assert!(raw
-        .iter()
-        .all(|entry| !entry.text.contains("thread-2") && !entry.text.contains("model/list")));
+    assert!(
+        raw.iter()
+            .all(|entry| !entry.text.contains("thread-2") && !entry.text.contains("model/list"))
+    );
     assert!(first.wire_log().snapshot().iter().all(|entry| {
         !entry.text.contains("fake-code") && !entry.text.contains("https://example.test/device")
     }));
@@ -637,15 +645,17 @@ async fn test_adapter() {
     assert!(
         matches!(request.body, RequestBody::Permission { options } if options.len() == 2 && options[0].id == "accept")
     );
-    assert!(first
-        .respond(
-            &request.request_id,
-            RequestResolution::Selected {
-                option_id: "acceptForSession".into()
-            }
-        )
-        .await
-        .is_err());
+    assert!(
+        first
+            .respond(
+                &request.request_id,
+                RequestResolution::Selected {
+                    option_id: "acceptForSession".into()
+                }
+            )
+            .await
+            .is_err()
+    );
     first
         .respond(
             &request.request_id,
@@ -682,28 +692,40 @@ async fn test_adapter() {
     }
     assert!(running_output && output_delta);
     let options = first.set_option("approvalPolicy", "never").await.unwrap();
-    assert!(options
-        .iter()
-        .any(|option| option.id == "approvalPolicy" && option.current_value == "never"));
-    assert!(options
-        .iter()
-        .any(|option| option.id == "permissions" && option.current_value == ":read-only"));
+    assert!(
+        options
+            .iter()
+            .any(|option| option.id == "approvalPolicy" && option.current_value == "never")
+    );
+    assert!(
+        options
+            .iter()
+            .any(|option| option.id == "permissions" && option.current_value == ":read-only")
+    );
     assert!(first.set_option("serviceTier", "priority").await.is_err());
     let options = first.set_option("model", "alternative").await.unwrap();
-    assert!(options
-        .iter()
-        .any(|option| option.id == "effort" && option.current_value == "high"));
+    assert!(
+        options
+            .iter()
+            .any(|option| option.id == "effort" && option.current_value == "high")
+    );
     let options = first.set_option("serviceTier", "priority").await.unwrap();
-    assert!(options
-        .iter()
-        .any(|option| option.id == "serviceTier" && option.current_value == "priority"));
+    assert!(
+        options
+            .iter()
+            .any(|option| option.id == "serviceTier" && option.current_value == "priority")
+    );
     let options = first.set_option("mode", "plan").await.unwrap();
-    assert!(options
-        .iter()
-        .any(|option| option.id == "mode" && option.current_value == "plan"));
-    assert!(options
-        .iter()
-        .any(|option| option.id == "effort" && option.current_value == "high"));
+    assert!(
+        options
+            .iter()
+            .any(|option| option.id == "mode" && option.current_value == "plan")
+    );
+    assert!(
+        options
+            .iter()
+            .any(|option| option.id == "effort" && option.current_value == "high")
+    );
     let blocked = arco_agent_api::SINGLE_SUBMISSION
         .scope(
             (),
@@ -765,12 +787,16 @@ async fn test_adapter() {
         .unwrap();
     assert_eq!(forked.native_id(), "saved-fork");
     let options = forked.current_options().unwrap();
-    assert!(options
-        .iter()
-        .any(|option| option.id == "permissions" && option.current_value == ":read-only"));
-    assert!(options
-        .iter()
-        .any(|option| option.id == "approvalPolicy" && option.current_value == "never"));
+    assert!(
+        options
+            .iter()
+            .any(|option| option.id == "permissions" && option.current_value == ":read-only")
+    );
+    assert!(
+        options
+            .iter()
+            .any(|option| option.id == "approvalPolicy" && option.current_value == "never")
+    );
     while recv(&mut forked_events).await != SessionEvent::Title("Forked".into()) {}
     forked.detach().await;
     let (sink, mut resumed_events) = mpsc::unbounded_channel();
@@ -802,10 +828,12 @@ async fn test_warm_and_parallel_catalog() {
         .await
         .expect("Codex catalog reads should overlap")
         .unwrap();
-    assert!(catalog
-        .options
-        .iter()
-        .any(|option| option.id == "model" && option.choices.len() == 2));
+    assert!(
+        catalog
+            .options
+            .iter()
+            .any(|option| option.id == "model" && option.choices.len() == 2)
+    );
     agent.warm_draft(None, None, &selected).await.unwrap();
     agent.warm_draft(None, None, &selected).await.unwrap();
     let next = agent.options(None, &selected).await.unwrap();

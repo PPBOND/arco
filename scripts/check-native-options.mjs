@@ -109,6 +109,7 @@ const CLAUDE_FLAGS = {
   "--add-dir": "unused: the project folder is the workspace",
   "--agent": "unused: agents follow the Claude settings",
   "--agents": "never: zero injection",
+  "--allow-account-switch": "unused: keep resumed sessions with their original account",
   "--allow-dangerously-skip-permissions": "arco",
   "--allowedTools": "unused: permissions follow the Claude settings",
   "--append-system-prompt": "never: zero injection",
@@ -282,7 +283,8 @@ async function claude() {
     models.delete("overflow");
     return compare("Claude flag", flags, CLAUDE_FLAGS) + compare("Claude model", models, CLAUDE_MODEL_FIELDS);
   } finally {
-    rmSync(cwd, { recursive: true, force: true });
+    // On Windows the CLI can release its working directory just after exit.
+    rmSync(cwd, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
   }
 }
 

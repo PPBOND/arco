@@ -8,4 +8,4 @@ includeHidden?: boolean,
 /**
  * Include automated or internal background sessions (`ThreadSummary.internal`). Default false.
  */
-includeInternal?: boolean, };
+includeInternal?: boolean, interactive?: boolean, titlesOnly?: boolean, };

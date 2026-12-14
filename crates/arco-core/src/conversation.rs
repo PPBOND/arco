@@ -1,16 +1,15 @@
 //! Local conversation routing. Native ids always retain their original account.
-use crate::{bad_request, internal, Core};
+use crate::{Core, bad_request, internal};
 use arco_agent_api::{AgentError, Result};
 use arco_proto::{
+    AuthState, ConfigCategory, ContentBlock, ItemKind, ThreadStatus, ThreadSummary,
     conversation::{
         Amounts, Health, Intent, ModelPolicy, Op, Page, Phase, Policy, Preview, Receipt, Row,
         Section, Segment, Target, TurnUsage, Usage,
     },
     rpc::{ErrorCode, ThreadOpenResult, ThreadSetOptionParams, ThreadStartParams},
-    AuthState, ConfigCategory, ContentBlock, ItemKind, ThreadStatus, ThreadSummary,
 };
-use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
-use sha2::{Digest, Sha256};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::{collections::BTreeMap, sync::Arc};
 
 type CacheKey = (
@@ -95,9 +94,8 @@ pub(crate) fn busy() -> AgentError {
 }
 
 fn digest(value: impl serde::Serialize) -> Result<String> {
-    Ok(format!(
-        "{:x}",
-        Sha256::digest(serde_json::to_vec(&value).map_err(internal)?)
+    Ok(crate::sha256_hex(
+        &serde_json::to_vec(&value).map_err(internal)?,
     ))
 }
 
@@ -390,9 +388,7 @@ fn stage_body(db: &Connection, owner: String, root: &str, body: Vec<u8>) -> Resu
         ));
     }
     let file = custody_dir(db).filter(|_| body.len() > INLINE_CUSTODY);
-    let hash = file
-        .as_ref()
-        .map(|_| format!("{:x}", Sha256::digest(&body)));
+    let hash = file.as_ref().map(|_| crate::sha256_hex(&body));
     db.execute(
         "INSERT INTO staged(owner,root,bytes,hash) VALUES(?,?,?,?)",
         params![owner, root, body.len(), hash],
@@ -447,7 +443,7 @@ fn read_body(db: &Connection, body: Vec<u8>) -> Result<Vec<u8>> {
         return Err(internal("Invalid recovery data"));
     }
     let bytes = std::fs::read(path).map_err(internal)?;
-    if format!("{:x}", Sha256::digest(&bytes)) != hash {
+    if crate::sha256_hex(&bytes) != hash {
         return Err(internal("Recovery digest mismatch"));
     }
     Ok(bytes)
@@ -466,19 +462,17 @@ fn reap_blobs(db: &Connection, startup: bool) -> rusqlite::Result<()> {
     if !std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
         return Ok(());
     }
-    if startup {
-        if let Ok(files) = std::fs::read_dir(&dir) {
-            for f in files.flatten() {
-                let key = f.file_name().to_string_lossy().to_string();
-                if blob_name(&key)
-                    && !db.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM staged WHERE hash=?)",
-                        [&key],
-                        |row| row.get::<_, bool>(0),
-                    )?
-                {
-                    let _ = std::fs::remove_file(f.path());
-                }
+    if startup && let Ok(files) = std::fs::read_dir(&dir) {
+        for f in files.flatten() {
+            let key = f.file_name().to_string_lossy().to_string();
+            if blob_name(&key)
+                && !db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM staged WHERE hash=?)",
+                    [&key],
+                    |row| row.get::<_, bool>(0),
+                )?
+            {
+                let _ = std::fs::remove_file(f.path());
             }
         }
     }
@@ -493,12 +487,10 @@ fn reap_blobs(db: &Connection, startup: bool) -> rusqlite::Result<()> {
                 [&key],
                 |r| r.get::<_, bool>(0),
             )?
+            && let Err(e) = std::fs::remove_file(dir.join(&key))
+            && e.kind() != std::io::ErrorKind::NotFound
         {
-            if let Err(e) = std::fs::remove_file(dir.join(&key)) {
-                if e.kind() != std::io::ErrorKind::NotFound {
-                    continue;
-                }
-            }
+            continue;
         }
         db.execute("DELETE FROM retired_blob WHERE hash=?", [&key])?;
     }
@@ -1126,10 +1118,10 @@ fn verified_prefix(
         {
             continue;
         }
-        if let Some(prefix) = text.get(..p.bytes) {
-            if digest(prefix)? == p.hash {
-                return Ok(Some(p.bytes));
-            }
+        if let Some(prefix) = text.get(..p.bytes)
+            && digest(prefix)? == p.hash
+        {
+            return Ok(Some(p.bytes));
         }
     }
     Ok(None)
@@ -1953,10 +1945,11 @@ impl Core {
             // Neither transition invalidates unrelated sessions or the current
             // navigation generation. Re-advertise only an authorized candidate.
             for id in released {
-                if !self.private_candidate(&id) && !self.thread_deleted(&id) {
-                    if let Ok(Some(thread)) = self.store.get_catalog(&id) {
-                        self.publish_thread_change(self.overlay_with_live(thread));
-                    }
+                if !self.private_candidate(&id)
+                    && !self.thread_deleted(&id)
+                    && let Ok(Some(thread)) = self.store.get_catalog(&id)
+                {
+                    self.publish_thread_change(self.overlay_with_live(thread));
                 }
             }
         } else {
@@ -2040,13 +2033,13 @@ impl Core {
             let Ok(connection) = connection.try_lock() else {
                 return;
             };
-            if let Some(db) = connection.as_ref() {
-                if reclaim_pages(db).is_ok() {
-                    let _ = db.execute_batch(
-                        "UPDATE ledger_lifecycle SET clean=1 WHERE singleton=1;
+            if let Some(db) = connection.as_ref()
+                && reclaim_pages(db).is_ok()
+            {
+                let _ = db.execute_batch(
+                    "UPDATE ledger_lifecycle SET clean=1 WHERE singleton=1;
                          PRAGMA wal_checkpoint(PASSIVE);",
-                    );
-                }
+                );
             }
         })
         .await;
@@ -2979,12 +2972,11 @@ impl Core {
                 }
             })
             .await?;
-        if let Some((hash, Some(id), phase)) = &prior {
-            if hash == &fingerprint
-                && matches!(phase.as_str(), "confirmed" | "possible" | "settled")
-            {
-                return Ok(self.thread(id).await?.snapshot(Some(1)).thread);
-            }
+        if let Some((hash, Some(id), phase)) = &prior
+            && hash == &fingerprint
+            && matches!(phase.as_str(), "confirmed" | "possible" | "settled")
+        {
+            return Ok(self.thread(id).await?.snapshot(Some(1)).thread);
         }
         if let Some((hash, _, phase)) = &prior {
             // Receipts written by the earlier desktop candidate predate historyPages.
@@ -3223,7 +3215,7 @@ impl Core {
                 let serialized = std::mem::take(&mut p.content);
                 let (content, draft, body_hash) = tokio::task::spawn_blocking(move || {
                     let draft = body_bytes(&serialized)?;
-                    let hash = format!("{:x}", Sha256::digest(&draft));
+                    let hash = crate::sha256_hex(&draft);
                     Ok::<_, AgentError>((serialized, draft, hash))
                 })
                 .await
@@ -3412,7 +3404,11 @@ impl Core {
         if let Some(start) = trace.adapter_started.get() {
             use std::io::Write;
             let first = trace.first_write.get().map(|t| t.as_micros());
-            let _=writeln!(std::io::stderr().lock(),"arco-takeover writer_wait_us={writer_wait} admission_us={admission} adapter_to_write_us={first:?} adapter_total_us={}",start.elapsed().as_micros());
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "arco-takeover writer_wait_us={writer_wait} admission_us={admission} adapter_to_write_us={first:?} adapter_total_us={}",
+                start.elapsed().as_micros()
+            );
         }
         let cancelled =
             cancelled || owner.reservation.load(std::sync::atomic::Ordering::Acquire) == 5;
@@ -3421,12 +3417,11 @@ impl Core {
             .load(std::sync::atomic::Ordering::Acquire);
         let fresh = r.destination.is_none();
         let target = result.as_ref().ok().map(|s| s.id.clone());
-        if stop.has_changed().unwrap_or(true) {
-            if let Some(id) = &target {
-                if let Ok(thread) = self.thread(id).await {
-                    let _ = thread.interrupt().await;
-                }
-            }
+        if stop.has_changed().unwrap_or(true)
+            && let Some(id) = &target
+            && let Ok(thread) = self.thread(id).await
+        {
+            let _ = thread.interrupt().await;
         }
         let rejected = result.as_ref().is_err_and(|e| proven_rejection(e.code));
         let reply_key = receipt.clone();
@@ -3560,23 +3555,25 @@ impl Core {
                 // Correlated ACP replies may already be buffered. Apply them only
                 // after the destination has been recorded for reconciliation.
                 self.track_submission(reply_rx, None, Some(key));
-                return Err(AgentError::new(ErrorCode::DeliveryUnknown,"Native send completed but receipt storage failed. Open Usage on the desktop to reconcile before sending again."));
+                return Err(AgentError::new(
+                    ErrorCode::DeliveryUnknown,
+                    "Native send completed but receipt storage failed. Open Usage on the desktop to reconcile before sending again.",
+                ));
             }
             return result;
         }
-        if matches!(recorded, Ok(true)) {
-            if let Ok(summary) = &result {
-                if let Some(thread) = self.sessions.get(&summary.id) {
-                    thread.notify_budget_warning();
-                }
-            }
+        if matches!(recorded, Ok(true))
+            && let Ok(summary) = &result
+            && let Some(thread) = self.sessions.get(&summary.id)
+        {
+            thread.notify_budget_warning();
         }
         self.track_submission(reply_rx, None, Some(reply_key));
         if recorded.is_ok() && result.is_ok() {
-            if let Ok(summary) = &result {
-                if self.remember_member(summary.id.clone()).await.is_err() {
-                    self.home.log("Could not persist managed member backup");
-                }
+            if let Ok(summary) = &result
+                && self.remember_member(summary.id.clone()).await.is_err()
+            {
+                self.home.log("Could not persist managed member backup");
             }
             if let Some(id) = replaced {
                 self.ledger_store.members.write().unwrap().remove(&id);
@@ -3592,16 +3589,14 @@ impl Core {
                 }
             }
         }
-        if recorded.is_ok() {
-            if let Ok(summary) = &result {
-                if let Some(thread) = self.sessions.get(&summary.id) {
-                    if let Some(end) = thread.recent_confirmation(next) {
-                        let _ = self
-                            .native_confirmation(thread.meter_snapshot(8, true).0, end)
-                            .await;
-                    }
-                }
-            }
+        if recorded.is_ok()
+            && let Ok(summary) = &result
+            && let Some(thread) = self.sessions.get(&summary.id)
+            && let Some(end) = thread.recent_confirmation(next)
+        {
+            let _ = self
+                .native_confirmation(thread.meter_snapshot(8, true).0, end)
+                .await;
         }
         result
     }
@@ -3645,7 +3640,10 @@ impl Core {
                 });
                 self.home
                     .log("Model restore failed after a rejected prompt");
-                return Err(AgentError::new(ErrorCode::Busy,"Rejected delivery. Model restoration failed. Open Usage on the desktop to confirm the live model."));
+                return Err(AgentError::new(
+                    ErrorCode::Busy,
+                    "Rejected delivery. Model restoration failed. Open Usage on the desktop to confirm the live model.",
+                ));
             }
             Ok(())
         };
@@ -3801,10 +3799,11 @@ fn align_segments(
     };
     let forward = evidence.as_ref().filter(|e| e.1.as_deref() == Some(active));
     let next_model = forward.map(|e| e.2.as_str());
-    if let Some((id, _, model)) = &open {
-        if id == active && (next_model.is_none() || model.as_deref() == next_model) {
-            return Ok(());
-        }
+    if let Some((id, _, model)) = &open
+        && id == active
+        && (next_model.is_none() || model.as_deref() == next_model)
+    {
+        return Ok(());
     }
     if let Some((old, from, _)) = open {
         let boundary = forward
@@ -3816,13 +3815,13 @@ fn align_segments(
             "UPDATE segment SET last=? WHERE root=? AND last IS NULL",
             params![boundary, root],
         )?;
-    } else if let Some((source, _, _, Some(end), _)) = forward {
-        if source != active || *end > 0 {
-            db.execute(
-                "INSERT INTO segment(root,thread,first,last,model,created) VALUES(?,?,0,?,?,?)",
-                params![root, source, end, source_model, crate::now()],
-            )?;
-        }
+    } else if let Some((source, _, _, Some(end), _)) = forward
+        && (source != active || *end > 0)
+    {
+        db.execute(
+            "INSERT INTO segment(root,thread,first,last,model,created) VALUES(?,?,0,?,?,?)",
+            params![root, source, end, source_model, crate::now()],
+        )?;
     }
     let resume=db.query_row("SELECT last,model FROM segment WHERE root=? AND thread=? AND last IS NOT NULL ORDER BY seq DESC LIMIT 1",
         params![root,active],|r|Ok((r.get::<_,u64>(0)?,r.get::<_,Option<String>>(1)?))).optional()?.unwrap_or_default();
@@ -4456,14 +4455,14 @@ impl Core {
             let parts = content.to_vec();
             tokio::task::spawn_blocking(move || {
                 let body = body_bytes(&parts)?;
-                let hash = format!("{:x}", Sha256::digest(&body));
+                let hash = crate::sha256_hex(&body);
                 Ok::<_, AgentError>((body, hash))
             })
             .await
             .map_err(internal)??
         } else {
             let body = body_bytes(content)?;
-            let hash = format!("{:x}", Sha256::digest(&body));
+            let hash = crate::sha256_hex(&body);
             (body, hash)
         };
         let account = self.target_account(&s.thread.agent_id).flatten();
@@ -5243,20 +5242,20 @@ impl Core {
                     for (index, block) in content.into_iter().enumerate() {
                         if let ContentBlock::Text { text } = block {
                             let mut body = text.as_str();
-                            if index == 0 {
-                                if let Some(n) = verified_prefix(
+                            if index == 0
+                                && let Some(n) = verified_prefix(
                                     &text,
                                     &prefixes,
                                     item.ordinal,
                                     &item.id,
                                     item.turn_id.as_deref(),
-                                )? {
-                                    rows.push(Row {
-                                        role: "Handoff".into(),
-                                        text: text[..n].chars().take(4096).collect(),
-                                    });
-                                    body = &text[n..];
-                                }
+                                )?
+                            {
+                                rows.push(Row {
+                                    role: "Handoff".into(),
+                                    text: text[..n].chars().take(4096).collect(),
+                                });
+                                body = &text[n..];
                             }
                             if !body.is_empty() {
                                 rows.push(Row {
@@ -6560,10 +6559,11 @@ mod tests {
                 text: "  identical  ".into()
             }]
         );
-        assert!(core
-            .acknowledge_unknown("codex:a".into(), 1, "codex:a".into(), true)
-            .await
-            .is_err());
+        assert!(
+            core.acknowledge_unknown("codex:a".into(), 1, "codex:a".into(), true)
+                .await
+                .is_err()
+        );
         core.ledger(|db| {
             assert_eq!(route(db, "codex:a", "codex").unwrap().spent, 14);
             assert_eq!(
@@ -6767,11 +6767,13 @@ mod tests {
         assert!(!excerpt(&key).contains(fragment));
         assert!(excerpt(&tail).contains("assertion at line 7"));
         assert!(!excerpt(&key[80..]).contains(fragment));
-        assert!(!safe_log_tail(
-            &format!("-----BEGIN EC PRIVATE KEY-----\n{}", fragment.repeat(500)),
-            4096
-        )
-        .contains(fragment));
+        assert!(
+            !safe_log_tail(
+                &format!("-----BEGIN EC PRIVATE KEY-----\n{}", fragment.repeat(500)),
+                4096
+            )
+            .contains(fragment)
+        );
         assert_eq!(excerpt(&"x".repeat(300000)), "[large log omitted]");
     }
 
@@ -6884,10 +6886,12 @@ mod tests {
         );
         db.execute_batch("DELETE FROM member WHERE thread='b';UPDATE operation SET target=NULL;")
             .unwrap();
-        assert!(check_pending_delivery(&db, "a")
-            .unwrap_err()
-            .message
-            .contains("progress"));
+        assert!(
+            check_pending_delivery(&db, "a")
+                .unwrap_err()
+                .message
+                .contains("progress")
+        );
         for _ in 0..2 {
             repair_dispatch(&db, "b", "native").unwrap();
         }
@@ -6899,10 +6903,12 @@ mod tests {
                 .as_deref(),
             Some("b")
         );
-        assert!(check_pending_delivery(&db, "a")
-            .unwrap_err()
-            .message
-            .contains("Usage"));
+        assert!(
+            check_pending_delivery(&db, "a")
+                .unwrap_err()
+                .message
+                .contains("Usage")
+        );
         assert!(repair_dispatch(&db, "unrelated", "native").is_err());
     }
 
@@ -7031,12 +7037,16 @@ mod tests {
             .unwrap()
             .unwrap();
         save_history(&db, &sample.thread.id, &scoped).unwrap();
-        assert!(scoped_history(&db, &sample.thread, Some("first profile"))
-            .unwrap()
-            .is_some());
-        assert!(scoped_history(&db, &sample.thread, Some("second profile"))
-            .unwrap()
-            .is_none());
+        assert!(
+            scoped_history(&db, &sample.thread, Some("first profile"))
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            scoped_history(&db, &sample.thread, Some("second profile"))
+                .unwrap()
+                .is_none()
+        );
         assert!(scoped_history(&db, &sample.thread, None).unwrap().is_none());
         capture_history(&db, &sample).unwrap();
         assert_eq!(rows.len(), 2);
@@ -7075,10 +7085,11 @@ mod tests {
             db.execute_batch("CREATE TEMP TRIGGER fail_settle BEFORE UPDATE OF phase ON operation WHEN NEW.phase='possible' BEGIN SELECT RAISE(FAIL,'disk fault'); END;").unwrap();
             Ok(seq)
         }).await.unwrap();
-        assert!(core
-            .settle_native(seq, &Ok(true), false, None, None, None)
-            .await
-            .is_err());
+        assert!(
+            core.settle_native(seq, &Ok(true), false, None, None, None)
+                .await
+                .is_err()
+        );
         core.ledger(move |db| {
             let phase: String = db
                 .query_row("SELECT phase FROM operation WHERE seq=?", [seq], |r| {
@@ -7546,11 +7557,13 @@ mod tests {
         s.items.push(user(7, &text));
         strip_prior_handoffs(&[], &mut s).unwrap();
         assert_eq!(s.items[0], user(7, &text));
-        assert!(extract(&s, 4000, &Default::default())
-            .unwrap()
-            .0
-            .iter()
-            .any(|row| row.text == text));
+        assert!(
+            extract(&s, 4000, &Default::default())
+                .unwrap()
+                .0
+                .iter()
+                .any(|row| row.text == text)
+        );
         let prefix = text.strip_suffix("  exact\r\n").unwrap();
         let proof = vec![PrefixProof {
             ordinal: 7,
@@ -7914,25 +7927,28 @@ mod tests {
                 .unwrap(),
             12
         );
-        assert!(db
-            .query_row("SELECT -1", [], |row| row.get::<_, usize>(0))
-            .is_err());
-        assert!(db
-            .execute(
+        assert!(
+            db.query_row("SELECT -1", [], |row| row.get::<_, usize>(0))
+                .is_err()
+        );
+        assert!(
+            db.execute(
                 "INSERT INTO route(root,active,exposure) VALUES('a','a',?)",
                 [u64::MAX]
             )
-            .is_err());
+            .is_err()
+        );
         db.execute("INSERT INTO route(root,active) VALUES('a','a')", [])
             .unwrap();
-        assert!(db
-            .execute(
+        assert!(
+            db.execute(
                 "INSERT INTO operation(receipt, root, source, agent, model, fingerprint,
                     phase, created, estimate, reserved)
                     VALUES('x','a','a','a','m','h','accepted',0,0,0)",
                 []
             )
-            .is_err());
+            .is_err()
+        );
     }
 
     #[test]
@@ -8251,14 +8267,15 @@ mod tests {
                 'h', 'dispatching', 0, 12, 1024);",
         )
         .unwrap();
-        assert!(db
-            .execute(
+        assert!(
+            db.execute(
                 "INSERT INTO operation(receipt, root, source, agent, model, fingerprint,
                     phase, created, estimate, reserved) VALUES('s', 'a', 'a', 'claude', 'm',
                     'h', 'dispatching', 0, 12, 1024)",
                 []
             )
-            .is_err());
+            .is_err()
+        );
         drop(db);
         let db = Connection::open(file).unwrap();
         schema(&db).unwrap();

@@ -18,17 +18,12 @@ fn optional(budget: &mut Budget, text: &Option<String>) -> Option<()> {
     }
     Some(())
 }
-fn runs(budget: &mut Budget, values: &Vec<Run>, copies: usize) -> Option<()> {
-    budget.add(
-        values
-            .capacity()
-            .checked_mul(size_of::<Run>())?
-            .checked_mul(copies)?,
-    )?;
+fn runs(budget: &mut Budget, values: &Vec<Run>) -> Option<()> {
+    budget.add(values.capacity().checked_mul(size_of::<Run>())?)?;
     for run in values {
-        budget.add(run.text.capacity().checked_mul(copies)?)?;
+        budget.add(run.text.capacity())?;
         if let Some(link) = &run.link {
-            budget.add(link.capacity().checked_mul(copies)?)?;
+            budget.add(link.capacity())?;
         }
     }
     Some(())
@@ -45,11 +40,18 @@ fn block(budget: &mut Budget, mut block: &Block) -> Option<()> {
         block = content;
     }
     match block {
-        Block::Paragraph(text, _) | Block::Highlighted(text) => runs(budget, text, 1)?,
+        Block::Paragraph(crate::document::ParagraphRuns::Inline(text), _)
+        | Block::Highlighted(text) => runs(budget, text)?,
+        Block::Paragraph(crate::document::ParagraphRuns::Shared(run), _) => {
+            budget.add(size_of::<Run>() + 2 * size_of::<usize>())?;
+            budget.string(&run.text)?;
+            optional(budget, &run.link)?;
+        }
         Block::Table(cells, _) => {
-            slots::<Vec<Run>>(budget, cells.capacity())?;
-            for cell in cells {
-                runs(budget, cell, 2)?;
+            budget.add(2 * size_of::<usize>())?;
+            slots::<Vec<Run>>(budget, cells.len())?;
+            for cell in cells.iter() {
+                runs(budget, cell)?;
             }
         }
         Block::CodeHeader(language, text) => {
@@ -336,7 +338,8 @@ mod tests {
             },
         ));
         let bytes = timeline.cache_bytes(8 * 1024 * 1024).unwrap();
-        assert!(bytes >= 2 * (9000 + 11000));
+        // The original plain answer is shared with its rendered paragraph.
+        assert!(bytes >= 2 * 9000 + 11000);
         assert_eq!(timeline.cache_bytes(bytes), Some(bytes));
         assert_eq!(timeline.cache_bytes(bytes - 1), None);
         timeline.set(message(
@@ -412,7 +415,7 @@ mod tests {
         assert_eq!(source.as_str(), Some("x"));
     }
     #[test]
-    fn table_estimate_charges_each_row_text_twice_without_rescanning_shared_layout_cells() {
+    fn table_estimate_charges_shared_cells_once() {
         let source = format!(
             "| A | B |\n| --- | --- |\n{}",
             "| first | second |\n".repeat(256)
@@ -436,7 +439,14 @@ mod tests {
                 _ => 0,
             })
             .sum();
-        assert!(bytes >= rendered * 2);
+        assert!(bytes >= rendered);
+        let mut budget = Budget::new(8 * 1024 * 1024);
+        let cell = Run {
+            text: "x".repeat(100_000),
+            ..Default::default()
+        };
+        block(&mut budget, &Block::Table(vec![vec![cell]].into(), false)).unwrap();
+        assert!((100_000..101_000).contains(&budget.finish()));
         assert!(bytes < 1024 * 1024);
         assert_eq!(timeline.cache_bytes(bytes - 1), None);
     }

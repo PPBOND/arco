@@ -234,7 +234,7 @@ fn catalogue_failure_does_not_interrupt_an_open_or_discard_its_buffered_events()
     assert!(!has_text(&driver, "This thread could not be loaded."));
     assert!(!has_button(&driver, "Retry"));
     let result = opened(&driver.app.conversation, &thread.id);
-    pump(&mut driver, [Update::Opened(generation, result)]);
+    pump(&mut driver, [Update::opened(generation, result)]);
     assert!(!driver.app.conversation.opening);
     assert!(driver.app.conversation.pending.is_empty());
     assert!(has_text(&driver, "Buffered history event is retained."));
@@ -257,7 +257,7 @@ fn late_history_success_and_failure_cannot_replace_the_new_thread_state() {
         &mut driver,
         [
             Update::ThreadFailed(old_generation, "timeout".into(), "Obsolete failure".into()),
-            Update::Opened(old_generation, old.clone()),
+            Update::opened(old_generation, old.clone()),
         ],
     );
     assert_eq!(driver.app.conversation.selected, next.id);
@@ -272,7 +272,7 @@ fn late_history_success_and_failure_cannot_replace_the_new_thread_state() {
             "Current failure".into(),
         )],
     );
-    pump(&mut driver, [Update::Opened(old_generation, old)]);
+    pump(&mut driver, [Update::opened(old_generation, old)]);
     assert_eq!(driver.app.conversation.selected, next.id);
     assert_eq!(
         driver.app.conversation.open_error.as_deref(),
@@ -296,7 +296,7 @@ fn an_opened_empty_thread_and_a_new_draft_do_not_keep_a_loading_or_error_state()
     driver.click(Role::Button, "Retry");
     let generation = driver.app.conversation.generation;
     let result = opened(&driver.app.conversation, &driver.app.conversation.selected);
-    pump(&mut driver, [Update::Opened(generation, result)]);
+    pump(&mut driver, [Update::opened(generation, result)]);
     assert!(!driver.app.conversation.opening);
     assert!(driver.app.conversation.open_error.is_none());
     finish_model_lookup(&mut driver);
@@ -410,7 +410,7 @@ fn a_partial_final_snapshot_keeps_the_unseen_bookmark_until_its_row_arrives() {
     driver
         .app
         .conversation
-        .update_model(Update::Opened(generation, result));
+        .update_model(Update::opened(generation, result));
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     while driver.app.conversation.timeline.rows.is_empty() {
         assert!(
@@ -465,7 +465,7 @@ fn latest_page_stays_at_the_end_and_older_history_waits_for_an_upward_scroll() {
         })
         .collect();
     let generation = driver.app.conversation.generation;
-    pump(&mut driver, [Update::Opened(generation, result)]);
+    pump(&mut driver, [Update::opened(generation, result)]);
     finish_model_lookup(&mut driver);
     assert!(has_text(&driver, "Latest visible message"));
     assert!(!has_text(&driver, "Earlier page message 100"));
@@ -494,7 +494,7 @@ fn latest_page_stays_at_the_end_and_older_history_waits_for_an_upward_scroll() {
     let other_generation = driver.app.conversation.generation;
     pump(
         &mut driver,
-        [Update::Opened(other_generation, other_result)],
+        [Update::opened(other_generation, other_result)],
     );
     let (backend, mut commands) = Backend::recording();
     driver.app.conversation.backend = Some(backend);
@@ -562,7 +562,7 @@ fn a_running_turn_shows_progress_and_streams_its_thinking() {
     let generation = driver.app.conversation.generation;
     let mut result = opened(&driver.app.conversation, &thread.id);
     result.thread = thread.clone();
-    pump(&mut driver, [Update::Opened(generation, result)]);
+    pump(&mut driver, [Update::opened(generation, result)]);
     let conversation = &mut driver.app.conversation;
     conversation.event(
         1,

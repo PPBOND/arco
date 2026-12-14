@@ -5,14 +5,14 @@ use std::{
 };
 
 use arco_agent_api::{AgentError, Result};
-use arco_proto::{rpc::*, PROTOCOL_VERSION};
-use serde::{de::DeserializeOwned, Serialize};
-use serde_json::{value::RawValue, Value};
+use arco_proto::{PROTOCOL_VERSION, rpc::*};
+use serde::{Serialize, de::DeserializeOwned};
+use serde_json::{Value, value::RawValue};
 use tokio::sync::watch;
 
 use super::{
-    auth::{self, Client},
     HttpState,
+    auth::{self, Client},
 };
 use crate::{
     bad_request, files, internal,
@@ -23,6 +23,7 @@ use crate::{
 #[derive(Default)]
 pub(super) struct Connection {
     pub(super) hello: bool,
+    pub(super) search_cancel: Option<arco_agent_api::blocking::Cancellation>,
     /// Set on the socket's own connection, so `app.presence` knows which client it describes.
     pub(super) presence: Option<u64>,
     subscriptions: HashMap<String, Subscription>,
@@ -795,9 +796,16 @@ async fn call(
             let params = parse(params)?;
             let core = core.clone();
             let worker = core.clone();
-            let mut result = tokio::task::spawn_blocking(move || worker.search(params))
-                .await
-                .map_err(internal)??;
+            let remote = client.remote();
+            let cancel = connection.search_cancel.take().unwrap_or_default();
+            let mut result = tokio::task::spawn_blocking(move || {
+                cancel.scope(|| {
+                    arco_agent_api::blocking::check()?;
+                    worker.search_visible(params, None, None, remote)
+                })
+            })
+            .await
+            .map_err(internal)??;
             if client.remote() {
                 result.hits.retain(|h| !core.private_summary(&h.thread));
             }
@@ -1106,10 +1114,12 @@ fn voice_model_params_allow_legacy_and_targeted_requests() {
     use serde_json::json;
 
     for params in [Value::Null, json!({}), json!({"modelId": null})] {
-        assert!(parse::<VoiceModelParams>(params)
-            .unwrap()
-            .model_id
-            .is_none());
+        assert!(
+            parse::<VoiceModelParams>(params)
+                .unwrap()
+                .model_id
+                .is_none()
+        );
     }
     let params = parse::<VoiceModelParams>(json!({"modelId": "qwen3-asr"})).unwrap();
     assert_eq!(params.model_id.as_deref(), Some("qwen3-asr"));

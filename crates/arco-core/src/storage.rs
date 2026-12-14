@@ -2,15 +2,15 @@ use std::{
     collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
-    sync::{Mutex, MutexGuard, OnceLock},
+    sync::{Arc, Mutex, MutexGuard, OnceLock},
     time::{Duration, Instant},
 };
 
-use arco_agent_api::{session_is_internal, Result};
-use arco_proto::{rpc::SearchHit, ThreadParent, ThreadSource, ThreadStatus, ThreadSummary};
+use arco_agent_api::{Result, session_is_internal};
+use arco_proto::{ThreadParent, ThreadSource, ThreadStatus, ThreadSummary, rpc::SearchHit};
 use rusqlite::{
-    params, Connection, ErrorCode, OpenFlags, OptionalExtension, Row, Transaction,
-    TransactionBehavior,
+    Connection, ErrorCode, OpenFlags, OptionalExtension, Row, Transaction, TransactionBehavior,
+    params,
 };
 
 use crate::{
@@ -52,6 +52,8 @@ CREATE TABLE IF NOT EXISTS threads (
     hint TEXT, mark TEXT, prompt TEXT, indexed TEXT, internal INTEGER NOT NULL DEFAULT 0,
     first_message INTEGER, last_message INTEGER
 );
+CREATE INDEX IF NOT EXISTS threads_message_range ON threads(last_message,first_message)
+    WHERE last_message IS NOT NULL;
 CREATE INDEX IF NOT EXISTS threads_agent ON threads(agent);
 CREATE INDEX IF NOT EXISTS threads_updated ON threads(updated DESC, id);
 CREATE INDEX IF NOT EXISTS threads_hint ON threads(hint);
@@ -86,6 +88,30 @@ CREATE INDEX IF NOT EXISTS live_message_item ON live_messages(thread,item);
 CREATE TABLE IF NOT EXISTS thread_options (thread TEXT PRIMARY KEY, options TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS thread_usage (thread TEXT PRIMARY KEY, usage TEXT NOT NULL);
 ";
+
+// A generated "title" can contain a megabyte of workflow instructions.
+// Bound only this preview index, never the authoritative full-text query.
+const TITLE_PREVIEW_CHARS: usize = 512;
+
+fn initialize_search(conn: &mut Connection) -> rusqlite::Result<()> {
+    if !conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='search_titles')",
+        [],
+        |r| r.get::<_, bool>(0),
+    )? {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute_batch(
+            "CREATE VIRTUAL TABLE IF NOT EXISTS search_titles USING fts5(title,prefix='1 2 3');",
+        )?;
+        tx.execute(
+            "INSERT OR REPLACE INTO search_titles(rowid,title)
+             SELECT rowid,substr(title,1,?1) FROM messages WHERE rowid<0",
+            [TITLE_PREVIEW_CHARS],
+        )?;
+        tx.commit()?;
+    }
+    Ok(())
+}
 
 fn startup_phase(phase: &str, started: Instant) {
     static TRACE: OnceLock<bool> = OnceLock::new();
@@ -201,6 +227,9 @@ pub(crate) struct SearchScope<'a> {
     pub agent: Option<&'a str>,
     pub parent: Option<&'a str>,
     pub include_internal: bool,
+    pub titles_only: bool,
+    pub interactive: bool,
+    pub post_filter: bool,
 }
 
 pub(crate) struct Index(Mutex<Connection>, bool, Option<IndexReaders>);
@@ -223,8 +252,24 @@ struct CachedSearch {
     agent: Option<String>,
     parent: Option<String>,
     internal: bool,
-    hits: Vec<SearchHit>,
+    titles_only: bool,
+    hits: Vec<CachedHit>,
     at: Instant,
+}
+struct CachedHit {
+    row_id: i64,
+    thread: Arc<ThreadSummary>,
+    item_id: Option<String>,
+    snippet: String,
+}
+impl CachedHit {
+    fn to_hit(&self) -> SearchHit {
+        SearchHit {
+            thread: (*self.thread).clone(),
+            item_id: self.item_id.clone(),
+            snippet: self.snippet.clone(),
+        }
+    }
 }
 impl SearchCache {
     fn lookup(
@@ -234,7 +279,7 @@ impl SearchCache {
         query: &str,
         limit: usize,
         scope: SearchScope<'_>,
-    ) -> Option<&[SearchHit]> {
+    ) -> Option<&mut [CachedHit]> {
         if self.version != version || self.overlays != overlays {
             self.recent.clear();
             self.version = version;
@@ -243,17 +288,30 @@ impl SearchCache {
         self.recent
             .retain(|entry| entry.at.elapsed() < Duration::from_secs(15));
         self.recent
-            .iter()
+            .iter_mut()
             .find(|e| {
-                e.query == query
-                    && e.limit == limit
+                // Extending a single ASCII token cannot create a match.
+                // Never narrow a truncated nonempty page or a parsed phrase.
+                let empty_prefix = e.hits.is_empty()
+                    && !e.query.is_empty()
+                    && query.starts_with(&e.query)
+                    && query.bytes().all(|b| b.is_ascii_alphanumeric());
+                (empty_prefix || (e.query == query && e.limit >= limit))
+                    && e.titles_only == scope.titles_only
                     && e.agent.as_deref() == scope.agent
                     && e.parent.as_deref() == scope.parent
                     && e.internal == scope.include_internal
             })
-            .map(|e| e.hits.as_slice())
+            .map(|e| e.hits.as_mut_slice())
     }
-    fn remember(&mut self, query: &str, limit: usize, scope: SearchScope<'_>, hits: &[SearchHit]) {
+    fn remember(
+        &mut self,
+        query: &str,
+        limit: usize,
+        scope: SearchScope<'_>,
+        hits: &[SearchHit],
+        ids: &[i64],
+    ) {
         if hits
             .iter()
             .map(|h| {
@@ -268,13 +326,41 @@ impl SearchCache {
             return;
         }
         self.recent.truncate(7);
+        // Successive prefixes often hit the same threads. Share only identical
+        // summaries from the previous result, never the query-specific marks.
+        let previous: HashMap<_, _> = self
+            .recent
+            .front()
+            .into_iter()
+            .flat_map(|entry| &entry.hits)
+            .map(|hit| (hit.thread.id.as_str(), &hit.thread))
+            .collect();
+        let hits = hits
+            .iter()
+            .zip(ids)
+            .map(|(hit, &row_id)| {
+                let thread = previous
+                    .get(hit.thread.id.as_str())
+                    .copied()
+                    .filter(|prior| prior.as_ref() == &hit.thread)
+                    .cloned()
+                    .unwrap_or_else(|| Arc::new(hit.thread.clone()));
+                CachedHit {
+                    row_id,
+                    thread,
+                    item_id: hit.item_id.clone(),
+                    snippet: hit.snippet.clone(),
+                }
+            })
+            .collect();
         self.recent.push_front(CachedSearch {
             query: query.into(),
             limit,
             agent: scope.agent.map(str::to_owned),
             parent: scope.parent.map(str::to_owned),
             internal: scope.include_internal,
-            hits: hits.to_vec(),
+            titles_only: scope.titles_only,
+            hits,
             at: Instant::now(),
         });
     }
@@ -344,6 +430,7 @@ impl Index {
             .expect("set index cancellation");
         conn.execute_batch(SCHEMA)
             .expect("initialize temporary index");
+        initialize_search(&mut conn).expect("initialize title index");
         Self(Mutex::new(conn), true, None)
     }
 
@@ -360,13 +447,12 @@ impl Index {
     pub fn open(root: &Path) -> Result<Self> {
         for name in INDEX_FILES {
             let path = root.join(name);
-            if let Ok(metadata) = fs::symlink_metadata(&path) {
-                if metadata.file_type().is_symlink()
+            if let Ok(metadata) = fs::symlink_metadata(&path)
+                && (metadata.file_type().is_symlink()
                     || fs::canonicalize(&path).map_err(internal)?
-                        != fs::canonicalize(root).map_err(internal)?.join(name)
-                {
-                    return Err(internal("Index file redirects outside its location"));
-                }
+                        != fs::canonicalize(root).map_err(internal)?.join(name))
+            {
+                return Err(internal("Index file redirects outside its location"));
             }
         }
         let path = root.join(INDEX_FILE);
@@ -392,6 +478,7 @@ impl Index {
             startup_phase("index.connect", started);
             let started = Instant::now();
             conn.execute_batch(SCHEMA)?;
+            initialize_search(&mut conn)?;
             startup_phase("index.schema", started);
             Ok(conn)
         };
@@ -842,44 +929,44 @@ impl Index {
             )
             .map_err(internal)?;
         }
-        if let Some((mark, projection, usage)) = projection {
-            if mark.is_none() || !chosen.live {
+        if let Some((mark, projection, usage)) = projection
+            && (mark.is_none() || !chosen.live)
+        {
+            tx.execute(
+                "UPDATE threads SET prompt=?2, indexed=?3 WHERE id=?1",
+                params![thread.id, projection.prompt, mark],
+            )
+            .map_err(internal)?;
+            replace_messages(tx, &thread.id, &projection.messages)?;
+            if let Some(usage) = usage {
                 tx.execute(
-                    "UPDATE threads SET prompt=?2, indexed=?3 WHERE id=?1",
-                    params![thread.id, projection.prompt, mark],
+                    "INSERT OR REPLACE INTO thread_usage VALUES (?1,?2)",
+                    params![thread.id, json(usage)?],
                 )
                 .map_err(internal)?;
-                replace_messages(tx, &thread.id, &projection.messages)?;
-                if let Some(usage) = usage {
+            }
+            if let Some(rows) = new_calls.as_ref().filter(|_| calls_changed) {
+                tx.execute("DELETE FROM calls WHERE parent=?1", [&thread.id])
+                    .map_err(internal)?;
+                tx.execute("DELETE FROM call_sessions WHERE parent=?1", [&thread.id])
+                    .map_err(internal)?;
+                for (key, target, evidence) in &rows.calls {
+                    arco_agent_api::blocking::check()?;
                     tx.execute(
-                        "INSERT OR REPLACE INTO thread_usage VALUES (?1,?2)",
-                        params![thread.id, json(usage)?],
+                        "INSERT INTO calls VALUES (?1,?2,?3,?4)",
+                        params![thread.id, key, target, evidence],
                     )
                     .map_err(internal)?;
                 }
-                if let Some(rows) = new_calls.as_ref().filter(|_| calls_changed) {
-                    tx.execute("DELETE FROM calls WHERE parent=?1", [&thread.id])
-                        .map_err(internal)?;
-                    tx.execute("DELETE FROM call_sessions WHERE parent=?1", [&thread.id])
-                        .map_err(internal)?;
-                    for (key, target, evidence) in &rows.calls {
-                        arco_agent_api::blocking::check()?;
-                        tx.execute(
-                            "INSERT INTO calls VALUES (?1,?2,?3,?4)",
-                            params![thread.id, key, target, evidence],
-                        )
-                        .map_err(internal)?;
-                    }
-                    for (child, key) in &rows.sessions {
-                        arco_agent_api::blocking::check()?;
-                        tx.execute(
-                            "INSERT OR IGNORE INTO call_sessions VALUES (?1,?2,?3)",
-                            params![child, thread.id, key],
-                        )
-                        .map_err(internal)?;
-                    }
-                    relinks.pending.extend(dependents(tx, &thread.id)?);
+                for (child, key) in &rows.sessions {
+                    arco_agent_api::blocking::check()?;
+                    tx.execute(
+                        "INSERT OR IGNORE INTO call_sessions VALUES (?1,?2,?3)",
+                        params![child, thread.id, key],
+                    )
+                    .map_err(internal)?;
                 }
+                relinks.pending.extend(dependents(tx, &thread.id)?);
             }
         }
         if calls_changed {
@@ -947,7 +1034,10 @@ impl Index {
     }
 
     pub fn rename(&self, id: &str, title: &str) -> Result<()> {
-        set_title(&self.0.lock().unwrap(), id, title)
+        let mut conn = self.0.lock().unwrap();
+        let tx = conn.transaction().map_err(internal)?;
+        set_title(&tx, id, title)?;
+        tx.commit().map_err(internal)
     }
 
     pub fn children(&self, id: &str) -> Result<Vec<(String, ThreadParent)>> {
@@ -976,7 +1066,12 @@ impl Index {
             .2
             .as_ref()
             .and_then(|readers| readers.search.connection());
-        let conn = reader.unwrap_or(&self.0).lock().unwrap();
+        arco_agent_api::blocking::check()?;
+        let guard = reader.unwrap_or(&self.0).lock().unwrap();
+        arco_agent_api::blocking::check()?;
+        // Ranking and excerpts must see the same WAL snapshot, even after the
+        // ranking cursor reaches SQLITE_DONE and a writer reuses a row id.
+        let conn = guard.unchecked_transaction().map_err(internal)?;
         // data_version is meaningful only on the same dedicated reader. Never
         // cache on the fallback writer (its own commits do not bump that value).
         let cache = if reader.is_some()
@@ -992,11 +1087,33 @@ impl Index {
         } else {
             None
         };
+        // Rank once for scrolling. Only hydrate the requested prefix.
+        let ranked = if scope.interactive && !scope.titles_only && cache.is_some() {
+            limit.max(100)
+        } else {
+            limit
+        };
         if let Some((store, version)) = cache {
             let mut results = store.lock().unwrap();
             if let Some(hits) = results.lookup(version, overlays, query, limit, scope) {
-                if hits.iter().all(|h| visible(&h.thread)) {
-                    return Ok(hits.to_vec());
+                let count = limit.min(hits.len());
+                let page = &mut hits[..count];
+                if page.iter().all(|h| visible(&h.thread)) {
+                    let pending: Vec<_> = page
+                        .iter()
+                        .filter(|h| h.snippet.is_empty())
+                        .map(|h| h.row_id)
+                        .collect();
+                    if !pending.is_empty() {
+                        let mut snippets =
+                            search_snippets(&conn, &expression, &pending, scope.titles_only)?;
+                        for hit in page.iter_mut().filter(|h| h.snippet.is_empty()) {
+                            hit.snippet = snippets
+                                .remove(&hit.row_id)
+                                .ok_or_else(|| internal("Missing cached excerpt"))?;
+                        }
+                    }
+                    return Ok(page.iter().map(CachedHit::to_hit).collect());
                 }
             }
         }
@@ -1010,21 +1127,35 @@ impl Index {
         // its score and the best body hit. SQLite takes the bare row_id from
         // the sole min() aggregate. Use that same body for the snippet and jump.
         // Only inspect title text after reduction, never once per matching message.
-        let mut stmt = conn
-            .prepare_cached(&format!(
-                "WITH overlay AS MATERIALIZED (SELECT key, value FROM json_each(?2)),
-                hits AS MATERIALIZED (
-                SELECT messages.thread, messages.rowid AS row_id,
-                    bm25(messages, 0.0, 3.0, 1.0) AS score
+        // Reading messages.thread would load the entire FTS content row for
+        // every match, including multi-megabyte bodies. Resolve ownership from
+        // the live map or the disjoint, indexed durable ranges instead.
+        let candidates = if scope.titles_only {
+            "best AS (
+                SELECT -rowid AS owner, rowid AS row_id, NULL AS body_score, rowid AS title_id,
+                       bm25(search_titles, 3.0) AS title_score
+                FROM search_titles WHERE search_titles MATCH ?1
+             )"
+        } else {
+            "hits AS MATERIALIZED (
+                SELECT CASE WHEN messages.rowid<0 THEN -messages.rowid
+                    ELSE coalesce((SELECT t.rowid FROM live_messages m JOIN threads t ON t.id=m.thread WHERE m.row_id=messages.rowid),
+                        (SELECT rowid FROM threads WHERE last_message>=messages.rowid AND first_message<=messages.rowid
+                         ORDER BY last_message LIMIT 1)) END AS owner,
+                    messages.rowid AS row_id, bm25(messages, 0.0, 3.0, 1.0) AS score
                 FROM messages WHERE messages MATCH ?1
              ), best AS (
-                SELECT thread, row_id, min(score) FILTER (WHERE row_id>0) AS body_score,
+                SELECT owner, row_id, min(score) FILTER (WHERE row_id>0) AS body_score,
                        sum(row_id) FILTER (WHERE row_id<0) AS title_id,
                        sum(score) FILTER (WHERE row_id<0) AS title_score
-                FROM hits GROUP BY thread
-             )
+                FROM hits GROUP BY owner
+             )"
+        };
+        let mut stmt = conn
+            .prepare_cached(&format!(
+                "WITH overlay AS MATERIALIZED (SELECT key, value FROM json_each(?2)), {candidates}
              SELECT {summary}, coalesce(targets.row_id,best.title_id), targets.item
-             FROM best JOIN threads t ON t.id=best.thread
+             FROM best JOIN threads t ON t.rowid=best.owner
              LEFT JOIN message_items targets ON targets.row_id=best.row_id
              LEFT JOIN messages title_hit ON title_hit.rowid=best.title_id
              LEFT JOIN links l ON l.child=t.id
@@ -1044,7 +1175,7 @@ impl Index {
                 ELSE 4 END,
                 coalesce(best.title_score,best.body_score) * (1.0 + {RECENCY_MS}.0 / ({RECENCY_MS}.0 + max(0, ?5 - t.updated)))
                  * (CASE WHEN {EFFECTIVE_ARCHIVED} THEN {ARCHIVED_WEIGHT} ELSE 1.0 END),
-                 t.updated DESC, t.id"
+                 t.updated DESC, t.id LIMIT ?8"
             ))
             .map_err(internal)?;
         let mut rows = stmt
@@ -1055,50 +1186,110 @@ impl Index {
                 scope.parent,
                 now,
                 scope.include_internal,
-                tokenize(query.trim().trim_matches('"')).to_ascii_lowercase()
+                tokenize(query.trim().trim_matches('"')).to_ascii_lowercase(),
+                // Keep pulling until K visible rows when visibility is decided in Rust.
+                if scope.post_filter { -1 } else { ranked as i64 }
             ])
             .map_err(internal)?;
         let mut hits = Vec::new();
-        let mut snippet = conn
-            .prepare_cached(
-                "SELECT snippet(messages,-1,char(2),char(3),' … ',24) FROM messages
-             WHERE messages MATCH ?1 AND rowid=?2",
-            )
-            .map_err(internal)?;
+        let mut ids = Vec::new();
         let mut filtered = false;
-        while hits.len() < limit {
+        while hits.len() < ranked {
             let Some(row) = rows.next().map_err(internal)? else {
                 break;
             };
             let thread = row_summary(row).map_err(internal)?;
             if visible(&thread) {
-                let row_id: i64 = row.get(4).map_err(internal)?;
-                let snippet: String = snippet
-                    .query_row(params![&expression, row_id], |row| row.get(0))
-                    .map_err(internal)?;
-                let item_id: Option<String> = row.get(5).map_err(internal)?;
+                ids.push(row.get(4).map_err(internal)?);
                 hits.push(SearchHit {
                     thread,
-                    item_id,
-                    snippet: merge_adjacent_marks(&snippet.replace('\u{1}', ""))
-                        .replace('&', "&amp;")
-                        .replace('<', "&lt;")
-                        .replace('>', "&gt;")
-                        .replace('\u{2}', "<mark>")
-                        .replace('\u{3}', "</mark>"),
+                    item_id: row.get(5).map_err(internal)?,
+                    snippet: String::new(),
                 });
             } else {
                 filtered = true;
             }
         }
-        // A filtered result is incomplete for clients with wider visibility.
-        if !filtered {
-            if let Some((store, _)) = cache {
-                store.lock().unwrap().remember(query, limit, scope, &hits);
-            }
+        drop(rows);
+        let page = &ids[..limit.min(ids.len())];
+        let mut snippets = search_snippets(&conn, &expression, page, scope.titles_only)?;
+        for (hit, id) in hits.iter_mut().zip(page) {
+            hit.snippet = snippets
+                .remove(id)
+                .ok_or_else(|| internal("Missing search excerpt"))?;
         }
+        // A filtered result is incomplete for clients with wider visibility.
+        if !filtered && let Some((store, _)) = cache {
+            store
+                .lock()
+                .unwrap()
+                .remember(query, ranked, scope, &hits, &ids);
+        }
+        hits.truncate(limit);
         Ok(hits)
     }
+}
+
+fn search_snippets(
+    conn: &Connection,
+    expression: &str,
+    ids: &[i64],
+    titles: bool,
+) -> Result<HashMap<i64, String>> {
+    let mut snippets = HashMap::with_capacity(ids.len());
+    if ids.is_empty() {
+        return Ok(snippets);
+    }
+    arco_agent_api::blocking::check()?;
+    let table = if titles { "search_titles" } else { "messages" };
+    // Unary + is intentional. A plain rowid IN causes SQLite to restart
+    // the prefix vocabulary scan once per result. For exact tokens and
+    // very small pages, direct seeks avoid walking a long posting list.
+    let batch = ids.len() > 2 && expression.contains("\"*");
+    let filter = if batch {
+        "+rowid IN (SELECT value FROM json_each(?2))"
+    } else {
+        "rowid=?2"
+    };
+    let mut stmt = conn
+        .prepare_cached(&format!(
+            "SELECT rowid,snippet({table},-1,char(2),char(3),' … ',24)
+         FROM {table} WHERE {table} MATCH ?1 AND {filter}"
+        ))
+        .map_err(internal)?;
+    let mut add = |row: &Row<'_>| -> rusqlite::Result<()> {
+        let snippet: String = row.get(1)?;
+        snippets.insert(
+            row.get(0)?,
+            merge_adjacent_marks(&snippet.replace('\u{1}', ""))
+                .replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;")
+                .replace('\u{2}', "<mark>")
+                .replace('\u{3}', "</mark>"),
+        );
+        Ok(())
+    };
+    if batch {
+        let mut rows = stmt
+            .query(params![
+                expression,
+                serde_json::to_string(ids).map_err(internal)?
+            ])
+            .map_err(internal)?;
+        while let Some(row) = rows.next().map_err(internal)? {
+            add(row).map_err(internal)?;
+        }
+    } else {
+        for id in ids {
+            stmt.query_row(params![expression, id], &mut add)
+                .map_err(internal)?;
+        }
+    }
+    if snippets.len() != ids.len() {
+        return Err(internal("Incomplete search excerpts"));
+    }
+    Ok(snippets)
 }
 
 fn stored_history_usage(conn: &Connection, id: &str) -> Result<Option<arco_proto::ThreadUsage>> {
@@ -1491,6 +1682,11 @@ fn delete_thread_messages(conn: &Connection, id: &str) -> Result<()> {
         delete_message_range(conn, range)?;
     }
     conn.execute(
+        "DELETE FROM search_titles WHERE rowid=(SELECT -rowid FROM threads WHERE id=?1)",
+        [id],
+    )
+    .map_err(internal)?;
+    conn.execute(
         "DELETE FROM messages WHERE rowid=(SELECT -rowid FROM threads WHERE id=?1)",
         [id],
     )
@@ -1642,6 +1838,11 @@ fn set_title(conn: &Connection, id: &str, title: &str) -> Result<()> {
         .optional()
         .map_err(internal)?;
     if old.as_ref() != Some(&title) {
+        conn.execute(
+            "INSERT OR REPLACE INTO search_titles(rowid,title) VALUES (?1,substr(?2,1,?3))",
+            params![row, title, TITLE_PREVIEW_CHARS],
+        )
+        .map_err(internal)?;
         conn.execute(
             "INSERT OR REPLACE INTO messages(rowid,thread,title) VALUES (?1,?2,?3)",
             params![row, id, title],
@@ -1813,6 +2014,9 @@ mod tests {
         agent: None,
         parent: None,
         include_internal: true,
+        titles_only: false,
+        interactive: false,
+        post_filter: true,
     };
 
     #[test]
@@ -1863,8 +2067,8 @@ mod tests {
     #[test]
     fn cancellation_during_replacement_rolls_back_text_targets_usage_and_indexed_mark() {
         use std::sync::{
-            atomic::{AtomicUsize, Ordering},
             Arc,
+            atomic::{AtomicUsize, Ordering},
         };
         let index = Index::temporary();
         let thread = crate::service::summary(
@@ -1964,10 +2168,12 @@ mod tests {
         assert_eq!(index.marks("codex").unwrap(), old_marks);
         assert_eq!(index.get(&thread.id).unwrap(), old_summary);
         assert_eq!(index.history_usage(&thread.id).unwrap(), old_usage);
-        assert!(index
-            .search("replacement", 10, "{}", EVERYTHING, |_| true)
-            .unwrap()
-            .is_empty());
+        assert!(
+            index
+                .search("replacement", 10, "{}", EVERYTHING, |_| true)
+                .unwrap()
+                .is_empty()
+        );
         let hits = index
             .search("beforebody", 10, "{}", EVERYTHING, |_| true)
             .unwrap();
@@ -2152,10 +2358,12 @@ mod tests {
         let index = Index::open(root.path()).unwrap();
         assert!(root.path().join(INDEX_FILE).is_file());
         assert!(index.list(&Filter::default(), 10, "{}").unwrap().is_empty());
-        assert!(index
-            .search("preserved", 10, "{}", EVERYTHING, |_| true)
-            .unwrap()
-            .is_empty());
+        assert!(
+            index
+                .search("preserved", 10, "{}", EVERYTHING, |_| true)
+                .unwrap()
+                .is_empty()
+        );
         drop(index);
         for (name, bytes) in snapshots {
             assert_eq!(fs::read(root.path().join(name)).unwrap(), bytes);
@@ -2550,6 +2758,38 @@ mod tests {
                 )
                 .unwrap();
         }
+        let interactive = SearchScope {
+            interactive: true,
+            post_filter: false,
+            ..EVERYTHING
+        };
+        let preview = index
+            .search(
+                "Nas",
+                5,
+                "{}",
+                SearchScope {
+                    titles_only: true,
+                    ..interactive
+                },
+                |_| true,
+            )
+            .unwrap();
+        assert_eq!(preview.len(), 4);
+        assert_eq!(preview[0].thread.native_id, "exact");
+        assert!(
+            preview
+                .iter()
+                .all(|h| h.item_id.is_none() && h.snippet.contains("<mark>"))
+        );
+        let page = index.search("Nas", 1, "{}", interactive, |_| true).unwrap();
+        assert_eq!(page.len(), 1);
+        {
+            let cache = index.2.as_ref().unwrap().results.lock().unwrap();
+            let ranked = &cache.recent.front().unwrap().hits;
+            assert_eq!(ranked.len(), 5);
+            assert!(ranked[1..].iter().all(|hit| hit.snippet.is_empty()));
+        }
         let hits = index.search("Nas", 5, "{}", EVERYTHING, |_| true).unwrap();
         assert_eq!(
             hits.iter()
@@ -2579,6 +2819,21 @@ mod tests {
             "setup"
         );
         assert_eq!(hits[0].item_id, None);
+        assert!(hits.iter().all(|h| h.snippet.contains("<mark>")));
+        let preview = index
+            .search(
+                "Nas",
+                5,
+                "{}",
+                SearchScope {
+                    titles_only: true,
+                    ..interactive
+                },
+                |_| true,
+            )
+            .unwrap();
+        assert_eq!(preview.len(), 3);
+        assert!(preview.iter().all(|h| h.thread.native_id != "exact"));
         assert_eq!(hits[1].item_id.as_deref(), Some("setup"));
         assert!(hits[1].snippet.contains("<mark>NAS</mark>"));
         assert_eq!(
@@ -2652,10 +2907,12 @@ mod tests {
                 "parent",
             )
             .unwrap();
-        assert!(changes
-            .upserted
-            .iter()
-            .all(|thread| thread.id != "codex:child"));
+        assert!(
+            changes
+                .upserted
+                .iter()
+                .all(|thread| thread.id != "codex:child")
+        );
         assert_eq!(linked(), [("codex:child".into(), "codex:parent".into())]);
         // Proof that unchanged calls skip the children: a link removed behind the index's back
         // stays removed, where relinking would have restored it.
@@ -2675,10 +2932,12 @@ mod tests {
         let changes = index
             .index(&parent, Some("p4"), &projection(Vec::new()), "parent")
             .unwrap();
-        assert!(changes
-            .upserted
-            .iter()
-            .any(|thread| thread.id == "codex:child"));
+        assert!(
+            changes
+                .upserted
+                .iter()
+                .any(|thread| thread.id == "codex:child")
+        );
         assert!(linked().is_empty());
     }
 
@@ -2875,10 +3134,12 @@ mod tests {
             .unwrap();
         drop(index);
         let reopened = Index::open(root.path()).unwrap();
-        assert!(reopened
-            .search("first", 10, "{}", EVERYTHING, |_| true)
-            .unwrap()
-            .is_empty());
+        assert!(
+            reopened
+                .search("first", 10, "{}", EVERYTHING, |_| true)
+                .unwrap()
+                .is_empty()
+        );
         let hits = reopened
             .search("second", 10, "{}", EVERYTHING, |_| true)
             .unwrap();
@@ -2897,18 +3158,22 @@ mod tests {
              WHEN new.item='layout:rejected' BEGIN SELECT RAISE(ABORT,'test rollback'); END;",
             )
             .unwrap();
-        assert!(reopened
-            .index(
-                &thread,
-                Some("rejected-mark"),
-                &projection("layout:rejected", "rejected wording"),
-                "Layout"
-            )
-            .is_err());
-        assert!(reopened
-            .search("rejected", 10, "{}", EVERYTHING, |_| true)
-            .unwrap()
-            .is_empty());
+        assert!(
+            reopened
+                .index(
+                    &thread,
+                    Some("rejected-mark"),
+                    &projection("layout:rejected", "rejected wording"),
+                    "Layout"
+                )
+                .is_err()
+        );
+        assert!(
+            reopened
+                .search("rejected", 10, "{}", EVERYTHING, |_| true)
+                .unwrap()
+                .is_empty()
+        );
         let hits = reopened
             .search("second", 10, "{}", EVERYTHING, |_| true)
             .unwrap();
@@ -2935,6 +3200,85 @@ mod tests {
             |row| row.get(0),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn search_preview_backfills_old_indexes_and_does_not_truncate_full_search() {
+        let root = tempfile::tempdir().unwrap();
+        let thread = batch_thread(1);
+        let preview = SearchScope {
+            titles_only: true,
+            ..EVERYTHING
+        };
+        {
+            let index = Index::open(root.path()).unwrap();
+            let title = format!("alpha {} omega", "字".repeat(TITLE_PREVIEW_CHARS));
+            index
+                .index(&thread, Some("m"), &Projection::default(), &title)
+                .unwrap();
+            index
+                .0
+                .lock()
+                .unwrap()
+                .execute_batch("DROP TABLE search_titles")
+                .unwrap();
+        }
+        let index = Index::open(root.path()).unwrap();
+        let find = |q, scope| index.search(q, 10, "{}", scope, |_| true).unwrap();
+        assert_eq!(find("alp", preview).len(), 1);
+        assert!(find("omega", preview).is_empty());
+        assert_eq!(find("ome", EVERYTHING).len(), 1);
+        index.rename(&thread.id, "beta").unwrap();
+        assert!(find("alp", preview).is_empty());
+        assert_eq!(find("bet", preview).len(), 1);
+    }
+
+    #[test]
+    fn search_cache_reuses_only_safe_empty_prefixes() {
+        let mut cache = SearchCache::default();
+        cache.remember("xyz", 6, EVERYTHING, &[], &[]);
+        assert!(cache.lookup(0, "", "xyzabc", 100, EVERYTHING).is_some());
+        assert!(cache.lookup(0, "", "xy", 6, EVERYTHING).is_none());
+        assert!(cache.lookup(0, "", "xyz-abc", 6, EVERYTHING).is_none());
+        assert!(
+            cache
+                .lookup(
+                    0,
+                    "",
+                    "xyzabc",
+                    6,
+                    SearchScope {
+                        titles_only: true,
+                        ..EVERYTHING
+                    }
+                )
+                .is_none()
+        );
+        assert!(cache.lookup(1, "", "xyzabc", 6, EVERYTHING).is_none());
+    }
+
+    #[test]
+    fn search_cache_shares_unchanged_summaries_only() {
+        let mut cache = SearchCache::default();
+        let mut hit = SearchHit {
+            thread: batch_thread(1),
+            item_id: None,
+            snippet: "one".into(),
+        };
+        cache.remember("a", 20, EVERYTHING, std::slice::from_ref(&hit), &[1]);
+        hit.snippet = "two".into();
+        cache.remember("ab", 20, EVERYTHING, std::slice::from_ref(&hit), &[1]);
+        let first = &cache.recent[1].hits[0];
+        let second = &cache.recent[0].hits[0];
+        assert!(Arc::ptr_eq(&first.thread, &second.thread));
+        assert_eq!(first.to_hit().snippet, "one");
+        assert_eq!(second.to_hit().snippet, "two");
+        hit.thread.title.push('!');
+        cache.remember("abc", 20, EVERYTHING, &[hit], &[1]);
+        assert!(!Arc::ptr_eq(
+            &cache.recent[0].hits[0].thread,
+            &cache.recent[1].hits[0].thread
+        ));
     }
 
     fn batch_thread(index: usize) -> ThreadSummary {
@@ -3356,17 +3700,18 @@ mod tests {
             item.is_none() && snippet.contains("<mark>title</mark>")
         }));
         assert_eq!(cjk.len(), 5);
-        assert!(cjk
-            .iter()
-            .all(|(_, item, _)| item.as_deref().is_some_and(|item| item.ends_with(":b"))));
+        assert!(
+            cjk.iter()
+                .all(|(_, item, _)| item.as_deref().is_some_and(|item| item.ends_with(":b")))
+        );
         assert_eq!(phrase.len(), 5);
     }
 
     #[test]
     fn cancelled_batches_roll_back_every_thread() {
         use std::sync::{
-            atomic::{AtomicUsize, Ordering},
             Arc,
+            atomic::{AtomicUsize, Ordering},
         };
         let index = Index::temporary();
         let threads: Vec<_> = (0..3).map(batch_thread).collect();
@@ -3402,9 +3747,11 @@ mod tests {
 
         // The second thread's row is written, then the whole batch goes.
         let token = cancel_on("threads", 2);
-        assert!(token
-            .scope(|| index.mark_many(&native_marks(&threads)))
-            .is_err());
+        assert!(
+            token
+                .scope(|| index.mark_many(&native_marks(&threads)))
+                .is_err()
+        );
         clear_hook();
         assert!(index.marks("codex").unwrap().is_empty());
         assert!(search_rows(&index, "title").is_empty());
@@ -3413,15 +3760,19 @@ mod tests {
         index.mark_many(&native_marks(&threads)).unwrap();
         // Two messages per thread: the first item of the second thread cancels.
         let token = cancel_on("message_items", 3);
-        assert!(token
-            .scope(|| index.index_histories(&indexed_histories(&threads)))
-            .is_err());
+        assert!(
+            token
+                .scope(|| index.index_histories(&indexed_histories(&threads)))
+                .is_err()
+        );
         clear_hook();
-        assert!(index
-            .marks("codex")
-            .unwrap()
-            .iter()
-            .all(|mark| mark.2.is_none()));
+        assert!(
+            index
+                .marks("codex")
+                .unwrap()
+                .iter()
+                .all(|mark| mark.2.is_none())
+        );
         assert!(search_rows(&index, "shared").is_empty());
         assert_eq!(search_rows(&index, "title").len(), 3);
         let conn = index.0.lock().unwrap();

@@ -9,7 +9,7 @@ use arco_agent_acp::{AcpAgent, SpawnSpec};
 use arco_agent_api::Agent;
 use arco_proto::{ItemKind, ThreadStatus, ToolStatus};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use crate::{home::Home, registry::antigravity::Antigravity, storage::Filter};
 
@@ -211,28 +211,30 @@ async fn check_native_corpus() -> Outcome<()> {
                     copy_per_answer(&history.items, summary.status == ThreadStatus::Running);
                 actual["hasCopyableAnswer"] = json!(answers.contains(&true));
                 actual["copyPerAnswer"] = json!(answers);
-                actual["nativeTurnDurations"] = json!(history
-                    .items
-                    .iter()
-                    .filter_map(|item| {
-                        match &item.kind {
-                            ItemKind::TurnEnd { duration_ms, .. } => Some(*duration_ms),
-                            _ => None,
-                        }
-                    })
-                    .collect::<Vec<_>>());
+                actual["nativeTurnDurations"] = json!(
+                    history
+                        .items
+                        .iter()
+                        .filter_map(|item| {
+                            match &item.kind {
+                                ItemKind::TurnEnd { duration_ms, .. } => Some(*duration_ms),
+                                _ => None,
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                );
             }
         }
         if expectation.checks.contains_key("parentToolListsChild") {
             let mut listed = false;
-            if let Some(parent) = parent {
-                if let Ok(open) = core.open_thread(&parent.thread_id, Some(u32::MAX)).await {
-                    listed = open.items.iter().any(|item| {
-                        matches!(&item.kind, ItemKind::ToolCall(tool)
+            if let Some(parent) = parent
+                && let Ok(open) = core.open_thread(&parent.thread_id, Some(u32::MAX)).await
+            {
+                listed = open.items.iter().any(|item| {
+                    matches!(&item.kind, ItemKind::ToolCall(tool)
                             if parent.call_id.as_deref() == Some(&tool.call_id)
                                 && tool.child_thread_ids.contains(id))
-                    });
-                }
+                });
             }
             actual["parentToolListsChild"] = json!(listed);
         }

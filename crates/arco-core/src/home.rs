@@ -9,14 +9,13 @@ use std::{
 use arc_swap::ArcSwap;
 use arco_agent_api::{AgentError, Result};
 use arco_proto::{
+    RateLimit, RawEntry,
     rpc::{
         AgentOptionsResult, ErrorCode, NotificationMode, RemoteDevice, RemoteSetParams, ReviewNote,
         Settings,
     },
-    RateLimit, RawEntry,
 };
-use serde::{de::DeserializeOwned, Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use subtle::ConstantTimeEq;
 
 use crate::{internal, now};
@@ -450,7 +449,7 @@ impl Home {
     fn raw_path(&self, thread_id: &str) -> PathBuf {
         self.root
             .join("raw")
-            .join(format!("{:x}.jsonl", Sha256::digest(thread_id.as_bytes())))
+            .join(format!("{}.jsonl", crate::sha256_hex(thread_id.as_bytes())))
     }
 
     pub(crate) fn log(&self, message: &str) {
@@ -548,8 +547,8 @@ fn lock_file(path: &Path) -> io::Result<File> {
     use windows_sys::Win32::{
         Foundation::ERROR_LOCK_VIOLATION,
         Storage::FileSystem::{
-            LockFileEx, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
-            FILE_SHARE_READ, FILE_SHARE_WRITE, LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY,
+            FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+            FILE_SHARE_WRITE, LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx,
         },
         System::IO::OVERLAPPED,
     };
@@ -611,11 +610,11 @@ fn adopt_former_settings(former: &Path, root: &Path) -> io::Result<()> {
 fn adopt_former_prefs(prefs: &mut BTreeMap<String, serde_json::Value>) -> bool {
     let mut changed = false;
     for device in prefs.values_mut() {
-        if let Some(scope) = device.get_mut("sidebarScope") {
-            if scope.as_str() == Some("verre") {
-                *scope = "arco".into();
-                changed = true;
-            }
+        if let Some(scope) = device.get_mut("sidebarScope")
+            && scope.as_str() == Some("verre")
+        {
+            *scope = "arco".into();
+            changed = true;
         }
         let sources = device
             .pointer_mut("/filters/sources")
@@ -671,7 +670,7 @@ pub(crate) fn equal(left: &str, right: &str) -> bool {
 }
 
 pub(crate) fn device_token_hash(token: &str) -> String {
-    format!("sha256:{:x}", Sha256::digest(token.as_bytes()))
+    format!("sha256:{}", crate::sha256_hex(token.as_bytes()))
 }
 
 fn read<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
@@ -891,12 +890,14 @@ fn scratch_dir_creates_isolated_folders_inside_arco_home() {
     assert_ne!(first, second);
     assert_eq!(first.parent(), Some(root.as_path()));
     assert_eq!(second.parent(), Some(root.as_path()));
-    assert!(first
-        .file_name()
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .contains("-check-disk-usage-"));
+    assert!(
+        first
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("-check-disk-usage-")
+    );
 }
 
 #[cfg(test)]

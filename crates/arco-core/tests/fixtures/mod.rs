@@ -2,8 +2,8 @@ use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 
@@ -193,17 +193,16 @@ impl Agent for Fake {
             parent_native_id: None,
             internal: false,
         }];
-        if cursor.is_none() {
-            if let Ok(metadata) = std::fs::metadata(self.history_path.with_file_name("fake-child"))
-            {
-                sessions.push(SessionRecord {
-                    native_id: "external-child".into(),
-                    title: "External child".into(),
-                    updated_at: metadata.len() as i64,
-                    source: ThreadSource::Exec,
-                    ..sessions[0].clone()
-                });
-            }
+        if cursor.is_none()
+            && let Ok(metadata) = std::fs::metadata(self.history_path.with_file_name("fake-child"))
+        {
+            sessions.push(SessionRecord {
+                native_id: "external-child".into(),
+                title: "External child".into(),
+                updated_at: metadata.len() as i64,
+                source: ThreadSource::Exec,
+                ..sessions[0].clone()
+            });
         }
         Ok(SessionPage {
             sessions,

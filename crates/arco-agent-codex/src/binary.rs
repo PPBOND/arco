@@ -23,23 +23,20 @@ pub fn resolve_binary(configured: Option<&Path>) -> Option<PathBuf> {
 
 fn resolve(path: &Path) -> Option<PathBuf> {
     let name = path.file_name()?.to_str()?;
-    if !cfg!(windows)
+    if (!cfg!(windows)
         || path
             .extension()
-            .is_some_and(|extension| extension.eq_ignore_ascii_case("exe"))
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("exe")))
+        && let Ok(actual) = path.canonicalize()
+        && usable(&actual)
+        && actual.file_name().is_some_and(|name| name != "codex.js")
+        && !windows_binary_or_shim(&actual)
     {
-        if let Ok(actual) = path.canonicalize() {
-            if usable(&actual)
-                && actual.file_name().is_some_and(|name| name != "codex.js")
-                && !windows_binary_or_shim(&actual)
-            {
-                return Some(if path.is_absolute() {
-                    path.to_owned()
-                } else {
-                    actual
-                });
-            }
-        }
+        return Some(if path.is_absolute() {
+            path.to_owned()
+        } else {
+            actual
+        });
     }
     if !["codex", "codex.exe", "codex.cmd", "codex.ps1"]
         .iter()

@@ -268,10 +268,11 @@ pub(crate) fn candidate(href: &str) -> bool {
     if raw.starts_with("//") {
         return false;
     }
-    if let Some((scheme, _)) = raw.split_once(':') {
-        if scheme.len() != 1 && !scheme.eq_ignore_ascii_case("file") {
-            return false;
-        }
+    if let Some((scheme, _)) = raw.split_once(':')
+        && scheme.len() != 1
+        && !scheme.eq_ignore_ascii_case("file")
+    {
+        return false;
     }
     decode(raw)
         .and_then(|path| path.rsplit('.').next().map(str::to_ascii_lowercase))

@@ -127,10 +127,10 @@ impl Query {
                 return key(8, 0);
             }
         }
-        if let Some(span) = subsequence(name, q) {
-            if self.length >= 4 || span <= self.length * 2 {
-                return key(8, span);
-            }
+        if let Some(span) = subsequence(name, q)
+            && (self.length >= 4 || span <= self.length * 2)
+        {
+            return key(8, span);
         }
         if self.length >= 4 {
             return key(9, subsequence(path, q)?);
@@ -238,10 +238,10 @@ impl Snapshot {
             };
             let path = display_separators(path.to_string_lossy().into_owned());
             let e = Entry::new(path, entry.file_type().is_some_and(|kind| kind.is_file()));
-            if params.files_only != Some(true) || e.file {
-                if let Some(rank) = query.rank(&e) {
-                    offer(&mut best, limit, rank, &e.path, |s| s.to_owned());
-                }
+            if (params.files_only != Some(true) || e.file)
+                && let Some(rank) = query.rank(&e)
+            {
+                offer(&mut best, limit, rank, &e.path, |s| s.to_owned());
             }
             if keep {
                 size += e.path.capacity() + e.folded.capacity();
@@ -310,10 +310,10 @@ fn offer<'a, T: Ord + AsRef<str>>(
 ) {
     if best.len() < limit {
         best.push((rank, store(path)));
-    } else if let Some(mut worst) = best.peek_mut() {
-        if (rank, path) < (worst.0, worst.1.as_ref()) {
-            *worst = (rank, store(path));
-        }
+    } else if let Some(mut worst) = best.peek_mut()
+        && (rank, path) < (worst.0, worst.1.as_ref())
+    {
+        *worst = (rank, store(path));
     }
 }
 

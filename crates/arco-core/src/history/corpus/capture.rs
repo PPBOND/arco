@@ -7,9 +7,8 @@ use std::{
 
 use arco_store_antigravity::sqlite::open_readonly;
 use rusqlite::{
-    params_from_iter,
+    Connection, params_from_iter,
     types::{ToSqlOutput, ValueRef},
-    Connection,
 };
 
 use super::*;
@@ -410,10 +409,10 @@ fn capture_codex(
             .flatten()
             .unwrap_or(timestamp * 1000);
         let mut checks = json!({"source":source_label,"internal":internal,"activityTime":updated,"indexed":true});
-        if let (Some(delegation), Some(launch)) = (delegation, launch) {
-            if label == "background exec without printed ID" {
-                expect_parent(&mut checks, delegation, launch, "heuristic");
-            }
+        if let (Some(delegation), Some(launch)) = (delegation, launch)
+            && label == "background exec without printed ID"
+        {
+            expect_parent(&mut checks, delegation, launch, "heuristic");
         }
         let mut durations = Vec::new();
         for part in parts
@@ -497,9 +496,18 @@ fn capture_devin(appdata: &Path, root: &Path, expected: &mut Expectations) -> Ou
         used_receipt_case |= receipt_case;
         count += 1;
         for (table, select) in [
-            ("sessions", "SELECT id,title,working_directory,created_at,last_activity_at,model,hidden,main_chain_id FROM sessions WHERE id=?1"),
-            ("message_nodes", "SELECT node_id,parent_node_id,session_id,created_at,chat_message FROM message_nodes WHERE session_id=?1"),
-            ("tool_call_state", "SELECT session_id,tool_call_id,tool_call_json,tool_call_update_json FROM tool_call_state WHERE session_id=?1"),
+            (
+                "sessions",
+                "SELECT id,title,working_directory,created_at,last_activity_at,model,hidden,main_chain_id FROM sessions WHERE id=?1",
+            ),
+            (
+                "message_nodes",
+                "SELECT node_id,parent_node_id,session_id,created_at,chat_message FROM message_nodes WHERE session_id=?1",
+            ),
+            (
+                "tool_call_state",
+                "SELECT session_id,tool_call_id,tool_call_json,tool_call_update_json FROM tool_call_state WHERE session_id=?1",
+            ),
         ] {
             copy_table(&snapshot, &output, table, select, &[&id])?;
         }
@@ -699,8 +707,14 @@ fn capture_antigravity(home: &Path, root: &Path, expected: &mut Expectations) ->
             }
             if let Some((input, output)) = &summaries {
                 for (table, select) in [
-                    ("conversation_summaries", "SELECT conversation_id,title,preview,last_modified_time,workspace_uris,source,app_data_dir,parent_conversation_id,raw_summary FROM conversation_summaries WHERE conversation_id=?1"),
-                    ("conversation_parents", "SELECT conversation_id,parent_id FROM conversation_parents WHERE conversation_id=?1"),
+                    (
+                        "conversation_summaries",
+                        "SELECT conversation_id,title,preview,last_modified_time,workspace_uris,source,app_data_dir,parent_conversation_id,raw_summary FROM conversation_summaries WHERE conversation_id=?1",
+                    ),
+                    (
+                        "conversation_parents",
+                        "SELECT conversation_id,parent_id FROM conversation_parents WHERE conversation_id=?1",
+                    ),
                 ] {
                     if table_exists(input, table)? {
                         copy_table(input, output, table, select, &[id])?;
@@ -811,10 +825,11 @@ fn capture_wire(raw: &Path, root: &Path, expected: &mut Expectations) -> Outcome
                     }
                 }
                 (Some("received"), Some("session/update")) => {
-                    if let Some((_, id, _, updates)) = &mut load {
-                        if params["sessionId"].as_str() == Some(id) && updates.len() < MAX_ROWS {
-                            updates.push(params.clone());
-                        }
+                    if let Some((_, id, _, updates)) = &mut load
+                        && params["sessionId"].as_str() == Some(id)
+                        && updates.len() < MAX_ROWS
+                    {
+                        updates.push(params.clone());
                     }
                 }
                 (Some("received"), _) => {

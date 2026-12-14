@@ -27,7 +27,12 @@ function readPassage(viewport: HTMLElement): Passage | null {
 }
 
 function samePassage(a: Passage | null, b: Passage | null) {
-  return !!a && !!b && a.source === b.source && a.text === b.text;
+  return !!a && !!b && a.source === b.source && a.text === b.text && sameRange(a.range, b.range);
+}
+
+function sameRange(a: Range, b: Range) {
+  return a.startContainer === b.startContainer && a.startOffset === b.startOffset
+    && a.endContainer === b.endContainer && a.endOffset === b.endOffset;
 }
 
 function focusComposer(threadId: string) {
@@ -64,25 +69,34 @@ export function AgentSelectionActions({ threadId, viewport }: { threadId: string
     };
     const changed = () => {
       const selection = window.getSelection();
-      if (!selection || selection.isCollapsed) {
+      if (!selection?.rangeCount || selection.isCollapsed) {
         dismissed.current = null;
         setPassage(null);
       } else {
-        setPassage((current) => current && current.text === selection.toString().trim() ? current : null);
+        const range = selection.getRangeAt(0);
+        setPassage((current) => current && current.source.isConnected
+          && sameRange(current.range, range) && current.text === selection.toString().trim() ? current : null);
       }
     };
-    const escape = (event: KeyboardEvent) => {
-      if (event.key !== "Escape") return;
+    const dismiss = () => {
+      cancelAnimationFrame(frame);
       const root = viewport.current;
       dismissed.current = root ? readPassage(root) : null;
       setPassage(null);
     };
+    const escape = (event: KeyboardEvent) => {
+      if (event.key === "Escape") dismiss();
+    };
+    window.addEventListener("blur", dismiss);
+    document.addEventListener("contextmenu", dismiss);
     document.addEventListener("pointerup", settle);
     document.addEventListener("keyup", settle);
     document.addEventListener("keydown", escape);
     document.addEventListener("selectionchange", changed);
     return () => {
       cancelAnimationFrame(frame);
+      window.removeEventListener("blur", dismiss);
+      document.removeEventListener("contextmenu", dismiss);
       document.removeEventListener("pointerup", settle);
       document.removeEventListener("keyup", settle);
       document.removeEventListener("keydown", escape);
@@ -95,18 +109,27 @@ export function AgentSelectionActions({ threadId, viewport }: { threadId: string
     const root = viewport.current;
     if (!root) return;
     const check = () => {
+      if (!writing && (!root.contains(passage.source) || passage.range.collapsed)) {
+        setPassage(null);
+        return;
+      }
       const rect = passage.range.collapsed ? passage.rect : passage.range.getBoundingClientRect();
       const bounds = root.getBoundingClientRect();
       setVisible(passage.source.isConnected && !root.closest("[inert]") && rect.bottom > bounds.top && rect.top < bounds.bottom);
     };
     check();
-    root.addEventListener("scroll", check, { capture: true, passive: true });
+    const scroll = () => {
+      if (writing) return;
+      dismissed.current = passage;
+      setPassage(null);
+    };
+    root.addEventListener("scroll", scroll, { capture: true, passive: true });
     window.addEventListener("resize", check);
     return () => {
-      root.removeEventListener("scroll", check, true);
+      root.removeEventListener("scroll", scroll, true);
       window.removeEventListener("resize", check);
     };
-  }, [passage, viewport]);
+  }, [passage, viewport, writing]);
 
   useEffect(() => {
     if (!writing || !passage || typeof Highlight === "undefined" || !CSS.highlights) return;

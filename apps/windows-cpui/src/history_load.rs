@@ -389,15 +389,14 @@ impl History {
                 batch.waiting = Some(job);
             }
         }
-        if batch.ready.is_none() {
-            if let Some(result) = batch
+        if batch.ready.is_none()
+            && let Some(result) = batch
                 .result
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .take()
-            {
-                batch.ready = Some(result?);
-            }
+        {
+            batch.ready = Some(result?);
         }
         Ok(batch.ready.is_some())
     }

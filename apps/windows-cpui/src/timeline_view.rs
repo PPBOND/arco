@@ -137,10 +137,9 @@ impl View<'_> {
                         live,
                         stats,
                     } = visible
+                        && work_log::group(ui, expanded, live, stats)
                     {
-                        if work_log::group(ui, expanded, live, stats) {
-                            *toggle = Some(ordinal);
-                        }
+                        *toggle = Some(ordinal);
                     }
                     return;
                 };

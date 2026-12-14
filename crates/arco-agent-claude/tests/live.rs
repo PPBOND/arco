@@ -11,8 +11,8 @@ use arco_agent_claude::ClaudeAgent;
 use arco_proto::{
     ContentBlock, InteractionRequest, ItemKind, RawDirection, RequestResolution, StopReason,
 };
-use serde_json::{json, Value};
-use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
+use serde_json::{Value, json};
+use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
 #[tokio::test]
 #[ignore = "Uses installed Claude Code and sends at most three short prompts to Haiku"]
@@ -102,11 +102,13 @@ async fn native_stream_permission_queue_and_resume() {
         resume_args[resume_args.len() - 2..],
         [json!("--resume"), json!(&id)]
     );
-    assert!(resume_log
-        .iter()
-        .any(|entry| entry.direction == RawDirection::Received
-            && entry.text.contains("SessionStart")
-            && entry.text.contains("ai-memory")));
+    assert!(
+        resume_log
+            .iter()
+            .any(|entry| entry.direction == RawDirection::Received
+                && entry.text.contains("SessionStart")
+                && entry.text.contains("ai-memory"))
+    );
     resumed.detach().await;
     print_trimmed(&resumed);
     println!(
@@ -139,9 +141,11 @@ async fn native_stream_permission_queue_and_resume() {
         request.is_some(),
         "Claude did not ask the host for permission"
     );
-    assert!(queue_replies
-        .iter()
-        .any(|turn| turn.text.iter().any(|text| text.trim() == "QUEUE")));
+    assert!(
+        queue_replies
+            .iter()
+            .any(|turn| turn.text.iter().any(|text| text.trim() == "QUEUE"))
+    );
     assert_eq!(resumed.native_id(), id);
 }
 
@@ -193,10 +197,12 @@ async fn native_file_rewind() {
     let preview = session.rewind_files(&checkpoint, true).await.unwrap();
     println!("preview: {preview:?}");
     assert!(preview.can_rewind && preview.skipped_links == 0);
-    assert!(preview
-        .files_changed
-        .iter()
-        .any(|file| file.ends_with("rewind-probe.txt")));
+    assert!(
+        preview
+            .files_changed
+            .iter()
+            .any(|file| file.ends_with("rewind-probe.txt"))
+    );
     let applied = session.rewind_files(&checkpoint, false).await.unwrap();
     println!("applied: {applied:?}");
     for row in session.wire_log().snapshot() {

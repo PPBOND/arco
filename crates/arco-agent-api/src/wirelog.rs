@@ -5,8 +5,8 @@ use std::{
     mem::size_of,
     path::Path,
     sync::{
-        atomic::{AtomicU64, Ordering},
         Arc, LazyLock, Mutex, Weak,
+        atomic::{AtomicU64, Ordering},
     },
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -181,11 +181,11 @@ impl WireLog {
 
     fn push(&self, entry: RawEntry) {
         let mut state = self.state.lock().unwrap();
-        if let Some(file) = state.file.as_mut() {
-            if let Err(error) = append(file, &entry) {
-                state.file_error = Some(error.to_string());
-                state.file = None;
-            }
+        if let Some(file) = state.file.as_mut()
+            && let Err(error) = append(file, &entry)
+        {
+            state.file_error = Some(error.to_string());
+            state.file = None;
         }
 
         let bytes = entry_size(&entry);
@@ -390,10 +390,11 @@ mod tests {
         assert!(entries
             .iter()
             .all(|entry| !entry.text.contains("\"marker\":0") && !entry.text.contains("second")));
-        assert!(log
-            .snapshot()
-            .iter()
-            .all(|entry| entry.direction != RawDirection::Spawn));
+        assert!(
+            log.snapshot()
+                .iter()
+                .all(|entry| entry.direction != RawDirection::Spawn)
+        );
     }
 
     #[test]

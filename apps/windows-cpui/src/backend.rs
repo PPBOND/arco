@@ -39,7 +39,7 @@ fn trace_lifecycle(enabled: bool, phase: &str, started: Option<Instant>) {
 }
 
 enum Socket {
-    Web(WebSocket),
+    Web(Box<WebSocket>),
     Desktop(arco_core::server::DesktopConnection),
     #[cfg(test)]
     Channel {
@@ -107,9 +107,9 @@ impl Reply {
         })
     }
 
-    fn snapshot(self) -> Result<ThreadOpenResult> {
+    fn snapshot(self) -> Result<Box<ThreadOpenResult>> {
         match self {
-            Self::Desktop(DesktopReply::Opened(_, snapshot)) => Ok(*snapshot),
+            Self::Desktop(DesktopReply::Opened(_, snapshot)) => Ok(snapshot),
             reply => reply.result(),
         }
     }
@@ -197,7 +197,7 @@ impl Endpoint {
                     tokio_tungstenite::connect_async(url),
                 )
                 .await??;
-                Ok((Socket::Web(socket), session.clone()))
+                Ok((Socket::Web(Box::new(socket)), session.clone()))
             }
             Self::Desktop(connector) => {
                 let socket = connector.connect();
@@ -227,14 +227,25 @@ pub enum Update {
     Language(Option<String>),
     Notify(arco_proto::rpc::NotifyParams),
     More(Vec<ThreadSummary>, Option<String>, bool),
-    Opened(u64, ThreadOpenResult),
+    Opened(u64, Box<ThreadOpenResult>),
     Earlier(u64, ThreadItemsResult),
-    Event(ServerEvent),
+    Event(Arc<ServerEvent>),
     Deltas(mail::Deltas),
     Failed(String),
     Stopped(String),
     Reply(u64, Value),
     Rejected(u64, String, String),
+}
+
+impl Update {
+    pub(crate) fn event(event: ServerEvent) -> Self {
+        Self::Event(Arc::new(event))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn opened(generation: u64, page: ThreadOpenResult) -> Self {
+        Self::Opened(generation, Box::new(page))
+    }
 }
 
 struct Mailbox {
@@ -340,7 +351,7 @@ impl Backend {
                     .enable_all()
                     .build()
                     .map_err(anyhow::Error::from)
-                    .and_then(|runtime| {
+                    .map(|runtime| {
                         let running = Instant::now();
                         runtime.block_on(async {
                             let service = async {
@@ -357,12 +368,11 @@ impl Backend {
                         trace_lifecycle(trace, "backend-runtime-drop-begin", None);
                         drop(runtime);
                         trace_lifecycle(trace, "backend-runtime-drop-end", Some(dropping));
-                        Ok(())
                     });
-                if let Err(e) = result {
-                    if mailbox.tx.startup_error(format!("{e:#}")) {
-                        mailbox.scheduled.store(true, Ordering::Release);
-                    }
+                if let Err(e) = result
+                    && mailbox.tx.startup_error(format!("{e:#}"))
+                {
+                    mailbox.scheduled.store(true, Ordering::Release);
                 }
                 mailbox.waker.wake();
             })
@@ -797,9 +807,7 @@ impl Client<'_> {
         match frame {
             Received::Reply(reply) => Some(reply),
             Received::Event(event) => {
-                self.mailbox
-                    .post(Update::Event(Arc::unwrap_or_clone(event)))
-                    .await;
+                self.mailbox.post(Update::Event(event)).await;
                 None
             }
             Received::Other => None,
@@ -850,21 +858,19 @@ impl Client<'_> {
                     }};
                     if let Some(reply)=self.deliver(packet).await {
                         let Some((command,_))=reply.id().and_then(|id|pending.remove(&id)) else {
-                            if let Some(thread)=reply.opened_thread() {
-                                if let Err(error)=self.close_unwanted(&thread).await {
+                            if let Some(thread)=reply.opened_thread()
+                                && let Err(error)=self.close_unwanted(&thread).await {
                                     for (_, (command,_)) in pending.drain(){self.reject(command,"delivery_unknown",&format!("{error:#}")).await;}
                                     return Err(error);
                                 }
-                            }
                             continue;
                         };
-                        if let Some(thread)=open_target(&command) {
-                            if let Err(error)=self.close_unwanted(thread).await {
+                        if let Some(thread)=open_target(&command)
+                            && let Err(error)=self.close_unwanted(thread).await {
                                 self.reject(command,"delivery_unknown",&format!("{error:#}")).await;
                                 for (_, (command,_)) in pending.drain(){self.reject(command,"delivery_unknown",&format!("{error:#}")).await;}
                                 return Err(error);
                             }
-                        }
                         if let Some(error)=reply.error(){
                             self.reject(command,&error.code,&error.message).await;
                         }else {
@@ -915,7 +921,7 @@ impl Client<'_> {
                     pending.insert(id,(command,std::time::Instant::now()+std::time::Duration::from_secs(timeout)));
                     if let Err(error)=self.socket.send(Message::Text(json!({"id":id,"method":method,"params":params}).to_string().into())).await {
                         for (_, (command,_)) in pending.drain(){self.reject(command,"delivery_unknown",&format!("{error:#}")).await;}
-                        return Err(error.into());
+                        return Err(error);
                     }
                 }
                 _=deadlines.tick()=>{
@@ -1940,7 +1946,7 @@ mod tests {
             .await
             .unwrap();
         let mut client = Client {
-            socket: Socket::Web(socket),
+            socket: Socket::Web(Box::new(socket)),
             mailbox: &mailbox,
             next: 0,
             desired: Default::default(),
@@ -1954,7 +1960,11 @@ mod tests {
                     for update in received.try_iter() {
                         match update {
                             Update::Reply(id, _) => replies.push(id),
-                            Update::Event(ServerEvent::AppResync {}) => event = true,
+                            Update::Event(value)
+                                if matches!(&*value, ServerEvent::AppResync {}) =>
+                            {
+                                event = true
+                            }
                             _ => {}
                         }
                     }
@@ -2013,9 +2023,7 @@ mod tests {
                             }
                             Update::Reply(1, value) => projects = Some(value),
                             Update::Rejected(2, code, _) => rejected = Some(code),
-                            Update::Event(ServerEvent::AppNavigate { thread_id }) => {
-                                navigated = thread_id == "typed"
-                            }
+                            Update::Event(value) if matches!(&*value, ServerEvent::AppNavigate { thread_id } if thread_id == "typed") => navigated = true,
                             _ => {}
                         }
                     }

@@ -1107,7 +1107,7 @@ fn long_content_stays_inside_narrow_panels() {
             ("child", Block::TurnEnd),
             ("load-error", Block::TurnEnd),
             ("terminal", Block::TurnEnd),
-            ("reply", Block::Paragraph(vec![run(&long)], 14.)),
+            ("reply", Block::Paragraph(vec![run(&long)].into(), 14.)),
             (
                 "inline",
                 Block::Paragraph(
@@ -1117,14 +1117,15 @@ fn long_content_stays_inside_narrow_panels() {
                             code: true,
                             ..run(&long)
                         },
-                    ],
+                    ]
+                    .into(),
                     14.,
                 ),
             ),
             ("code", Block::Highlighted(vec![run(&long)])),
             (
                 "table",
-                Block::Table(vec![vec![run(&long)], vec![run("boundary")]], false),
+                Block::Table(vec![vec![run(&long)], vec![run("boundary")]].into(), false),
             ),
             ("live", Block::Live(long.clone())),
             (
@@ -1137,7 +1138,8 @@ fn long_content_stays_inside_narrow_panels() {
                             ..run(&math)
                         },
                         run(" end"),
-                    ],
+                    ]
+                    .into(),
                     14.,
                 ),
             ),

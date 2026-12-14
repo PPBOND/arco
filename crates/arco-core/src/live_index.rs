@@ -5,7 +5,7 @@ use std::{
 
 use arco_proto::{ContentBlock, Item, ItemKind, ThreadSummary, ToolKind, ToolStatus};
 
-use crate::links::{background_shell, shell_reference, Call, IndexedMessage, Projection};
+use crate::links::{Call, IndexedMessage, Projection, background_shell, shell_reference};
 
 #[derive(Default)]
 pub(crate) struct Pending {
@@ -297,12 +297,12 @@ impl Cache {
         if let Some(shell) = self.receipts.remove(index) {
             shells.insert(shell);
         }
-        if let ItemKind::ToolCall(tool) = &item.kind {
-            if let Some(shell) = shell_reference(tool) {
-                shells.insert(shell.to_owned());
-                reads.push((index, shell.to_owned(), tool.clone()));
-                return;
-            }
+        if let ItemKind::ToolCall(tool) = &item.kind
+            && let Some(shell) = shell_reference(tool)
+        {
+            shells.insert(shell.to_owned());
+            reads.push((index, shell.to_owned(), tool.clone()));
+            return;
         }
         if let Some(tool) = Tool::from(&item.kind) {
             self.changed_calls.insert(tool.call.clone());

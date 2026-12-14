@@ -105,7 +105,7 @@ impl Capture {
                 .bytes()
                 .take_while(|byte| *byte == b' ' || *byte == b'\t')
                 .count();
-            mark + spaces.min(4).max(1)
+            mark + spaces.clamp(1, 4)
         };
         let token = marker[..token_end.min(marker.len())].to_owned();
         let at = column(&text[line..start + leading]);
@@ -149,12 +149,12 @@ impl Capture {
         };
         let end = range.end.min(text.len());
         let body = text[code.start.min(end)..end].trim_end_matches(['\n', '\r']);
-        if let Some((_, last)) = body.rsplit_once('\n') {
-            if super::container_fence(last).is_some_and(|(kind, count, empty)| {
+        if let Some((_, last)) = body.rsplit_once('\n')
+            && super::container_fence(last).is_some_and(|(kind, count, empty)| {
                 empty && kind == code.fence.0 && count >= code.fence.1
-            }) {
-                self.code = None;
-            }
+            })
+        {
+            self.code = None;
         }
     }
     pub(super) fn table(&mut self, text: &str, start: usize) {
@@ -240,145 +240,6 @@ impl Capture {
         {
             self.context.candidate = Some(format!("{raw}\n"));
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    fn context(source: &str) -> Context {
-        let (blocks, capture) = super::super::markdown_stream(source);
-        capture.finish(&blocks)
-    }
-    fn paragraph(block: &Block) -> String {
-        match block.content() {
-            Block::Paragraph(runs, _) | Block::Highlighted(runs) => {
-                runs.iter().map(|run| run.text.as_str()).collect()
-            }
-            _ => panic!("Expected projected text"),
-        }
-    }
-
-    #[test]
-    fn context_stubs_preserve_empty_items_lazy_continuations_and_ordered_counter_width_changes() {
-        let mut zero = self::context("0. First\n");
-        let id = match zero.path[0] {
-            Indent::List { id, item: 0, .. } => id,
-            _ => panic!("Ordered zero is valid"),
-        };
-        for expected in 1..3 {
-            let (blocks, _, _) = zero.project("99. Next\n").unwrap();
-            assert!(
-                matches!(zero.path[0], Indent::List { id: actual, item, .. } if actual == id && item == expected)
-            );
-            assert_eq!(
-                blocks[0].markup().unwrap().markers[0].kind,
-                MarkerKind::Ordered(expected)
-            );
-        }
-        let mut context = context("9. First\n");
-        for expected in 10..14 {
-            let (blocks, work, replace) = context.project("99. Next\n").unwrap();
-            assert!(!replace && work < 512);
-            assert_eq!(blocks.len(), 1);
-            assert_eq!(paragraph(&blocks[0]), "Next");
-            assert_eq!(
-                blocks[0].markup().unwrap().markers[0].kind,
-                MarkerKind::Ordered(expected)
-            );
-            let (blocks, _, _) = context.project("   continuation 中文\n").unwrap();
-            assert_eq!(paragraph(&blocks[0]), "continuation 中文");
-            assert!(blocks[0].markup().unwrap().markers.is_empty());
-        }
-        let (blocks, _, _) = context.project("99.\n").unwrap();
-        assert_eq!(blocks.len(), 1);
-        assert_eq!(paragraph(&blocks[0]), "");
-        assert_eq!(
-            blocks[0].markup().unwrap().markers[0].kind,
-            MarkerKind::Ordered(14)
-        );
-        assert!(
-            blocks
-                .iter()
-                .all(|block| !paragraph(block).contains("context"))
-        );
-    }
-
-    #[test]
-    fn long_fence_semantics_and_context_limits_are_preserved_without_shortening_the_fence() {
-        let mut oversized = self::context(&format!("> ```{}\n", "language".repeat(1024)));
-        assert!(oversized.project("> body\n").is_none());
-        let fence = "`".repeat(1000);
-        let mut context = context(&format!("> {fence}rust\n"));
-        let (blocks, _, _) = context
-            .project(&format!("> {}\n", "`".repeat(400)))
-            .unwrap();
-        assert!(
-            blocks
-                .iter()
-                .all(|block| !matches!(block.content(), Block::CodeEnd))
-        );
-        assert!(
-            blocks
-                .iter()
-                .any(|block| matches!(block.content(), Block::Highlighted(..)))
-        );
-        let (blocks, _, _) = context.project(&format!("> {fence}\n")).unwrap();
-        assert_eq!(
-            blocks
-                .iter()
-                .filter(|block| matches!(block.content(), Block::CodeEnd))
-                .count(),
-            1
-        );
-        let mut context = self::context(&format!("{}deep\n", "> ".repeat(MAX_DEPTH + 1)));
-        assert!(context.project("> tail\n").is_none());
-        let mut context = self::context(">     first indented\n");
-        let (blocks, _, _) = context.project(">     second indented\n").unwrap();
-        assert_eq!(blocks.len(), 1);
-        assert!(matches!(blocks[0].content(), Block::Highlighted(..)));
-        assert_eq!(paragraph(&blocks[0]), "second indented");
-        let (blocks, _, _) = context.project("> outside code\n").unwrap();
-        assert!(matches!(blocks[0].content(), Block::CodeEnd));
-        assert_eq!(paragraph(&blocks[1]), "outside code");
-    }
-
-    #[test]
-    fn canonical_snapshot_replaces_the_provisional_table_basis_without_reappending_old_cells() {
-        let mut context = context("> paragraph\n");
-        let (_, _, replace) = context.project("> | A | B |\n").unwrap();
-        assert!(!replace);
-        let (header, _, replace) = context.project("> | --- | --- |\n").unwrap();
-        assert!(replace && header.len() == 1);
-        assert!(matches!(header[0].content(), Block::Table(_, true)));
-        let (body, _, _) = context.project("> | first | last |\n").unwrap();
-        assert!(
-            !header[0]
-                .markup()
-                .unwrap()
-                .table
-                .as_ref()
-                .unwrap()
-                .is_last()
-        );
-        assert!(body[0].markup().unwrap().table.as_ref().unwrap().is_last());
-        context = self::context("> | A | B |\n> | --- | --- |\n> | first | last |\n");
-        let (next, _, _) = context.project("> | second | final |\n").unwrap();
-        assert_eq!(next.len(), 1);
-        assert!(next[0].markup().unwrap().table.as_ref().unwrap().is_last());
-        let last = next[0].markup().unwrap().table.clone().unwrap();
-        let (_, _, _) = context.project(">\n").unwrap();
-        let (outside, _, _) = context.project("> outside | prose\n").unwrap();
-        assert!(matches!(outside[0].content(), Block::Paragraph(..)));
-        assert_eq!(paragraph(&outside[0]), "outside | prose");
-        assert!(last.is_last());
-        let mut context =
-            self::context("1. Lead\n\n   | A | B |\n   | --- | --- |\n   | first | last |\n");
-        let last = context.table.clone().unwrap();
-        context.project("\n").unwrap();
-        let (outside, _, _) = context.project("   outside | prose\n").unwrap();
-        assert!(matches!(outside[0].content(), Block::Paragraph(..)));
-        assert!(last.is_last());
     }
 }
 
@@ -591,10 +452,10 @@ impl Context {
             .map(|(at, frame)| ((frame.column, frame.token.as_str()), (frame.id, at)))
             .collect();
         for frame in &capture.context.frames {
-            if frame.source < cutoff {
-                if let Some(old) = previous.get(&(frame.column, frame.token.as_str())) {
-                    mapping.insert(frame.id, *old);
-                }
+            if frame.source < cutoff
+                && let Some(old) = previous.get(&(frame.column, frame.token.as_str()))
+            {
+                mapping.insert(frame.id, *old);
             }
         }
         drop(previous);
@@ -609,16 +470,15 @@ impl Context {
                     (self.next_id, usize::MAX)
                 });
                 *id = mapped;
-                if let Indent::List { item, .. } = entry {
-                    if let Some(Indent::List {
+                if let Indent::List { item, .. } = entry
+                    && let Some(Indent::List {
                         item: current,
                         ordered,
                         ..
                     }) = self.path.get(old)
-                    {
-                        let seed = if *ordered { self.frames[old].seed } else { 1 };
-                        *item = current.saturating_add(item.saturating_sub(seed));
-                    }
+                {
+                    let seed = if *ordered { self.frames[old].seed } else { 1 };
+                    *item = current.saturating_add(item.saturating_sub(seed));
                 }
             }
         };
@@ -643,10 +503,9 @@ impl Context {
                         Some(Indent::List { item: old, .. }),
                         Some(Indent::List { item: new, .. }),
                     ) = (before.get(marker.path), layout.path.get(marker.path))
+                        && let MarkerKind::Ordered(value) = &mut marker.kind
                     {
-                        if let MarkerKind::Ordered(value) = &mut marker.kind {
-                            *value = value.saturating_add(new.saturating_sub(*old));
-                        }
+                        *value = value.saturating_add(new.saturating_sub(*old));
                     }
                 }
                 layout.continuing = self
@@ -694,14 +553,13 @@ impl Context {
         capture.context.next_id = self.next_id;
         capture.context.blank = super::container_blank(raw);
         capture.context.table = blocks.iter().rev().find_map(crate::document_table::layout);
-        if let Some(table) = &self.table {
-            if blocks
+        if let Some(table) = &self.table
+            && blocks
                 .iter()
                 .any(|block| matches!(block.content(), Block::Table(_, false)))
-            {
-                crate::document_table::append(table, &mut blocks);
-                capture.context.table = Some(table.clone());
-            }
+        {
+            crate::document_table::append(table, &mut blocks);
+            capture.context.table = Some(table.clone());
         }
         if capture.context.code.is_none()
             && !blocks
@@ -768,23 +626,27 @@ impl Context {
         self.candidate = None;
         let table = self.table.take();
         let (mut blocks, work, _) = self.project(&source)?;
+        if let Some(first) = blocks.first_mut() {
+            let run = match first.content_mut() {
+                Block::Paragraph(runs, _) => runs.first_mut(),
+                Block::Highlighted(runs) => runs.first_mut(),
+                Block::Table(cells, _) => std::sync::Arc::make_mut(cells)
+                    .first_mut()
+                    .and_then(|cell| cell.first_mut()),
+                _ => None,
+            };
+            if let Some(run) = run
+                && run.text.starts_with('x')
+            {
+                run.text.remove(0);
+            }
+            first.ensure_markup().join_previous = true;
+        }
+        // Strip the parser prefix before sharing the cells with the copy action.
         if let Some(table) = &table {
             crate::document_table::provisional(table, &mut blocks);
         }
         self.table = table;
-        if let Some(first) = blocks.first_mut() {
-            let runs = match first.content_mut() {
-                Block::Paragraph(runs, _) | Block::Highlighted(runs) => Some(runs),
-                Block::Table(cells, _) => cells.first_mut(),
-                _ => None,
-            };
-            if let Some(run) = runs.and_then(|runs| runs.first_mut()) {
-                if run.text.starts_with('x') {
-                    run.text.remove(0);
-                }
-            }
-            first.ensure_markup().join_previous = true;
-        }
         Some((blocks, work, false))
     }
 
@@ -838,5 +700,143 @@ impl Context {
             return Some("");
         }
         raw.strip_prefix(&continuation)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn context(source: &str) -> Context {
+        let (blocks, capture) = super::super::markdown_stream(source);
+        capture.finish(&blocks)
+    }
+    fn paragraph(block: &Block) -> String {
+        match block.content() {
+            Block::Paragraph(runs, _) => runs.iter().map(|run| run.text.as_str()).collect(),
+            Block::Highlighted(runs) => runs.iter().map(|run| run.text.as_str()).collect(),
+            _ => panic!("Expected projected text"),
+        }
+    }
+
+    #[test]
+    fn context_stubs_preserve_empty_items_lazy_continuations_and_ordered_counter_width_changes() {
+        let mut zero = self::context("0. First\n");
+        let id = match zero.path[0] {
+            Indent::List { id, item: 0, .. } => id,
+            _ => panic!("Ordered zero is valid"),
+        };
+        for expected in 1..3 {
+            let (blocks, _, _) = zero.project("99. Next\n").unwrap();
+            assert!(
+                matches!(zero.path[0], Indent::List { id: actual, item, .. } if actual == id && item == expected)
+            );
+            assert_eq!(
+                blocks[0].markup().unwrap().markers[0].kind,
+                MarkerKind::Ordered(expected)
+            );
+        }
+        let mut context = context("9. First\n");
+        for expected in 10..14 {
+            let (blocks, work, replace) = context.project("99. Next\n").unwrap();
+            assert!(!replace && work < 512);
+            assert_eq!(blocks.len(), 1);
+            assert_eq!(paragraph(&blocks[0]), "Next");
+            assert_eq!(
+                blocks[0].markup().unwrap().markers[0].kind,
+                MarkerKind::Ordered(expected)
+            );
+            let (blocks, _, _) = context.project("   continuation 中文\n").unwrap();
+            assert_eq!(paragraph(&blocks[0]), "continuation 中文");
+            assert!(blocks[0].markup().unwrap().markers.is_empty());
+        }
+        let (blocks, _, _) = context.project("99.\n").unwrap();
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(paragraph(&blocks[0]), "");
+        assert_eq!(
+            blocks[0].markup().unwrap().markers[0].kind,
+            MarkerKind::Ordered(14)
+        );
+        assert!(
+            blocks
+                .iter()
+                .all(|block| !paragraph(block).contains("context"))
+        );
+    }
+
+    #[test]
+    fn long_fence_semantics_and_context_limits_are_preserved_without_shortening_the_fence() {
+        let mut oversized = self::context(&format!("> ```{}\n", "language".repeat(1024)));
+        assert!(oversized.project("> body\n").is_none());
+        let fence = "`".repeat(1000);
+        let mut context = context(&format!("> {fence}rust\n"));
+        let (blocks, _, _) = context
+            .project(&format!("> {}\n", "`".repeat(400)))
+            .unwrap();
+        assert!(
+            blocks
+                .iter()
+                .all(|block| !matches!(block.content(), Block::CodeEnd))
+        );
+        assert!(
+            blocks
+                .iter()
+                .any(|block| matches!(block.content(), Block::Highlighted(..)))
+        );
+        let (blocks, _, _) = context.project(&format!("> {fence}\n")).unwrap();
+        assert_eq!(
+            blocks
+                .iter()
+                .filter(|block| matches!(block.content(), Block::CodeEnd))
+                .count(),
+            1
+        );
+        let mut context = self::context(&format!("{}deep\n", "> ".repeat(MAX_DEPTH + 1)));
+        assert!(context.project("> tail\n").is_none());
+        let mut context = self::context(">     first indented\n");
+        let (blocks, _, _) = context.project(">     second indented\n").unwrap();
+        assert_eq!(blocks.len(), 1);
+        assert!(matches!(blocks[0].content(), Block::Highlighted(..)));
+        assert_eq!(paragraph(&blocks[0]), "second indented");
+        let (blocks, _, _) = context.project("> outside code\n").unwrap();
+        assert!(matches!(blocks[0].content(), Block::CodeEnd));
+        assert_eq!(paragraph(&blocks[1]), "outside code");
+    }
+
+    #[test]
+    fn canonical_snapshot_replaces_the_provisional_table_basis_without_reappending_old_cells() {
+        let mut context = context("> paragraph\n");
+        let (_, _, replace) = context.project("> | A | B |\n").unwrap();
+        assert!(!replace);
+        let (header, _, replace) = context.project("> | --- | --- |\n").unwrap();
+        assert!(replace && header.len() == 1);
+        assert!(matches!(header[0].content(), Block::Table(_, true)));
+        let (body, _, _) = context.project("> | first | last |\n").unwrap();
+        assert!(
+            !header[0]
+                .markup()
+                .unwrap()
+                .table
+                .as_ref()
+                .unwrap()
+                .is_last()
+        );
+        assert!(body[0].markup().unwrap().table.as_ref().unwrap().is_last());
+        context = self::context("> | A | B |\n> | --- | --- |\n> | first | last |\n");
+        let (next, _, _) = context.project("> | second | final |\n").unwrap();
+        assert_eq!(next.len(), 1);
+        assert!(next[0].markup().unwrap().table.as_ref().unwrap().is_last());
+        let last = next[0].markup().unwrap().table.clone().unwrap();
+        let (_, _, _) = context.project(">\n").unwrap();
+        let (outside, _, _) = context.project("> outside | prose\n").unwrap();
+        assert!(matches!(outside[0].content(), Block::Paragraph(..)));
+        assert_eq!(paragraph(&outside[0]), "outside | prose");
+        assert!(last.is_last());
+        let mut context =
+            self::context("1. Lead\n\n   | A | B |\n   | --- | --- |\n   | first | last |\n");
+        let last = context.table.clone().unwrap();
+        context.project("\n").unwrap();
+        let (outside, _, _) = context.project("   outside | prose\n").unwrap();
+        assert!(matches!(outside[0].content(), Block::Paragraph(..)));
+        assert!(last.is_last());
     }
 }

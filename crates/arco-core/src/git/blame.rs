@@ -17,15 +17,15 @@ use std::{
 use arco_agent_api::Result;
 use arco_proto::rpc::{GitBlameRange, GitBlameResult};
 use gix::{
+    ObjectId,
     blame::{BlameRanges, Start},
     bstr::{BStr, BString, ByteSlice},
     config::tree::Core,
-    objs::{tree::EntryMode, Find},
+    objs::{Find, tree::EntryMode},
     worktree::stack::state::attributes::Source as AttributeSource,
-    ObjectId,
 };
 
-use super::{bstr, is_binary, lines, rename, summary, Repo};
+use super::{Repo, bstr, is_binary, lines, rename, summary};
 use crate::{
     bad_request, internal,
     workspace::{self, review::fingerprint},
@@ -151,9 +151,8 @@ impl File {
 /// index, and `core.autocrlf`; configured filter drivers are external commands and never run.
 fn to_git(git: &gix::Repository, path: &str, raw: Vec<u8>, staged: &Staged) -> Result<Vec<u8>> {
     use gix::filter::plumbing::{
-        eol,
-        pipeline::{convert::ToGitOutcome, CrlfRoundTripCheck, Options},
-        Pipeline,
+        Pipeline, eol,
+        pipeline::{CrlfRoundTripCheck, Options, convert::ToGitOutcome},
     };
     let config = git.config_snapshot();
     let auto_crlf = match config.string("core.autocrlf") {
@@ -279,20 +278,19 @@ impl Cached {
                 }
                 let source_line = entry.source_start + (first - entry.start) + 1;
                 let commit = entry.commit.map(|id| id.to_string());
-                if let Some(id) = entry.commit {
-                    if seen.insert(id) {
-                        commits.push(id);
-                    }
+                if let Some(id) = entry.commit
+                    && seen.insert(id)
+                {
+                    commits.push(id);
                 }
-                if let Some(previous) = result.ranges.last_mut() {
-                    if previous.commit == commit
-                        && previous.source_path == entry.source_path
-                        && previous.start_line + previous.line_count == first + 1
-                        && previous.source_line + previous.line_count == source_line
-                    {
-                        previous.line_count += last - first;
-                        continue;
-                    }
+                if let Some(previous) = result.ranges.last_mut()
+                    && previous.commit == commit
+                    && previous.source_path == entry.source_path
+                    && previous.start_line + previous.line_count == first + 1
+                    && previous.source_line + previous.line_count == source_line
+                {
+                    previous.line_count += last - first;
+                    continue;
                 }
                 result.ranges.push(GitBlameRange {
                     start_line: first + 1,

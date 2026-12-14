@@ -112,7 +112,7 @@ arco serve --open
 
 ## 소스에서 빌드
 
-[Windows x64 · CPUI](../../apps/windows-cpui/README.md#build-from-source) · Rust 1.99+ · Node.js 24 · pnpm 10 · Git
+[Windows x64 · CPUI](../../apps/windows-cpui/README.md#build-from-source) · Rust 1.100+ · Node.js 24 · pnpm 10 · Git
 
 ```sh
 node apps/windows-cpui/prepare-sdk.mjs
@@ -121,7 +121,7 @@ pnpm --dir apps/web build
 cargo build --locked --release --target x86_64-pc-windows-gnu -p arco-desktop
 ```
 
-[CLI](../../crates/arco-cli) · Rust 1.91+
+[CLI](../../crates/arco-cli) · Rust 1.100+
 
 ```sh
 cargo build --locked --release -p arco-cli --features claude,codex,acp,antigravity-store

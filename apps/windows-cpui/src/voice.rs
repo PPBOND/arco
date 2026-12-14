@@ -241,10 +241,8 @@ impl Conversation {
                     worker_level.store(segmenter.level.to_bits(), Ordering::Relaxed);
                 }
                 cpui::audio::Event::Stopped { cancelled, result } => {
-                    if !cancelled {
-                        if let Some(chunks) = segmenter.finish() {
-                            keep = publish(chunks);
-                        }
+                    if !cancelled && let Some(chunks) = segmenter.finish() {
+                        keep = publish(chunks);
                     }
                     let mut state = worker_state.lock().unwrap();
                     state.ended = true;
@@ -587,16 +585,17 @@ impl Conversation {
                 self.release_voice();
             }
         }
-        if self.voice.session.is_some() && ui.take_key(Key::Escape) {
-            if let Some(s) = &mut self.voice.session {
-                if s.stopping && matches!(s.stage, Some(Stage::Cleanup(_))) {
-                    let Some(Stage::Cleanup(raw)) = s.stage.take() else {
-                        unreachable!()
-                    };
-                    s.insert = Some(raw);
-                } else {
-                    self.cancel_voice();
-                }
+        if self.voice.session.is_some()
+            && ui.take_key(Key::Escape)
+            && let Some(s) = &mut self.voice.session
+        {
+            if s.stopping && matches!(s.stage, Some(Stage::Cleanup(_))) {
+                let Some(Stage::Cleanup(raw)) = s.stage.take() else {
+                    unreachable!()
+                };
+                s.insert = Some(raw);
+            } else {
+                self.cancel_voice();
             }
         }
         if ui.take_key_event(Shortcut::command('m').shift(), true) == Some(false)

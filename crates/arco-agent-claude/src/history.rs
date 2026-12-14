@@ -8,14 +8,14 @@ use std::{
 };
 
 use arco_agent_api::{AgentError, ItemDraft, Result, SessionEvent, SessionRecord, Transcript};
-use arco_proto::{rpc::ErrorCode, ContentBlock, ThreadSource, ThreadUsage, TokenUsage};
+use arco_proto::{ContentBlock, ThreadSource, ThreadUsage, TokenUsage, rpc::ErrorCode};
 use memchr::memmem;
 use serde::Deserialize;
 use serde_json::Value;
 
 use crate::{
     bad_request,
-    events::{injected_user, synthetic_user, timestamp, user_content, Timeline},
+    events::{Timeline, injected_user, synthetic_user, timestamp, user_content},
     io_error,
     session::{accumulate_usage, add_tokens, token_usage},
     string,
@@ -93,13 +93,12 @@ pub(crate) fn original_cwd(root: &Path, id: &str) -> Result<Option<PathBuf>> {
     scan(file, |line| {
         if has_type(line, |kind| {
             kind == b"relocated" || cwd.is_none() && matches!(kind, b"user" | b"assistant")
-        }) {
-            if let Ok(row) = serde_json::from_slice::<Value>(line) {
-                if let Some(path) = string(&row, "relocatedCwd") {
-                    cwd = Some(path.into());
-                } else if cwd.is_none() && row["isSidechain"] != true {
-                    cwd = string(&row, "cwd").map(PathBuf::from);
-                }
+        }) && let Ok(row) = serde_json::from_slice::<Value>(line)
+        {
+            if let Some(path) = string(&row, "relocatedCwd") {
+                cwd = Some(path.into());
+            } else if cwd.is_none() && row["isSidechain"] != true {
+                cwd = string(&row, "cwd").map(PathBuf::from);
             }
         }
     })
@@ -580,10 +579,9 @@ impl HistoryTranscript {
                         | b"agent-name"
                         | b"agent-color"
                 )
-            }) {
-                if let Ok(row) = serde_json::from_slice::<Value>(line) {
-                    arco_agent_api::drift::report("claude", "history row", string(&row, "type"));
-                }
+            }) && let Ok(row) = serde_json::from_slice::<Value>(line)
+            {
+                arco_agent_api::drift::report("claude", "history row", string(&row, "type"));
             }
             return;
         }
@@ -681,10 +679,10 @@ impl HistoryTranscript {
             return;
         };
         for result in row["message"]["content"].as_array().into_iter().flatten() {
-            if result["type"] == "tool_result" {
-                if let Some(call) = string(result, "tool_use_id") {
-                    self.agent_calls.insert(agent.into(), call.into());
-                }
+            if result["type"] == "tool_result"
+                && let Some(call) = string(result, "tool_use_id")
+            {
+                self.agent_calls.insert(agent.into(), call.into());
             }
         }
     }
@@ -1360,10 +1358,12 @@ mod tests {
         rows.extend([cut("three"), cut("two")]);
         let transcript = read_rows(&rows);
         assert_eq!(texts(&transcript), ["First", "First answer"]);
-        assert!(!transcript
-            .items
-            .iter()
-            .any(|item| matches!(item.kind, ItemKind::Notice { .. })));
+        assert!(
+            !transcript
+                .items
+                .iter()
+                .any(|item| matches!(item.kind, ItemKind::Notice { .. }))
+        );
         assert_eq!(transcript.usage.total.as_ref().unwrap().input, Some(30));
         assert_eq!(transcript.usage.last_turn.unwrap().input, Some(10));
 
@@ -1453,10 +1453,12 @@ mod tests {
         .unwrap();
         let transcript = read_checked(root.path(), id);
         assert_eq!(texts(&transcript), ["First", "First answer"]);
-        assert!(!transcript
-            .items
-            .iter()
-            .any(|item| matches!(item.kind, ItemKind::ToolCall(_))));
+        assert!(
+            !transcript
+                .items
+                .iter()
+                .any(|item| matches!(item.kind, ItemKind::ToolCall(_)))
+        );
         assert!(was_rewound(root.path(), id, "two").unwrap());
         assert!(!was_rewound(root.path(), id, "one").unwrap());
         assert_eq!(latest_user_rows(root.path(), id).unwrap(), ["one"]);
@@ -1714,10 +1716,12 @@ mod tests {
         assert_eq!(record.created_at, Some(start));
         assert_eq!(record.source, ThreadSource::Desktop);
         let transcript = read_checked(root.path(), id);
-        assert!(!transcript
-            .items
-            .iter()
-            .any(|item| matches!(&item.kind, ItemKind::Reasoning { .. })));
+        assert!(
+            !transcript
+                .items
+                .iter()
+                .any(|item| matches!(&item.kind, ItemKind::Reasoning { .. }))
+        );
         assert!(transcript.items.iter().any(
             |item| matches!(&item.kind, ItemKind::AgentMessage { text, .. } if text == "Pear.")
         ));

@@ -25,7 +25,7 @@ notify = "8.2"
 rusqlite = { version = "0.43", default-features = false, features = ["bundled", "cache", "hooks", "fallible_uint"] }
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
-sha2 = "0.10"
+sha2 = { version = "0.11", default-features = false }
 subtle = "2"
 tempfile = "3"
 tokio = { version = "1", features = ["fs", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
@@ -46,6 +46,7 @@ reqwest = { version = "0.13", default-features = false, features = ["stream", "m
 memchr = "2.8.3"
 arc-swap = "1.7.1"
 regex = "1.13.2"
+faster-hex = { version = "0.10.1", default-features = false, features = ["alloc"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }
@@ -57,7 +58,7 @@ harness = false
 
 [target."cfg(windows)".dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_LibraryLoader", "Win32_System_Threading"] }
-winreg = { version = "0.55", optional = true }
+winreg = { version = "0.56", optional = true }
 
 [target."cfg(unix)".dependencies]
 libc = "0.2"

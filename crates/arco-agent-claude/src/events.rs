@@ -8,7 +8,7 @@ use arco_proto::{
     ContentBlock, ItemKind, NoticeLevel, StopReason, ToolCall, ToolContent, ToolKind, ToolLocation,
     ToolStatus,
 };
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 
 use crate::string;
 
@@ -158,17 +158,17 @@ impl Timeline {
                     .filter(|block| block.emitted)
                     .map(|block| block.draft);
                 if let Some(mut kind) = text_kind(block, false) {
-                    if let ItemKind::Reasoning { text, .. } = &mut kind {
-                        if text.trim().is_empty() {
-                            let Some(ItemDraft {
-                                kind: ItemKind::Reasoning { text: streamed, .. },
-                                ..
-                            }) = &partial
-                            else {
-                                continue;
-                            };
-                            text.clone_from(streamed);
-                        }
+                    if let ItemKind::Reasoning { text, .. } = &mut kind
+                        && text.trim().is_empty()
+                    {
+                        let Some(ItemDraft {
+                            kind: ItemKind::Reasoning { text: streamed, .. },
+                            ..
+                        }) = &partial
+                        else {
+                            continue;
+                        };
+                        text.clone_from(streamed);
                     }
                     let mut draft = partial.unwrap_or_else(|| {
                         self.draft(format!("{message_id}:{block_index}"), ts, kind.clone())
@@ -220,10 +220,10 @@ impl Timeline {
         let event = &row["event"];
         if event["type"] == "message_start" {
             if let Some(message) = string(&event["message"], "id") {
-                if self.historical {
-                    if let Some(previous) = self.streams.remove(&parent_key) {
-                        self.finish_stream(previous, parent, events);
-                    }
+                if self.historical
+                    && let Some(previous) = self.streams.remove(&parent_key)
+                {
+                    self.finish_stream(previous, parent, events);
                 }
                 self.streams.insert(
                     parent_key,
@@ -623,25 +623,24 @@ impl Timeline {
         let Some(id) = string(block, "id").filter(|id| Some(*id) != parent) else {
             return;
         };
-        if self.historical {
-            if let Some(previous) = self
+        if self.historical
+            && let Some(previous) = self
                 .calls
                 .get(id)
                 .filter(|call| call.parent.as_deref() != parent)
                 .map(|call| call.parent.clone())
-            {
-                let Some(snapshot) = self.history_snapshot(id) else {
-                    return;
-                };
-                if let Some(parent) = previous {
-                    if let Some(call) = self.calls.get_mut(&parent) {
-                        if let Some(position) = call.positions.get(id) {
-                            call.children[*position] = snapshot;
-                        }
-                    }
-                } else {
-                    events.push(SessionEvent::Item(snapshot));
+        {
+            let Some(snapshot) = self.history_snapshot(id) else {
+                return;
+            };
+            if let Some(parent) = previous {
+                if let Some(call) = self.calls.get_mut(&parent)
+                    && let Some(position) = call.positions.get(id)
+                {
+                    call.children[*position] = snapshot;
                 }
+            } else {
+                events.push(SessionEvent::Item(snapshot));
             }
         }
         let name = string(block, "name").unwrap_or("Tool");
@@ -757,9 +756,11 @@ impl Timeline {
 
     fn emit_call(&mut self, id: &str, events: &mut Vec<SessionEvent>) {
         let call = &mut self.calls.get_mut(id).unwrap();
-        if !self.historical {
-            if let ItemKind::ToolCall(tool) = &mut call.draft.kind {
-                tool.output = if call.children.is_empty() {
+        if !self.historical
+            && let ItemKind::ToolCall(tool) = &mut call.draft.kind
+        {
+            tool.output =
+                if call.children.is_empty() {
                     call.output.clone()
                 } else {
                     let children: Vec<_> = call.children.iter().map(|item| json!({
@@ -767,7 +768,6 @@ impl Timeline {
                 })).collect();
                     Some(json!({"result": call.output, "subagentItems": children}))
                 };
-            }
         }
         if !self.historical {
             let mut ancestors = HashSet::from([id]);

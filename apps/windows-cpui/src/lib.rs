@@ -67,7 +67,6 @@ mod startup_trace;
 mod syntax;
 #[cfg(all(test, windows))]
 #[allow(dead_code)]
-#[path = "../../../.orchestra/cpui-sdk/crates/cpui/tests/integration/common.rs"]
 mod test_driver;
 mod theme_editor;
 mod timeline;
@@ -565,6 +564,106 @@ impl Conversation {
             ThreadEvent::Queue { messages } => self.product.queue = messages,
         }
     }
+    fn server_event(&mut self, event: ServerEvent) {
+        match event {
+            ServerEvent::Thread {
+                thread_id,
+                seq,
+                event,
+            } if thread_id == self.child.id => self.child_event(seq, event),
+            ServerEvent::Thread {
+                thread_id,
+                seq,
+                event,
+            } if thread_id == self.selected => self.event(seq, event),
+            ServerEvent::Thread {
+                thread_id,
+                seq,
+                event,
+            } => {
+                if !self.recent.event(&thread_id, seq, event).is_empty() {
+                    self.sync_subscriptions();
+                }
+            }
+            ServerEvent::IndexProgress { done: true, .. } => self.refresh(),
+            ServerEvent::ThreadsRemoved { thread_ids } => self.remove_threads(thread_ids),
+            ServerEvent::ThreadsUpserted { threads } => {
+                for thread in &threads {
+                    self.notice_transition(thread);
+                }
+                self.upsert(threads);
+            }
+            ServerEvent::ThreadCompleted { thread } => {
+                self.refresh_workspace_after_turn(thread.cwd.as_deref());
+                self.notice_completion(thread)
+            }
+            ServerEvent::AgentsUpdated { agents } => {
+                self.supersede_fetch("agents");
+                self.product.agents = agents;
+                self.finish_auth_if_ready();
+                self.product.sidebar_dirty = true;
+                self.restore_new_target();
+            }
+            ServerEvent::ProjectsUpdated { projects } => {
+                self.supersede_fetch("projects");
+                self.replace_projects(projects);
+            }
+            ServerEvent::AppNavigate { thread_id } => self.open(thread_id),
+            ServerEvent::UpdateProgress {
+                stage,
+                downloaded_bytes,
+                total_bytes,
+                done,
+                error,
+            } => {
+                self.product.update["progress"] = serde_json::json!({"stage":stage,"downloadedBytes":downloaded_bytes,"totalBytes":total_bytes,"done":done,"error":error});
+            }
+            ServerEvent::AgentChanged { agent } => {
+                if let Some(old) = self
+                    .product
+                    .agents
+                    .iter_mut()
+                    .find(|old| old.id == agent.id)
+                {
+                    *old = agent;
+                } else {
+                    self.product.agents.push(agent);
+                }
+                self.product.sidebar_dirty = true;
+                self.restore_new_target();
+                self.finish_auth_if_ready();
+            }
+            #[cfg(windows)]
+            ServerEvent::VoiceProgress {
+                stage,
+                downloaded_bytes,
+                total_bytes,
+                done,
+                error,
+            } => {
+                self.voice.progress = serde_json::json!({"stage":stage,"downloadedBytes":downloaded_bytes,"totalBytes":total_bytes,"done":done,"error":error});
+                if done {
+                    self.refresh_voice();
+                }
+            }
+            ServerEvent::RemoteUpdated { status } => {
+                self.supersede_fetch("remote");
+                self.product.remote = serde_json::to_value(status).unwrap_or_default()
+            }
+            ServerEvent::AppResync {} => {
+                self.recent
+                    .mark_all_dirty(hot_sessions::DirtyReason::Resync);
+                self.resync_global_state();
+                self.refresh();
+                if !self.selected.is_empty() {
+                    self.reopen()
+                }
+                self.reload_child();
+            }
+            _ => {}
+        }
+    }
+
     fn update_model(&mut self, update: Update) {
         match update {
             Update::Connected(info) => {
@@ -652,7 +751,7 @@ impl Conversation {
                         self.upsert(vec![open.thread.clone()]);
                     }
                 }
-                self.begin_history_open(g, open);
+                self.begin_history_open(g, *open);
             }
             Update::Earlier(g, page) if g == self.generation => {
                 self.begin_history_earlier(g, page);
@@ -704,102 +803,7 @@ impl Conversation {
                     }
                 }
             }
-            Update::Event(ServerEvent::Thread {
-                thread_id,
-                seq,
-                event,
-            }) if thread_id == self.child.id => self.child_event(seq, event),
-            Update::Event(ServerEvent::Thread {
-                thread_id,
-                seq,
-                event,
-            }) if thread_id == self.selected => self.event(seq, event),
-            Update::Event(ServerEvent::Thread {
-                thread_id,
-                seq,
-                event,
-            }) => {
-                if !self.recent.event(&thread_id, seq, event).is_empty() {
-                    self.sync_subscriptions();
-                }
-            }
-            Update::Event(ServerEvent::IndexProgress { done: true, .. }) => self.refresh(),
-            Update::Event(ServerEvent::ThreadsRemoved { thread_ids }) => {
-                self.remove_threads(thread_ids)
-            }
-            Update::Event(ServerEvent::ThreadsUpserted { threads }) => {
-                for thread in &threads {
-                    self.notice_transition(thread);
-                }
-                self.upsert(threads);
-            }
-            Update::Event(ServerEvent::ThreadCompleted { thread }) => {
-                self.refresh_workspace_after_turn(thread.cwd.as_deref());
-                self.notice_completion(thread)
-            }
-            Update::Event(ServerEvent::AgentsUpdated { agents }) => {
-                self.supersede_fetch("agents");
-                self.product.agents = agents;
-                self.finish_auth_if_ready();
-                self.product.sidebar_dirty = true;
-                self.restore_new_target();
-            }
-            Update::Event(ServerEvent::ProjectsUpdated { projects }) => {
-                self.supersede_fetch("projects");
-                self.replace_projects(projects);
-            }
-            Update::Event(ServerEvent::AppNavigate { thread_id }) => self.open(thread_id),
-            Update::Event(ServerEvent::UpdateProgress {
-                stage,
-                downloaded_bytes,
-                total_bytes,
-                done,
-                error,
-            }) => {
-                self.product.update["progress"] = serde_json::json!({"stage":stage,"downloadedBytes":downloaded_bytes,"totalBytes":total_bytes,"done":done,"error":error});
-            }
-            Update::Event(ServerEvent::AgentChanged { agent }) => {
-                if let Some(old) = self
-                    .product
-                    .agents
-                    .iter_mut()
-                    .find(|old| old.id == agent.id)
-                {
-                    *old = agent;
-                } else {
-                    self.product.agents.push(agent);
-                }
-                self.product.sidebar_dirty = true;
-                self.restore_new_target();
-                self.finish_auth_if_ready();
-            }
-            #[cfg(windows)]
-            Update::Event(ServerEvent::VoiceProgress {
-                stage,
-                downloaded_bytes,
-                total_bytes,
-                done,
-                error,
-            }) => {
-                self.voice.progress = serde_json::json!({"stage":stage,"downloadedBytes":downloaded_bytes,"totalBytes":total_bytes,"done":done,"error":error});
-                if done {
-                    self.refresh_voice();
-                }
-            }
-            Update::Event(ServerEvent::RemoteUpdated { status }) => {
-                self.supersede_fetch("remote");
-                self.product.remote = serde_json::to_value(status).unwrap_or_default()
-            }
-            Update::Event(ServerEvent::AppResync {}) => {
-                self.recent
-                    .mark_all_dirty(hot_sessions::DirtyReason::Resync);
-                self.resync_global_state();
-                self.refresh();
-                if !self.selected.is_empty() {
-                    self.reopen()
-                }
-                self.reload_child();
-            }
+            Update::Event(event) => self.server_event(std::sync::Arc::unwrap_or_clone(event)),
             Update::Stopped(message) => {
                 self.recent.clear();
                 self.snapshot_ready = false;
@@ -1173,24 +1177,15 @@ impl Conversation {
                                     PaintAction::Link(link) => clicked_link = Some(link),
                                 }
                             }
-                            if let work_projection::Visible::Item { ordinal, .. } = visible {
-                                if rows
+                            if let work_projection::Visible::Item { ordinal, .. } = visible
+                                && rows
                                     .get(position + 1)
                                     .is_none_or(|next| next.ordinal != ordinal)
-                                {
-                                    if let Some(action) = history_actions::row_with_message(
-                                        ui,
-                                        actions,
-                                        projection,
-                                        ordinal,
-                                        self.has_more,
-                                        &caps,
-                                        inset,
-                                        &body,
-                                    ) {
-                                        message_action = Some(action);
-                                    }
-                                }
+                                && let Some(action) = history_actions::row_with_message(
+                                    ui, actions, projection, ordinal, &caps, inset, &body,
+                                )
+                            {
+                                message_action = Some(action);
                             }
                             if i + 1 == items && working_since.is_none() {
                                 ui.column().h(32).children(|_| {});
@@ -1766,123 +1761,132 @@ fn runs_aligned(
     let same_link = |at: usize, other: Option<&Run>| {
         other.is_some_and(|other| other.link.is_some() && other.link == runs[at].link)
     };
-    let icons: Vec<Option<cpui::Bitmap>> = if runs.iter().any(|r| r.link.is_some()) {
-        (0..runs.len())
-            .map(|at| {
-                let r = &runs[at];
-                let starts = at == 0 || !same_link(at, runs.get(at - 1));
-                let (path, _) = r
-                    .link
-                    .as_deref()
-                    .filter(|_| starts && !r.code && !r.math)
-                    .and_then(document::file_link)?;
-                assets::file_icon(ui, path, icon_size, 6.)
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
+    // Return only the allocation to this UI thread, never a bitmap or a link.
+    thread_local! {
+        static ICONS: RefCell<Vec<Option<cpui::Bitmap>>> = const { RefCell::new(Vec::new()) };
+    }
+    let mut icons = Vec::new();
+    if runs.iter().any(|r| r.link.is_some()) {
+        icons = ICONS.take();
+        icons.extend((0..runs.len()).map(|at| {
+            let r = &runs[at];
+            let starts = at == 0 || !same_link(at, runs.get(at - 1));
+            let (path, _) = r
+                .link
+                .as_deref()
+                .filter(|_| starts && !r.code && !r.math)
+                .and_then(document::file_link)?;
+            assets::file_icon(ui, path, icon_size, 6.)
+        }));
+    }
     // A bitmap cannot break across lines. CPUI can repeat the whole image on
     // each fragment when its backing string wraps. Keep oversized expressions
     // selectable as source and let them reflow with the surrounding paragraph.
     let math_room = runs.iter().any(|r| r.math).then(|| ui.available_width());
-    ui.rich_text::<&str>(|rich| {
-        for (at, r) in runs.iter().enumerate() {
-            if r.annotation {
-                rich.text(&r.text)
-                    .mono()
-                    .text_size((size.min(15.) * 0.82).max(10.))
-                    .text_color(muted);
-                continue;
-            }
-            if let Some(icon) = icons.get(at).and_then(Option::as_ref) {
-                // An image run needs text to be laid out; a word joiner keeps the icon on the
-                // name's line and copies as nothing visible.
-                rich.inline_image(
-                    "\u{2060}",
-                    icon,
-                    icon_size + 6.,
-                    icon_size,
-                    icon_size * 0.75,
-                );
-            }
-            if r.math
-                && let Some(image) = math.get(&r.text, size * 1.21, scale, color, false)
-                && image.width <= math_room.unwrap_or_default()
-            {
-                rich.inline_image(
-                    &r.text,
-                    &image.bitmap,
-                    image.width,
-                    image.height,
-                    image.baseline,
-                );
-                continue;
-            }
-            let mut run = if r.code && r.link.is_none() {
-                rich.code(&r.text)
-                    .bg(chip)
-                    .text_color(code_ink)
-                    .text_size(size * typography::INLINE_SCALE)
-            } else if let Some(link) = r.link.as_deref() {
-                let alone = !same_link(at, at.checked_sub(1).and_then(|before| runs.get(before)))
-                    && !same_link(at, runs.get(at + 1));
-                match document::file_link(link).filter(|_| alone && !r.code) {
-                    // A file reads as its name, then the lines it points at in a quieter ink.
-                    Some((path, lines)) => {
-                        let label = document::file_link_label(&r.text, path);
-                        match lines.or_else(|| document::label_lines(&r.text)) {
-                            Some(lines) => {
-                                {
-                                    let name = rich.link(label, link).text_color(link_color);
-                                    let name = if r.bold || heading || r.heading {
-                                        name.font_weight(cpui::FontWeight::SEMIBOLD)
-                                    } else {
-                                        name
-                                    };
-                                    if r.italic {
-                                        name.italic();
-                                    }
-                                }
-                                rich.link(format!(":{}", document::lines_text(lines)), link)
-                                    .text_color(muted)
-                            }
-                            None => rich.link(label, link).text_color(link_color),
-                        }
-                    }
-                    None if r.code => rich
-                        .link(&r.text, link)
+    let clicked = ui
+        .rich_text::<&str>(|rich| {
+            for (at, r) in runs.iter().enumerate() {
+                if r.annotation {
+                    rich.text(&r.text)
                         .mono()
-                        .bg(chip)
-                        .text_color(link_color)
-                        .text_size(size * typography::INLINE_SCALE),
-                    None => rich.link(&r.text, link).text_color(link_color),
+                        .text_size((size.min(15.) * 0.82).max(10.))
+                        .text_color(muted);
+                    continue;
                 }
-            } else {
-                rich.text(&r.text)
-            };
-            if r.bold || heading || r.heading {
-                run = run.font_weight(typography::weight(r, heading));
+                if let Some(icon) = icons.get(at).and_then(Option::as_ref) {
+                    // An image run needs text to be laid out; a word joiner keeps the icon on the
+                    // name's line and copies as nothing visible.
+                    rich.inline_image(
+                        "\u{2060}",
+                        icon,
+                        icon_size + 6.,
+                        icon_size,
+                        icon_size * 0.75,
+                    );
+                }
+                if r.math
+                    && let Some(image) = math.get(&r.text, size * 1.21, scale, color, false)
+                    && image.width <= math_room.unwrap_or_default()
+                {
+                    rich.inline_image(
+                        &r.text,
+                        &image.bitmap,
+                        image.width,
+                        image.height,
+                        image.baseline,
+                    );
+                    continue;
+                }
+                let mut run = if r.code && r.link.is_none() {
+                    rich.code(&r.text)
+                        .bg(chip)
+                        .text_color(code_ink)
+                        .text_size(size * typography::INLINE_SCALE)
+                } else if let Some(link) = r.link.as_deref() {
+                    let alone =
+                        !same_link(at, at.checked_sub(1).and_then(|before| runs.get(before)))
+                            && !same_link(at, runs.get(at + 1));
+                    match document::file_link(link).filter(|_| alone && !r.code) {
+                        // A file reads as its name, then the lines it points at in a quieter ink.
+                        Some((path, lines)) => {
+                            let label = document::file_link_label(&r.text, path);
+                            match lines.or_else(|| document::label_lines(&r.text)) {
+                                Some(lines) => {
+                                    {
+                                        let name = rich.link(label, link).text_color(link_color);
+                                        let name = if r.bold || heading || r.heading {
+                                            name.font_weight(cpui::FontWeight::SEMIBOLD)
+                                        } else {
+                                            name
+                                        };
+                                        if r.italic {
+                                            name.italic();
+                                        }
+                                    }
+                                    rich.link(format!(":{}", document::lines_text(lines)), link)
+                                        .text_color(muted)
+                                }
+                                None => rich.link(label, link).text_color(link_color),
+                            }
+                        }
+                        None if r.code => rich
+                            .link(&r.text, link)
+                            .mono()
+                            .bg(chip)
+                            .text_color(link_color)
+                            .text_size(size * typography::INLINE_SCALE),
+                        None => rich.link(&r.text, link).text_color(link_color),
+                    }
+                } else {
+                    rich.text(&r.text)
+                };
+                if r.bold || heading || r.heading {
+                    run = run.font_weight(typography::weight(r, heading));
+                }
+                if r.italic {
+                    run = run.italic();
+                }
+                if r.strike {
+                    run = run.line_through();
+                }
+                if let Some(color) = r.role.and_then(|role| crate::syntax::color(role, dark)) {
+                    run.text_color(color);
+                }
             }
-            if r.italic {
-                run = run.italic();
-            }
-            if r.strike {
-                run = run.line_through();
-            }
-            if let Some(color) = r.role.and_then(|role| crate::syntax::color(role, dark)) {
-                run.text_color(color);
-            }
-        }
-    })
-    .w_fill()
-    .font(font)
-    .text_size(size)
-    .text_align(align)
-    .line_height(line)
-    .selectable()
-    .clicked_key()
-    .map(str::to_owned)
+        })
+        .w_fill()
+        .font(font)
+        .text_size(size)
+        .text_align(align)
+        .line_height(line)
+        .selectable()
+        .clicked_key()
+        .map(str::to_owned);
+    if !icons.is_empty() && icons.capacity() <= 256 {
+        icons.clear();
+        ICONS.set(icons);
+    }
+    clicked
 }
 /// Popovers, menus and tooltips fade in and out over this long, on a strong ease-out.
 const OVERLAY_SECONDS: f32 = 0.16;
@@ -2144,7 +2148,7 @@ fn paint_block_sized(
                     assets::color(&palette["background"])
                 })
                 .children(|ui| {
-                    for cell in cells {
+                    for cell in cells.iter() {
                         ui.column().w(column).px(12).py(6.4).children(|ui| {
                             if let Some(clicked) = runs(ui, cell, size * 0.9, *header, math, font) {
                                 link = Some(clicked);
@@ -2433,7 +2437,7 @@ impl App for Conversation {
                 self.product.confirm = Some((
                     "native-update",
                     serde_json::json!({"active": active}),
-                    assets::text(&self.product.prefs, title).into(),
+                    assets::text(&self.product.prefs, title),
                 ));
             }
             if let Some(installer) = launch_update {
@@ -2615,9 +2619,7 @@ impl Conversation {
                         serde_json::json!((width - chat - 1.).round()),
                     );
                 }
-            } else if self.child.visible() {
-                self.conversation(ui);
-            } else if self.workspace_sheet_needed(ui) {
+            } else if self.child.visible() || self.workspace_sheet_needed(ui) {
                 self.conversation(ui);
             } else if self.workspace.open && width >= 768. {
                 let max = match self.product.prefs["chatWidth"].as_str() {
@@ -2903,13 +2905,8 @@ pub fn run() -> anyhow::Result<()> {
             .size(1280, 820)
             .decorations(false)
             .app_id("io.github.eveningstudy.arco")
-            .icon(
-                Bitmap::from_png(include_bytes!("../../desktop/src-tauri/icons/128x128.png"))
-                    .expect("bundled icon"),
-            )
-            .font(cpui::FontSpec::Bytes(include_bytes!(
-                "../../../.orchestra/cpui-sdk/assets/fonts/Inter-Regular.ttf"
-            )))
+            .icon(Bitmap::from_png(crate::assets::APP_MARK).expect("bundled icon"))
+            .font(cpui::FontSpec::Bytes(crate::assets::INTER_REGULAR))
             .min_size(900, 600)
             .locale(assets::locale(&serde_json::Value::Null)),
         Conversation::default(),

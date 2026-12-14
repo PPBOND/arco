@@ -449,7 +449,7 @@ fn welcome_page_shows_recent_threads_and_keeps_primary_actions_visible() {
                     t.archived = n == 3;
                     t.title = (*title).into();
                     t.child_count = 0;
-                    t.updated_at = now - [180_000, 3600_000, 86400_000, 0][n];
+                    t.updated_at = now - [180_000, 3_600_000, 86_400_000, 0][n];
                     t
                 })
                 .collect(),

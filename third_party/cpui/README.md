@@ -1,21 +1,18 @@
 # Native UI notices
 
-CPUI is based on upstream commit
-`4da1047e52188abc401ef2c61330541dffafb34a` from
-https://github.com/DEEIX-AI/cpui. Arco applies the adjacent
-`animated-gif.patch`, `native-document.patch`, `taskbar-icon.patch` and, from Arco 1.1.0,
-`rustfmt.patch` and `scroll.patch`. The formatting patch covers Rust path dependencies
-visited by the workspace formatter. The pinned 1.1 tree in
-`apps/windows-cpui/prepare-sdk.mjs` is
-`f5e1349b346f4f8811269198d0f7938f3a2d07e6`.
-For the 1.0 build, preserve the prepared 1.1 SDK and follow the
-[Windows SDK rollback instructions](../../apps/windows-cpui/README.md#sdk-and-product-assets).
+Arco uses [CPUI v0.3.0](https://github.com/DEEIX-AI/cpui/releases/tag/v0.3.0), commit
+`6987c46fff839ce23111bcb3754d167e0b4d6978`. Prepare it with
+`node apps/windows-cpui/prepare-sdk.mjs`. The patched Git tree is
+`ffe37c7358506e206806ed2e1b88143f9feb940b`.
 
-The scroll patch changes wheel onset, Windows frame pacing and optional timing diagnostics.
-The taskbar patch passes the window icon to both Windows icon slots.
-The native patch pauses animation clocks and repaint timers while minimized,
-retains the last layout and pending repaint, and invalidates one restored frame.
-Occlusion is tracked separately from minimization and application visibility.
+1. `upstream-0.3.patch` applies [anchored overlays and scroll limits](https://github.com/DEEIX-AI/cpui/commit/638eed7) and [unchanged Windows frames](https://github.com/DEEIX-AI/cpui/commit/6139787) from upstream, excluding changelog changes. The release already contains [allocation and icon optimizations](https://github.com/DEEIX-AI/cpui/commit/2f02506) and [DPI handling](https://github.com/DEEIX-AI/cpui/commit/28ac22a).
+2. `arco-0.3.patch` carries Arco's document selection, rich text, native window and taskbar behavior, GIF and audio support, controls, wheel onset and diagnostics. Windows application wakes use the frame clock. The watchdog falls back to a timer after repeated near-instant compositor ticks. Occlusion, minimization and visibility are tracked separately.
+
+The remaining 0.1.4 patches are historical inputs for earlier Arco checkouts.
+The 0.3.0 preparation script preserves a recognized 0.1.4 checkout for rollback.
+Arco's offscreen driver in `apps/windows-cpui/src/test_driver.rs` is adapted from
+`crates/cpui/tests/integration/common.rs` at upstream commit
+`4da1047e52188abc401ef2c61330541dffafb34a`.
 
 `LICENSE` and `NOTICE` are unmodified upstream texts. The notice retains
 the rendering layer's Winc attribution under Apache-2.0. The Winc application

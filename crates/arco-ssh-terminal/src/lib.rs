@@ -9,17 +9,17 @@ use std::{
     io::{self, Read, Write},
     path::Path,
     sync::{
-        mpsc::{self, Receiver, SyncSender},
         Arc, Mutex,
+        mpsc::{self, Receiver, SyncSender},
     },
     thread,
     time::Instant,
 };
 
-pub use askpass::handle_askpass;
 use askpass::Askpass;
+pub use askpass::handle_askpass;
 use conpty::{Console, Job};
-pub use hosts::{config_hosts, open_config, Host};
+pub use hosts::{Host, config_hosts, open_config};
 pub use screen::{Frame, SelectionKind, Size, Span};
 use screen::{Parser, Screen};
 use zeroize::Zeroizing;
@@ -27,12 +27,14 @@ use zeroize::Zeroizing;
 const CHUNK: usize = 32 * 1024;
 const MAX_INPUT: usize = 64 * 1024;
 
+type OutputCallback = Mutex<Option<Arc<dyn Fn() + Send + Sync>>>;
+
 pub struct Session {
     console: Arc<Mutex<Option<Console>>>,
     job: Arc<Job>,
     screen: Arc<Mutex<Screen>>,
     input: SyncSender<Option<Vec<u8>>>,
-    on_output: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>,
+    on_output: Arc<OutputCallback>,
 }
 
 #[derive(Clone, Copy, serde::Deserialize)]
@@ -89,7 +91,7 @@ impl Session {
         let (output, chunks) = mpsc::sync_channel(32);
         let (input, writes) = mpsc::sync_channel::<Option<Vec<u8>>>(16);
         let screen = Arc::new(Mutex::new(Screen::new(size, background, input.clone())));
-        let on_output: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>> = Arc::default();
+        let on_output: Arc<OutputCallback> = Arc::default();
         let grid = Arc::clone(&screen);
         let notify = Arc::clone(&on_output);
         thread::Builder::new()
@@ -238,11 +240,7 @@ impl Session {
     }
 }
 
-fn publish_exit(
-    screen: &Mutex<Screen>,
-    notify: &Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
-    code: u32,
-) {
+fn publish_exit(screen: &Mutex<Screen>, notify: &OutputCallback, code: u32) {
     screen.lock().unwrap().set_exit(code);
     let callback = notify.lock().unwrap().clone();
     if let Some(callback) = callback {
@@ -256,11 +254,7 @@ impl Drop for Session {
     }
 }
 
-fn parse_output(
-    screen: &Mutex<Screen>,
-    chunks: Receiver<Vec<u8>>,
-    notify: &Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
-) {
+fn parse_output(screen: &Mutex<Screen>, chunks: Receiver<Vec<u8>>, notify: &OutputCallback) {
     let mut parser = Parser::new();
     loop {
         let next = match parser.sync_timeout().0 {

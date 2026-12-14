@@ -361,14 +361,14 @@ mod tests {
         for _ in 0..8000 {
             state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
             let key = state % 251;
-            if state % 7 == 0 {
+            if state.is_multiple_of(7) {
                 t.remove(key);
                 model.remove(&key);
             } else {
                 let v = Totals {
                     rows: (state % 5) as usize,
                     items: 1,
-                    failed: (state % 3 == 0) as usize,
+                    failed: state.is_multiple_of(3) as usize,
                     work: Some(key),
                     ..Totals::default()
                 };

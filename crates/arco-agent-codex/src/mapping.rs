@@ -3,13 +3,13 @@ use std::{
     path::PathBuf,
 };
 
-use arco_agent_api::{codex_internal_source, ItemDraft, Result, SessionRecord, Transcript};
+use arco_agent_api::{ItemDraft, Result, SessionRecord, Transcript, codex_internal_source};
 use arco_proto::{
     ContentBlock, ItemKind, MentionKind, MentionTarget, NoticeLevel, PlanEntry, PlanStatus,
     RateLimit, StopReason, ThreadSource, TokenUsage, ToolCall, ToolContent, ToolKind, ToolLocation,
     ToolStatus,
 };
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use crate::bad_request;
 
@@ -81,7 +81,7 @@ pub(crate) fn input(content: Vec<ContentBlock>) -> Result<Value> {
                     json!({"type": "image", "url": url})
                 }
                 ContentBlock::Image { .. } => {
-                    return Some(Err(bad_request("Codex image requires data or a URI")))
+                    return Some(Err(bad_request("Codex image requires data or a URI")));
                 }
                 ContentBlock::File { .. } => return None,
             }))
@@ -773,9 +773,11 @@ mod tests {
             targets[2].description.as_deref(),
             Some("/home/.codex/skills/review")
         );
-        assert!(targets
-            .iter()
-            .all(|target| target.kind == MentionKind::Skill));
+        assert!(
+            targets
+                .iter()
+                .all(|target| target.kind == MentionKind::Skill)
+        );
     }
 
     #[test]

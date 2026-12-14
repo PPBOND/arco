@@ -145,7 +145,7 @@ mod tests {
                 ];
                 let buttons: Vec<_> = labels
                     .iter()
-                    .map(|label| d.node(Role::Button, &assets::t(label)))
+                    .map(|label| d.node(Role::Button, assets::t(label)))
                     .collect();
                 assert_eq!(
                     d.nodes()

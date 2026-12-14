@@ -1,8 +1,8 @@
 use std::{env, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 
 use arco_agent_api::{
-    process::{Process, SpawnSpec},
     Result, WireLog,
+    process::{Process, SpawnSpec},
 };
 use arco_proto::rpc::TailscaleStatus;
 use serde_json::Value;

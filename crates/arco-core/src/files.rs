@@ -22,10 +22,10 @@ pub(crate) fn display_path(resolved: PathBuf) -> PathBuf {
         if let Some(unc) = text.strip_prefix(r"\\?\UNC\") {
             return PathBuf::from(format!(r"\\{unc}"));
         }
-        if let Some(local) = text.strip_prefix(r"\\?\") {
-            if local.as_bytes().get(1) == Some(&b':') {
-                return PathBuf::from(local);
-            }
+        if let Some(local) = text.strip_prefix(r"\\?\")
+            && local.as_bytes().get(1) == Some(&b':')
+        {
+            return PathBuf::from(local);
         }
     }
     resolved

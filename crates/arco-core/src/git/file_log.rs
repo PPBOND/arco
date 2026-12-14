@@ -14,12 +14,12 @@ use std::{
 use arco_agent_api::Result;
 use arco_proto::rpc::GitLogResult;
 use gix::{
-    bstr::{BStr, BString, ByteSlice},
-    objs::{tree::EntryMode, Find, FindExt},
     ObjectId,
+    bstr::{BStr, BString, ByteSlice},
+    objs::{Find, FindExt, tree::EntryMode},
 };
 
-use super::{rename, summary, Repo};
+use super::{Repo, rename, summary};
 use crate::{internal, workspace::review::fingerprint};
 
 const ROW_LIMIT: usize = 250_000;
@@ -202,16 +202,15 @@ impl Walk {
             self.truncated = true;
         }
         let mut first_path = item.path;
-        if let Some(target) = entry {
-            if let (Some((_, (_, old_tree, _))), true) =
+        if let Some(target) = entry
+            && let (Some((_, (_, old_tree, _))), true) =
                 (parents.first(), parent_entries.iter().all(Option::is_none))
+        {
+            let path = join(&self.paths[item.path as usize]);
+            if let Some(source) =
+                rename::source(repo, *old_tree, item.tree, path.as_bstr(), target)?
             {
-                let path = join(&self.paths[item.path as usize]);
-                if let Some(source) =
-                    rename::source(repo, *old_tree, item.tree, path.as_bstr(), target)?
-                {
-                    first_path = self.path_index(source.as_bstr());
-                }
+                first_path = self.path_index(source.as_bstr());
             }
         }
         for (index, (id, info)) in parents.into_iter().enumerate() {

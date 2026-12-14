@@ -257,7 +257,7 @@ fn settings_navigation_uses_one_sidebar_and_preserves_chat_preferences() {
             assert!(nav.y1 < control.y0);
         }
         crate::render_tests::save(&d.r, &format!("settings-populated-{width}"));
-        d.click(Role::Button, &crate::assets::t("git.back"));
+        d.click(Role::Button, crate::assets::t("git.back"));
         d.frame();
         assert!(d.app.app.product.settings_page.is_none());
         assert_eq!(d.app.app.product.prefs, before);

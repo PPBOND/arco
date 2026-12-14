@@ -10,7 +10,7 @@ const QUEUED: usize = 4;
 
 pub(super) enum Work {
     Decode { mime: String, data: String },
-    Advance(AnimatedGif),
+    Advance(Box<AnimatedGif>),
 }
 
 impl Work {
@@ -24,7 +24,7 @@ impl Work {
 
 pub(super) enum Decoded {
     Still(Bitmap),
-    Playing(AnimatedGif),
+    Playing(Box<AnimatedGif>),
 }
 
 impl Decoded {
@@ -161,6 +161,7 @@ fn decode(work: Work) -> Option<Decoded> {
                 "image/webp" => Bitmap::from_webp(&bytes).ok().map(Decoded::Still),
                 "image/gif" => AnimatedGif::decode(Arc::from(bytes))
                     .ok()
+                    .map(Box::new)
                     .map(Decoded::Playing),
                 _ => None,
             }
@@ -383,7 +384,7 @@ mod tests {
                     .unwrap();
             }
         }
-        let gif = AnimatedGif::decode(Arc::from(bytes)).unwrap();
+        let gif = Box::new(AnimatedGif::decode(Arc::from(bytes)).unwrap());
         let previous = gif.bitmap().clone();
         let red = Bitmap::from_rgba(4, 3, [255, 0, 0, 255].repeat(12)).unwrap();
         let blue = Bitmap::from_rgba(4, 3, [0, 0, 255, 255].repeat(12)).unwrap();

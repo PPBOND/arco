@@ -4,7 +4,7 @@ The shipping [arco-desktop entry](../desktop/src-tauri/src/lib.rs) calls [`arco_
 
 ## Build from source
 
-Run the following commands from the repository root on the build host. Use Git, Node.js 24, pnpm 10, Rust 1.99 or newer and the Windows GNU x64 toolchain. Prepare the browser bundle before Cargo embeds it for remote access.
+Run the following commands from the repository root on the build host. Use Git, Node.js 24, pnpm 10, Rust 1.100 or newer and the Windows GNU x64 toolchain. Prepare the browser bundle before Cargo embeds it for remote access.
 
 ```sh
 node apps/windows-cpui/prepare-sdk.mjs
@@ -27,9 +27,11 @@ The script writes the standalone executable, per-user installer and SHA-256 chec
 
 ### SDK and product assets
 
-[prepare-sdk.mjs](prepare-sdk.mjs) checks out DEEIX-AI/cpui at `4da1047e52188abc401ef2c61330541dffafb34a` under `.orchestra/cpui-sdk`. In Arco 1.1.0 it applies the [GIF patch](../../third_party/cpui/animated-gif.patch), [native document patch](../../third_party/cpui/native-document.patch), [taskbar icon patch](../../third_party/cpui/taskbar-icon.patch) [Rust formatting patch](../../third_party/cpui/rustfmt.patch) and [scroll patch](../../third_party/cpui/scroll.patch), then verifies tree `f5e1349b346f4f8811269198d0f7938f3a2d07e6`. The scroll patch advances the first wheel sample and lets the Windows compositor pace high-refresh displays. Set `CPUI_TRACE=1` during diagnosis to log input wait, build, layout, preparation and draw times in microseconds. Keep tracing off for timing comparisons. Root `cargo fmt --all` also visits these path dependencies. Preparation recognizes the original document tree, the taskbar-patched tree and the formatted tree. It applies only missing patches to a clean supported tree. Preserve local edits on a mismatch. Keep reproducible changes in the tracked patches and pin, with the [license and notices](../../third_party/cpui/README.md).
+[prepare-sdk.mjs](prepare-sdk.mjs) pins [CPUI v0.3.0](https://github.com/DEEIX-AI/cpui/releases/tag/v0.3.0) at commit `6987c46fff839ce23111bcb3754d167e0b4d6978`. It applies the [upstream performance fixes](../../third_party/cpui/upstream-0.3.patch) and [Arco integration](../../third_party/cpui/arco-0.3.patch) in order. The expected tree under `.orchestra/cpui-sdk` is `ffe37c7358506e206806ed2e1b88143f9feb940b`. The SDK includes the CPUI 0.3 test harness for integration tests. The app tests retain their [direct frame driver](src/test_driver.rs) for precise input control.
 
-To build 1.0 again, prefer a separate 1.0 source directory and run its own `node apps/windows-cpui/prepare-sdk.mjs` from that root. If reusing a directory, close builds, inspect `git -C .orchestra/cpui-sdk status --short` and preserve the entire SDK folder under an unused sibling name before running the 1.0 script. That script expects tree `3cabd194c0f51ae60f7a53acb7bdfeeed16062de`. It rejects the formatted 1.1 tree. Keep both SDKs and any local changes. This procedure only changes build inputs.
+A clean, recognized 0.1.4 SDK is moved to a sibling directory ending in `-previous` only after the replacement is verified. Keep this backup for rollback. On a mismatch, preserve the entire modified SDK before preparing a fresh one. To build an older release use a separate checkout with its own preparation script. The [notices](../../third_party/cpui/README.md) describe the patches and licenses.
+
+Use `CPUI_TRACE=1` to diagnose frame timing and the source of Windows redraws. An application frame may skip presentation only when the window is valid and undamaged. Native paint, restore and DPI transitions still need a valid frame. Leave tracing off for ordinary timing comparisons.
 
 Normal builds consume the checked-in [product assets](assets/product.json). Changes to shared themes, translations or icons may require regeneration with [sync-assets.mjs](sync-assets.mjs). That script also expects unpacked icon and theme packages under `.orchestra/native-assets/`. Check its input paths before running it and review the resulting diff.
 

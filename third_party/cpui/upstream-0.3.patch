@@ -1,0 +1,1167 @@
+diff --git a/crates/cpui-render/src/present/soft.rs b/crates/cpui-render/src/present/soft.rs
+index 8c8ed6db479ea76da964fbdede512c4b769b4167..b04dbbb3ad265bd7ad63683e9d2e2cd45297bae1 100644
+--- a/crates/cpui-render/src/present/soft.rs
++++ b/crates/cpui-render/src/present/soft.rs
+@@ -185,13 +185,17 @@ impl Presenter {
+         0
+     }
+ 
+-    /// Whether the last frame is still shown, so an unchanged one can be skipped: only by a
+-    /// layered window. Otherwise a repaint request must present again.
+-    pub(crate) fn retains(&self) -> bool {
++    /// Whether to keep the last frame. A system redraw of a Windows opaque window must present
++    /// even if the update rect has already been cleared.
++    pub(crate) fn retains(&self, #[cfg(windows)] app_frame: bool) -> bool {
+         #[cfg(windows)]
+-        if let Some(layered) = &self.layered {
+-            return layered.retains();
++        {
++            if let Some(layered) = &self.layered {
++                return layered.retains();
++            }
++            app_frame && !invalidated(&self.window)
+         }
++        #[cfg(not(windows))]
+         false
+     }
+ 
+@@ -271,8 +275,8 @@ fn flush_copies() {
+ #[cfg(not(windows))]
+ fn flush_copies() {}
+ 
+-/// Whether the system has marked part of the window for repainting. winit reports the redraw
+-/// before clearing the mark, so the frame drawn for it still sees it.
++/// Whether the system currently marks part of the window for repainting. A deferred winit redraw
++/// can arrive after that mark is cleared, so an empty rect does not identify the redraw's source.
+ #[cfg(windows)]
+ #[allow(unsafe_code)]
+ fn invalidated(window: &Window) -> bool {
+diff --git a/crates/cpui-render/src/renderer.rs b/crates/cpui-render/src/renderer.rs
+index 6529419bdf3532753e470e0a326e23db9912b85f..e6a06318052ea80112fb2f1fc81dfaef72d6fb4d 100644
+--- a/crates/cpui-render/src/renderer.rs
++++ b/crates/cpui-render/src/renderer.rs
+@@ -1070,14 +1070,24 @@ impl Renderer {
+     ///
+     /// Returns `true` once drawn. Returns `false` without calling `paint` when no presentation
+     /// buffer is free; retry at the next refresh, declaring damage, cover and base again.
+-    pub fn draw(&mut self, mut user: impl FnMut(&mut Frame<'_>)) -> bool {
+-        // Nothing changed and the image is retained: skip.
+-        let retained = match &self.target {
+-            Target::Window(_, presenter) => presenter.retains(),
+-            Target::Image(_) => true,
+-        };
+-        let unchanged = self.damage.as_ref().is_some_and(|r| r.area() == 0);
+-        if retained && unchanged && !self.stale {
++    pub fn draw(&mut self, user: impl FnMut(&mut Frame<'_>)) -> bool {
++        self.draw_frame(false, user)
++    }
++
++    /// Draws a frame. On Windows only an application frame may skip presenting an unchanged opaque
++    /// window. A system redraw must pass `false`, even if its update rect is already clear.
++    #[doc(hidden)]
++    pub fn draw_frame(&mut self, _app_frame: bool, mut user: impl FnMut(&mut Frame<'_>)) -> bool {
++        if !self.stale
++            && self.damage.as_ref().is_some_and(|r| r.area() == 0)
++            && match &self.target {
++                Target::Window(_, presenter) => presenter.retains(
++                    #[cfg(windows)]
++                    _app_frame,
++                ),
++                Target::Image(_) => true,
++            }
++        {
+             (self.damage, self.cover, self.moved) = (None, None, None);
+             self.base.clear();
+             return true;
+diff --git a/crates/cpui/src/app/runner.rs b/crates/cpui/src/app/runner.rs
+index 1660d271f0e5b460548f8d8fe57ff45468425da3..80857e2f967de239f4b42872d6cc920a520ae390 100644
+--- a/crates/cpui/src/app/runner.rs
++++ b/crates/cpui/src/app/runner.rs
+@@ -50,6 +50,9 @@ pub(super) struct Runner<A: App> {
+     app: A,
+     /// The main window stays first until closed.
+     views: Vec<View>,
++    /// A reused snapshot: building a frame can open or close windows.
++    #[cfg(windows)]
++    app_frames: Vec<WindowId>,
+     /// The keys of `views`, for `App::update`.
+     windows: Vec<Window>,
+     /// The keys of the hidden ones.
+@@ -128,6 +131,8 @@ impl<A: App> Runner<A> {
+             hidden: Vec::new(),
+             handles: Vec::new(),
+             views,
++            #[cfg(windows)]
++            app_frames: Vec::new(),
+             waker,
+             started: false,
+             shared,
+@@ -315,7 +320,7 @@ impl<A: App> Runner<A> {
+     /// system.
+     fn draw_first(&mut self, event_loop: &ActiveEventLoop, index: usize) {
+         if platform::DRAW_ON_CREATE {
+-            self.frame(event_loop, index);
++            self.frame(event_loop, index, false);
+         } else {
+             self.views[index].redraw();
+         }
+@@ -419,15 +424,46 @@ impl<A: App> Runner<A> {
+         Ok(())
+     }
+ 
++    /// Runs application frames after queued window events, without a winit user event per frame.
++    #[cfg(windows)]
++    fn draw_app_frames(&mut self, event_loop: &ActiveEventLoop) {
++        let pending = |view: &View| {
++            let surface = view.surface.as_ref()?;
++            surface.native.clock.frame_pending().then(|| surface.window.id())
++        };
++        self.app_frames.clear();
++        self.app_frames.extend(self.views.iter().filter_map(pending));
++        for i in 0..self.app_frames.len() {
++            if event_loop.exiting() {
++                break;
++            }
++            if let Some(index) = self.find(self.app_frames[i])
++                && pending(&self.views[index]).is_some()
++            {
++                self.redraw_frame(event_loop, index, true);
++            }
++        }
++    }
++
++    /// Reads native input that arrived between frames, for either redraw source.
++    fn redraw_frame(&mut self, event_loop: &ActiveEventLoop, index: usize, app_frame: bool) {
++        let view = &mut self.views[index];
++        platform::take_text(&mut view.ctx.input, self.shared.trace);
++        view.read_touchpad();
++        #[cfg(any(windows, target_os = "macos"))]
++        view.read_drops();
++        self.frame(event_loop, index, app_frame);
++    }
++
+     /// Draws a frame, then handles its requests that affect other windows or the app.
+-    fn frame(&mut self, event_loop: &ActiveEventLoop, index: usize) {
++    fn frame(&mut self, event_loop: &ActiveEventLoop, index: usize, app_frame: bool) {
+         // A window over another shows once that one has, where it was placed.
+         let parent = self.views[index].parent.as_ref().map(|(parent, _)| *parent);
+         let parent_shown =
+             parent.is_none_or(|parent| self.views.iter().any(|v| v.key == parent && v.shown));
+         let view = &mut self.views[index];
+         let was_shown = view.shown;
+-        let Some(output) = view.frame(&mut self.app, &self.shared, parent_shown) else {
++        let Some(output) = view.frame(&mut self.app, &self.shared, parent_shown, app_frame) else {
+             return;
+         };
+         let shown = !was_shown && view.shown;
+@@ -508,7 +544,7 @@ impl<A: App> Runner<A> {
+             && let Some(index) = self.index(key)
+             && self.views[index].held
+         {
+-            self.frame(event_loop, index);
++            self.frame(event_loop, index, false);
+         }
+         // The windows over it that waited for it show now.
+         if shown {
+@@ -749,26 +785,22 @@ impl<A: App> ApplicationHandler<Event> for Runner<A> {
+                     self.update(event_loop, false);
+                 }
+             }
+-            WindowEvent::RedrawRequested => {
+-                platform::take_text(&mut view.ctx.input, trace);
+-                view.read_touchpad();
+-                #[cfg(any(windows, target_os = "macos"))]
+-                view.read_drops();
+-                self.frame(event_loop, index);
+-            }
++            WindowEvent::RedrawRequested => self.redraw_frame(event_loop, index, false),
+             event => {
+                 let sized = matches!(event, WindowEvent::Resized(_));
+                 view.input(event, trace);
+                 if sized && view.draws_rescaled() {
+-                    self.frame(event_loop, index);
++                    self.frame(event_loop, index, false);
+                 }
+             }
+         }
+     }
+ 
+     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
++        #[cfg(windows)]
++        self.draw_app_frames(event_loop);
+         let now = Instant::now();
+-        let wake = (self.views.iter_mut()).filter_map(|view| view.poll(now)).min();
++        let wake = self.views.iter_mut().filter_map(|view| view.poll(now)).min();
+         event_loop.set_control_flow(wake.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
+     }
+ }
+diff --git a/crates/cpui/src/app/view.rs b/crates/cpui/src/app/view.rs
+index 1541d8a3ac3d3bd3deaef7ddaaedda63d544528d..fba5a92aeba4044a574d300d671f51fd60b1e7ae 100644
+--- a/crates/cpui/src/app/view.rs
++++ b/crates/cpui/src/app/view.rs
+@@ -218,8 +218,7 @@ pub(super) struct View {
+     pub(super) lifted: bool,
+     /// When a trackpad gesture last ended, where the platform tells.
+     wheel_ended: Option<Instant>,
+-    /// Zero size because minimized (Windows, which sends no `WindowEvent::Occluded`). Neither draw
+-    /// nor lay out then, or scroll positions would change.
++    /// Whether the window is minimized. Keep the layout and scroll positions until it returns.
+     minimized: bool,
+     /// The scale changed and no frame was drawn since.
+     rescaled: bool,
+@@ -557,14 +556,17 @@ impl View {
+         app: &mut A,
+         shared: &Shared,
+         parent_shown: bool,
++        app_frame: bool,
+     ) -> Option<FrameOutput> {
+         let trace = shared.trace;
+         let startup = trace && !self.shown && self.key == Window::MAIN;
++        let View { ctx, surface, .. } = self;
++        let surface = surface.as_mut()?;
++        #[cfg(windows)]
++        surface.native.clock.clear_frame();
+         if self.minimized || !self.visible {
+             return None;
+         }
+-        let View { ctx, surface, .. } = self;
+-        let surface = surface.as_mut()?;
+         if startup {
+             shared.mark("first frame started");
+         }
+@@ -574,7 +576,7 @@ impl View {
+         let tapped = self.lifted && ctx.input.pressed && !ctx.input.cancel;
+         let zoom_before = ctx.zoom();
+         ctx.native = Some(Arc::clone(&surface.window));
+-        let mut output = ctx.draw(&mut surface.renderer, app);
++        let mut output = ctx.draw(&mut surface.renderer, app, app_frame);
+         ctx.native = None;
+         let zoom_after = ctx.zoom();
+         #[cfg(target_arch = "wasm32")]
+@@ -835,9 +837,18 @@ impl View {
+     /// Follows a new size or scale of the window.
+     fn resized(&mut self) {
+         // Keep the layout while minimized.
+-        let size = self.window().map(|window| window.inner_size());
+-        self.minimized = size.is_some_and(|size| size.width == 0 || size.height == 0);
++        self.minimized = self.window().is_some_and(|window| {
++            let size = window.inner_size();
++            size.width == 0
++                || size.height == 0
++                || (cfg!(windows) && window.is_minimized() == Some(true))
++        });
+         if self.minimized {
++            #[cfg(windows)]
++            if let Some(surface) = &mut self.surface {
++                // A posted app wake reaches the loop even when Windows does not paint the window.
++                surface.native.set_animating(false);
++            }
+             return;
+         }
+         if let Some(surface) = &mut self.surface {
+@@ -1515,13 +1526,9 @@ impl View {
+                 }
+             }
+         }
++        let mut timer_due = self.wake.take_if(|time| now >= *time).is_some();
+         if let Some(time) = self.wake {
+-            if now >= time {
+-                self.wake = None;
+-                self.redraw();
+-            } else {
+-                at(time);
+-            }
++            at(time);
+         }
+         // A browser draws a requested redraw with its next frame, in step with the display; a
+         // timer there would only add its wait to the frame's.
+@@ -1538,11 +1545,19 @@ impl View {
+                 .and_then(|m| m.refresh_rate_millihertz());
+             let next = self.last_frame + frame_interval(rate);
+             if now >= next {
+-                self.redraw();
++                timer_due = true;
+             } else {
+                 at(next);
+             }
+         }
++        if timer_due {
++            #[cfg(windows)]
++            if let Some(surface) = &self.surface {
++                surface.native.clock.request_frame(&surface.window);
++            }
++            #[cfg(not(windows))]
++            self.redraw();
++        }
+         wake
+     }
+ }
+diff --git a/crates/cpui/src/context.rs b/crates/cpui/src/context.rs
+index 936733426f3b3b07b8f5c774632c3fcd4ab02cd3..f4b70e860234a7b5cf90cba47a8e06dbfac5f2a2 100644
+--- a/crates/cpui/src/context.rs
++++ b/crates/cpui/src/context.rs
+@@ -30,7 +30,7 @@ use crate::file_dialog::FileDialog;
+ use crate::id::{Id, IdMap, IdSet};
+ use crate::inertia::Inertia;
+ use crate::input::{CursorIcon, Input, Key, KeySet};
+-use crate::layout::{NONE, Tree};
++use crate::layout::{NONE, Place, Tree};
+ use crate::locale::Locale;
+ use crate::motion::{Easing, Motion};
+ use crate::offscreen::Offscreen;
+@@ -549,6 +549,8 @@ pub struct Context {
+     hits: Vec<(Id, Rect, u16)>,
+     /// Previous frame: visible and full rects.
+     rects: IdMap<Id, (Rect, Rect)>,
++    /// The previous-pass anchors of the overlays declared in this pass.
++    overlay_anchors: Vec<(Id, Option<Rect>)>,
+     /// Previous frame: vertical scroll areas.
+     scroll_hits: Vec<(Id, Rect, u16)>,
+     /// Previous frame: horizontal scroll areas.
+@@ -864,6 +866,7 @@ impl Context {
+             warned: IdSet::default(),
+             hits: Vec::new(),
+             rects: IdMap::default(),
++            overlay_anchors: Vec::new(),
+             scroll_hits: Vec::new(),
+             scroll_hits_x: Vec::new(),
+             scroll: IdMap::default(),
+@@ -997,7 +1000,7 @@ impl Context {
+     /// # }
+     /// ```
+     pub fn frame<A: App>(&mut self, target: &mut Offscreen, app: &mut A) -> FrameOutput {
+-        self.draw(&mut target.renderer, app)
++        self.draw(&mut target.renderer, app, false)
+     }
+ 
+     /// Gives the renderer the zoom asked for and takes its scale; whether the zoom changed.
+@@ -1008,14 +1011,19 @@ impl Context {
+         changed
+     }
+ 
+-    pub(crate) fn draw<A: App>(&mut self, renderer: &mut Renderer, app: &mut A) -> FrameOutput {
++    pub(crate) fn draw<A: App>(
++        &mut self,
++        renderer: &mut Renderer,
++        app: &mut A,
++        app_frame: bool,
++    ) -> FrameOutput {
+         self.sync_zoom(renderer);
+         let ime_area = self.run_passes(renderer, app);
+         self.sync_renderer(renderer);
+         self.declare_hints(renderer);
+         let damaged = self.declare_damage(renderer);
+         self.shrink_images();
+-        let drawn = renderer.draw(|frame| paint(self, frame, app));
++        let drawn = renderer.draw_frame(app_frame, |frame| paint(self, frame, app));
+         if drawn {
+             self.keep_paints(renderer.logical_size());
+         }
+@@ -1325,6 +1333,7 @@ impl Context {
+         self.elements.clear();
+         self.strings.clear();
+         self.widgets.clear();
++        self.overlay_anchors.clear();
+         self.decorations.clear();
+         self.passive.clear();
+         self.selectables.clear();
+@@ -1551,6 +1560,8 @@ impl Context {
+             self.relayout |= visible.h > 0.0 && (from < top - 0.5 || to > bottom + 0.5);
+         }
+         self.link_rects();
++        self.relayout = self.relayout
++            || self.overlay_anchors.iter().any(|&(id, old)| self.full_rect_of(id) != old);
+         self.drop_focus_from_cut_links();
+         let layer_of = |id: Id| (self.hits.iter()).find(|h| h.0 == id).map(|h| h.2);
+         self.escape_target = (self.closers.iter().copied())
+@@ -1805,6 +1816,26 @@ impl Context {
+         self.wake = Some(self.wake.map_or(at, |w| w.min(at)));
+     }
+ 
++    /// Keeps the geometry an overlay used so that a change can request another layout pass.
++    pub(crate) fn track_overlay_anchor(&mut self, place: Place, widget: Option<Id>) {
++        if self.relayout {
++            return;
++        }
++        if let Some(id) = widget {
++            self.overlay_anchors.push((id, self.full_rect_of(id)));
++        } else if let Place::Anchored { anchor, .. } | Place::Below(anchor) = place
++            && anchor.w > 0.0
++            && anchor.h > 0.0
++        {
++            // Legacy rect-only placement has no ID: match only exact previous full bounds.
++            self.overlay_anchors.extend(
++                self.rects
++                    .iter()
++                    .filter_map(|(&id, &(_, full))| (full == anchor).then_some((id, Some(full)))),
++            );
++        }
++    }
++
+     /// Full rect after the previous layout.
+     pub(crate) fn full_rect_of(&self, id: Id) -> Option<Rect> {
+         self.rects.get(&id).map(|&(_, full)| full)
+diff --git a/crates/cpui/src/platform.rs b/crates/cpui/src/platform.rs
+index 2e42b2f4654f87c98cab5e59509e820292346678..a551d79624a5caf79bab14aafa084ae5a0d5db06 100644
+--- a/crates/cpui/src/platform.rs
++++ b/crates/cpui/src/platform.rs
+@@ -827,8 +827,11 @@ pub(crate) struct Native {
+     #[cfg(target_os = "macos")]
+     drops: Option<apple::DropTarget>,
+     /// Requests a redraw on each display refresh while running. `None` if creation failed.
+-    #[cfg(any(target_vendor = "apple", target_os = "android", windows))]
++    #[cfg(any(target_vendor = "apple", target_os = "android"))]
+     clock: Option<FrameClock>,
++    /// Also wakes the event loop for application timers if DWM is unavailable.
++    #[cfg(windows)]
++    pub(crate) clock: FrameClock,
+ }
+ 
+ #[cfg(target_os = "android")]
+@@ -897,7 +900,7 @@ impl Native {
+         #[cfg(any(target_vendor = "apple", target_os = "android"))]
+         return self.clock.is_some();
+         #[cfg(windows)]
+-        return self.clock.as_ref().is_some_and(FrameClock::works);
++        return self.clock.works();
+         #[cfg(not(any(target_vendor = "apple", target_os = "android", windows)))]
+         false
+     }
+@@ -907,7 +910,9 @@ impl Native {
+         allow(unused_variables)
+     )]
+     pub(crate) fn set_animating(&mut self, animating: bool) {
+-        #[cfg(any(target_vendor = "apple", target_os = "android", windows))]
++        #[cfg(windows)]
++        self.clock.set_running(animating);
++        #[cfg(any(target_vendor = "apple", target_os = "android"))]
+         if let Some(clock) = &mut self.clock {
+             clock.set_running(animating);
+         }
+diff --git a/crates/cpui/src/platform/windows/frame_clock.rs b/crates/cpui/src/platform/windows/frame_clock.rs
+index 7d76bdc40e21cebf41e28e2d3c65942c25a5ddbd..92a38c5ab27850cbe13b6ff9142129865c9e0b33 100644
+--- a/crates/cpui/src/platform/windows/frame_clock.rs
++++ b/crates/cpui/src/platform/windows/frame_clock.rs
+@@ -1,5 +1,5 @@
+-//! Requests a redraw after each composition of the desktop while running, from a thread that waits
+-//! for it with `DwmFlush`, as `DisplayLink` does on Apple platforms.
++//! Schedules application frames in step with desktop composition. Both the clock and the app's
++//! timers wake the event loop without requesting a system paint.
+ 
+ use std::sync::atomic::{AtomicBool, Ordering};
+ use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
+@@ -7,6 +7,10 @@ use std::thread;
+ use std::time::{Duration, Instant};
+ 
+ use windows_sys::Win32::Graphics::Dwm::DwmFlush;
++use windows_sys::Win32::System::Threading::GetCurrentThreadId;
++use windows_sys::Win32::UI::WindowsAndMessaging::{
++    GUI_INMENUMODE, GUI_INMOVESIZE, GUITHREADINFO, GetGUIThreadInfo, PostThreadMessageW, WM_APP,
++};
+ use winit::window::Window;
+ 
+ /// Ticks closer together than this wait out the rest, should `DwmFlush` return at once.
+@@ -24,6 +28,9 @@ struct Shared {
+     changed: Condvar,
+     /// `DwmFlush` failed, as without composition: the caller animates on a timer instead.
+     failed: AtomicBool,
++    /// An application frame is due. The posted message carries no data and only wakes the loop.
++    pending: AtomicBool,
++    owner: u32,
+ }
+ 
+ /// The thread holds the window weakly and is not waited for, so that closing a window never waits
+@@ -33,25 +40,47 @@ pub(crate) struct FrameClock {
+ }
+ 
+ impl FrameClock {
+-    /// `None` if the thread does not start.
+-    pub(crate) fn new(window: &Arc<Window>) -> Option<FrameClock> {
+-        let shared = Arc::new(Shared::default());
++    pub(crate) fn new(window: &Arc<Window>) -> FrameClock {
++        // SAFETY: this only reads the id of the window's thread, which attaches its clock here.
++        let owner = unsafe { GetCurrentThreadId() };
++        let shared = Arc::new(Shared {
++            owner,
++            ..Shared::default()
++        });
+         let (tick, window) = (Arc::clone(&shared), Arc::downgrade(window));
+-        thread::Builder::new()
++        if thread::Builder::new()
+             .name("cpui frame clock".into())
+             .spawn(move || run(&tick, &window))
+-            .ok()?;
+-        Some(FrameClock { shared })
++            .is_err()
++        {
++            shared.failed.store(true, Ordering::Relaxed);
++        }
++        FrameClock { shared }
++    }
++
++    pub(crate) fn request_frame(&self, window: &Window) {
++        self.shared.request_frame(window);
++    }
++
++    pub(crate) fn frame_pending(&self) -> bool {
++        self.shared.pending.load(Ordering::Acquire)
++    }
++
++    /// Any frame that starts serves a pending application frame, including a system redraw.
++    pub(crate) fn clear_frame(&self) {
++        self.shared.pending.store(false, Ordering::Relaxed);
+     }
+ 
+     pub(crate) fn set_running(&mut self, running: bool) {
+-        self.shared.lock().running = running;
+-        self.shared.changed.notify_one();
++        let was_running = std::mem::replace(&mut self.shared.lock().running, running);
++        if running && !was_running {
++            self.shared.changed.notify_one();
++        }
+     }
+ 
+     /// Whether it requests redraws; if not, the caller animates on a timer.
+     pub(crate) fn works(&self) -> bool {
+-        !self.shared.failed.load(Ordering::Relaxed)
++        !self.shared.failed.load(Ordering::Acquire)
+     }
+ }
+ 
+@@ -63,15 +92,38 @@ impl Drop for FrameClock {
+ }
+ 
+ impl Shared {
++    fn request_frame(&self, window: &Window) {
++        if self.pending.swap(true, Ordering::Release) {
++            return;
++        }
++        // SAFETY: the owner's message queue is live while it owns the window. This thread message
++        // carries no data and is only a wake; it does not dispatch to a window procedure.
++        if unsafe { PostThreadMessageW(self.owner, WM_APP, 0, 0) } == 0 {
++            // A failed wake must not strand the frame. A native redraw can serve it too.
++            window.request_redraw();
++        }
++    }
+     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
+         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+     }
+ }
+ 
++/// Move/size and system menus can dispatch paints inside a nested Windows loop without running
++/// winit's `AboutToWait`. Keep using native redraws there if an app wake has not been serviced.
++fn in_native_loop(owner: u32) -> bool {
++    // SAFETY: the structure contains only integers, rectangles and nullable handles.
++    let mut info: GUITHREADINFO = unsafe { std::mem::zeroed() };
++    info.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
++    // SAFETY: `info` is writable and its size is set as required by GetGUIThreadInfo.
++    (unsafe { GetGUIThreadInfo(owner, &mut info) }) != 0
++        && info.flags & (GUI_INMOVESIZE | GUI_INMENUMODE) != 0
++}
++
+ /// Waits while stopped, then requests a redraw after each composition until closed or the window
+ /// is gone.
+ fn run(shared: &Shared, window: &Weak<Window>) {
+     let mut last = Instant::now();
++    let mut native = false;
+     loop {
+         {
+             let mut state = shared.lock();
+@@ -83,31 +135,36 @@ fn run(shared: &Shared, window: &Weak<Window>) {
+             }
+         }
+         // SAFETY: takes no arguments; blocks this thread until the next composition.
+-        if unsafe { DwmFlush() } < 0 {
+-            shared.failed.store(true, Ordering::Relaxed);
+-            // The caller animating now waits on this clock: a frame makes it start its timer.
+-            if let Some(window) = window.upgrade() {
+-                window.request_redraw();
++        let failed = unsafe { DwmFlush() } < 0;
++        if failed {
++            // The last wake starts the fallback timer if the window is still animating.
++            shared.failed.store(true, Ordering::Release);
++        } else {
++            let since = last.elapsed();
++            if since < SHORTEST {
++                thread::sleep(SHORTEST - since);
+             }
+-            return;
+-        }
+-        let since = last.elapsed();
+-        if since < SHORTEST {
+-            thread::sleep(SHORTEST - since);
++            last = Instant::now();
+         }
+-        last = Instant::now();
+         let (closed, running) = {
+             let state = shared.lock();
+             (state.closed, state.running)
+         };
+-        if closed {
+-            return;
+-        }
+-        if running {
+-            match window.upgrade() {
+-                Some(window) => window.request_redraw(),
+-                None => return,
++        if running && !closed {
++            let Some(window) = window.upgrade() else {
++                return;
++            };
++            native = !failed
++                && (native || shared.pending.load(Ordering::Relaxed))
++                && in_native_loop(shared.owner);
++            if native {
++                window.request_redraw();
++            } else {
++                shared.request_frame(&window);
+             }
+         }
++        if closed || failed {
++            return;
++        }
+     }
+ }
+diff --git a/crates/cpui/src/ui.rs b/crates/cpui/src/ui.rs
+index a78ef15eb317f3d0c3636aeb5f5e9b311221df65..6bafaed6049ce60a46bf6ef21aea552de35a279c 100644
+--- a/crates/cpui/src/ui.rs
++++ b/crates/cpui/src/ui.rs
+@@ -204,6 +204,22 @@ impl Size {
+     }
+ }
+ 
++/// Geometry and, when known, the widget it came from.
++#[derive(Debug, Clone, Copy)]
++pub(crate) struct OverlayPlace(Place, Option<Id>);
++
++impl From<Place> for OverlayPlace {
++    fn from(place: Place) -> Self {
++        Self(place, None)
++    }
++}
++
++impl Place {
++    pub(crate) fn following(self, widget: Id) -> OverlayPlace {
++        OverlayPlace(self, Some(widget))
++    }
++}
++
+ /// Content and typography of a text node.
+ #[derive(Debug, Clone)]
+ pub(crate) struct TextSpec {
+@@ -1113,12 +1129,14 @@ impl<'a> Ui<'a> {
+     /// not inherited.
+     pub(crate) fn float_layer<R>(
+         &mut self,
+-        place: Place,
++        place: impl Into<OverlayPlace>,
+         style: Style,
+         interactive: bool,
+         f: impl FnOnce(&mut Ui<'a>) -> R,
+     ) -> (R, Id, u32) {
+         let id = self.next_id(Kind::Overlay);
++        let OverlayPlace(place, widget) = place.into();
++        self.ctx.track_overlay_anchor(place, widget);
+         let node = self.ctx.tree.open_float(style, place);
+         self.ctx.elements.push(Content::Box);
+         if interactive {
+@@ -1149,7 +1167,7 @@ impl<'a> Ui<'a> {
+     /// Padding goes inside the scroll area, whose clip would otherwise cut focus rings.
+     pub(crate) fn panel_layer<R>(
+         &mut self,
+-        place: Place,
++        place: impl Into<OverlayPlace>,
+         style: Style,
+         margin: f32,
+         f: impl FnOnce(&mut Ui<'a>) -> R,
+diff --git a/crates/cpui/src/ui/calendar.rs b/crates/cpui/src/ui/calendar.rs
+index 1a3802464a27f9b7877a186e64c9ccf095bb7d67..7da57c701b263f332a14e147922e6d1ed322796c 100644
+--- a/crates/cpui/src/ui/calendar.rs
++++ b/crates/cpui/src/ui/calendar.rs
+@@ -1128,9 +1128,8 @@ fn picker(
+         let anchor = button.response.last_rect;
+         let style = ui.panel_style(t.spacing * 1.5).opacity(fade);
+         ui.inert_unless(open, |ui| {
+-            ui.float_layer(Place::Below(anchor), style, true, |ui| {
+-                month(ui, pick, limits, true)
+-            })
++            let place = Place::Below(anchor).following(button.response.id);
++            ui.float_layer(place, style, true, |ui| month(ui, pick, limits, true))
+         })
+     });
+     if let Some(((grid, done), overlay, panel)) = calendar.filter(|_| open) {
+diff --git a/crates/cpui/src/ui/color_picker.rs b/crates/cpui/src/ui/color_picker.rs
+index 09e3922668dfed2aa194b53aa33f7e391cad108c..21c5c581b6ec8f269618f7e603a17bb4f27c8063 100644
+--- a/crates/cpui/src/ui/color_picker.rs
++++ b/crates/cpui/src/ui/color_picker.rs
+@@ -386,7 +386,8 @@ impl Widget for ColorPicker<'_> {
+             let edit = button.id.with("hex");
+             let frames = ui.ctx.frames;
+             ui.inert_unless(open, |ui| {
+-                ui.panel_layer(Place::Below(anchor), style, FLOAT_GAP, |ui| {
++                let place = Place::Below(anchor).following(button.response.id);
++                ui.panel_layer(place, style, FLOAT_GAP, |ui| {
+                     let mut state = ui.local_mut(
+                         "hsv",
+                         || Hsv::of(color),
+diff --git a/crates/cpui/src/ui/combobox.rs b/crates/cpui/src/ui/combobox.rs
+index 18bafa2ec997fe4e111ac44a2c71b819cebeef61..358c66ee5d3e015abd8b8aca63d7f0728b2fc1aa 100644
+--- a/crates/cpui/src/ui/combobox.rs
++++ b/crates/cpui/src/ui/combobox.rs
+@@ -654,7 +654,7 @@ impl<V: PartialEq + Clone, T: Display> Widget for Combobox<'_, V, T> {
+             });
+             let clicked = panel(
+                 ui,
+-                anchor,
++                response,
+                 filtered.then_some(matches.as_slice()),
+                 options,
+                 &mut state,
+@@ -781,13 +781,14 @@ impl Display for Create<'_> {
+ /// `shown` and taking no input once closed. Returns the row clicked this frame.
+ fn panel<V, T: Display>(
+     ui: &mut Ui<'_>,
+-    anchor: crate::Rect,
++    response: Response,
+     matches: Option<&[(usize, Range<u32>)]>,
+     options: &[(V, T)],
+     state: &mut State,
+     (moved, open, shown, off): (bool, bool, f32, (u32, u32)),
+     is_chosen: impl Fn(usize) -> bool,
+ ) -> Option<Row> {
++    let anchor = response.last_rect;
+     let t = ui.ctx.theme;
+     let locale = ui.ctx.locale;
+     let mut chosen = None;
+@@ -798,7 +799,8 @@ fn panel<V, T: Display>(
+     // An option is a row tall, or its text's line if taller.
+     let height = t.row_height.max(ui.glyph_height(t.font_size));
+     let layer = |ui: &mut Ui<'_>| {
+-        ui.float_layer(Place::Below(anchor), style, true, |ui| {
++        let place = Place::Below(anchor).following(response.id);
++        ui.float_layer(place, style, true, |ui| {
+             let list = ui.peek_id(Kind::Scroll);
+             if state.reveal
+                 && let Some(scroll) = ui.ctx.scroll.get_mut(&list)
+diff --git a/crates/cpui/src/ui/container.rs b/crates/cpui/src/ui/container.rs
+index 08c9edb30882e9dd3f1bf9dc2c68251b6888670f..5e044d5a68fd90502447cb6d36834a43abc69467 100644
+--- a/crates/cpui/src/ui/container.rs
++++ b/crates/cpui/src/ui/container.rs
+@@ -4,7 +4,7 @@ use cpui_render::{Color, FontKind, FontWeight};
+ 
+ use super::scroll::{ScrollSetup, Scrollbar};
+ use super::text::InheritedFont;
+-use super::{Kind, Response, Ui};
++use super::{Kind, OverlayPlace, Response, Ui};
+ use crate::element::Content;
+ use crate::layout::Place;
+ use crate::style::{Align, Edges, Gradient, Length, Look, Sizing, Style};
+@@ -14,7 +14,7 @@ use crate::theme::Theme;
+ enum Mode {
+     Plain,
+     Scroll,
+-    Overlay(Place),
++    Overlay(OverlayPlace),
+ }
+ 
+ /// A container being declared: chain style methods, then call [`children`](Container::children).
+@@ -1427,6 +1427,7 @@ impl<'a> Ui<'a> {
+ 
+     /// A floating layer positioned by `place`. It takes no space, is not clipped by its container,
+     /// stays inside the window, and its widgets get the pointer first.
++    /// Use [`Self::overlay_for`] when the placement should track a particular widget.
+     ///
+     /// # Examples
+     ///
+@@ -1455,6 +1456,30 @@ impl<'a> Ui<'a> {
+     /// # });
+     /// ```
+     pub fn overlay(&mut self, place: Place) -> Container<'_, 'a> {
+-        Container::new(self, Style::column(), Mode::Overlay(place))
++        Container::new(self, Style::column(), Mode::Overlay(place.into()))
++    }
++
++    /// Declares a floating container that follows `anchor`. `place` still sets its geometry:
++    /// derive it from `anchor.rect()` in `App::ui`, even if the rectangle needs to be adjusted.
++    /// If the widget moves or changes size during layout, the overlay is rebuilt in that frame.
++    ///
++    /// # Examples
++    ///
++    /// ```
++    /// # use cpui::Place;
++    /// # cpui::doctest::show(move |ui| {
++    /// let help = ui.button("Help").response();
++    /// let place = Place::Below(help.rect().inset(2.0, 0.0));
++    /// ui.overlay_for(&help, place).p(8).bg_surface().children(|ui| {
++    ///     ui.text("Use F1 for more help");
++    /// });
++    /// # });
++    /// ```
++    pub fn overlay_for(&mut self, anchor: &Response, place: Place) -> Container<'_, 'a> {
++        Container::new(
++            self,
++            Style::column(),
++            Mode::Overlay(place.following(anchor.id)),
++        )
+     }
+ }
+diff --git a/crates/cpui/src/ui/menu.rs b/crates/cpui/src/ui/menu.rs
+index 35ef452fcc3366504d4595fad2d82b431f3feeb5..5b422a89b153be25f091d09e18be15c2804927ab 100644
+--- a/crates/cpui/src/ui/menu.rs
++++ b/crates/cpui/src/ui/menu.rs
+@@ -5,7 +5,7 @@ use std::ops::Range;
+ use std::time::Duration;
+ 
+ use super::collapsible::ARROW;
+-use super::{Element, IconSource, Kind, Response, Ui, Widget};
++use super::{Element, IconSource, Kind, OverlayPlace, Response, Ui, Widget};
+ use crate::action::{Action, ActionKey};
+ use crate::element::Content;
+ use crate::id::Id;
+@@ -225,7 +225,7 @@ impl<'a> Ui<'a> {
+     /// count for an outer popover or menu unless the caller propagates it.
+     pub(super) fn menu_panel<R>(
+         &mut self,
+-        place: Place,
++        place: impl Into<OverlayPlace>,
+         style: impl FnOnce(Style) -> Style,
+         role: accesskit::Role,
+         f: impl FnOnce(&mut Ui<'a>) -> R,
+@@ -234,7 +234,7 @@ impl<'a> Ui<'a> {
+         let style = style(self.panel_style(4.0).gap(0).rounded(radius));
+         let mut slot = None;
+         let mut f = Some(f);
+-        let outcome = self.menu_panel_inner(place, style, role, &mut |ui| {
++        let outcome = self.menu_panel_inner(place.into(), style, role, &mut |ui| {
+             if let Some(f) = f.take() {
+                 slot = Some(f(ui));
+             }
+@@ -244,7 +244,7 @@ impl<'a> Ui<'a> {
+ 
+     fn menu_panel_inner(
+         &mut self,
+-        place: Place,
++        place: OverlayPlace,
+         style: Style,
+         role: accesskit::Role,
+         f: &mut dyn FnMut(&mut Ui<'a>),
+@@ -606,7 +606,8 @@ impl<'a> Submenu<'_, 'a> {
+                 anchor: response.last_rect,
+                 side: Side::Right,
+                 align: Align::Start,
+-            };
++            }
++            .following(response.id);
+             let radius = ui.ctx.theme.radius;
+             let style = ui.panel_style(4.0).gap(0).rounded(radius).min_w(MENU_MIN_WIDTH);
+             let style = style.opacity(shown);
+diff --git a/crates/cpui/src/ui/menu_bar.rs b/crates/cpui/src/ui/menu_bar.rs
+index 176272c2e99fcf6421b726751dc68bc19ae92353..581d0d61fedf5f834f0393874dbd9c813d4f7cec 100644
+--- a/crates/cpui/src/ui/menu_bar.rs
++++ b/crates/cpui/src/ui/menu_bar.rs
+@@ -317,7 +317,7 @@ impl<'a> Menu<'_, 'a> {
+             if open {
+                 ui.ctx.claim_keys(KeySet::of(&[Key::Up, Key::Down]));
+             }
+-            let place = Place::Below(response.last_rect);
++            let place = Place::Below(response.last_rect).following(response.id);
+             let style = |s: Style| s.min_w(MENU_MIN_WIDTH).opacity(shown);
+             let outer = ui.menu_bar.take();
+             let (value, outcome) = ui.inert_unless(open, |ui| {
+diff --git a/crates/cpui/src/ui/popup.rs b/crates/cpui/src/ui/popup.rs
+index 88c038df8387394bf4bc73e288699bbbde68a429..d9fa4f689e85fd03474a59348d3d4ac0a93721f7 100644
+--- a/crates/cpui/src/ui/popup.rs
++++ b/crates/cpui/src/ui/popup.rs
+@@ -285,7 +285,7 @@ impl<'a> Ui<'a> {
+             side,
+             align,
+         };
+-        let (result, id, node) = self.float_layer(place, style, false, f);
++        let (result, id, node) = self.float_layer(place.following(target.id), style, false, f);
+         if open {
+             // Over everything, it takes Escape first, as in a dialog.
+             self.ctx.register_closer_at(closer, node);
+@@ -1020,7 +1020,8 @@ impl<'a> Popover<'_, 'a> {
+             anchor: self.trigger.last_rect,
+             side: self.side,
+             align: self.align,
+-        };
++        }
++        .following(self.trigger.id);
+         // Menu items in it can open submenus.
+         let panel = ui.peek_id(Kind::Overlay);
+         let ((result, panel, node), _) = ui.inert_unless(open, |ui| {
+@@ -1217,7 +1218,8 @@ impl<'a> HoverCard<'_, 'a> {
+             anchor: trigger.last_rect,
+             side: self.side,
+             align: self.align,
+-        };
++        }
++        .following(trigger.id);
+         let widgets = ui.ctx.widgets.len();
+         let (result, panel, node) =
+             ui.inert_unless(open, |ui| ui.panel_layer(place, style, FLOAT_GAP, f));
+@@ -1416,7 +1418,8 @@ impl<'a> DropdownMenu<'_, 'a> {
+             anchor,
+             side: self.side,
+             align: self.align,
+-        };
++        }
++        .following(id);
+         let style = |s: Style| s.min_w(MENU_MIN_WIDTH).opacity(shown);
+         let (result, outcome) = ui.inert_unless(open, |ui| {
+             ui.menu_panel(place, style, accesskit::Role::Menu, f)
+diff --git a/crates/cpui/src/ui/scroll.rs b/crates/cpui/src/ui/scroll.rs
+index cbab8e3713441e8a65db06b66bd34447fde8a369..b86ebabb9ca6992c8cdf2b865cdc7c9bce6df524 100644
+--- a/crates/cpui/src/ui/scroll.rs
++++ b/crates/cpui/src/ui/scroll.rs
+@@ -417,7 +417,10 @@ impl<'a> Ui<'a> {
+             },
+             Content::Box,
+         );
+-        let px = |state: &ScrollState| scroll_px(state.offset, self.ctx.scale);
++        // Within what the content allows: input and momentum can push the offset past an edge,
++        // and the layout clamps it back; drawing it as clamped keeps the content from moving
++        // past the edge for the pass that runs before that clamp.
++        let px = |state: &ScrollState| scroll_px(state.metrics().offset, self.ctx.scale);
+         let scroll = match (x_state, horizontal) {
+             (Some(x_state), _) => (px(&x_state), px(&state)),
+             (None, true) => (px(&state), 0),
+diff --git a/crates/cpui/src/ui/select.rs b/crates/cpui/src/ui/select.rs
+index e3f655614e30f72a2010a06d31f2a7650b8a7d86..ce8db257ac3053978e1cb1290d7ead390a613ef5 100644
+--- a/crates/cpui/src/ui/select.rs
++++ b/crates/cpui/src/ui/select.rs
+@@ -211,7 +211,7 @@ impl<V: PartialEq + Clone, T: Display> Widget for Select<'_, V, T> {
+         if shown_by > 0.0 {
+             let anchor = button.response.last_rect;
+             let mut chosen = None;
+-            let place = Place::Below(anchor);
++            let place = Place::Below(anchor).following(button.response.id);
+             let style = |s: Style| s.w(anchor.w).opacity(shown_by);
+             // The arrows move focus among the options built, wrapping from the first to the
+             // last: those, the chosen one, and the focused one with its neighbours are kept.
+diff --git a/crates/cpui/tests/integration/interaction.rs b/crates/cpui/tests/integration/interaction.rs
+index 0b8d21b8194b257b98ce07546083a29018dc8592..4393cd6f24d936ae22eb45e0a6733cf534d7ab63 100644
+--- a/crates/cpui/tests/integration/interaction.rs
++++ b/crates/cpui/tests/integration/interaction.rs
+@@ -929,19 +929,23 @@ fn a_scroll_area_that_disappears_forgets_its_offset() {
+ }
+ 
+ #[test]
+-fn scrolling_a_page_with_a_nested_scroll_area_builds_once_per_frame() {
++fn scrolling_with_an_unrelated_anchor_builds_once_per_frame() {
+     #[derive(Default)]
+     struct Page {
+         passes: u32,
+-        inner_y: f32,
+     }
+     impl App for Page {
+         fn ui(&mut self, ui: &mut Ui<'_>) {
+             self.passes += 1;
++            let fixed =
++                ui.button("Outside the scroll area").w(100).absolute().top(0).left(0).response();
++            ui.overlay_for(&fixed, Place::Below(fixed.rect())).children(|ui| {
++                ui.text("Fixed hint");
++            });
+             ui.scroll().fill().children(|ui| {
+                 ui.column().w_fill().gap(12).children(|ui| {
+                     ui.scroll().w_fill().h(120).children(|ui| {
+-                        self.inner_y = ui.button("Inner").response().rect().y;
++                        ui.button("Inner").w(100);
+                         for i in 0..20 {
+                             ui.text(format_args!("Inner {i}"));
+                         }
+@@ -955,14 +959,140 @@ fn scrolling_a_page_with_a_nested_scroll_area_builds_once_per_frame() {
+     }
+ 
+     let mut harness = large(Page::default());
+-    harness.frame();
+-    harness.frame();
+-    let top = harness.app.inner_y;
+-    // Moving the inner area is no layout change.
+-    for step in 0..3 {
+-        let passes = harness.app.passes;
+-        harness.scroll_at((20.0, 300.0), 0.0, 25.0);
+-        assert_eq!(harness.app.passes, passes + 1, "step {step}");
++    // The fixed anchor and the moving button begin with the same rectangle.
++    assert_eq!(
++        harness.get(Role::Button, "Outside the scroll area").rect(),
++        harness.get(Role::Button, "Inner").rect(),
++    );
++    let before = harness.get(Role::Label, "Row 0").rect();
++    let passes = harness.app.passes;
++    harness.scroll_at((20.0, 300.0), 0.0, 25.0);
++    assert_eq!(harness.app.passes, passes + 1);
++    assert_eq!(harness.get(Role::Label, "Row 0").rect().y, before.y - 25.0);
++}
++
++#[derive(Default)]
++struct Anchors {
++    offset: Option<f32>,
++    builds: u32,
++    derived: bool,
++    edge_hints: bool,
++}
++
++impl App for Anchors {
++    fn ui(&mut self, ui: &mut Ui<'_>) {
++        self.builds += 1;
++        let (_, area) = ui
++            .scroll()
++            .w_fill()
++            .h(240)
++            .scrollbar(cpui::Scrollbar::Never)
++            .children_with_response(|ui| {
++                if self.edge_hints {
++                    anchored_hint(ui, "Top", false);
++                    ui.row().h(560);
++                    anchored_hint(ui, "Bottom", false);
++                } else {
++                    ui.row().h(144);
++                    anchored_hint(ui, "Middle", self.derived);
++                    ui.row().h(420);
++                }
++            });
++        if let Some(offset) = self.offset {
++            ui.set_scroll_offset(&area, offset);
++        }
++    }
++}
++
++fn anchored_hint(ui: &mut Ui<'_>, name: &str, derived: bool) {
++    let anchor = ui.button(name).response();
++    let rect = anchor.rect();
++    let place = Place::Anchored {
++        anchor: if derived { rect.inset(2.0, 3.0) } else { rect },
++        side: cpui::Side::Right,
++        align: cpui::Align::Start,
++    };
++    let overlay = if derived {
++        ui.overlay_for(&anchor, place)
++    } else {
++        ui.overlay(place)
++    };
++    overlay.p(8).bg_surface().children(|ui| {
++        ui.text(format_args!("{name} hint"));
++    });
++}
++
++fn anchor_rects(harness: &Harness<Anchors>, widget: &str, hint: &str) -> (Rect, Rect) {
++    (
++        harness.get(Role::Button, widget).rect(),
++        harness.get(Role::Label, hint).rect(),
++    )
++}
++
++#[test]
++fn an_anchored_overlay_follows_scroll_requests_and_wheel_glides_in_the_same_frame() {
++    for derived in [false, true] {
++        let mut harness = gliding(Anchors {
++            derived,
++            ..Anchors::default()
++        });
++        let rects = |h: &Harness<Anchors>| anchor_rects(h, "Middle", "Middle hint");
++        let (button, hint) = rects(&harness);
++        let gap = hint.y - button.y;
++        assert_eq!(gap, if derived { 11.0 } else { 8.0 });
++        harness.app.offset = Some(32.0);
++        harness.frame();
++        harness.app.offset = None;
++        let (scrolled, hint) = rects(&harness);
++        assert_eq!(scrolled.y, button.y - 32.0);
++        assert_eq!(
++            hint.y - scrolled.y,
++            gap,
++            "programmatic scroll, derived={derived}"
++        );
++
++        harness.ctx.input.pointer = Some((20.0, 50.0));
++        harness.ctx.input.scroll = 80.0;
++        harness.ctx.input.scroll_notches = true;
++        for _ in 0..16 {
++            let frame = harness.advance(Duration::from_millis(16));
++            let (button, hint) = rects(&harness);
++            assert_eq!(hint.y - button.y, gap, "wheel glide, derived={derived}");
++            if !frame.repaint {
++                break;
++            }
++        }
++        assert!(rects(&harness).0.y < scrolled.y, "the wheel scrolled");
++    }
++}
++
++#[test]
++fn an_anchored_overlay_stays_put_when_the_wheel_goes_past_an_edge() {
++    let mut harness = gliding(Anchors {
++        edge_hints: true,
++        ..Anchors::default()
++    });
++    for (name, hint, step) in [("Top", "Top hint", -40.0), ("Bottom", "Bottom hint", 40.0)] {
++        if name == "Top" {
++            // Return to the top from within the area before testing a gesture at the edge.
++            harness.app.offset = Some(24.0);
++            harness.frame();
++            harness.app.offset = Some(0.0);
++        } else {
++            harness.app.offset = Some(1000.0);
++        }
++        harness.frame();
++        harness.app.offset = None;
++        harness.ctx.input.pointer = Some(harness.get(Role::Button, name).center());
++        harness.frame();
++        let edge = anchor_rects(&harness, name, hint);
++        harness.ctx.input.scroll = step;
++        harness.ctx.input.scroll_notches = true;
++        for _ in 0..8 {
++            let builds = harness.app.builds;
++            harness.advance(Duration::from_millis(16));
++            assert_eq!(anchor_rects(&harness, name, hint), edge, "past {name}");
++            assert_eq!(harness.app.builds, builds + 1, "overshoot at {name}");
++        }
+     }
+-    assert!(harness.app.inner_y < top, "the page scrolled");
+ }
+diff --git a/docs/layout.md b/docs/layout.md
+index a4409c1a04b7aaf1a780e4f1ec12f185b72f0fee..23763467f74d923aa49c34ec9dad17028b628aba 100644
+--- a/docs/layout.md
++++ b/docs/layout.md
+@@ -453,13 +453,17 @@ The rectangle usually comes from a widget's `Response::rect`. Tooltips, popovers
+ and dialogs are built on overlays; in most cases, use `.tooltip(…)`, `ui.popover`,
+ `ui.context_menu` and `ui.dialog` instead of `ui.overlay`.
+ 
++Use `ui.overlay_for(&response, place)` when the overlay follows a widget. It tracks that widget
++by ID, even if `place` uses a rectangle inset from `response.rect()`. `ui.overlay(place)` takes a
++standalone position; when given a rectangle, it can only infer a widget from an exact match.
++
+ ```rust
+ use cpui::{Place, Ui};
+ 
+ fn hint(ui: &mut Ui<'_>, visible: bool) {
+     let help = ui.button("Help").response();
+     if visible {
+-        let tip = ui.overlay(Place::Below(help.rect())).p(12).bg_surface();
++        let tip = ui.overlay_for(&help, Place::Below(help.rect())).p(12).bg_surface();
+         tip.bordered().rounded_lg().children(|ui| {
+             ui.text("Press F1 for the full help.");
+         });
+diff --git a/docs/zh-CN/layout.md b/docs/zh-CN/layout.md
+index 6b0defbfaf2f749f64b4fc9f780570237d66a8e9..7c606ea60fe84c574a3350f40502fb94fd3dc8bd 100644
+--- a/docs/zh-CN/layout.md
++++ b/docs/zh-CN/layout.md
+@@ -345,13 +345,15 @@ fn gallery(ui: &mut Ui<'_>, photos: &[&str]) {
+ 
+ 矩形通常取自组件的 `Response::rect`。提示文字、弹出框、右键菜单和对话框都基于浮层实现，多数情况下应使用 `.tooltip(…)`、`ui.popover`、`ui.context_menu` 和 `ui.dialog`，而不是 `ui.overlay`。
+ 
++需要浮层跟随指定控件时，用 `ui.overlay_for(&response, place)`。即使 `place` 使用的是由 `response.rect()` 内缩得到的矩形，也会按控件 ID 跟随。`ui.overlay(place)` 接收独立位置，只能通过完全相同的矩形推断对应控件。
++
+ ```rust
+ use cpui::{Place, Ui};
+ 
+ fn hint(ui: &mut Ui<'_>, visible: bool) {
+     let help = ui.button("帮助").response();
+     if visible {
+-        let tip = ui.overlay(Place::Below(help.rect())).p(12).bg_surface();
++        let tip = ui.overlay_for(&help, Place::Below(help.rect())).p(12).bg_surface();
+         tip.bordered().rounded_lg().children(|ui| {
+             ui.text("按 F1 查看完整的帮助。");
+         });

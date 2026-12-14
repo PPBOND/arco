@@ -68,7 +68,7 @@ fn timestamped_notches_move_on_the_event_frame_and_preserve_distance() {
             d.ctx.input.time = Some(now);
             d.frame();
             let moved = (d.app.offset - before) * delta.signum();
-            assert!(moved >= 0.5 && moved < 60., "{hz} Hz: {moved}");
+            assert!((0.5..60.).contains(&moved), "{hz} Hz: {moved}");
             // A second notch after 250 ms resumes slowly and can glide for up to
             // twice that pause. Check onset above, then allow it to settle.
             let frames = if before == 0. { hz / 4 } else { hz / 2 + 1 };

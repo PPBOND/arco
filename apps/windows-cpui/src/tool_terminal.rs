@@ -300,6 +300,46 @@ fn shell_name(path: &str) -> bool {
             && (start == 0 || matches!(path.as_bytes()[start - 1], b'/' | b'\\'))
     })
 }
+pub(crate) fn caption(call: &ToolCall) -> String {
+    if call.kind == ToolKind::Execute {
+        let mut lines = unwrap_shell(&call.title)
+            .split('\n')
+            .filter(|s| !s.trim().is_empty());
+        let Some(first) = lines.next() else {
+            return call.title.clone();
+        };
+        return if lines.next().is_some() {
+            format!("{first} …")
+        } else {
+            first.into()
+        };
+    }
+    if call.kind == ToolKind::Edit && !call.title.contains(['.', '/', '\\']) {
+        let mut names = Vec::new();
+        let mut count = 0;
+        for content in &call.content {
+            if let ToolContent::Diff { path, .. } = content {
+                count += 1;
+                if names.len() < 3 {
+                    names.push(path.rsplit(['/', '\\']).next().unwrap_or(path));
+                }
+            }
+        }
+        if count > 0 {
+            return format!(
+                "{} · {}{}",
+                call.title,
+                names.join(", "),
+                if count > 3 {
+                    format!(" +{}", count - 3)
+                } else {
+                    String::new()
+                }
+            );
+        }
+    }
+    call.title.clone()
+}
 
 #[cfg(test)]
 mod tests {
@@ -554,44 +594,4 @@ mod tests {
             assert!(!d.frame().repaint);
         }
     }
-}
-pub(crate) fn caption(call: &ToolCall) -> String {
-    if call.kind == ToolKind::Execute {
-        let mut lines = unwrap_shell(&call.title)
-            .split('\n')
-            .filter(|s| !s.trim().is_empty());
-        let Some(first) = lines.next() else {
-            return call.title.clone();
-        };
-        return if lines.next().is_some() {
-            format!("{first} …")
-        } else {
-            first.into()
-        };
-    }
-    if call.kind == ToolKind::Edit && !call.title.contains(['.', '/', '\\']) {
-        let mut names = Vec::new();
-        let mut count = 0;
-        for content in &call.content {
-            if let ToolContent::Diff { path, .. } = content {
-                count += 1;
-                if names.len() < 3 {
-                    names.push(path.rsplit(['/', '\\']).next().unwrap_or(path));
-                }
-            }
-        }
-        if count > 0 {
-            return format!(
-                "{} · {}{}",
-                call.title,
-                names.join(", "),
-                if count > 3 {
-                    format!(" +{}", count - 3)
-                } else {
-                    String::new()
-                }
-            );
-        }
-    }
-    call.title.clone()
 }

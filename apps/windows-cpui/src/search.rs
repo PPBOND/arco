@@ -14,6 +14,9 @@ pub(crate) struct Search {
     pub(crate) waiting: bool,
     results: Vec<ResultRow>,
     active: usize,
+    limit: usize,
+    more: bool,
+    navigated: bool,
     reset_scroll: bool,
 }
 
@@ -33,7 +36,14 @@ fn plain(s: &str) -> String {
 impl ResultRow {
     fn new(mut hit: SearchHit) -> Self {
         let source = std::mem::take(&mut hit.snippet);
-        let mut text = String::new();
+        if !source.contains(['&', '<', '\r', '\n', '\t']) {
+            return Self {
+                hit,
+                text: source,
+                marks: Vec::new(),
+            };
+        }
+        let mut text = String::with_capacity(source.len());
         let mut marks = Vec::new();
         let mut rest = source.as_str();
         while let Some((before, after)) = rest.split_once("<mark>") {
@@ -60,7 +70,11 @@ impl ResultRow {
             rest = tail;
         }
         text.push_str(&plain(rest));
-        let text = text.replace(['\r', '\n', '\t'], " ");
+        let text = if text.contains(['\r', '\n', '\t']) {
+            text.replace(['\r', '\n', '\t'], " ")
+        } else {
+            text
+        };
         Self { hit, text, marks }
     }
 
@@ -135,30 +149,71 @@ pub(crate) fn matched_label(ui: &mut Ui<'_>, text: &str, query: &str, size: f32)
 
 impl Search {
     pub(crate) fn receive(&mut self, result: SearchResult) {
-        self.results = result.hits.into_iter().map(ResultRow::new).collect();
-        self.active = 0;
-        self.reset_scroll = true;
+        let selected = self
+            .results
+            .get(self.active)
+            .filter(|_| self.navigated)
+            .map(|r| r.hit.thread.id.clone());
+        self.more = self.due.is_none()
+            && self.limit > 0
+            && self.limit < 100
+            && result.hits.len() == self.limit;
+        self.results.clear();
+        self.results
+            .extend(result.hits.into_iter().map(ResultRow::new));
+        self.active = selected
+            .and_then(|id| self.results.iter().position(|r| r.hit.thread.id == id))
+            .unwrap_or(0);
         self.waiting = false;
     }
 }
 
 impl Conversation {
     fn reset_search(&mut self) {
+        if self.product.search.waiting
+            && (!self.product.search.open || self.product.search.query.trim().is_empty())
+        {
+            self.fetch(
+                "search.threads",
+                json!({"query":"","interactive":true}),
+                "search",
+            );
+        }
         self.supersede_fetch("search");
         let search = &mut self.product.search;
         search.results.clear();
         search.active = 0;
         search.waiting = false;
         search.due = None;
+        search.limit = 0;
+        search.navigated = false;
+        search.more = false;
+        search.reset_scroll = true;
+    }
+
+    fn request_search(&mut self, titles: bool, limit: usize) {
+        let search = &mut self.product.search;
+        search.limit = limit;
+        search.waiting = true;
+        let params = json!({
+            "query":search.query.trim(),
+            "interactive":true,
+            "titlesOnly":titles,
+            "limit":limit,
+            "includeHidden":self.product.prefs["filters"]["showHidden"]==true,
+            "includeInternal":self.product.prefs["filters"]["showInternal"]==true
+        });
+        self.fetch("search.threads", params, "search");
     }
 
     pub(crate) fn search_dialog(&mut self, ui: &mut Ui<'_>) {
         let open = ui.is_dialog_open("search");
         let first = open && !self.product.search.open;
-        if !open && self.product.search.open {
+        let closed = !open && self.product.search.open;
+        self.product.search.open = open;
+        if closed {
             self.reset_search();
         }
-        self.product.search.open = open;
         let height = ((ui.window_size().1 - 162.) / 58.).floor().clamp(1., 6.) * 58.;
         let selected = ui
             .dialog("search")
@@ -182,14 +237,17 @@ impl Conversation {
     fn search_panel(&mut self, ui: &mut Ui<'_>, first: bool, height: f32) -> Option<usize> {
         let theme = ui.theme();
         let mut move_to = None;
+        let visible = (height / 58.).ceil() as usize;
         let search = &mut self.product.search;
         if ui.input().preedit.is_empty() && !search.results.is_empty() {
             if ui.take_key(Key::Down) {
                 search.active = (search.active + 1).min(search.results.len() - 1);
+                search.navigated = true;
                 move_to = Some(search.active);
             }
             if ui.take_key(Key::Up) {
                 search.active = search.active.saturating_sub(1);
+                search.navigated = true;
                 move_to = Some(search.active);
             }
         }
@@ -236,7 +294,9 @@ impl Conversation {
                     .sidebar
                     .iter()
                     .filter_map(|row| match row {
-                        crate::sidebar::Row::Thread(t, ..) if seen.insert(&t.id) => Some(t),
+                        crate::sidebar::Row::Thread(t, ..) if seen.insert(&t.id) => {
+                            Some(t.as_ref())
+                        }
                         _ => None,
                     })
                     .collect::<Vec<_>>();
@@ -253,7 +313,15 @@ impl Conversation {
                         .collect(),
                 });
             } else {
-                self.product.search.due = Some(Instant::now() + Duration::from_millis(65));
+                // A small title-only query also interrupts any obsolete full-text scan.
+                let query = self.product.search.query.trim();
+                let delay = if query.is_ascii() && query.len() <= 2 {
+                    110
+                } else {
+                    40
+                };
+                self.product.search.due = Some(Instant::now() + Duration::from_millis(delay));
+                self.request_search(true, visible);
             }
         }
         if submitted && !changed && !self.product.search.results.is_empty() {
@@ -262,14 +330,7 @@ impl Conversation {
         if let Some(due) = self.product.search.due {
             if submitted || Instant::now() >= due {
                 self.product.search.due = None;
-                self.product.search.waiting = true;
-                let params = json!({
-                    "query":self.product.search.query.trim(),
-                    "limit":100,
-                    "includeHidden":self.product.prefs["filters"]["showHidden"]==true,
-                    "includeInternal":self.product.prefs["filters"]["showInternal"]==true
-                });
-                self.fetch("search.threads", params, "search");
+                self.request_search(false, visible);
             } else {
                 ui.request_repaint_after(due.saturating_duration_since(Instant::now()));
             }
@@ -298,7 +359,7 @@ impl Conversation {
     }
 
     fn search_results(
-        &self,
+        &mut self,
         ui: &mut Ui<'_>,
         height: f32,
         move_to: Option<usize>,
@@ -323,23 +384,40 @@ impl Conversation {
                 }))
                 .text_size(12.)
                 .muted();
-                ui.text(search.results.len().to_string())
+                let suffix = if search.more || search.due.is_some() {
+                    "+"
+                } else {
+                    ""
+                };
+                ui.text(format!("{}{suffix}", search.results.len()))
                     .text_size(12.)
                     .muted();
                 ui.spacer();
                 ui.text("↑  ↓    ↵").text_size(12.).muted();
             });
-        let available = height.min(search.results.len() as f32 * 58.);
+        let count = search.results.len() + usize::from(search.more);
+        let available = height.min(count as f32 * 58.);
+        let mut expand = false;
         let mut selected = None;
         ui.column().w_fill().px(8).pb(8).children(|ui| {
             let list = ui
-                .list(search.results.len())
+                .list(count)
                 .row_height(58)
                 .fill()
                 .h(available)
-                .row_key(|i| &search.results[i].hit.thread.id)
+                .row_key(|i| {
+                    search
+                        .results
+                        .get(i)
+                        .map_or("search-more", |r| r.hit.thread.id.as_str())
+                })
                 .show(|ui, i| {
-                    let row = &search.results[i];
+                    let Some(row) = search.results.get(i) else {
+                        ui.row().w_fill().h(56).center().children(|ui| {
+                            ui.spinner().size(14);
+                        });
+                        return;
+                    };
                     let thread = &row.hit.thread;
                     let active = i == search.active;
                     let meta = self.search_meta(thread, epoch);
@@ -395,12 +473,24 @@ impl Conversation {
                         selected = Some(i);
                     }
                 });
+            let (top, offset) = ui.top_row(&list);
+            let visible = (available / 58.).ceil() as usize;
+            expand = search.more
+                && !search.waiting
+                && (top + visible > search.results.len()
+                    || (top + visible == search.results.len() && offset != 0.)
+                    || move_to.is_some_and(|i| i + 1 >= search.results.len())
+                    || visible > search.limit);
             if let Some(at) = move_to {
                 ui.set_top_row(&list, at.saturating_sub((available / 116.) as usize), 0.);
             } else if reset {
                 ui.set_top_row(&list, 0, 0.);
             }
         });
+        let next = (search.limit * 2).clamp(12, 100);
+        if expand && selected.is_none() {
+            self.request_search(false, next);
+        }
         selected
     }
 
@@ -499,7 +589,7 @@ mod tests {
                         .duration_since(std::time::UNIX_EPOCH)
                         .unwrap()
                         .as_millis() as i64
-                        - (index as i64 + 1) * 3600_000;
+                        - (index as i64 + 1) * 3_600_000;
                     thread.cwd = Some(format!(
                         "C:/projects/{}",
                         ["方案预研", "arco", "flexdb_frostkv", "docs"][index % 4]
@@ -540,6 +630,30 @@ mod tests {
         assert_eq!(app.find_reveal, Some(3));
         app.reset_search();
         assert!(app.product.search.results.is_empty());
+    }
+
+    #[test]
+    fn search_pages_preserve_selection_and_reject_late_title_replies() {
+        let mut app = crate::render_tests::conversation_fixture();
+        app.product.search.query = "nas".into();
+        app.request_search(true, 6);
+        let preview = app.product.next;
+        app.request_search(false, 6);
+        let full = app.product.next;
+        let mut first = hits(&app);
+        first.hits.truncate(6);
+        app.receive_reply(full, serde_json::to_value(first).unwrap());
+        assert!(app.product.search.more);
+        app.receive_reply(preview, json!({"hits":[]}));
+        assert_eq!(app.product.search.results.len(), 6);
+        app.product.search.navigated = true;
+        app.product.search.active = 2;
+        app.request_search(false, 12);
+        let mut next = hits(&app);
+        next.hits.swap(2, 3);
+        app.receive_reply(app.product.next, serde_json::to_value(next).unwrap());
+        assert_eq!(app.product.search.active, 3);
+        assert!(!app.product.search.more);
     }
 
     #[test]

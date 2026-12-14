@@ -4,13 +4,13 @@ use std::{
     sync::Arc,
 };
 
-use arco_agent_api::{process::SpawnSpec, Agent};
+use arco_agent_api::{Agent, process::SpawnSpec};
 use arco_agent_codex::CodexAgent;
-use arco_core::{home::Home, registry::Registry, server::Server, Core};
-use serde_json::{json, Value};
+use arco_core::{Core, home::Home, registry::Registry, server::Server};
+use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
-use crate::{hello, http, Client};
+use crate::{Client, hello, http};
 
 const NATIVE_ID: &str = "01a07c95-7d45-7983-a759-ad414c92947e";
 const THREAD_ID: &str = "codex:01a07c95-7d45-7983-a759-ad414c92947e";
@@ -86,10 +86,12 @@ pub async fn exercise() {
         )
         .await;
     assert_eq!(error["error"]["code"], "bad_request");
-    assert!(error["error"]["message"]
-        .as_str()
-        .unwrap()
-        .contains("Codex thread/revert"));
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Codex thread/revert")
+    );
 
     let send = |text: &str, mode: &str| json!({"threadId": THREAD_ID, "mode": mode, "content": [{"type":"text","text":text}]});
     client
@@ -102,17 +104,21 @@ pub async fn exercise() {
     let queued = &pending["queue"][0];
     let request = json!({"threadId": THREAD_ID, "queueId": queued["id"]});
     let failed = client.request("threads.steerQueued", request.clone()).await;
-    assert!(failed["error"]["message"]
-        .as_str()
-        .unwrap()
-        .contains("Steer rejected"));
+    assert!(
+        failed["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Steer rejected")
+    );
     let snapshot = observer.call("threads.open", thread.clone()).await;
     assert_eq!(snapshot["queue"], pending["queue"]);
-    assert!(snapshot["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .all(|item| item["content"][0]["text"] != "Reject queued steering"));
+    assert!(
+        snapshot["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| item["content"][0]["text"] != "Reject queued steering")
+    );
     client.call("threads.cancelQueued", request).await;
     client
         .call("threads.send", send("Finish native queue turn", "steer"))
@@ -220,12 +226,14 @@ pub async fn exercise() {
         1
     );
     let reopened = Home::open(temp.path().join(".arco"), temp.path().to_owned()).unwrap();
-    assert!(Core::new(reopened, with_store())
-        .open_thread(THREAD_ID, None)
-        .await
-        .unwrap()
-        .items
-        .is_empty());
+    assert!(
+        Core::new(reopened, with_store())
+            .open_thread(THREAD_ID, None)
+            .await
+            .unwrap()
+            .items
+            .is_empty()
+    );
     println!("Codex rollback WebSocket fixture passed");
 }
 

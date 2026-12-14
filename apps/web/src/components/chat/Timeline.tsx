@@ -1851,7 +1851,7 @@ function ScrollingTimeline({
         </div>
       </div>
       {isPrimary && !findOpen ? <TimelineRail markers={markers} onJump={revealMarker} /> : null}
-      {isPrimary && thread?.summary.resumable ? <AgentSelectionActions threadId={threadId} viewport={scrollerRef} /> : null}
+      {isPrimary && thread?.summary.resumable ? <AgentSelectionActions key={threadId} threadId={threadId} viewport={scrollerRef} /> : null}
       {loaded && !atBottom ? (
         <div className="pointer-events-none absolute inset-x-0 bottom-3 z-10 flex justify-center">
           <Button

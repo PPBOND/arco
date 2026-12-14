@@ -9,12 +9,12 @@ use std::{
 };
 
 use arco_agent_api::{
-    async_trait, gateway_origin, process::SpawnSpec, Agent, AgentError, AgentOptions, EventSink,
-    Result, Session, SessionPage, StartRequest, Transcript,
+    Agent, AgentError, AgentOptions, EventSink, Result, Session, SessionPage, StartRequest,
+    Transcript, async_trait, gateway_origin, process::SpawnSpec,
 };
 use arco_proto::{
-    rpc::{AuthenticateResult, ErrorCode},
     AgentAuth, AgentCapabilities, AgentInfo, AgentKind, AuthState,
+    rpc::{AuthenticateResult, ErrorCode},
 };
 use serde_json::Value;
 

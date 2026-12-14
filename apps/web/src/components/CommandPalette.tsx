@@ -69,20 +69,6 @@ function matchThemes(query: string, themes: (BuiltInTheme | CustomTheme)[]) {
 
 type Entry = { key: string; icon: ReactNode; title: ReactNode; detail?: ReactNode; context?: string; meta?: string; run: () => void };
 
-let searchInFlight: Promise<unknown> | undefined;
-
-async function searchLatest(params: Params<"search.threads">, current: () => boolean) {
-  while (searchInFlight && current()) await searchInFlight.catch(() => undefined);
-  if (!current()) return null;
-  const request = client().request("search.threads", params);
-  searchInFlight = request;
-  try {
-    return await request;
-  } finally {
-    searchInFlight = undefined;
-  }
-}
-
 const ENTITIES: Record<string, string> = { "&amp;": "&", "&lt;": "<", "&gt;": ">", "&quot;": '"', "&#39;": "'", "&#x27;": "'" };
 const decode = (text: string) => text.replace(/&(?:amp|lt|gt|quot|#39|#x27);/g, (entity) => ENTITIES[entity] ?? entity);
 
@@ -118,6 +104,10 @@ export function CommandPalette() {
   const [active, setActive] = useState(0);
   const listRef = useRef<HTMLDivElement>(null);
   const hitsQueryRef = useRef("");
+  const searchGeneration = useRef(0);
+  const loadMore = useRef<(() => void) | null>(null);
+  const [more, setMore] = useState(0);
+  const selectedKey = useRef<string | null>(null);
 
   const close = () => useStore.setState({ paletteOpen: false });
 
@@ -134,32 +124,58 @@ export function CommandPalette() {
       void ensureLocale("zh");
       void ensureLocale("zh-Hant");
     }
-    if (!q) {
-      setHits(null);
+    selectedKey.current = null;
+    setActive(0);
+    setMore(0);
+    setHits(open && q ? [] : null);
+    if (listRef.current) listRef.current.scrollTop = 0;
+    if (!open || !q) {
       setSearching(false);
       return;
     }
-    setSearching(true);
-    let current = true;
-    const handle = setTimeout(() => {
-      searchLatest({ query: q, limit: 30, includeHidden: showHidden, includeInternal: showInternal }, () => current)
-        .then((result) => {
-          if (!current || !result) return;
-          hitsQueryRef.current = q;
-          setHits(result.hits);
-        })
-        .catch(() => {
-          if (current) setHits([]);
-        })
-        .finally(() => {
-          if (current) setSearching(false);
-        });
-    }, 120);
-    return () => {
-      current = false;
-      clearTimeout(handle);
+
+    const generation = ++searchGeneration.current;
+    const base: Params<"search.threads"> = { query: q, interactive: true, includeHidden: showHidden, includeInternal: showInternal };
+    const first = Math.max(1, Math.ceil((Math.min(544, window.innerHeight * 0.76) - 84) / 60));
+    let revision = 0;
+    let pending = false;
+    const request = async (titlesOnly: boolean, limit: number) => {
+      const id = ++revision;
+      pending = true;
+      setSearching(true);
+      loadMore.current = null;
+      try {
+        const result = await client().request("search.threads", { ...base, titlesOnly, limit });
+        if (id !== revision) return;
+        hitsQueryRef.current = q;
+        setHits(result.hits);
+        const canExpand = !titlesOnly && limit < 30 && result.hits.length === limit;
+        const next = Math.min(30, Math.max(12, limit * 2));
+        setMore(canExpand ? next - limit : 0);
+        if (canExpand) loadMore.current = () => void request(false, next);
+      } catch {
+        if (id === revision) setMore(0);
+      } finally {
+        if (id === revision) {
+          pending = false;
+          if (!titlesOnly) setSearching(false);
+        }
+      }
     };
-  }, [query, showHidden, showInternal, hiddenKey]);
+    void request(true, first);
+    const handle = setTimeout(() => void request(false, first), /^[a-z0-9]{1,2}$/i.test(q) ? 110 : 40);
+    return () => {
+      ++revision;
+      clearTimeout(handle);
+      loadMore.current = null;
+      // The next non-empty preview already interrupts the previous query.
+      if (pending) queueMicrotask(() => {
+        if (generation === searchGeneration.current) {
+          void client().request("search.threads", { interactive: true, query: "" }).catch(() => undefined);
+        }
+      });
+    };
+  }, [open, query, showHidden, showInternal, hiddenKey]);
 
   const openThread = (thread: ThreadSummary, itemId?: string) => {
     close();
@@ -273,8 +289,12 @@ export function CommandPalette() {
     ];
   }, [hits, threads, t, visible, showInternal, agents, projects, app, query, themeId, customThemes, previewMode]);
 
-  const flat = sections.flatMap((section) => section.entries);
-  useEffect(() => setActive(0), [hits, query]);
+  const flat = useMemo(() => sections.flatMap((section) => section.entries), [sections]);
+  useEffect(() => {
+    if (!selectedKey.current) return;
+    const next = flat.findIndex((entry) => entry.key === selectedKey.current);
+    if (next >= 0) setActive(next);
+  }, [flat]);
   useEffect(() => setActive((index) => Math.min(index, Math.max(0, flat.length - 1))), [flat.length]);
   useEffect(() => {
     listRef.current?.querySelector(`[data-index="${active}"]`)?.scrollIntoView({ block: "nearest" });
@@ -299,7 +319,14 @@ export function CommandPalette() {
                   if (event.key === "ArrowDown" || event.key === "ArrowUp") {
                     event.preventDefault();
                     const delta = event.key === "ArrowDown" ? 1 : -1;
-                    setActive((value) => (value + delta + flat.length) % Math.max(1, flat.length));
+                    if (delta > 0 && active === flat.length - 1 && more) {
+                      loadMore.current?.();
+                      return;
+                    }
+                    const next = (active + delta + flat.length) % Math.max(1, flat.length);
+                    selectedKey.current = flat[next]?.key ?? null;
+                    setActive(next);
+                    if (next === flat.length - 1) loadMore.current?.();
                   } else if (event.key === "Enter") {
                     event.preventDefault();
                     flat[active]?.run();
@@ -309,9 +336,13 @@ export function CommandPalette() {
               />
               <Kbd className="max-sm:hidden">Esc</Kbd>
             </div>
-            <div ref={listRef} className="min-h-0 overflow-y-auto p-2">
+            <div ref={listRef} className="min-h-0 overflow-y-auto p-2"
+              onScroll={(event) => {
+                const list = event.currentTarget;
+                if (list.scrollTop > 0 && list.scrollTop + list.clientHeight >= list.scrollHeight - 90) loadMore.current?.();
+              }}>
               {flat.length === 0 ? (
-                <div className="px-3 py-8 text-center text-sm text-muted-foreground">{t("palette.empty")}</div>
+                <div className="px-3 py-8 text-center text-sm text-muted-foreground">{t(searching ? "common.loading" : "palette.empty")}</div>
               ) : (
                 sections.map((section) =>
                   section.entries.length === 0 ? null : (
@@ -325,7 +356,10 @@ export function CommandPalette() {
                             key={entry.key}
                             type="button"
                             data-index={current}
-                            onMouseMove={() => setActive(current)}
+                            onMouseMove={() => {
+                              selectedKey.current = entry.key;
+                              setActive(current);
+                            }}
                             onClick={entry.run}
                             className={cn("flex w-full min-w-0 items-center gap-3 rounded-lg px-2 py-2 text-left", active === current && "bg-accent")}
                           >
@@ -346,6 +380,8 @@ export function CommandPalette() {
                   ),
                 )
               )}
+              {more > 0 && <button type="button" className="w-full rounded-lg py-2 text-sm text-muted-foreground hover:bg-accent"
+                disabled={searching} onClick={() => loadMore.current?.()}>{searching ? t("common.loading") : t("sidebar.loadMore", { n: more })}</button>}
             </div>
           </DialogPrimitive.Popup>
         </div>

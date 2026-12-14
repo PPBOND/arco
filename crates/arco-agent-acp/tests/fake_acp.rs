@@ -9,10 +9,10 @@ use std::{
 use arco_agent_acp::{AcpAgent, QuotaCommand, SpawnSpec};
 use arco_agent_api::{Agent, SessionEvent, StartRequest};
 use arco_proto::{
-    rpc::ErrorCode, AuthState, ContentBlock, ItemKind, RequestBody, RequestResolution, StopReason,
-    ToolStatus,
+    AuthState, ContentBlock, ItemKind, RequestBody, RequestResolution, StopReason, ToolStatus,
+    rpc::ErrorCode,
 };
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 const PROMPT: &str = "  Keep this exactly.\r\n\t汉字 👋\n";
@@ -218,6 +218,9 @@ fn fake(scenario: &str) {
                     "test"
                 };
                 let mut result = json!({ "protocolVersion":1, "agentCapabilities":{"loadSession":true, "sessionCapabilities":{"list":{},"close":{},"delete":{},"resume":{}}, "promptCapabilities":{"image":true}}, "authMethods":[{"id":method,"name":"Test"}], "_meta":{"ignored":true} });
+                if scenario == "handshake-version" {
+                    result["agentInfo"] = json!({"name":"agy", "version":"1.5.30"});
+                }
                 if scenario == "kiro-native-options" {
                     result["agentCapabilities"]["_meta"] = json!({
                         "kiro": {"extensionMethods": ["_kiro/permissions/presets/list"]}
@@ -308,14 +311,26 @@ fn fake(scenario: &str) {
                 ) {
                     assert_eq!(params["sessionId"], "stored");
                     let (code, message, data) = match scenario {
-                        "devin-locked" => (-32015, "Session is already open in another process", json!({
-                            "cognition.ai/errorKind": "session_locked",
-                            "cognition.ai/retryable": true
-                        })),
-                        "devin-legacy-lock" => (-32603, "Internal error", json!(
-                            "session initialization failed: Failed to lock session 'stored': Access is denied. (os error 5)"
-                        )),
-                        _ => (-32603, "Internal error", json!("session initialization failed")),
+                        "devin-locked" => (
+                            -32015,
+                            "Session is already open in another process",
+                            json!({
+                                "cognition.ai/errorKind": "session_locked",
+                                "cognition.ai/retryable": true
+                            }),
+                        ),
+                        "devin-legacy-lock" => (
+                            -32603,
+                            "Internal error",
+                            json!(
+                                "session initialization failed: Failed to lock session 'stored': Access is denied. (os error 5)"
+                            ),
+                        ),
+                        _ => (
+                            -32603,
+                            "Internal error",
+                            json!("session initialization failed"),
+                        ),
                     };
                     output(json!({"id":id,"error":{
                         "code":code,
@@ -721,10 +736,10 @@ async fn until_end(
     let mut seen = Vec::new();
     loop {
         let event = events.recv().await.unwrap();
-        if let SessionEvent::Item(item) = &event {
-            if let ItemKind::TurnEnd { stop_reason, .. } = item.kind {
-                return (stop_reason, seen);
-            }
+        if let SessionEvent::Item(item) = &event
+            && let ItemKind::TurnEnd { stop_reason, .. } = item.kind
+        {
+            return (stop_reason, seen);
         }
         seen.push(event);
     }
@@ -774,12 +789,14 @@ async fn devin_history_replay() {
     );
     spec.args[1] = "devin-list-error".into();
     let unlisted = AcpAgent::new("devin", "Devin", spec.clone());
-    assert!(unlisted
-        .read("stored", None)
-        .await
-        .unwrap_err()
-        .message
-        .contains("Failed to list sessions"));
+    assert!(
+        unlisted
+            .read("stored", None)
+            .await
+            .unwrap_err()
+            .message
+            .contains("Failed to list sessions")
+    );
     spec.args[1] = "startup-failure".into();
     let offline = AcpAgent::new("devin", "Devin", spec);
 
@@ -1161,10 +1178,11 @@ async fn antigravity_turbo_mode() {
     assert!(agent.runtime_running());
     let connection = agent.wire_log().await.unwrap();
     agent.warm_draft(None, None, &selected).await.unwrap();
-    assert!(connection
-        .snapshot()
-        .iter()
-        .all(|row| { !row.text.contains("session/new") && !row.text.contains("session/prompt") }));
+    assert!(
+        connection.snapshot().iter().all(|row| {
+            !row.text.contains("session/new") && !row.text.contains("session/prompt")
+        })
+    );
     assert!(std::sync::Arc::ptr_eq(
         &connection,
         &agent.wire_log().await.unwrap()
@@ -1315,11 +1333,11 @@ async fn antigravity_turbo_mode() {
     session.send(vec![text("pending-perm")]).await.unwrap();
     let mut pending = false;
     while let Some(event) = events.recv().await {
-        if let SessionEvent::Item(item) = event {
-            if matches!(item.kind, ItemKind::Request(ref request) if request.resolution.is_none()) {
-                pending = true;
-                break;
-            }
+        if let SessionEvent::Item(item) = event
+            && matches!(item.kind, ItemKind::Request(ref request) if request.resolution.is_none())
+        {
+            pending = true;
+            break;
         }
     }
     assert!(pending);
@@ -1366,10 +1384,10 @@ async fn native_quota_command() {
     until_end(&mut events).await;
     let usage = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
-            if let SessionEvent::Usage(usage) = events.recv().await.unwrap() {
-                if !usage.rate_limits.is_empty() {
-                    return usage;
-                }
+            if let SessionEvent::Usage(usage) = events.recv().await.unwrap()
+                && !usage.rate_limits.is_empty()
+            {
+                return usage;
             }
         }
     })
@@ -1491,6 +1509,16 @@ async fn suites() {
     session.detach().await;
     devin.shutdown().await;
 
+    for (scenario, expected) in [("handshake-version", "1.5.30"), ("auth", "fake-acp 1.0")] {
+        let mut spec = SpawnSpec::new(env::current_exe().unwrap());
+        spec.args = vec!["--agent".into(), scenario.into()];
+        let agy = AcpAgent::new("antigravity", "Antigravity", spec);
+        let (one, two) = tokio::join!(agy.info(), agy.info());
+        assert_eq!(one.version.as_deref(), Some(expected));
+        assert_eq!(two.version, one.version);
+        agy.shutdown().await;
+    }
+
     let agent = Arc::new(agent("auth"));
     let info = agent.info().await;
     assert_eq!(info.version.as_deref(), Some("fake-acp 1.0"));
@@ -1501,12 +1529,14 @@ async fn suites() {
         1_795_392_000_250
     );
     assert_eq!(agent.info().await.auth.state, AuthState::Ok);
-    assert!(agent
-        .options(None, &BTreeMap::new())
-        .await
-        .unwrap()
-        .options
-        .is_empty());
+    assert!(
+        agent
+            .options(None, &BTreeMap::new())
+            .await
+            .unwrap()
+            .options
+            .is_empty()
+    );
     assert_eq!(agent.info().await.auth.state, AuthState::Ok);
     assert_eq!(
         agent
@@ -1550,13 +1580,15 @@ async fn suites() {
     );
     let (reason, seen) = until_end(&mut events).await;
     assert_eq!(reason, StopReason::EndTurn);
-    assert!(seen
-        .iter()
-        .any(|event| matches!(event, SessionEvent::TextDelta { delta, .. } if delta == "K")));
+    assert!(
+        seen.iter()
+            .any(|event| matches!(event, SessionEvent::TextDelta { delta, .. } if delta == "K"))
+    );
     assert!(seen.iter().any(|event| matches!(event, SessionEvent::Usage(usage) if usage.last_turn.as_ref().unwrap().context_used == Some(4))));
-    assert!(seen
-        .iter()
-        .any(|event| matches!(event, SessionEvent::Title(title) if title == "New title")));
+    assert!(
+        seen.iter()
+            .any(|event| matches!(event, SessionEvent::Title(title) if title == "New title"))
+    );
     assert!(seen.iter().any(|event| matches!(event, SessionEvent::Item(item) if matches!(&item.kind, ItemKind::AgentMessage { text, streaming: false } if text == "OK"))));
     assert_eq!(
         session.set_option("model", "other").await.unwrap()[0].current_value,
@@ -1625,17 +1657,21 @@ async fn suites() {
     assert!(!Arc::ptr_eq(&session.wire_log(), &attached.wire_log()));
     let log = attached.wire_log().snapshot();
     assert_eq!(log[0].direction, arco_proto::RawDirection::Spawn);
-    assert!(log
-        .iter()
-        .any(|entry| entry.text.contains("\"initialize\"")));
-    assert!(log
-        .iter()
-        .any(|entry| entry.text.contains("\"session/resume\"")));
+    assert!(
+        log.iter()
+            .any(|entry| entry.text.contains("\"initialize\""))
+    );
+    assert!(
+        log.iter()
+            .any(|entry| entry.text.contains("\"session/resume\""))
+    );
     assert!(log.iter().all(|entry| !entry.text.contains("new-1")
         && !entry.text.contains("\"session/list\"")
         && !entry.text.contains("old prompt")));
-    assert!(std::iter::from_fn(|| other_events.try_recv().ok())
-        .all(|event| !matches!(event, SessionEvent::Item(_))));
+    assert!(
+        std::iter::from_fn(|| other_events.try_recv().ok())
+            .all(|event| !matches!(event, SessionEvent::Item(_)))
+    );
     attached.send(vec![text("cancel")]).await.unwrap();
     attached.interrupt().await.unwrap();
     let (_, attached_events) = until_end(&mut other_events).await;
@@ -1681,12 +1717,16 @@ async fn suites() {
     let entries = custom.wire_log().await.unwrap().snapshot();
     let spawn: Value = serde_json::from_str(&entries[0].text).unwrap();
     assert_eq!(spawn["env"]["ARCO_FAKE_ACP_VALUE"], "<redacted>");
-    assert!(entries
-        .iter()
-        .any(|entry| entry.text.contains("\"initialize\"")));
-    assert!(entries
-        .iter()
-        .all(|entry| !entry.text.contains("synthetic secret")));
+    assert!(
+        entries
+            .iter()
+            .any(|entry| entry.text.contains("\"initialize\""))
+    );
+    assert!(
+        entries
+            .iter()
+            .all(|entry| !entry.text.contains("synthetic secret"))
+    );
     custom.shutdown().await;
 
     let mut spec = SpawnSpec::new(env::current_exe().unwrap());
@@ -1718,9 +1758,10 @@ async fn suites() {
         .await;
     assert!(matches!(rejected, Err(error) if error.code == ErrorCode::BadRequest));
     let log = dynamic.wire_log().await.unwrap().snapshot();
-    assert!(!log
-        .iter()
-        .any(|entry| entry.text.contains("stale-model-must-not-send")));
+    assert!(
+        !log.iter()
+            .any(|entry| entry.text.contains("stale-model-must-not-send"))
+    );
 
     let (sink, mut events) = mpsc::unbounded_channel();
     let reset_session = dynamic

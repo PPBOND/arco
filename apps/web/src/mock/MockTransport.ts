@@ -562,6 +562,7 @@ export class MockTransport implements Transport {
         ...thread.items.filter((item) => item.type === "user_message" || item.type === "agent_message").map((item) => ({ text: textOf(item), itemId: item.id })),
       ];
       for (const { text: source, itemId } of sources) {
+        if (params.titlesOnly && itemId !== undefined) continue;
         const index = source.toLowerCase().indexOf(query);
         if (index < 0) continue;
         const from = Math.max(0, index - 40);

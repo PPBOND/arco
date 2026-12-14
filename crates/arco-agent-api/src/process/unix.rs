@@ -91,43 +91,47 @@ pub(super) fn spawn(
 
 /// The pre-exec watchdog stays in the child group. EOF also detects SIGKILL of Arco.
 unsafe fn watch_parent(watchdog_fd: libc::c_int, max_fd: libc::c_int, _leader: libc::pid_t) -> ! {
-    if libc::dup2(watchdog_fd, libc::STDIN_FILENO) == -1 {
+    unsafe {
+        if libc::dup2(watchdog_fd, libc::STDIN_FILENO) == -1 {
+            libc::kill(0, libc::SIGKILL);
+            libc::_exit(1);
+        }
+        close_other_fds(max_fd);
+        let mut signals = std::mem::zeroed();
+        libc::sigfillset(&mut signals);
+        libc::sigprocmask(libc::SIG_SETMASK, &signals, std::ptr::null_mut());
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let mut descendants = descendants::Tracker::new(_leader);
+        let mut lifetime = libc::pollfd {
+            fd: libc::STDIN_FILENO,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        loop {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            descendants.refresh();
+            let ready = libc::poll(&mut lifetime, 1, 50);
+            if ready > 0
+                || (ready < 0 && io::Error::last_os_error().raw_os_error() != Some(libc::EINTR))
+            {
+                break;
+            }
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        descendants.terminate();
         libc::kill(0, libc::SIGKILL);
         libc::_exit(1);
     }
-    close_other_fds(max_fd);
-    let mut signals = std::mem::zeroed();
-    libc::sigfillset(&mut signals);
-    libc::sigprocmask(libc::SIG_SETMASK, &signals, std::ptr::null_mut());
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    let mut descendants = descendants::Tracker::new(_leader);
-    let mut lifetime = libc::pollfd {
-        fd: libc::STDIN_FILENO,
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    loop {
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        descendants.refresh();
-        let ready = libc::poll(&mut lifetime, 1, 50);
-        if ready > 0
-            || (ready < 0 && io::Error::last_os_error().raw_os_error() != Some(libc::EINTR))
-        {
-            break;
-        }
-    }
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    descendants.terminate();
-    libc::kill(0, libc::SIGKILL);
-    libc::_exit(1);
 }
 
 unsafe fn close_other_fds(max_fd: libc::c_int) {
-    #[cfg(target_os = "linux")]
-    if libc::syscall(libc::SYS_close_range, 1u32, u32::MAX, 0u32) == 0 {
-        return;
-    }
-    for fd in 1..max_fd {
-        libc::close(fd);
+    unsafe {
+        #[cfg(target_os = "linux")]
+        if libc::syscall(libc::SYS_close_range, 1u32, u32::MAX, 0u32) == 0 {
+            return;
+        }
+        for fd in 1..max_fd {
+            libc::close(fd);
+        }
     }
 }

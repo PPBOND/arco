@@ -1,7 +1,7 @@
 //! A leased projection snapshot. Never hold the mutex across SQLite or a search.
 //! Only reduced pages and searchable text are kept, never a complete terminal log.
 use super::*;
-use crate::sessions::{message_text, MessageSearch};
+use crate::sessions::{MessageSearch, message_text};
 use arco_proto::rpc::{ThreadFindMatch, ThreadFindResult};
 use std::sync::Arc;
 use std::{
@@ -156,18 +156,17 @@ impl ProjectionCache {
         let Some(mut reader) = self.lease(root)? else {
             return Ok(None);
         };
-        if defer {
-            if let Some(at) = reader
+        if defer
+            && let Some(at) = reader
                 .pages
                 .iter()
                 .position(|p| p.id == id && p.limit == limit && p.before == before)
-            {
-                let hit = reader.pages.remove(at).unwrap();
-                let result = hit.result.clone();
-                reader.pages.push_front(hit);
-                self.give_back(reader);
-                return Ok(Some(result));
-            }
+        {
+            let hit = reader.pages.remove(at).unwrap();
+            let result = hit.result.clone();
+            reader.pages.push_front(hit);
+            self.give_back(reader);
+            return Ok(Some(result));
         }
         let page = reader.read(|conn| read_projection_page(conn, id, before, limit, defer))?;
         if defer && reader.version.is_some() && !page.items.is_empty() {
@@ -229,10 +228,10 @@ impl SearchCache {
             let Some(raw) = target.upgrade().map(|s| s.load_full()) else {
                 return;
             };
-            if let Some(folded) = raw.normalize(|| target.strong_count() == 0) {
-                if let Some(cache) = target.upgrade() {
-                    cache.store(Arc::new(folded));
-                }
+            if let Some(folded) = raw.normalize(|| target.strong_count() == 0)
+                && let Some(cache) = target.upgrade()
+            {
+                cache.store(Arc::new(folded));
             }
         });
     }
@@ -518,12 +517,14 @@ mod tests {
             )
             .unwrap();
             check(root.path(), "again");
-            assert!(cache
-                .find(root.path(), "t", "first")
-                .unwrap()
-                .unwrap()
-                .matches
-                .is_empty());
+            assert!(
+                cache
+                    .find(root.path(), "t", "first")
+                    .unwrap()
+                    .unwrap()
+                    .matches
+                    .is_empty()
+            );
             check(other.path(), "other");
             check(root.path(), "again");
             let older = cache.page(root.path(), "t", 2, 1, true).unwrap().unwrap();
@@ -561,12 +562,14 @@ mod tests {
                     .ordinal,
                 4
             );
-            assert!(cache
-                .0
-                .lock()
-                .unwrap()
-                .as_ref()
-                .is_none_or(|r| r.search.is_none()));
+            assert!(
+                cache
+                    .0
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_none_or(|r| r.search.is_none())
+            );
         }
     }
 }

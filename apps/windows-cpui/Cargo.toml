@@ -1,8 +1,8 @@
 [package]
 name = "arco-windows-cpui"
-version = "1.1.0"
+version = "1.1.1"
 edition = "2024"
-rust-version = "1.99"
+rust-version = "1.100"
 publish = false
 license = "MIT"
 
@@ -17,14 +17,13 @@ futures-util = "0.3"
 imbl = "=7.0.2"
 latex-rust = { version = "=3.0.3", features = ["png"] }
 minisign-verify = "=0.3.0"
-png = "0.18.1"
 pulldown-cmark = { version = "=0.13.6", default-features = false }
 reqwest = { version = "0.13", default-features = false, features = ["json"] }
-resvg = "0.45.1"
+# Bundled SVGs use paths and filters. The one PNG badge is decoded by tiny-skia.
+resvg = { version = "0.45.1", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
-sha2 = "=0.10.9"
-syntect = { version = "5.3", default-features = false, features = ["default-syntaxes", "default-themes", "regex-onig"] }
+syntect = { version = "5.3", default-features = false, features = ["default-syntaxes", "regex-onig"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync"] }
 tokio-tungstenite = { version = "0.29", features = ["native-tls"] }
 unicode-segmentation = "1.13"
@@ -35,7 +34,7 @@ arco-proto = { path = "../../crates/arco-proto" }
 
 [target.'cfg(windows)'.dependencies]
 auto-launch = "0.6"
-cpui-notify = { version = "0.1.4", path = "../../.orchestra/cpui-sdk/crates/cpui-notify" }
+cpui-notify = { version = "0.3.0", path = "../../.orchestra/cpui-sdk/crates/cpui-notify" }
 rfd = "0.17.2"
 tray-icon = "0.25.1"
 arco-ssh-terminal = { path = "../../crates/arco-ssh-terminal" }
@@ -47,4 +46,6 @@ opt-level = 2
 strip = true
 
 [dev-dependencies]
+cpui-test = { path = "../../.orchestra/cpui-sdk/crates/cpui-test" }
+png = "0.18.1"
 gif = "0.14"

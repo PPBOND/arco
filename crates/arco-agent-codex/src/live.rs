@@ -12,7 +12,7 @@ use arco_proto::{
 use serde_json::Value;
 use tokio::sync::mpsc;
 
-use crate::{catalog::Catalog, CodexAgent};
+use crate::{CodexAgent, catalog::Catalog};
 
 #[tokio::test]
 #[ignore = "uses one short provider prompt on the installed Codex"]
@@ -69,11 +69,11 @@ async fn installed_per_thread_raw_log() {
     println!("Scoped Codex raw log contains {}", methods.join(", "));
     tokio::time::timeout(Duration::from_secs(45), async {
         while let Some(event) = events.recv().await {
-            if let SessionEvent::Item(item) = event {
-                if let ItemKind::TurnEnd { stop_reason, .. } = item.kind {
-                    assert_eq!(stop_reason, StopReason::EndTurn);
-                    return;
-                }
+            if let SessionEvent::Item(item) = event
+                && let ItemKind::TurnEnd { stop_reason, .. } = item.kind
+            {
+                assert_eq!(stop_reason, StopReason::EndTurn);
+                return;
             }
         }
         panic!("Codex closed before answering");
@@ -105,10 +105,12 @@ async fn installed_app_server() {
         .read(&existing.native_id, existing.cwd.as_deref())
         .await
         .unwrap();
-    assert!(history
-        .items
-        .iter()
-        .any(|item| matches!(item.kind, ItemKind::UserMessage { .. })));
+    assert!(
+        history
+            .items
+            .iter()
+            .any(|item| matches!(item.kind, ItemKind::UserMessage { .. }))
+    );
     let next_page = if let Some(cursor) = first_page.next_cursor.clone() {
         agent.list(Some(cursor)).await.unwrap().sessions.len()
     } else {

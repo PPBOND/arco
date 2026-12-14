@@ -56,7 +56,10 @@ pub(crate) fn prepare_history(item: &Item) -> Prepared {
             user_spans: Vec::new(),
         }
     } else {
-        let blocks = crate::document::prepare(item.kind.clone());
+        let blocks = match &item.kind {
+            ItemKind::AgentMessage { text, .. } => crate::document::prepare_answer(text),
+            kind => crate::document::prepare(kind.clone()),
+        };
         let mut user_spans = Vec::new();
         if matches!(item.kind, ItemKind::UserMessage { .. }) {
             for (part, block) in blocks.iter().enumerate() {
@@ -272,6 +275,40 @@ fn selected_rows(
     })
 }
 
+// A single run borrows its source. Multi-span cells reuse one buffer per
+// selection traversal, including when Markdown changes the selection anchors.
+fn visit_cells(
+    block: &Block,
+    thought: bool,
+    scratch: &mut String,
+    mut visit: impl FnMut(usize, &str),
+) {
+    let mut runs = |index, spans: &[crate::document::Run]| {
+        if let [only] = spans {
+            visit(index, &only.text);
+        } else {
+            scratch.clear();
+            scratch.extend(spans.iter().map(|span| span.text.as_str()));
+            visit(index, scratch);
+        }
+    };
+    match block.content() {
+        Block::Paragraph(text, _) => runs(0, text),
+        Block::Highlighted(text) => runs(0, text),
+        Block::Table(cells, _) => {
+            for (index, cell) in cells.iter().enumerate() {
+                runs(index, cell);
+            }
+        }
+        Block::Live(text) => visit(0, text.trim_end_matches(['\r', '\n'])),
+        Block::User(text) => visit(0, &crate::user_message::visible_text(text)),
+        Block::Note(text) | Block::Formula(text) => visit(0, text),
+        Block::Notice(_, text) => visit(0, &crate::single_line(text)),
+        Block::Thought(text) if thought => visit(0, text),
+        _ => {}
+    }
+}
+
 struct SelectionCells {
     text: String,
     cells: Vec<(cpui::SelectionPoint, usize, usize)>,
@@ -282,23 +319,10 @@ impl SelectionCells {
             text: String::new(),
             cells: Vec::new(),
         };
+        let mut scratch = String::new();
         let mut previous = None;
         for row in rows {
-            let cells: Vec<String> = match row.block.content() {
-                Block::Paragraph(runs, _) | Block::Highlighted(runs) => {
-                    vec![runs.iter().map(|run| run.text.as_str()).collect()]
-                }
-                Block::Table(cells, _) => cells
-                    .iter()
-                    .map(|runs| runs.iter().map(|run| run.text.as_str()).collect())
-                    .collect(),
-                Block::Live(text) => vec![text.trim_end_matches(['\r', '\n']).into()],
-                Block::User(text) => vec![crate::user_message::visible_text(text)],
-                Block::Note(text) | Block::Formula(text) => vec![text.clone()],
-                Block::Notice(_, text) => vec![crate::single_line(text)],
-                _ => Vec::new(),
-            };
-            for (cell, text) in cells.into_iter().enumerate() {
+            visit_cells(&row.block, false, &mut scratch, |cell, text| {
                 if let Some((ordinal, part)) = previous {
                     if (ordinal, part) == (row.ordinal, row.part) {
                         result.text.push('\t');
@@ -312,7 +336,7 @@ impl SelectionCells {
                     }
                 }
                 let start = result.text.len();
-                result.text.push_str(&text);
+                result.text.push_str(text);
                 result.cells.push((
                     cpui::SelectionPoint {
                         order: [row.ordinal, row.part as u64, cell as u64],
@@ -322,7 +346,7 @@ impl SelectionCells {
                     text.len(),
                 ));
                 previous = Some((row.ordinal, row.part));
-            }
+            });
         }
         result
     }
@@ -444,11 +468,12 @@ impl Timeline {
     pub(crate) fn item_count(&self) -> usize {
         self.ids.len()
     }
+    /// True only when a live rewrite detached the selection from its text.
     pub(crate) fn sync_document_selection(
         &mut self,
         ui: &mut cpui::Ui<'_>,
         group: impl std::hash::Hash + Copy,
-    ) {
+    ) -> bool {
         let selection = ui.document_selection(group);
         let copying = ui.take_selection_copy(group);
         if let Some(detached) = self.selection_detach.take()
@@ -464,7 +489,7 @@ impl Timeline {
             }
             self.selection = None;
             ui.clear_document_selection(group);
-            return;
+            return true;
         }
         let (mapped, copy) = self.selection_update(selection, copying);
         if let Some(mapped) = mapped {
@@ -480,6 +505,7 @@ impl Timeline {
         if let Some(copy) = copy {
             ui.copy_text(copy);
         }
+        mapped == Some(None) && copying.is_some()
     }
     fn selection_update(
         &mut self,
@@ -586,6 +612,7 @@ impl Timeline {
     }
     pub fn selection_text(&self, range: cpui::SelectionRange) -> String {
         let mut text = String::new();
+        let mut scratch = String::new();
         let mut previous = None;
         let start = self.position(range.start.order[0], range.start.order[1] as usize);
         for row in (start..self.rows.len()).map(|at| &self.rows[at]) {
@@ -595,103 +622,75 @@ impl Timeline {
             if !self.projection.visible(row.ordinal) {
                 continue;
             }
-            if matches!(row.block.content(), Block::Thought(_)) && row.ordinal <= range.end.order[0]
-            {
-                if let Ok(at) = self
+            if matches!(row.block.content(), Block::Thought(_))
+                && row.ordinal <= range.end.order[0]
+                && let Ok(at) = self
                     .thought_rows
                     .binary_search_by(|(ordinal, _)| ordinal.cmp(&row.ordinal))
-                {
-                    let thought = &self.thoughts[&self.thought_rows[at].1];
-                    if thought.expanded {
-                        let value = thought.selection_text(range, row.ordinal);
-                        if previous.is_some() {
-                            text.push('\n');
-                        }
-                        text.push_str(&value);
-                        previous = Some((row.ordinal, row.part));
+            {
+                let thought = &self.thoughts[&self.thought_rows[at].1];
+                if thought.expanded {
+                    let value = thought.selection_text(range, row.ordinal);
+                    if previous.is_some() {
+                        text.push('\n');
                     }
-                    continue;
+                    text.push_str(&value);
+                    previous = Some((row.ordinal, row.part));
                 }
+                continue;
             }
             if [row.ordinal, row.part as u64, 0] > range.end.order {
                 break;
             }
-            let cells: Vec<String> = match row.block.content() {
-                Block::Paragraph(runs, _) | Block::Highlighted(runs) => {
-                    vec![runs.iter().map(|r| r.text.as_str()).collect()]
-                }
-                Block::Table(cells, _) => cells
-                    .iter()
-                    .map(|runs| runs.iter().map(|r| r.text.as_str()).collect())
-                    .collect(),
-                Block::Live(s) => vec![s.trim_end_matches(['\r', '\n']).to_owned()],
-                Block::User(s) => vec![crate::user_message::visible_text(s)],
-                Block::Formula(s) | Block::Note(s) => {
-                    vec![s.clone()]
-                }
-                Block::Notice(_, s) => vec![crate::single_line(s)],
-                Block::Image(_)
-                | Block::InlineImage { .. }
-                | Block::Tool(_)
-                | Block::Request(_) => Vec::new(),
-                Block::CodeHeader(..)
-                | Block::CodeFold(_)
-                | Block::CodeEnd
-                | Block::Rule
-                | Block::TurnEnd => Vec::new(),
-                Block::Thought(s) => {
-                    if range.start.order[0] == row.ordinal || range.end.order[0] == row.ordinal {
-                        vec![s.clone()]
+            visit_cells(
+                &row.block,
+                range.start.order[0] == row.ordinal || range.end.order[0] == row.ordinal,
+                &mut scratch,
+                |cell, value| {
+                    let order = [row.ordinal, row.part as u64, cell as u64];
+                    if order < range.start.order || order > range.end.order {
+                        return;
+                    }
+                    let bound = |n: usize| {
+                        let mut n = n.min(value.len());
+                        while !value.is_char_boundary(n) {
+                            n -= 1;
+                        }
+                        n
+                    };
+                    let a = if order == range.start.order {
+                        bound(range.start.byte)
                     } else {
-                        Vec::new()
+                        0
+                    };
+                    let b = if order == range.end.order {
+                        bound(range.end.byte)
+                    } else {
+                        value.len()
+                    };
+                    if let Some((ordinal, part)) = previous {
+                        if (ordinal, part) == (row.ordinal, row.part) {
+                            text.push('\t');
+                        } else if ordinal != row.ordinal
+                            || !row
+                                .block
+                                .markup()
+                                .is_some_and(|layout| layout.join_previous)
+                        {
+                            text.push('\n');
+                        }
                     }
-                }
-                Block::Markup { .. } => unreachable!("content unwraps Markdown layout"),
-            };
-            for (cell, value) in cells.into_iter().enumerate() {
-                let order = [row.ordinal, row.part as u64, cell as u64];
-                if order < range.start.order || order > range.end.order {
-                    continue;
-                }
-                let bound = |n: usize| {
-                    let mut n = n.min(value.len());
-                    while !value.is_char_boundary(n) {
-                        n -= 1;
-                    }
-                    n
-                };
-                let a = if order == range.start.order {
-                    bound(range.start.byte)
-                } else {
-                    0
-                };
-                let b = if order == range.end.order {
-                    bound(range.end.byte)
-                } else {
-                    value.len()
-                };
-                if let Some((ordinal, part)) = previous {
-                    if (ordinal, part) == (row.ordinal, row.part) {
-                        text.push('\t');
-                    } else if ordinal != row.ordinal
-                        || !row
-                            .block
-                            .markup()
-                            .is_some_and(|layout| layout.join_previous)
+                    if a == 0
+                        && b == value.len()
+                        && let Block::User(source) = row.block.content()
                     {
-                        text.push('\n');
+                        text.push_str(source);
+                    } else {
+                        text.push_str(&value[a.min(b)..b]);
                     }
-                }
-                if a == 0
-                    && b == value.len()
-                    && let Block::User(source) = row.block.content()
-                {
-                    text.push_str(source);
-                } else {
-                    text.push_str(&value[a.min(b)..b]);
-                }
-                previous = Some((row.ordinal, row.part));
-            }
+                    previous = Some((row.ordinal, row.part));
+                },
+            );
         }
         text
     }
@@ -733,8 +732,14 @@ impl Timeline {
             return 0;
         }
         let count = |text: &str| text.to_lowercase().matches(query.as_str()).count();
-        let joined = |runs: &[crate::document::Run]| {
-            runs.iter().map(|run| run.text.as_str()).collect::<String>()
+        let mut scratch = String::new();
+        let mut count_runs = |runs: &[crate::document::Run]| {
+            if let [run] = runs {
+                return count(&run.text);
+            }
+            scratch.clear();
+            scratch.extend(runs.iter().map(|r| r.text.as_str()));
+            count(&scratch)
         };
         let end = self.bound(ordinal, true);
         let mut at = self.bound(ordinal, false);
@@ -772,8 +777,9 @@ impl Timeline {
                 continue;
             }
             let found = match row.block.content() {
-                Block::Paragraph(runs, _) | Block::Highlighted(runs) => count(&joined(runs)),
-                Block::Table(cells, _) => cells.iter().map(|runs| count(&joined(runs))).sum(),
+                Block::Paragraph(runs, _) => count_runs(runs),
+                Block::Highlighted(runs) => count_runs(runs),
+                Block::Table(cells, _) => cells.iter().map(|runs| count_runs(runs)).sum(),
                 Block::User(text) | Block::Live(text) => count(text),
                 _ => 0,
             };
@@ -889,7 +895,22 @@ impl Timeline {
     }
 
     fn set_inner(&mut self, item: Item, mut prepared: Option<Prepared>) {
-        self.actions.set(&item);
+        if prepared.is_none()
+            && let ItemKind::AgentMessage {
+                text,
+                streaming: false,
+            } = &item.kind
+            && text.len() >= 1024
+        {
+            prepared = Some(prepare_history(&item));
+        }
+        self.actions.set_prepared(
+            &item,
+            prepared
+                .as_ref()
+                .map(|p| p.blocks.as_slice())
+                .unwrap_or_default(),
+        );
         self.rail.set(&item);
         if self
             .rows
@@ -1279,7 +1300,6 @@ impl Timeline {
                             &mut self.rows,
                             first,
                             &mut pos,
-                            ordinal,
                             state,
                             true,
                             &mut self.selection,
@@ -1335,7 +1355,6 @@ impl Timeline {
                             &mut self.rows,
                             first,
                             &mut pos,
-                            ordinal,
                             state,
                             true,
                             &mut self.selection,
@@ -1392,7 +1411,6 @@ impl Timeline {
                                     &mut self.rows,
                                     first,
                                     &mut pos,
-                                    ordinal,
                                     state,
                                     line.trim().is_empty(),
                                     &mut self.selection,
@@ -1413,7 +1431,6 @@ impl Timeline {
                                     &mut self.rows,
                                     first,
                                     &mut pos,
-                                    ordinal,
                                     state,
                                     boundary,
                                     &mut self.selection,
@@ -1535,7 +1552,6 @@ impl Timeline {
         rows: &mut Vector<Row>,
         first: usize,
         pos: &mut usize,
-        ordinal: u64,
         state: &mut Stream,
         boundary: bool,
         selection: &mut Option<TrackedSelection>,
@@ -1544,6 +1560,7 @@ impl Timeline {
         if state.buffer.is_empty() {
             return;
         }
+        let ordinal = tail.ordinal;
         #[cfg(test)]
         {
             state.parsed_bytes += state.buffer.len();
@@ -2079,8 +2096,10 @@ mod tests {
     }
     #[test]
     fn resolved_history_does_not_accumulate_in_the_pending_request_index() {
-        let mut timeline = Timeline::default();
-        timeline.inline_requests = true;
+        let mut timeline = Timeline {
+            inline_requests: true,
+            ..Default::default()
+        };
         for ordinal in 0..1000 {
             let mut request = item(ordinal, false, "");
             request.kind = ItemKind::Request(serde_json::from_value(serde_json::json!({"requestId":ordinal.to_string(),"title":"approval","body":{"type":"permission","options":[]},"resolution":{"type":"cancelled"}})).unwrap());

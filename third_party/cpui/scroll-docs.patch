@@ -1,0 +1,14 @@
+diff --git a/crates/cpui/src/ui/scroll.rs b/crates/cpui/src/ui/scroll.rs
+index 275c5b1..e13a7a6 100644
+--- a/crates/cpui/src/ui/scroll.rs
++++ b/crates/cpui/src/ui/scroll.rs
+@@ -66,7 +66,9 @@ pub struct ScrollbarThumb {
+     pub height: f32,
+     /// The corner radius.
+     pub radius: f32,
++    /// Thumb color when the pointer is elsewhere.
+     pub color: Color,
++    /// Thumb color while hovered or dragged.
+     pub hover: Color,
+ }
+ 

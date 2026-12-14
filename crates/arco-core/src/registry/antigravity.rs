@@ -6,12 +6,12 @@ use std::{
 
 use arco_agent_acp::AcpAgent;
 use arco_agent_api::{
-    async_trait, Agent, AgentError, AgentOptions, EventSink, Result, Session, SessionPage,
-    SessionRecord, StartRequest, Transcript,
+    Agent, AgentError, AgentOptions, EventSink, Result, Session, SessionPage, SessionRecord,
+    StartRequest, Transcript, async_trait,
 };
 use arco_proto::{
-    rpc::{AuthenticateResult, ErrorCode},
     AgentInfo, ThreadSource,
+    rpc::{AuthenticateResult, ErrorCode},
 };
 use arco_store_antigravity::Store;
 
@@ -99,10 +99,10 @@ impl Antigravity {
             }
         }
         let incomplete = disk_error.is_some() || (use_acp && !matches!(&acp, Ok(Some(_))));
-        if let Err(error) = acp {
-            if sessions.is_empty() {
-                return Err(disk_error.unwrap_or(error));
-            }
+        if let Err(error) = acp
+            && sessions.is_empty()
+        {
+            return Err(disk_error.unwrap_or(error));
         }
         let mut sessions: Vec<_> = sessions.into_values().collect();
         sessions.sort_by(|left, right| {

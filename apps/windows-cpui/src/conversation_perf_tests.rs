@@ -49,7 +49,7 @@ fn prose(seed: usize, sentences: usize) -> String {
         if n > 0 {
             text.push(' ');
         }
-        if (seed + n) % 3 == 0 {
+        if (seed + n).is_multiple_of(3) {
             text.push_str(CJK[k % CJK.len()]);
             text.push_str("（第 ");
             text.push_str(&(seed + n).to_string());
@@ -564,7 +564,7 @@ fn perf_open_and_switch() {
                 };
                 bench
                     .conversation()
-                    .update_model(Update::Opened(generation, page));
+                    .update_model(Update::opened(generation, page));
             }
             let mut frames = 0;
             loop {
@@ -927,11 +927,7 @@ fn perf_snapshots() {
     }
 }
 
-/// Selecting part of an answer shows the quote and reply actions in a popover as narrow as its
-/// two buttons, as in the original; with `ARCO_SNAPSHOT_DIR` it writes the frame.
-#[test]
-#[ignore]
-fn snapshot_selection_actions() {
+fn select_answer() -> (Bench, cpui::accesskit::Rect) {
     let items = conversation_items(40, "tail-marker-selection");
     let mut bench = Bench::new(loaded(&items), false);
     bench.settle(30, None);
@@ -980,6 +976,70 @@ fn snapshot_selection_actions() {
         }
     }
     let bounds = shown.expect("selecting answer text shows its actions");
+    (bench, bounds)
+}
+
+#[test]
+fn selection_actions_follow_cancellation_and_still_accept_clicks() {
+    fn click(bench: &mut Bench, x: f32, y: f32) {
+        bench.ctx.input.pointer = Some((x, y));
+        bench.frame();
+        bench.ctx.input.pressed = true;
+        bench.ctx.input.down = true;
+        bench.frame();
+        bench.ctx.input.pressed = false;
+        bench.frame();
+        bench.ctx.input.down = false;
+        bench.ctx.input.released = true;
+        bench.frame();
+        bench.ctx.input.released = false;
+        bench.settle(12, None);
+    }
+    for event in ["click", "escape", "scroll", "switch", "quote", "reply"] {
+        let (mut bench, bounds) = select_answer();
+        let x = (bounds.x0 + bounds.width() * 0.5) as f32;
+        let y = (bounds.y0 + bounds.height() * 0.5) as f32;
+        match event {
+            "click" => click(&mut bench, x, y + 32.),
+            "escape" => bench.ctx.input.keys.push(cpui::Key::Escape),
+            "scroll" => bench.ctx.input.scroll = 60.,
+            "switch" => bench.reopen(),
+            "quote" => click(&mut bench, x - bounds.width() as f32 / 4., y),
+            "reply" => click(&mut bench, x + bounds.width() as f32 / 4., y),
+            _ => unreachable!(),
+        }
+        bench.frame();
+        bench.ctx.input.scroll = 0.;
+        bench.settle(12, None);
+        let app = bench.conversation();
+        assert_eq!(app.product.reply_open, event == "reply", "{event}");
+        assert_eq!(
+            app.drafts
+                .get(&app.selected)
+                .is_some_and(|d| d.starts_with("> ")),
+            event == "quote",
+            "{event}"
+        );
+        if event != "reply" {
+            assert!(
+                !bench
+                    .ctx
+                    .accessibility()
+                    .nodes
+                    .iter()
+                    .any(|(_, n)| n.role() == cpui::accesskit::Role::Dialog),
+                "{event}"
+            );
+        }
+    }
+}
+
+/// Selecting part of an answer shows the quote and reply actions in a popover as narrow as its
+/// two buttons, as in the original; with `ARCO_SNAPSHOT_DIR` it writes the frame.
+#[test]
+#[ignore]
+fn snapshot_selection_actions() {
+    let (bench, bounds) = select_answer();
     bench.snapshot("selection-actions");
     println!(
         "selection actions {:.0}x{:.0}",

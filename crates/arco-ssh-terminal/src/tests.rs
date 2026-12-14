@@ -10,10 +10,10 @@ use windows_sys::Win32::{
     Foundation::WAIT_OBJECT_0,
     System::{
         Console::{
-            GetConsoleMode, GetStdHandle, SetConsoleMode, ENABLE_VIRTUAL_TERMINAL_PROCESSING,
-            STD_OUTPUT_HANDLE,
+            ENABLE_VIRTUAL_TERMINAL_PROCESSING, GetConsoleMode, GetStdHandle, STD_OUTPUT_HANDLE,
+            SetConsoleMode,
         },
-        Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE},
+        Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
     },
 };
 
@@ -47,11 +47,13 @@ fn selection_copies_terminal_cells_without_ansi_or_duplicate_wide_characters() {
     assert!(screen.clear_selection());
     assert!(!screen.clear_selection());
     assert!(screen.selection_text().is_none());
-    assert!(screen
-        .frame(Some(frame.revision), 0)
-        .unwrap()
-        .selection
-        .is_empty());
+    assert!(
+        screen
+            .frame(Some(frame.revision), 0)
+            .unwrap()
+            .selection
+            .is_empty()
+    );
 }
 
 #[test]
@@ -67,10 +69,12 @@ fn selection_preserves_soft_wraps_and_uses_scrollback_coordinates() {
     assert_eq!(screen.frame(None, -1).unwrap().selection, vec![(0, 0, 4)]);
     screen.resize(Size::new(12, 3));
     let frame = screen.frame(None, 0).unwrap();
-    assert!(frame
-        .selection
-        .iter()
-        .all(|&(row, col, count)| row < 3 && col + count <= 12));
+    assert!(
+        frame
+            .selection
+            .iter()
+            .all(|&(row, col, count)| row < 3 && col + count <= 12)
+    );
     screen.start_selection(usize::MAX, usize::MAX, true, SelectionKind::Word);
     assert!(screen.frame(None, 0).is_some());
 }
@@ -155,9 +159,11 @@ fn exit_notification_follows_an_already_consumed_output_finish() {
 #[test]
 fn ssh_destination_is_one_argument() {
     let private_key = Authentication::PrivateKey;
-    assert!(ssh_args("me@dev-box", None, private_key)
-        .unwrap()
-        .ends_with(&["--", "me@dev-box"]));
+    assert!(
+        ssh_args("me@dev-box", None, private_key)
+            .unwrap()
+            .ends_with(&["--", "me@dev-box"])
+    );
     assert!(ssh_args("me@[::1]", None, private_key).is_ok());
     for target in [
         "",
@@ -270,17 +276,21 @@ fn screen_tracks_sync_updates_wide_text_and_history() {
     assert_eq!(replies.try_recv().unwrap().unwrap(), b"\x1b[1;5R");
 
     screen.advance(&mut parser, b"\x1b[?1049h\x1b[?2004hFULLSCREEN");
-    assert!(json(screen.frame(None, 0).unwrap())["altScreen"]
-        .as_bool()
-        .unwrap());
+    assert!(
+        json(screen.frame(None, 0).unwrap())["altScreen"]
+            .as_bool()
+            .unwrap()
+    );
     assert_eq!(
         screen.input("A\nB".into(), true).0,
         b"\x1b[200~A\rB\x1b[201~"
     );
     screen.advance(&mut parser, b"\x1b[?1049l");
-    assert!(json(screen.frame(None, 0).unwrap())
-        .to_string()
-        .contains("界"));
+    assert!(
+        json(screen.frame(None, 0).unwrap())
+            .to_string()
+            .contains("界")
+    );
 
     for _ in 0..100 {
         screen.advance(

@@ -1,7 +1,6 @@
 //! Separate Codex accounts selected by the desktop user. Discovery never launches a runtime.
 use super::{codex_homes, is_codex_profile};
 use arco_proto::rpc::Settings;
-use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashSet},
     path::{Path, PathBuf},
@@ -20,7 +19,7 @@ fn profile_id(home: &Path) -> String {
     let path = home.to_string_lossy();
     #[cfg(windows)]
     let path = path.to_lowercase();
-    let digest = format!("{:x}", Sha256::digest(path.as_bytes()));
+    let digest = crate::sha256_hex(path.as_bytes());
     format!("codex-{}", &digest[..16])
 }
 
@@ -134,7 +133,7 @@ pub(super) fn configured(settings: &Settings, roots: &[PathBuf]) -> BTreeMap<Str
 mod tests {
     use super::*;
     use crate::registry::Registry;
-    use arco_proto::{rpc::AgentSettings, AgentKind};
+    use arco_proto::{AgentKind, rpc::AgentSettings};
     use std::fs;
 
     fn profile(path: &Path) -> AgentSettings {

@@ -6,14 +6,14 @@ use std::{
 
 use arco_agent_api::{AgentError, ItemDraft, Result, SessionPage, SessionRecord, Transcript};
 use arco_proto::{
-    rpc::ErrorCode, ContentBlock, ItemKind, StopReason, ThreadSource, TokenUsage, ToolContent,
-    ToolStatus,
+    ContentBlock, ItemKind, StopReason, ThreadSource, TokenUsage, ToolContent, ToolStatus,
+    rpc::ErrorCode,
 };
 use arco_store_sqlite::open_readonly_cancellable;
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::Value;
 
-use crate::{mapping, SpawnSpec};
+use crate::{SpawnSpec, mapping};
 
 fn check_read() -> rusqlite::Result<()> {
     arco_agent_api::blocking::check_io()
@@ -230,32 +230,30 @@ fn read_session(db: &Connection, id: &str) -> rusqlite::Result<Option<Transcript
                 if let Some(&(index, updated)) = message["tool_call_id"]
                     .as_str()
                     .and_then(|call_id| tools.get(call_id))
+                    && let ItemKind::ToolCall(tool) = &mut transcript.items[index].kind
                 {
-                    if let ItemKind::ToolCall(tool) = &mut transcript.items[index].kind {
-                        if !updated {
-                            tool.status = ToolStatus::Completed;
+                    if !updated {
+                        tool.status = ToolStatus::Completed;
+                    }
+                    if let Some(text) = text(&message["content"]) {
+                        let has_result = tool.output.is_some()
+                            || tool.content.iter().any(|content| {
+                                matches!(
+                                    content,
+                                    ToolContent::Text { .. } | ToolContent::Terminal { .. }
+                                )
+                            });
+                        if !has_result {
+                            tool.content.push(ToolContent::Text { text });
                         }
-                        if let Some(text) = text(&message["content"]) {
-                            let has_result = tool.output.is_some()
-                                || tool.content.iter().any(|content| {
-                                    matches!(
-                                        content,
-                                        ToolContent::Text { .. } | ToolContent::Terminal { .. }
-                                    )
-                                });
-                            if !has_result {
-                                tool.content.push(ToolContent::Text { text });
-                            }
-                        }
-                        if let Some(input) = tool
-                            .input
-                            .get_or_insert_with(|| serde_json::json!({}))
-                            .as_object_mut()
-                        {
-                            if let Some(ts) = ts {
-                                input.entry("completedAtMs").or_insert(Value::from(ts));
-                            }
-                        }
+                    }
+                    if let Some(input) = tool
+                        .input
+                        .get_or_insert_with(|| serde_json::json!({}))
+                        .as_object_mut()
+                        && let Some(ts) = ts
+                    {
+                        input.entry("completedAtMs").or_insert(Value::from(ts));
                     }
                 }
             }
@@ -384,10 +382,10 @@ fn user_content(message: &Value) -> Vec<ContentBlock> {
     let mut content: Vec<_> = mapping::array(blocks)
         .filter_map(mapping::content)
         .collect();
-    if content.is_empty() {
-        if let Some(text) = text(&message["content"]) {
-            content.push(ContentBlock::Text { text });
-        }
+    if content.is_empty()
+        && let Some(text) = text(&message["content"])
+    {
+        content.push(ContentBlock::Text { text });
     }
     for image in mapping::array(&message["images"]) {
         if let (Some(mime_type), Some(data)) =

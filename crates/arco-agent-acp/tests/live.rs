@@ -8,10 +8,10 @@ use std::{
 use arco_agent_acp::{AcpAgent, SpawnSpec};
 use arco_agent_api::{Agent, Session, SessionEvent, StartRequest, WireLog};
 use arco_proto::{
-    rpc::ErrorCode, ContentBlock, ItemKind, PermissionOptionKind, RawDirection, RequestBody,
-    RequestResolution, StopReason,
+    ContentBlock, ItemKind, PermissionOptionKind, RawDirection, RequestBody, RequestResolution,
+    StopReason, rpc::ErrorCode,
 };
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 fn scratch(agent: &str) -> PathBuf {
@@ -146,7 +146,7 @@ async fn turn(
                             .unwrap();
                     }
                     ItemKind::TurnEnd { stop_reason, .. } => {
-                        break (output, tool, permission, stop_reason)
+                        break (output, tool, permission, stop_reason);
                     }
                     _ => {}
                 },
@@ -214,9 +214,11 @@ async fn devin_round_trip() {
     let resumed = agent.attach(&id, Some(&cwd), sink).await.unwrap();
     assert_eq!(resumed.native_id(), id);
     let options = resumed.set_option("mode", "ask").await.unwrap();
-    assert!(options
-        .iter()
-        .any(|option| option.id == "mode" && option.current_value == "ask"));
+    assert!(
+        options
+            .iter()
+            .any(|option| option.id == "mode" && option.current_value == "ask")
+    );
     resumed.send(vec![text("Run the single harmless shell command `echo OK` now. Use the shell tool once and then stop.")]).await.unwrap();
     let (_, tool, permission, reason) = turn(resumed.as_ref(), &mut events).await;
     resumed.detach().await;

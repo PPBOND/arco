@@ -131,7 +131,7 @@ fn emit<I>(
     structure: &mut Structure<'_>,
     continued: bool,
 ) {
-    let mut block = structure.wrap(Block::Paragraph(line, size));
+    let mut block = structure.wrap(Block::Paragraph(line.into(), size));
     if continued {
         block.ensure_markup().before = Some(0.);
     }
@@ -222,7 +222,7 @@ pub(super) fn paragraph<I>(
             marker.text.truncate(marker.text.trim_end().len());
             row.insert(0, vec![marker]);
             let index = out.len();
-            out.push(structure.wrap(Block::Table(row, header)));
+            out.push(structure.wrap(Block::Table(row.into(), header)));
             if first {
                 tables.push((index..index + 1, vec![Alignment::None; count + 1]));
                 table = Some((tables.len() - 1, count));

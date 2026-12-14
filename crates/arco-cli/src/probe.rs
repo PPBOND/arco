@@ -13,7 +13,7 @@ use arco_proto::{
 };
 use tokio::sync::mpsc;
 
-use crate::{cwd, Result};
+use crate::{Result, cwd};
 
 #[derive(clap::Args)]
 pub(crate) struct Args {
@@ -169,15 +169,14 @@ fn respond(request: InteractionRequest, yes: bool) -> io::Result<RequestResoluti
     }
     match request.body {
         RequestBody::Permission { options } => {
-            if yes {
-                if let Some(option) = options
+            if yes
+                && let Some(option) = options
                     .iter()
                     .find(|option| option.kind == PermissionOptionKind::AllowOnce)
-                {
-                    return Ok(RequestResolution::Selected {
-                        option_id: option.id.clone(),
-                    });
-                }
+            {
+                return Ok(RequestResolution::Selected {
+                    option_id: option.id.clone(),
+                });
             }
             for (index, option) in options.iter().enumerate() {
                 eprintln!("  {}. {}", index + 1, option.label);

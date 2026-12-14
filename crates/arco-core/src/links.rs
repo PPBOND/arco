@@ -234,10 +234,10 @@ impl Projection {
             if arco_agent_api::blocking::cancelled() {
                 return Self::default();
             }
-            if let Some(Some((launch, index))) = launches.get(shell) {
-                if position < *launch {
-                    calls[*index].2.ids.extend(ids);
-                }
+            if let Some(Some((launch, index))) = launches.get(shell)
+                && position < *launch
+            {
+                calls[*index].2.ids.extend(ids);
             }
         }
         let mut call_positions = HashMap::new();
@@ -387,11 +387,12 @@ fn text_ids(text: &str, allow_bare: bool, ids: &mut Vec<String>) {
             return;
         }
         let trimmed = line.trim();
-        if trimmed.starts_with('{') && trimmed.len() <= 256 * 1024 {
-            if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
-                collect_ids(&value, false, allow_bare, ids);
-                continue;
-            }
+        if trimmed.starts_with('{')
+            && trimmed.len() <= 256 * 1024
+            && let Ok(value) = serde_json::from_str::<Value>(trimmed)
+        {
+            collect_ids(&value, false, allow_bare, ids);
+            continue;
         }
         let lower = line.to_ascii_lowercase();
         for label in [
@@ -777,8 +778,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn large_projection_keeps_first_call_order_and_latest_duplicate_without_partial_cancelled_results(
-    ) {
+    fn large_projection_keeps_first_call_order_and_latest_duplicate_without_partial_cancelled_results()
+     {
         let mut parent = child("claude");
         parent.source = ThreadSource::Cli;
         let call = |id: String, title: &str| ItemDraft {

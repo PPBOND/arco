@@ -2,6 +2,11 @@ use cpui::{Bitmap, Color, FontKind, FontSet, FontSpec, FontStack, Theme, Ui};
 use serde_json::Value;
 use std::rc::Rc;
 use std::{cell::RefCell, collections::HashMap, sync::OnceLock};
+// Give startup and the asset cache a single copy across codegen units.
+pub(crate) static INTER_REGULAR: &[u8] =
+    include_bytes!("../../../.orchestra/cpui-sdk/assets/fonts/Inter-Regular.ttf");
+pub(crate) static APP_MARK: &[u8] = include_bytes!("../../desktop/src-tauri/icons/128x128.png");
+
 #[derive(Clone)]
 pub enum Palette {
     BuiltIn(&'static Value),
@@ -16,10 +21,12 @@ impl std::ops::Deref for Palette {
         }
     }
 }
+type CustomPalette = (Value, Rc<Value>, Rc<Value>);
+
 thread_local! {
     static CURRENT: std::cell::Cell<(f32,FontKind)> = const {std::cell::Cell::new((14.,FontKind::Ui))};
     static PALETTE:RefCell<Option<Palette>>=const{RefCell::new(None)};
-    static CUSTOM:RefCell<Option<(Value,Rc<Value>,Rc<Value>)>>=const{RefCell::new(None)};
+    static CUSTOM:RefCell<Option<CustomPalette>>=const{RefCell::new(None)};
     static LANGUAGE:std::cell::Cell<&'static str>=const{std::cell::Cell::new("en")};
 }
 pub fn chat_size(prefs: &Value) -> f32 {
@@ -77,9 +84,7 @@ pub fn fonts(prefs: &Value) -> FontSet {
     let mut fonts = FontSet::default();
     fonts.ui = names("fontSans");
     fonts.mono = names("fontMono");
-    fonts.ui.push(FontSpec::Bytes(include_bytes!(
-        "../../../.orchestra/cpui-sdk/assets/fonts/Inter-Regular.ttf"
-    )));
+    fonts.ui.push(FontSpec::Bytes(INTER_REGULAR));
     #[cfg(windows)]
     let (mono, serif) = {
         let windows = std::env::var_os("WINDIR")
@@ -339,25 +344,63 @@ pub fn svg_bitmap(source: &str, width: u32, height: u32) -> Option<Bitmap> {
         width as f32 / tree.size().width(),
         height as f32 / tree.size().height(),
     );
-    resvg::render(&tree, transform, &mut pixels.as_mut());
+    if source.contains("<image") {
+        // The Antigravity badge is a single PNG, optionally inside the sidebar's
+        // inset group. Keep usvg's sizing and the original bicubic sampling.
+        use resvg::{
+            tiny_skia as sk,
+            usvg::{ImageKind, Node},
+        };
+        let mut nodes = tree.root().children();
+        while let [Node::Group(group)] = nodes {
+            nodes = group.children();
+        }
+        let [Node::Image(image)] = nodes else {
+            return None;
+        };
+        let ImageKind::PNG(bytes) = image.kind() else {
+            return None;
+        };
+        let png = sk::Pixmap::decode_png(bytes).ok()?;
+        let paint = sk::Paint {
+            shader: sk::Pattern::new(
+                png.as_ref(),
+                sk::SpreadMode::Pad,
+                sk::FilterQuality::Bicubic,
+                1.,
+                sk::Transform::identity(),
+            ),
+            ..Default::default()
+        };
+        let rect = sk::Rect::from_xywh(0., 0., png.width() as f32, png.height() as f32)?;
+        pixels.fill_rect(
+            rect,
+            &paint,
+            transform.pre_concat(image.abs_transform()),
+            None,
+        );
+    } else {
+        resvg::render(&tree, transform, &mut pixels.as_mut());
+    }
+    Bitmap::from_rgba(width, height, straight_rgba(pixels))
+}
+
+pub(crate) fn straight_rgba(pixels: resvg::tiny_skia::Pixmap) -> Vec<u8> {
     let mut data = pixels.take();
-    for pixel in data.chunks_exact_mut(4) {
-        let alpha = u32::from(pixel[3]);
-        if alpha > 0 {
+    for pixel in data.as_chunks_mut::<4>().0 {
+        if let Some(alpha) = std::num::NonZeroU32::new(u32::from(pixel[3])) {
             for channel in &mut pixel[..3] {
                 *channel = (u32::from(*channel) * 255 / alpha).min(255) as u8;
             }
         }
     }
-    Bitmap::from_rgba(width, height, data)
+    data
 }
 
 /// Draw the multicolor app mark without SVG tinting or per-frame PNG decoding.
 pub(crate) fn arco_mark(ui: &mut Ui<'_>, size: f32) {
     thread_local! {
-        static MARK: Bitmap = Bitmap::from_png(include_bytes!(
-            "../../desktop/src-tauri/icons/128x128.png"
-        )).expect("bundled app icon");
+        static MARK: Bitmap = Bitmap::from_png(APP_MARK).expect("bundled app icon");
     }
     MARK.with(|icon| {
         ui.image(icon).size(size, size);
@@ -456,7 +499,8 @@ fn cached_icon(ui: &Ui<'_>, name: &str, kind: IconKind, color: Color, size: f32)
     } else {
         name
     };
-    thread_local! {static CACHE: RefCell<HashMap<(String, u32, bool, IconKind, [u8;4]),Bitmap>> = RefCell::new(HashMap::new());}
+    type IconKey = (String, u32, bool, IconKind, [u8; 4]);
+    thread_local! {static CACHE: RefCell<HashMap<IconKey, Bitmap>> = RefCell::new(HashMap::new());}
     let dark = ui.theme().is_dark();
     let resolution = (size * ui.scale_factor() * ui.zoom()).ceil().max(size) as u32;
     let rgba = [color.r, color.g, color.b, color.a].map(|v| (v.clamp(0., 1.) * 255.).round() as u8);
@@ -621,6 +665,24 @@ mod font_probe_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn embedded_png_badge_keeps_sidebar_inset_and_theme_variants() {
+        for mode in ["light", "dark"] {
+            let source = product()["agents"]["antigravity"][mode].as_str().unwrap();
+            let inset = source.replacen("<svg ", r#"<svg x="2" y="2" width="12" height="12" "#, 1);
+            let inset = format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">{inset}</svg>"#
+            );
+            for size in [16, 20, 24, 32] {
+                let blank =
+                    Bitmap::from_rgba(size, size, vec![0; (size * size * 4) as usize]).unwrap();
+                let full = svg_bitmap(source, size, size).unwrap();
+                let sidebar = svg_bitmap(&inset, size, size).unwrap();
+                assert!(full != blank && sidebar != blank && full != sidebar);
+            }
+        }
+    }
+
     #[test]
     fn framework_words_follow_the_app_language() {
         let words = |language: &str| locale(&serde_json::json!({ "language": language }));

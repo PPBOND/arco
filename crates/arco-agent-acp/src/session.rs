@@ -2,31 +2,30 @@ use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
     sync::{
-        atomic::{AtomicU64, Ordering},
         Arc, Mutex, OnceLock,
+        atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
 
 use arco_agent_api::{
-    async_trait,
+    AgentError, AgentOptions, EventSink, ItemDraft, Result, Session, SessionEvent, Transcript,
+    WireLog, async_trait,
     jsonrpc::{Error, Id, RemoteError},
     process::SpawnSpec,
-    AgentError, AgentOptions, EventSink, ItemDraft, Result, Session, SessionEvent, Transcript,
-    WireLog,
 };
 use arco_proto::{
-    rpc::ErrorCode, ConfigCategory, ConfigOption, ContentBlock, InteractionRequest, ItemKind,
-    NoticeLevel, PermissionOptionKind, PlanEntry, PlanStatus, RequestBody, RequestResolution,
-    SlashCommand, StopReason, ThreadStatus, ThreadUsage, TokenUsage, ToolStatus,
+    ConfigCategory, ConfigOption, ContentBlock, InteractionRequest, ItemKind, NoticeLevel,
+    PermissionOptionKind, PlanEntry, PlanStatus, RequestBody, RequestResolution, SlashCommand,
+    StopReason, ThreadStatus, ThreadUsage, TokenUsage, ToolStatus, rpc::ErrorCode,
 };
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::sync::Mutex as AsyncMutex;
 
 use crate::{
-    interaction::{cancelled, Interaction},
+    interaction::{Interaction, cancelled},
     mapping::{self, array, string},
-    wire::{agent_error, Connection, Reply},
+    wire::{Connection, Reply, agent_error},
 };
 
 // A replay keeps instance zero. Live IDs must not alias an older process's
@@ -305,24 +304,24 @@ impl AcpSession {
                     };
                     let _ = sink.send(classify_submission(code, observed));
                 }
-                if let (Some(params), Err(Error::Remote(error))) = (retry_params, &reply) {
-                    if error.code == -32000 {
-                        session.connection.observe_auth("session/prompt", &reply);
-                        tokio::spawn(async move {
-                            if session.has_turn(&turn_id)
-                                && matches!(session.connection.recover_auth(None).await, Ok(true))
-                                && session.has_turn(&turn_id)
-                                && session
-                                    .submit_prompt_once(params, turn_id.clone())
-                                    .await
-                                    .is_ok()
-                            {
-                                return;
-                            }
-                            session.complete_prompt(&turn_id, reply);
-                        });
-                        return;
-                    }
+                if let (Some(params), Err(Error::Remote(error))) = (retry_params, &reply)
+                    && error.code == -32000
+                {
+                    session.connection.observe_auth("session/prompt", &reply);
+                    tokio::spawn(async move {
+                        if session.has_turn(&turn_id)
+                            && matches!(session.connection.recover_auth(None).await, Ok(true))
+                            && session.has_turn(&turn_id)
+                            && session
+                                .submit_prompt_once(params, turn_id.clone())
+                                .await
+                                .is_ok()
+                        {
+                            return;
+                        }
+                        session.complete_prompt(&turn_id, reply);
+                    });
+                    return;
                 }
                 session.complete_prompt(&turn_id, reply);
             })
@@ -463,11 +462,11 @@ impl AcpSession {
                     state.set_commands(&value["availableCommands"])
                 }
                 Some("current_mode_update") => {
-                    if let Some(mode) = value["currentModeId"].as_str() {
-                        if state.config.set_mode(mode) {
-                            state.sync_turbo();
-                            state.emit_options();
-                        }
+                    if let Some(mode) = value["currentModeId"].as_str()
+                        && state.config.set_mode(mode)
+                    {
+                        state.sync_turbo();
+                        state.emit_options();
                     }
                 }
                 Some("config_option_update") => {
@@ -507,8 +506,8 @@ impl AcpSession {
             }
             state.schedule_autonomous_settle(update)
         };
-        if let Some((turn_id, gen, delay)) = schedule {
-            Self::spawn_autonomous_settle(self, turn_id, gen, delay);
+        if let Some((turn_id, generation, delay)) = schedule {
+            Self::spawn_autonomous_settle(self, turn_id, generation, delay);
         }
     }
 
@@ -533,14 +532,13 @@ impl AcpSession {
         {
             return Ok(Some(cancelled(method)));
         }
-        if state.turbo && method == "session/request_permission" {
-            if let Some(option_id) = auto_approve_permission_option(&request) {
-                if let Ok(reply) =
-                    protocol.reply(&request.body, &RequestResolution::Selected { option_id })
-                {
-                    return Ok(Some(reply));
-                }
-            }
+        if state.turbo
+            && method == "session/request_permission"
+            && let Some(option_id) = auto_approve_permission_option(&request)
+            && let Ok(reply) =
+                protocol.reply(&request.body, &RequestResolution::Selected { option_id })
+        {
+            return Ok(Some(reply));
         }
         if state.turn.is_none() && state.replay.is_none() {
             state.start_autonomous_turn();
@@ -634,19 +632,19 @@ impl AcpSession {
             Err(Error::Remote(error)) if error.code == -32800 => StopReason::Cancelled,
             Err(_) => StopReason::Error,
         };
-        if let Err(error) = &reply {
-            if reason == StopReason::Error {
-                let id = state.id("notice");
-                let draft = state.draft(
-                    id,
-                    ItemKind::Notice {
-                        level: NoticeLevel::Error,
-                        text: error.to_string(),
-                        detail: None,
-                    },
-                );
-                state.upsert(draft);
-            }
+        if let Err(error) = &reply
+            && reason == StopReason::Error
+        {
+            let id = state.id("notice");
+            let draft = state.draft(
+                id,
+                ItemKind::Notice {
+                    level: NoticeLevel::Error,
+                    text: error.to_string(),
+                    detail: None,
+                },
+            );
+            state.upsert(draft);
         }
         let confirmed = reply
             .as_ref()
@@ -811,8 +809,8 @@ impl AcpSession {
                 None
             }
         };
-        if let Some((turn_id, gen, delay)) = schedule {
-            Self::spawn_autonomous_settle(self, turn_id, gen, delay);
+        if let Some((turn_id, generation, delay)) = schedule {
+            Self::spawn_autonomous_settle(self, turn_id, generation, delay);
         }
         Ok(())
     }
@@ -1240,7 +1238,7 @@ impl State {
         &mut self,
         update: Option<&str>,
     ) -> Option<(String, u64, Duration)> {
-        let delay_pair = {
+        {
             let open_message = self.open.is_some();
             let interactions_empty = self.interactions.is_empty();
             let timings = self.timings;
@@ -1283,8 +1281,7 @@ impl State {
                 timings.tool_quiet
             };
             Some((turn.id.clone(), turn.settle_gen, delay))
-        };
-        delay_pair
+        }
     }
 
     fn sync_turbo(&mut self) {
@@ -1306,13 +1303,11 @@ impl State {
                 && !self
                     .config
                     .has_native_mode_value(mapping::ANTIGRAVITY_TURBO)
-            {
-                if let Some(mode) = options
+                && let Some(mode) = options
                     .iter_mut()
                     .find(|option| option.category == ConfigCategory::Mode)
-                {
-                    mode.current_value = mapping::ANTIGRAVITY_TURBO.into();
-                }
+            {
+                mode.current_value = mapping::ANTIGRAVITY_TURBO.into();
             }
         }
         options.extend(self.permission_preset.clone());
@@ -1332,10 +1327,10 @@ impl State {
             } else {
                 self.undelivered_steering(content);
             }
-        } else if let Some(early) = &mut turn.steering.early {
-            if early.len() < 32 {
-                early.entry(id.to_owned()).or_insert(injected);
-            }
+        } else if let Some(early) = &mut turn.steering.early
+            && early.len() < 32
+        {
+            early.entry(id.to_owned()).or_insert(injected);
         }
     }
 
@@ -1768,9 +1763,11 @@ mod tests {
         AcpSession::finish_prompt(&mut state, StopReason::EndTurn);
         assert!(state.turn.is_none());
         let drained: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
-        assert!(!drained
-            .iter()
-            .any(|event| matches!(event, SessionEvent::TurnConfirmed { .. })));
+        assert!(
+            !drained
+                .iter()
+                .any(|event| matches!(event, SessionEvent::TurnConfirmed { .. }))
+        );
         assert!(drained.iter().any(|event| matches!(
             event,
             SessionEvent::Item(item) if matches!(&item.kind, ItemKind::AgentMessage { text, streaming: false } if text == "Final.")

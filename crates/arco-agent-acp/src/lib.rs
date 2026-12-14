@@ -7,15 +7,15 @@ use std::{
 };
 
 use arco_agent_api::{
-    async_trait, process::Process, Agent, AgentError, AgentOptions, EventSink, Result, Session,
-    SessionPage, SessionWatch, StartRequest, Transcript, WireLog,
+    Agent, AgentError, AgentOptions, EventSink, Result, Session, SessionPage, SessionWatch,
+    StartRequest, Transcript, WireLog, async_trait, process::Process,
 };
 use arco_proto::{
-    rpc::{AuthenticateResult, ErrorCode},
     AgentAuth, AgentCapabilities, AgentInfo, AgentKind, AuthMethod, AuthState, ConfigCategory,
     ConfigChoice, ConfigOption,
+    rpc::{AuthenticateResult, ErrorCode},
 };
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::sync::{Mutex as AsyncMutex, OnceCell};
 
 pub use arco_agent_api::process::SpawnSpec;
@@ -32,7 +32,7 @@ mod wire;
 
 use mapping::{array, string};
 use session::AcpSession;
-use wire::{agent_error, session_error, Connection};
+use wire::{Connection, agent_error, session_error};
 
 pub struct AcpAgent {
     id: String,
@@ -164,6 +164,18 @@ impl AcpAgent {
                 ErrorCode::AgentUnavailable,
                 "Agent did not negotiate ACP v1",
             ));
+        }
+        // Antigravity reports the CLI version in the mandatory ACP handshake.
+        // Keep the same per-agent lifetime as the command fallback.
+        if self.id == "antigravity"
+            && let Some(version) = initial["agentInfo"]["version"]
+                .as_str()
+                .map(str::trim)
+                .filter(|value| {
+                    !value.is_empty() && value.len() <= 128 && !value.contains(char::is_control)
+                })
+        {
+            let _ = self.version.set(Some(version.to_owned()));
         }
         let agent = &initial["agentCapabilities"];
         let session = &agent["sessionCapabilities"];
@@ -346,10 +358,10 @@ impl AcpAgent {
                     "session/load",
                     session_params(&native_id, &cwd),
                     move |reply| {
-                        if reply.is_ok() {
-                            if let Some(session) = capture.upgrade() {
-                                *replay.lock().unwrap() = Some(session.take_replay());
-                            }
+                        if reply.is_ok()
+                            && let Some(session) = capture.upgrade()
+                        {
+                            *replay.lock().unwrap() = Some(session.take_replay());
                         }
                     },
                 )
@@ -548,7 +560,7 @@ impl Agent for AcpAgent {
             .as_ref()
             .ok()
             .map(|spec| spec.program.to_string_lossy().into_owned());
-        // `--version` is its own short-lived process, so it runs beside the runtime start.
+        // Other ACP implementations may report the adapter version instead of the CLI.
         let version = async {
             match &spec {
                 Ok(spec) => self
@@ -573,7 +585,12 @@ impl Agent for AcpAgent {
             let (runtime, quota) = tokio::join!(self.runtime(None), quota);
             (auth, runtime, quota)
         };
-        let (version, ((auth_state, account), runtime, quota)) = tokio::join!(version, probes);
+        let (version, ((auth_state, account), runtime, quota)) = if self.id == "antigravity" {
+            let result = probes.await;
+            (version.await, result)
+        } else {
+            tokio::join!(version, probes)
+        };
         let (rate_limits, rate_limits_updated_at) =
             quota.map_or((Vec::new(), None), |(limits, at)| (limits, Some(at)));
         let mut info = AgentInfo {
@@ -765,15 +782,15 @@ impl Agent for AcpAgent {
     }
 
     async fn list(&self, cursor: Option<String>) -> Result<SessionPage> {
-        if cursor.is_none() {
-            if let Ok(Some(page)) = self.list_without_runtime().await {
-                for record in &page.sessions {
-                    if let Some(cwd) = &record.cwd {
-                        self.remember(&record.native_id, cwd);
-                    }
+        if cursor.is_none()
+            && let Ok(Some(page)) = self.list_without_runtime().await
+        {
+            for record in &page.sessions {
+                if let Some(cwd) = &record.cwd {
+                    self.remember(&record.native_id, cwd);
                 }
-                return Ok(page);
             }
+            return Ok(page);
         }
         let runtime = self.runtime(None).await?;
         self.list_on(&runtime, cursor).await
@@ -1071,11 +1088,9 @@ async fn apply_options(
     reset_to_initial: bool,
 ) -> Result<()> {
     let mut target = BTreeMap::new();
-    if reset_to_initial {
-        if let Some(initial) = session.initial_options() {
-            for option in initial.options {
-                target.insert(option.id, option.current_value);
-            }
+    if reset_to_initial && let Some(initial) = session.initial_options() {
+        for option in initial.options {
+            target.insert(option.id, option.current_value);
         }
     }
     for (id, value) in desired {

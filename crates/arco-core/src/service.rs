@@ -3,8 +3,8 @@ use std::{
     future::Future,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, RwLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -12,7 +12,7 @@ use std::{
 use arco_agent_api::{AgentError, Result, SessionRecord};
 use arco_proto::{rpc::*, *};
 use serde_json::Value;
-use tokio::sync::{broadcast, watch, Mutex, Notify};
+use tokio::sync::{Mutex, Notify, broadcast, watch};
 
 use crate::{
     bad_request, files, git,
@@ -101,6 +101,8 @@ pub struct Core {
 
 #[derive(Default)]
 struct Detection {
+    // Only completed explicit refreshes satisfy other queued refresh requests.
+    last_refresh: Option<Arc<()>>,
     agents: Option<Vec<AgentInfo>>,
     pending_rate_limits: BTreeSet<String>,
     external_rate_limits: rate_limits::Feed,
@@ -152,22 +154,22 @@ impl Core {
                             .is_some_and(|overlay| overlay.created_here)
                     });
                 });
-                if !ids.is_empty() {
-                    if let Err(error) = home.change_state(|state| {
+                if !ids.is_empty()
+                    && let Err(error) = home.change_state(|state| {
                         for id in ids {
                             state.threads.entry(id).or_default().created_here = true;
                         }
-                    }) {
-                        home.log(&format!("Could not keep Arco session origins: {error}"));
-                    }
+                    })
+                {
+                    home.log(&format!("Could not keep Arco session origins: {error}"));
                 }
             }
             Err(error) => home.log(&format!("Could not read Arco session origins: {error}")),
         }
-        if let Ok(voice_root) = home.voice_root() {
-            if voice_root.is_dir() {
-                crate::voice::cleanup_stale_temp(&voice_root, Some(Duration::from_secs(1800)));
-            }
+        if let Ok(voice_root) = home.voice_root()
+            && voice_root.is_dir()
+        {
+            crate::voice::cleanup_stale_temp(&voice_root, Some(Duration::from_secs(1800)));
         }
         let external_rate_limits = rate_limits::load(home.root()).unwrap_or_default();
         let core = Arc::new(Self {
@@ -497,32 +499,30 @@ impl Core {
             check_review_snapshot(&params.snapshot, &result.snapshot)?;
             let mut path =
                 review::side_path(&result, params.side, params.start_line, params.end_line);
-            if path.is_none() {
-                if let Some(other) = params.context_line {
-                    let (old_line, new_line) = if params.side == ReviewSide::Old {
-                        (params.start_line, other)
+            if path.is_none()
+                && let Some(other) = params.context_line
+            {
+                let (old_line, new_line) = if params.side == ReviewSide::Old {
+                    (params.start_line, other)
+                } else {
+                    (other, params.start_line)
+                };
+                let count = params.end_line - params.start_line + 1;
+                let context = GitReviewContextParams {
+                    cwd: params.cwd.clone(),
+                    path: params.path.clone(),
+                    old_path: params.old_path.clone(),
+                    snapshot: params.snapshot.clone(),
+                    old_line,
+                    new_line,
+                    count,
+                };
+                if self.git_review_context(&cwd, &context, remote).await?.len() == count as usize {
+                    path = if params.side == ReviewSide::Old {
+                        result.old_path.as_deref()
                     } else {
-                        (other, params.start_line)
+                        Some(&result.path)
                     };
-                    let count = params.end_line - params.start_line + 1;
-                    let context = GitReviewContextParams {
-                        cwd: params.cwd.clone(),
-                        path: params.path.clone(),
-                        old_path: params.old_path.clone(),
-                        snapshot: params.snapshot.clone(),
-                        old_line,
-                        new_line,
-                        count,
-                    };
-                    if self.git_review_context(&cwd, &context, remote).await?.len()
-                        == count as usize
-                    {
-                        path = if params.side == ReviewSide::Old {
-                            result.old_path.as_deref()
-                        } else {
-                            Some(&result.path)
-                        };
-                    }
                 }
             }
             let path =
@@ -921,12 +921,19 @@ impl Core {
     }
 
     pub async fn agents(&self, refresh: bool) -> Vec<AgentInfo> {
-        if !refresh {
-            if let Some(agents) = self.detection.read().unwrap().agents.as_ref() {
-                return self.current_auth(agents.clone());
-            }
+        if !refresh && let Some(agents) = self.detection.read().unwrap().agents.as_ref() {
+            return self.current_auth(agents.clone());
         }
+        let seen = refresh.then(|| self.detection.read().unwrap().last_refresh.clone());
         let guard = self.detection_refresh.lock().await;
+        let refresh = seen.is_some_and(|seen| {
+            let detection = self.detection.read().unwrap();
+            // A settings change resets the stamp. Never reuse a retired registry's probes.
+            detection.last_refresh.as_ref().is_none_or(|current| {
+                seen.as_ref()
+                    .is_some_and(|prior| Arc::ptr_eq(prior, current))
+            })
+        });
         self.agents_with_lock(refresh, guard).await
     }
 
@@ -1052,6 +1059,9 @@ impl Core {
                 });
             }
         }
+        if refresh {
+            detection.last_refresh = Some(Arc::new(()));
+        }
         detection.agents = Some(agents.clone());
         self.publish(ServerEvent::AgentsUpdated {
             agents: agents.clone(),
@@ -1130,25 +1140,25 @@ impl Core {
             return;
         }
         let detection = &mut *detection;
-        if let Some(agents) = detection.agents.as_mut() {
-            if let Some(agent) = agents.iter_mut().find(|agent| agent.id == agent_id) {
-                let before = agent.clone();
-                rate_limits::resolve(
-                    agent,
-                    limits,
-                    Some(observed_at),
-                    detection.external_rate_limits.get(agent_id),
-                );
-                if *agent != before {
-                    self.publish(ServerEvent::AgentChanged {
-                        agent: agent.clone(),
-                    });
-                    self.publish(ServerEvent::AgentsUpdated {
-                        agents: agents.clone(),
-                    });
-                }
-                return;
+        if let Some(agents) = detection.agents.as_mut()
+            && let Some(agent) = agents.iter_mut().find(|agent| agent.id == agent_id)
+        {
+            let before = agent.clone();
+            rate_limits::resolve(
+                agent,
+                limits,
+                Some(observed_at),
+                detection.external_rate_limits.get(agent_id),
+            );
+            if *agent != before {
+                self.publish(ServerEvent::AgentChanged {
+                    agent: agent.clone(),
+                });
+                self.publish(ServerEvent::AgentsUpdated {
+                    agents: agents.clone(),
+                });
             }
+            return;
         }
         detection.pending_rate_limits.insert(agent_id.into());
     }
@@ -1179,13 +1189,12 @@ impl Core {
 
     fn current_auth(&self, mut agents: Vec<AgentInfo>) -> Vec<AgentInfo> {
         for info in &mut agents {
-            if let Ok(agent) = self.registry().get(&info.id) {
-                if let Some(auth) = agent
+            if let Ok(agent) = self.registry().get(&info.id)
+                && let Some(auth) = agent
                     .process_auth()
                     .filter(|auth| *auth != AuthState::Unknown)
-                {
-                    info.auth.state = auth;
-                }
+            {
+                info.auth.state = auth;
             }
         }
         agents
@@ -1384,10 +1393,10 @@ impl Core {
         let selected = params.selected.clone().unwrap_or_default();
         self.home.read_state(|state| {
             for options in [&selected, &BTreeMap::new()] {
-                if let Ok(key) = option_key(&params.agent_id, Some(&version), cwd, options) {
-                    if let Some(cached) = state.options.get(&key) {
-                        return cached.clone();
-                    }
+                if let Ok(key) = option_key(&params.agent_id, Some(&version), cwd, options)
+                    && let Some(cached) = state.options.get(&key)
+                {
+                    return cached.clone();
                 }
             }
             empty()
@@ -1829,10 +1838,10 @@ impl Core {
                 if let Some(title) = &overlay.title {
                     thread.title.clone_from(title);
                 }
-                if let Some(archived) = overlay.archived {
-                    if !archived || overlay.archived_at.is_none_or(|at| thread.updated_at <= at) {
-                        thread.archived = archived;
-                    }
+                if let Some(archived) = overlay.archived
+                    && (!archived || overlay.archived_at.is_none_or(|at| thread.updated_at <= at))
+                {
+                    thread.archived = archived;
                 }
                 if let Some(pinned) = overlay.pinned {
                     thread.pinned = pinned;
@@ -2219,6 +2228,18 @@ impl Core {
         agent: Option<&str>,
         parent: Option<&str>,
     ) -> Result<SearchResult> {
+        self.search_visible(params, agent, parent, false)
+    }
+
+    pub(crate) fn search_visible(
+        &self,
+        params: SearchParams,
+        agent: Option<&str>,
+        parent: Option<&str>,
+        remote: bool,
+    ) -> Result<SearchResult> {
+        // Filter before the page limit so a private hit cannot end scrolling early.
+        let check_private = remote && self.home.read_state(|state| !state.provisional.is_empty());
         let hidden: HashSet<_> = if params.include_hidden.unwrap_or(false) {
             HashSet::new()
         } else {
@@ -2237,11 +2258,17 @@ impl Core {
             page_limit(params.limit, 50, 500),
             &self.overlay_json()?,
             SearchScope {
+                titles_only: params.titles_only.unwrap_or(false),
+                interactive: params.interactive.unwrap_or(false),
+                post_filter: check_private || !hidden.is_empty(),
                 agent,
                 parent,
                 include_internal: params.include_internal.unwrap_or(false),
             },
             |thread| {
+                if check_private && self.private_summary(thread) {
+                    return false;
+                }
                 hidden.is_empty()
                     || thread.cwd.as_ref().is_none_or(|cwd| {
                         *project_visibility
@@ -2716,10 +2743,12 @@ mod tests {
             listed.main_root.as_deref(),
             Some(repo.to_string_lossy().as_ref())
         );
-        assert!(listed
-            .worktrees
-            .iter()
-            .any(|worktree| worktree.path == created.path && worktree.detached));
+        assert!(
+            listed
+                .worktrees
+                .iter()
+                .any(|worktree| worktree.path == created.path && worktree.detached)
+        );
         let from_worktree = core.worktrees(&path, false).await.unwrap();
         assert_eq!(from_worktree.main_root, listed.main_root);
     }
@@ -2794,10 +2823,11 @@ mod tests {
             save("04", ReviewSide::New, 2, &first),
             save("05", ReviewSide::Source, 2, &second),
         ] {
-            assert!(core
-                .save_review(dir.clone(), rejected, false)
-                .await
-                .is_err());
+            assert!(
+                core.save_review(dir.clone(), rejected, false)
+                    .await
+                    .is_err()
+            );
         }
         let diff = |id: &str| GitCommitDiffParams {
             cwd: cwd.clone(),
@@ -3234,12 +3264,16 @@ mod tests {
         .unwrap()
         .threads;
         assert_eq!(records.len(), 3);
-        assert!(records
-            .iter()
-            .any(|t| t.id == "codex:child" && t.parent.is_some()));
-        assert!(records
-            .iter()
-            .any(|t| t.id == "codex:archived" && t.archived));
+        assert!(
+            records
+                .iter()
+                .any(|t| t.id == "codex:child" && t.parent.is_some())
+        );
+        assert!(
+            records
+                .iter()
+                .any(|t| t.id == "codex:archived" && t.archived)
+        );
         assert!(lookup(vec![String::new(); THREAD_LOOKUP_LIMIT + 1]).is_err());
         let roots = list(ThreadsListParams::default());
         assert_eq!(
@@ -3336,6 +3370,8 @@ mod tests {
         let core = open_core();
         let search = || {
             core.search(SearchParams {
+                interactive: None,
+                titles_only: None,
                 query: "Unique conversation".into(),
                 limit: None,
                 include_hidden: Some(true),
@@ -3344,14 +3380,15 @@ mod tests {
             .unwrap()
             .hits
         };
-        assert!(core
-            .threads(ThreadsListParams {
+        assert!(
+            core.threads(ThreadsListParams {
                 include_archived: Some(true),
                 ..Default::default()
             })
             .unwrap()
             .threads
-            .is_empty());
+            .is_empty()
+        );
         assert!(core.projects().unwrap().is_empty());
         assert!(search().is_empty());
         assert_eq!(
@@ -3372,6 +3409,24 @@ mod tests {
         );
         assert_eq!(core.projects().unwrap()[0].thread_count, 1);
         assert_eq!(search()[0].thread.id, thread.id);
+    }
+
+    #[tokio::test]
+    async fn concurrent_refreshes_share_detection_but_a_later_request_runs_again() {
+        let root = tempfile::tempdir().unwrap();
+        let home = Home::open(root.path().join(".arco"), root.path().into()).unwrap();
+        let core = Core::new(home, Registry::default());
+        let mut events = core.events.subscribe();
+        let lock = core.detection_refresh.lock().await;
+        let (one, two, ()) = tokio::join!(core.agents(true), core.agents(true), async {
+            tokio::task::yield_now().await;
+            drop(lock);
+        });
+        assert_eq!(one, two);
+        assert!(events.try_recv().is_ok());
+        assert!(events.try_recv().is_err());
+        core.agents(true).await;
+        assert!(events.try_recv().is_ok());
     }
 
     #[cfg(feature = "acp")]
@@ -3443,10 +3498,12 @@ mod tests {
         for other in ["devin", "kiro"] {
             let mut options = vec![make_mode()];
             normalize_agent_options(other, &mut options);
-            assert!(options[0]
-                .choices
-                .iter()
-                .all(|choice| choice.value != "turbo"));
+            assert!(
+                options[0]
+                    .choices
+                    .iter()
+                    .all(|choice| choice.value != "turbo")
+            );
         }
     }
 
@@ -3499,13 +3556,16 @@ mod tests {
         assert_eq!(batch.archived_count, 1);
         assert_eq!(batch.archived_thread_ids, vec![initial.id.clone()]);
         assert!(core.overlay(initial.clone()).archived);
-        assert!(core
-            .threads(ThreadsListParams::default())
-            .unwrap()
-            .threads
-            .is_empty());
+        assert!(
+            core.threads(ThreadsListParams::default())
+                .unwrap()
+                .threads
+                .is_empty()
+        );
         let needle = || {
             core.search(arco_proto::rpc::SearchParams {
+                interactive: None,
+                titles_only: None,
                 query: "needleword".into(),
                 limit: None,
                 include_hidden: None,
@@ -3599,6 +3659,8 @@ mod tests {
         .unwrap();
         let search = |include_hidden: bool, include_internal: bool| {
             core.search(arco_proto::rpc::SearchParams {
+                interactive: None,
+                titles_only: None,
                 query: "needleword".into(),
                 limit: None,
                 include_hidden: Some(include_hidden),

@@ -12,24 +12,23 @@ use std::{
     io::{BufRead, Write},
     net::SocketAddr,
     path::Path,
-    sync::{atomic::Ordering, Arc},
+    sync::{Arc, atomic::Ordering},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use arco_agent_api::Agent;
-use arco_core::{home::Home, registry::Registry, server::Server, Core};
+use arco_core::{Core, home::Home, registry::Registry, server::Server};
 use fixtures::Fake;
 use futures_util::{SinkExt, StreamExt};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
     sync::oneshot,
 };
 use tokio_tungstenite::{
-    connect_async,
-    tungstenite::{client::IntoClientRequest, http::HeaderValue, Message},
-    MaybeTlsStream, WebSocketStream,
+    MaybeTlsStream, WebSocketStream, connect_async,
+    tungstenite::{Message, client::IntoClientRequest, http::HeaderValue},
 };
 
 const REMOTE_HOST: &str = "arco.example.test:8443";
@@ -75,11 +74,14 @@ fn main() {
         None => canonical,
     };
     let path = resolved.as_path();
-    std::env::set_var("HOME", path);
-    std::env::set_var("USERPROFILE", path);
-    std::env::remove_var("ARCO_HOME");
-    std::env::remove_var("ARCO_WEB_DIR");
-    std::env::set_var("ARCO_TEST_LAN_ADDRESS", "127.0.0.1");
+    // SAFETY: this harness-free test is still single-threaded, before Tokio starts.
+    unsafe {
+        std::env::set_var("HOME", path);
+        std::env::set_var("USERPROFILE", path);
+        std::env::remove_var("ARCO_HOME");
+        std::env::remove_var("ARCO_WEB_DIR");
+        std::env::set_var("ARCO_TEST_LAN_ADDRESS", "127.0.0.1");
+    }
     let cwd = path.join("workspace");
     if reopen {
         assert!(cwd.join(".git").exists());
@@ -141,6 +143,18 @@ fn main() {
     let marker = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let marker_port = marker.local_addr().unwrap().port();
     drop(marker);
+    if !browser {
+        let paths = std::env::var_os("PATH").unwrap_or_default();
+        let path = std::env::join_paths(
+            std::iter::once(fake_bin.clone()).chain(std::env::split_paths(&paths)),
+        )
+        .unwrap();
+        // SAFETY: configure the isolated fixture before starting any worker threads.
+        unsafe {
+            std::env::set_var("PATH", path);
+            std::env::set_var("ARCO_TEST_TAILSCALE_PORT", marker_port.to_string());
+        }
+    }
     let before = tree(path);
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -151,8 +165,12 @@ fn main() {
                 browser_fixture(path, &cwd).await;
                 return;
             }
+            // This suite runs hundreds of RPCs and repeatedly starts a local
+            // Serve fixture. Negative loopback probes take longer on Windows.
+            // Keep the per-operation deadlines inside exercise unchanged.
+            let suite_seconds = if cfg!(windows) { 90 } else { 30 };
             tokio::time::timeout(
-                Duration::from_secs(30),
+                Duration::from_secs(suite_seconds),
                 exercise(path, &cwd, &fake_bin, marker_port),
             )
             .await
@@ -355,7 +373,12 @@ fn fake_tailscale(port: &str) {
         ),
         ["serve", "status", "--json"] => {
             let existing = json!({"TCP":{"443":{"HTTPS":true}}});
-            if let Ok(mut connection) = std::net::TcpStream::connect(marker) {
+            // The fixture polls a normally absent local marker. Windows may
+            // spend seconds retrying each refused connection.
+            let address: SocketAddr = marker.parse().unwrap();
+            if let Ok(mut connection) =
+                std::net::TcpStream::connect_timeout(&address, Duration::from_millis(200))
+            {
                 use std::io::Read;
                 let mut target = String::new();
                 connection.read_to_string(&mut target).unwrap();
@@ -449,17 +472,7 @@ async fn exercise(path: &Path, cwd: &Path, fake_bin: &Path, marker_port: u16) {
     assert_eq!(core.threads(Default::default()).unwrap().threads.len(), 2);
     core.refresh_history().await;
     assert_eq!(fake.reads.load(Ordering::Relaxed), 6);
-    let paths = std::env::var_os("PATH").unwrap_or_default();
-    std::env::set_var(
-        "PATH",
-        std::env::join_paths(
-            std::iter::once(fake_bin.to_owned()).chain(std::env::split_paths(&paths)),
-        )
-        .unwrap(),
-    );
-    std::env::set_var("ARCO_TEST_TAILSCALE_PORT", marker_port.to_string());
     let server = Server::bind(core, Some(0)).await.unwrap();
-    std::env::set_var("PATH", paths);
     let addr = server.address();
     assert_eq!(addr.ip().to_string(), "127.0.0.1");
     assert_eq!(
@@ -775,11 +788,13 @@ async fn exercise(path: &Path, cwd: &Path, fake_bin: &Path, marker_port: u16) {
     let folder = remote
         .call("workspace.listFiles", json!({"cwd": cwd, "path": ""}))
         .await;
-    assert!(folder
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|entry| entry["path"] == "file.rs"));
+    assert!(
+        folder
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["path"] == "file.rs")
+    );
     assert_eq!(
         remote
             .request("workspace.listFiles", json!({"cwd": cwd, "path": ".."}))
@@ -1115,11 +1130,13 @@ async fn exercise(path: &Path, cwd: &Path, fake_bin: &Path, marker_port: u16) {
     let filtered = second
         .call("threads.list", json!({"sources": ["cli"]}))
         .await;
-    assert!(filtered["threads"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .all(|thread| thread["id"] != id));
+    assert!(
+        filtered["threads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|thread| thread["id"] != id)
+    );
     let attention = second.call("threads.active", json!({})).await;
     assert_eq!(attention["threads"][0]["id"], id);
     assert_eq!(attention["threads"][0]["status"], "awaiting_input");
@@ -1244,10 +1261,12 @@ async fn exercise(path: &Path, cwd: &Path, fake_bin: &Path, marker_port: u16) {
         .until_event(id, |event| event["item"]["content"][0]["text"] == "Resumed")
         .await;
     first.call("agents.list", json!({})).await;
-    assert!(first
-        .events
-        .iter()
-        .all(|event| event["event"] != "thread.event"));
+    assert!(
+        first
+            .events
+            .iter()
+            .all(|event| event["event"] != "thread.event")
+    );
     assert_eq!(fake.attaches.load(Ordering::Relaxed), 1);
     let resumed = second.call("threads.open", json!({"threadId": id})).await;
     assert_eq!(resumed["options"][0]["currentValue"], "updated");
@@ -1282,11 +1301,13 @@ async fn exercise(path: &Path, cwd: &Path, fake_bin: &Path, marker_port: u16) {
     let failure_id = failed["unseenFailureId"].as_str().unwrap();
     assert_eq!(failed["status"], "error");
     let active = second.call("threads.active", json!({})).await;
-    assert!(active["threads"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|thread| thread["id"] == id));
+    assert!(
+        active["threads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|thread| thread["id"] == id)
+    );
     let acknowledged = first
         .call(
             "threads.acknowledgeFailure",
@@ -1298,11 +1319,13 @@ async fn exercise(path: &Path, cwd: &Path, fake_bin: &Path, marker_port: u16) {
     assert_eq!(acknowledged["thread"]["archived"], failed["archived"]);
     assert!(acknowledged["thread"]["unseenFailureId"].is_null());
     let active = second.call("threads.active", json!({})).await;
-    assert!(active["threads"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .all(|thread| thread["id"] != id));
+    assert!(
+        active["threads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|thread| thread["id"] != id)
+    );
     assert_eq!(
         second.call("threads.open", json!({"threadId": id})).await["items"],
         snapshot["items"]
@@ -1502,11 +1525,13 @@ async fn exercise(path: &Path, cwd: &Path, fake_bin: &Path, marker_port: u16) {
         .await;
     assert_eq!(archived["threads"].as_array().unwrap().len(), 2);
     let projects = first.call("projects.list", json!({})).await;
-    assert!(projects["projects"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|project| { project["path"] == json!(cwd) && project["threadCount"] == 3 }));
+    assert!(
+        projects["projects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|project| { project["path"] == json!(cwd) && project["threadCount"] == 3 })
+    );
     assert_eq!(
         first.request("projects.remove", json!({"path": cwd})).await["error"]["code"],
         "bad_request"
@@ -1515,11 +1540,13 @@ async fn exercise(path: &Path, cwd: &Path, fake_bin: &Path, marker_port: u16) {
         .call("projects.remove", json!({"path": fake_bin}))
         .await;
     let projects = first.call("projects.list", json!({})).await;
-    assert!(projects["projects"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .all(|project| project["path"] != json!(fake_bin)));
+    assert!(
+        projects["projects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|project| project["path"] != json!(fake_bin))
+    );
     first.call("projects.add", json!({"path": cwd})).await;
     let project = first
         .call(

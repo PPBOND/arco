@@ -20,8 +20,8 @@ use std::{
     collections::VecDeque,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, Ordering},
         Arc, Mutex, MutexGuard, OnceLock, PoisonError,
+        atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -32,10 +32,10 @@ use arco_proto::rpc::{
     GitCommitResult, GitCommitSummary, GitLogParams, GitLogResult, GitRefLabel,
 };
 use gix::{
+    ObjectId,
     bstr::{BStr, ByteSlice},
     config::tree::Core,
     filter::plumbing::eol::AutoCrlf,
-    ObjectId,
 };
 
 use crate::{bad_request, files, internal, not_found};
@@ -233,7 +233,7 @@ fn resolve_commit(repo: &gix::Repository, raw: &str) -> Result<ObjectId> {
             Some(Err(())) => {
                 return Err(bad_request(format!(
                     "Several objects start with {raw}; type more of the id"
-                )))
+                )));
             }
             None => {}
         }
@@ -455,10 +455,10 @@ impl Caches {
         build: impl FnOnce() -> Result<T>,
     ) -> Result<Arc<Mutex<T>>> {
         let existing = lock(cache).get(&key);
-        if let Some(value) = existing {
-            if fresh(&lock(&value)) {
-                return Ok(value);
-            }
+        if let Some(value) = existing
+            && fresh(&lock(&value))
+        {
+            return Ok(value);
         }
         let value = build()?;
         Ok(lock(cache).insert(key, value))

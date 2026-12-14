@@ -48,7 +48,7 @@ fn snapshot(app: &Conversation, items: Vec<Item>, seq: u64) -> ThreadOpenResult 
 fn load(app: &mut Conversation, id: &str, text: &str) {
     app.open(id.into());
     let result = snapshot(app, vec![item(201, text)], 41);
-    app.update_model(Update::Opened(app.generation, result));
+    app.update_model(Update::opened(app.generation, result));
     app.finish_history_for_test();
     assert!(app.snapshot_ready && !app.opening);
 }
@@ -120,7 +120,7 @@ fn changed_inactive_history_stays_visible_until_a_fresh_snapshot_and_replays_new
     let (mut app, mut commands) = fixture();
     load(&mut app, "a", "Old A still visible");
     load(&mut app, "b", "B stays isolated");
-    app.update_model(Update::Event(arco_proto::rpc::ServerEvent::Thread {
+    app.update_model(Update::event(arco_proto::rpc::ServerEvent::Thread {
         thread_id: "a".into(),
         seq: 42,
         event: ThreadEvent::ItemUpdated {
@@ -132,7 +132,7 @@ fn changed_inactive_history_stays_visible_until_a_fresh_snapshot_and_replays_new
     assert!(app.opening && !app.snapshot_ready);
     assert_eq!(contents(&app), ["Old A still visible"]);
     let result = snapshot(&app, vec![item(301, "Fresh snapshot")], 42);
-    app.update_model(Update::Opened(app.generation, result));
+    app.update_model(Update::opened(app.generation, result));
     assert_eq!(contents(&app), ["Old A still visible"]);
     app.event(
         43,
@@ -188,7 +188,7 @@ fn resync_and_disconnect_never_reuse_an_unvalidated_snapshot_as_current() {
         load(&mut app, "a", "A");
         load(&mut app, "b", "B");
         if resync {
-            app.update_model(Update::Event(arco_proto::rpc::ServerEvent::AppResync {}));
+            app.update_model(Update::event(arco_proto::rpc::ServerEvent::AppResync {}));
         } else {
             app.update_model(Update::Disconnected("Connection lost".into()));
         }
@@ -207,7 +207,7 @@ fn resync_and_disconnect_never_reuse_an_unvalidated_snapshot_as_current() {
 fn a_resync_rereads_global_state_and_a_broadcast_outdates_older_reads() {
     let (mut app, mut commands) = fixture();
     drain(&mut commands);
-    app.update_model(Update::Event(arco_proto::rpc::ServerEvent::AppResync {}));
+    app.update_model(Update::event(arco_proto::rpc::ServerEvent::AppResync {}));
     let methods: Vec<_> = drain(&mut commands)
         .into_iter()
         .filter_map(|command| match command {
@@ -233,7 +233,7 @@ fn a_resync_rereads_global_state_and_a_broadcast_outdates_older_reads() {
         root_thread_count: 1,
         last_root_activity_at: None,
     };
-    app.update_model(Update::Event(
+    app.update_model(Update::event(
         arco_proto::rpc::ServerEvent::ProjectsUpdated {
             projects: vec![project.clone()],
         },
@@ -261,7 +261,7 @@ fn inspecting_a_cached_thread_as_a_child_cannot_leave_a_clean_stale_main_snapsho
     assert!(app.opening && !app.snapshot_ready);
     assert_eq!(contents(&app), ["Cached A before child inspection"]);
     let result = snapshot(&app, vec![item(301, "Latest A after child inspection")], 42);
-    app.update_model(Update::Opened(app.generation, result));
+    app.update_model(Update::opened(app.generation, result));
     app.finish_history_for_test();
     assert_eq!(contents(&app), ["Latest A after child inspection"]);
 }

@@ -13,7 +13,7 @@ use arco_proto::rpc::{
     GitStatusResult, OpenExternalParams, OpenTarget, WorkspaceFileResult, WorktreeInfo,
     WorktreesResult,
 };
-use base64::{engine::general_purpose::STANDARD, Engine as _};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 use crate::{bad_request, files, internal, not_found};
@@ -235,10 +235,10 @@ impl Repository {
                         entry.prelude.clone(),
                     )
                 });
-            if let Some((files, saved, prelude)) = cached {
-                if stamps(&files) == saved {
-                    return Ok(prelude);
-                }
+            if let Some((files, saved, prelude)) = cached
+                && stamps(&files) == saved
+            {
+                return Ok(prelude);
             }
         }
         let before = watched.as_ref().map(|files| stamps(files));
@@ -843,8 +843,8 @@ fn open_inline_image(path: &Path) -> io::Result<fs::File> {
         fs::{MetadataExt, OpenOptionsExt},
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        GetDriveTypeW, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
-        FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_SHARE_READ, GetDriveTypeW,
     };
 
     let denied = || {
@@ -1740,10 +1740,12 @@ mod tests {
             review::side_path(&replaced, ReviewSide::New, 1, 2),
             Some("replaced.txt")
         );
-        assert!(replaced
-            .rows
-            .iter()
-            .any(|row| row.new_line == Some(2) && row.text == "new end"));
+        assert!(
+            replaced
+                .rows
+                .iter()
+                .any(|row| row.new_line == Some(2) && row.text == "new end")
+        );
         assert!(replaced.gaps.is_empty());
 
         let result = repo.clone().review("context.txt", None).await.unwrap();
@@ -1847,10 +1849,12 @@ mod tests {
 
         let repo = Repository::discover(&cwd).await.unwrap().unwrap();
         let deleted = repo.review("deleted.txt", None).await.unwrap();
-        assert!(deleted
-            .rows
-            .iter()
-            .any(|row| row.kind == GitReviewRowKind::Meta));
+        assert!(
+            deleted
+                .rows
+                .iter()
+                .any(|row| row.kind == GitReviewRowKind::Meta)
+        );
         assert_eq!(
             review::side_path(&deleted, ReviewSide::Old, 1, 1),
             Some("deleted.txt")
@@ -2053,10 +2057,12 @@ mod tests {
     #[tokio::test]
     async fn worktree_list_identifies_main_linked_and_detached_checkouts() {
         let temp = tempfile::tempdir().unwrap();
-        assert!(Repository::discover_worktrees(temp.path())
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            Repository::discover_worktrees(temp.path())
+                .await
+                .unwrap()
+                .is_none()
+        );
         let main = temp.path().join("main repo");
         fs::create_dir(&main).unwrap();
         git(&main, &["init", "-q"]);

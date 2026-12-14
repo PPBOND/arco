@@ -8,11 +8,11 @@ use arco_proto::{
     ContentBlock, ItemKind, NoticeLevel, StopReason, ToolCall, ToolContent, ToolKind, ToolLocation,
     ToolStatus,
 };
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 
 use crate::{
     util::{base64, file_uri_to_path},
-    wire::{timestamp_ms, Msg},
+    wire::{Msg, timestamp_ms},
 };
 
 pub const STEP_USER_INPUT: i64 = 14;
@@ -136,7 +136,7 @@ fn fallback_title(name: &str, input: Option<&Value>) -> String {
                 (Some(s), Some(t)) => format!("{s}: {t}"),
                 (None, Some(t)) => t.to_owned(),
                 _ => name.to_owned(),
-            }
+            };
         }
         _ => None,
     };
@@ -247,17 +247,18 @@ fn first_text(m: Msg<'_>, depth: usize) -> Option<String> {
         let crate::wire::Value::Bytes(b) = v else {
             continue;
         };
-        if depth < 4 && !b.is_empty() && Msg(b).is_valid() {
-            if let Some(t) = first_text(Msg(b), depth + 1) {
-                return Some(t);
-            }
+        if depth < 4
+            && !b.is_empty()
+            && Msg(b).is_valid()
+            && let Some(t) = first_text(Msg(b), depth + 1)
+        {
+            return Some(t);
         }
-        if let Ok(s) = std::str::from_utf8(b) {
-            if s.chars().any(char::is_alphabetic)
-                && !s.chars().any(|c| c.is_control() && !c.is_whitespace())
-            {
-                return Some(clip(s));
-            }
+        if let Ok(s) = std::str::from_utf8(b)
+            && s.chars().any(char::is_alphabetic)
+            && !s.chars().any(|c| c.is_control() && !c.is_whitespace())
+        {
+            return Some(clip(s));
         }
     }
     None
@@ -481,15 +482,16 @@ impl Builder {
             .and_then(|b| b.text(1))
             .or_else(|| m.msg(4).and_then(|r| r.text(4)))
             .or_else(|| m.text(1));
-        if kind == "agent_message" && !self.started {
-            if let Some(text) = body {
-                self.start_turn(idx, ts);
-                let content = vec![ContentBlock::Text {
-                    text: text.to_owned(),
-                }];
-                self.push(format!("step-{idx}"), ts, ItemKind::UserMessage { content });
-                return;
-            }
+        if kind == "agent_message"
+            && !self.started
+            && let Some(text) = body
+        {
+            self.start_turn(idx, ts);
+            let content = vec![ContentBlock::Text {
+                text: text.to_owned(),
+            }];
+            self.push(format!("step-{idx}"), ts, ItemKind::UserMessage { content });
+            return;
         }
         let text = title
             .map(str::to_owned)
@@ -709,10 +711,10 @@ impl Builder {
                 tool.content.push(ToolContent::Text {
                     text: md.to_owned(),
                 });
-            } else if let Some(text) = text {
-                if tool.kind != ToolKind::Execute {
-                    tool.content.push(ToolContent::Text { text });
-                }
+            } else if let Some(text) = text
+                && tool.kind != ToolKind::Execute
+            {
+                tool.content.push(ToolContent::Text { text });
             }
         }
         for img in result.msgs(4) {

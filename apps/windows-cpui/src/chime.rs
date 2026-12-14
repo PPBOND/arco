@@ -131,9 +131,13 @@ mod tests {
                 bytes.len() - 44
             );
             assert!(bytes.len() <= 44 + ((LENGTH * f64::from(RATE)).ceil() as usize) * 2);
-            assert!(bytes[44..].chunks_exact(2).all(|sample| {
-                i16::from_le_bytes(sample.try_into().unwrap()).unsigned_abs() < 10_000
-            }));
+            assert!(
+                bytes[44..]
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .all(|sample| { i16::from_le_bytes(*sample).unsigned_abs() < 10_000 })
+            );
         }
     }
 }

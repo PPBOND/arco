@@ -76,7 +76,7 @@ pub fn search_directories() -> Vec<PathBuf> {
 
 #[cfg(windows)]
 pub fn windows_registry_path_dirs() -> Vec<PathBuf> {
-    use winreg::{enums::*, RegKey};
+    use winreg::{RegKey, enums::*};
 
     let mut dirs = Vec::new();
     for (hive, subkey) in [

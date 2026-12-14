@@ -8,9 +8,22 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 #[path = "history_actions_view_tests.rs"]
 mod view_tests;
 
+enum AnswerText {
+    Owned(String),
+    Paragraph(std::sync::Arc<crate::document::Run>),
+}
+impl AnswerText {
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Owned(text) => text,
+            Self::Paragraph(run) => &run.text,
+        }
+    }
+}
+
 struct Answer {
     id: String,
-    text: String,
+    text: AnswerText,
     streaming: bool,
     replacement: u64,
 }
@@ -35,7 +48,10 @@ impl Index {
         budget.add(self.answers.len().checked_mul(size_of::<Answer>() + 64)?)?;
         for answer in self.answers.values() {
             budget.string(&answer.id)?;
-            budget.string(&answer.text)?;
+            // The timeline accounts for shared paragraphs.
+            if let AnswerText::Owned(text) = &answer.text {
+                budget.string(text)?;
+            }
         }
         for items in [&self.users, &self.ends] {
             budget.add(items.len().checked_mul(size_of::<Item>() + 64)?)?;
@@ -68,7 +84,12 @@ impl Index {
         }
         Some(budget.finish())
     }
+    #[cfg(test)]
     pub fn set(&mut self, item: &Item) {
+        self.set_prepared(item, &[]);
+    }
+
+    pub(crate) fn set_prepared(&mut self, item: &Item, blocks: &[crate::document::PreparedBlock]) {
         if !matches!(&item.kind, ItemKind::AgentMessage { .. }) {
             if let Some(previous) = self.answers.remove(&item.ordinal) {
                 self.answer_ids.remove(&previous.id);
@@ -105,15 +126,14 @@ impl Index {
                     .users
                     .insert(item.ordinal, item.clone())
                     .and_then(|old| old.turn_id)
+                    && let Some(users) = self.turns.get_mut(&old)
                 {
-                    if let Some(users) = self.turns.get_mut(&old) {
-                        if let Some(first) = users.first() {
-                            self.openers.remove(first);
-                        }
-                        users.remove(&item.ordinal);
-                        if let Some(first) = users.first() {
-                            self.openers.insert(*first);
-                        }
+                    if let Some(first) = users.first() {
+                        self.openers.remove(first);
+                    }
+                    users.remove(&item.ordinal);
+                    if let Some(first) = users.first() {
+                        self.openers.insert(*first);
                     }
                 }
                 if let Some(turn) = &item.turn_id {
@@ -136,7 +156,7 @@ impl Index {
                 let unchanged = self
                     .answers
                     .get(&item.ordinal)
-                    .filter(|answer| answer.id == item.id && answer.text == *text)
+                    .filter(|answer| answer.id == item.id && answer.text.as_str() == text)
                     .map(|answer| answer.replacement);
                 let replacement = unchanged.unwrap_or_else(|| {
                     self.next_answer_revision += 1;
@@ -146,7 +166,20 @@ impl Index {
                     item.ordinal,
                     Answer {
                         id: item.id.clone(),
-                        text: text.clone(),
+                        text: match blocks {
+                            [block] if !streaming => {
+                                use crate::document::{Block, ParagraphRuns};
+                                match block.content() {
+                                    Block::Paragraph(ParagraphRuns::Shared(run), _)
+                                        if run.text == *text =>
+                                    {
+                                        AnswerText::Paragraph(run.clone())
+                                    }
+                                    _ => AnswerText::Owned(text.clone()),
+                                }
+                            }
+                            _ => AnswerText::Owned(text.clone()),
+                        },
                         streaming: *streaming,
                         replacement,
                     },
@@ -165,8 +198,9 @@ impl Index {
         if let Some(ordinal) = self.answer_ids.get(id)
             && let Some(answer) = self.answers.get_mut(ordinal)
             && answer.streaming
+            && let AnswerText::Owned(body) = &mut answer.text
         {
-            answer.text.push_str(text);
+            body.push_str(text);
         }
     }
     pub(crate) fn is_answer(&self, ordinal: u64) -> bool {
@@ -199,7 +233,9 @@ impl Index {
         self.answers
             .range(self.start(end)..=end)
             .filter(|(n, answer)| {
-                !answer.streaming && !answer.text.trim().is_empty() && !projection.is_preamble(**n)
+                !answer.streaming
+                    && !answer.text.as_str().trim().is_empty()
+                    && !projection.is_preamble(**n)
             })
             .map(|(_, answer)| answer.text.as_str())
             .collect::<Vec<_>>()
@@ -215,7 +251,7 @@ impl Index {
         let Some(answer) = self.answers.get(&ordinal) else {
             return false;
         };
-        if answer.streaming || answer.text.trim().is_empty() {
+        if answer.streaming || answer.text.as_str().trim().is_empty() {
             return false;
         }
         let next_user = self
@@ -262,6 +298,7 @@ pub(crate) enum Action {
 }
 #[derive(Clone, Default)]
 pub(crate) struct Caps {
+    pub has_more: bool,
     pub fork: arco_proto::ForkCapabilities,
     pub edit: arco_proto::HistoryEditCapabilities,
     pub idle: bool,
@@ -273,32 +310,21 @@ pub(crate) fn row(
     index: &Index,
     projection: &crate::work_projection::Projection,
     ordinal: u64,
-    more: bool,
     caps: &Caps,
     inset: f32,
 ) -> Option<Action> {
-    message_row(ui, index, projection, ordinal, more, caps, inset, false)
+    message_row(ui, index, projection, ordinal, caps, inset, false)
 }
 pub(crate) fn row_with_message(
     ui: &mut Ui<'_>,
     index: &Index,
     projection: &crate::work_projection::Projection,
     ordinal: u64,
-    more: bool,
     caps: &Caps,
     inset: f32,
     body: &cpui::Response,
 ) -> Option<Action> {
-    message_row(
-        ui,
-        index,
-        projection,
-        ordinal,
-        more,
-        caps,
-        inset,
-        body.hovered(),
-    )
+    message_row(ui, index, projection, ordinal, caps, inset, body.hovered())
 }
 fn message_button(
     ui: &mut Ui<'_>,
@@ -328,7 +354,6 @@ fn message_row(
     index: &Index,
     projection: &crate::work_projection::Projection,
     ordinal: u64,
-    more: bool,
     caps: &Caps,
     inset: f32,
     body_hovered: bool,
@@ -365,22 +390,22 @@ fn message_row(
                 if let Some(ts) = item.ts {
                     ui.text(crate::tool_log::clock(ts)).text_size(12.).muted();
                 }
-                if message_button(ui, "copy", assets::t("common.copy"), (20., 12.)) {
-                    if let ItemKind::UserMessage { content } = &item.kind {
-                        ui.copy_text(
-                            content
-                                .iter()
-                                .filter_map(|part| {
-                                    if let ContentBlock::Text { text } = part {
-                                        Some(text.as_str())
-                                    } else {
-                                        None
-                                    }
-                                })
-                                .collect::<Vec<_>>()
-                                .join("\n"),
-                        );
-                    }
+                if message_button(ui, "copy", assets::t("common.copy"), (20., 12.))
+                    && let ItemKind::UserMessage { content } = &item.kind
+                {
+                    ui.copy_text(
+                        content
+                            .iter()
+                            .filter_map(|part| {
+                                if let ContentBlock::Text { text } = part {
+                                    Some(text.as_str())
+                                } else {
+                                    None
+                                }
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                    );
                 }
                 if caps.idle
                     && caps.edit.rewind_files
@@ -390,7 +415,7 @@ fn message_row(
                 }
                 if caps.idle
                     && caps.edit.rollback_conversation
-                    && index.editable(item, more)
+                    && index.editable(item, caps.has_more)
                     && message_button(ui, "pencil", assets::t("history.rollback"), (20., 12.))
                 {
                     action = Some(Action::Edit(item.clone()));
@@ -585,6 +610,7 @@ impl Conversation {
             .map(|agent| agent.capabilities.clone())
             .unwrap_or_default();
         Caps {
+            has_more: self.has_more,
             running: crate::work_projection::running(thread),
             fork: caps.fork,
             edit: caps.history_edit,
@@ -944,7 +970,7 @@ fn format_tokens(value: Option<u64>) -> String {
         format!("{}k", (value + 500) / 1000)
     } else {
         let tenths = (value as u128 + 50_000) / 100_000;
-        if tenths % 10 == 0 {
+        if tenths.is_multiple_of(10) {
             format!("{}M", tenths / 10)
         } else {
             format!("{}.{:01}M", tenths / 10, tenths % 10)
@@ -1269,6 +1295,30 @@ mod tests {
         }
     }
     #[test]
+    fn large_plain_answers_share_the_rendered_body_but_markup_preserves_source() {
+        use crate::document::{Block, ParagraphRuns};
+        let mut timeline = crate::timeline::Timeline::default();
+        let plain = "长回复".repeat(2048);
+        for text in [plain.clone(), format!("**{plain}**")] {
+            timeline.set(item(
+                2,
+                "turn",
+                ItemKind::AgentMessage {
+                    text: text.clone(),
+                    streaming: false,
+                },
+            ));
+            let Block::Paragraph(ParagraphRuns::Shared(run), _) = timeline.rows[0].block.content()
+            else {
+                panic!("expected shared paragraph")
+            };
+            let stored = timeline.actions.answers[&2].text.as_str();
+            assert_eq!(stored, text);
+            assert_eq!(std::ptr::eq(stored, run.text.as_str()), text == plain);
+        }
+    }
+
+    #[test]
     fn a_direct_index_snapshot_keeps_its_initial_text_and_only_live_appends() {
         let mut index = Index::default();
         index.set(&item(
@@ -1279,10 +1329,10 @@ mod tests {
                 streaming: true,
             },
         ));
-        assert_eq!(index.answers[&2].text, "initial 中文");
+        assert_eq!(index.answers[&2].text.as_str(), "initial 中文");
         let revision = index.answer_revision(2);
         index.delta("item-2", " plus");
-        assert_eq!(index.answers[&2].text, "initial 中文 plus");
+        assert_eq!(index.answers[&2].text.as_str(), "initial 中文 plus");
         assert_eq!(index.answer_revision(2), revision);
         index.set(&item(
             2,
@@ -1318,12 +1368,15 @@ mod tests {
                 streaming: true,
             },
         ));
-        assert_eq!(timeline.actions.answers[&2].text, "initial 中文");
+        assert_eq!(timeline.actions.answers[&2].text.as_str(), "initial 中文");
         let revision = timeline.actions.answer_revision(2);
         timeline.delta("item-2", " plus");
         timeline.delta("unknown", " ignored");
         timeline.delta("item-1", " ignored user delta");
-        assert_eq!(timeline.actions.answers[&2].text, "initial 中文 plus");
+        assert_eq!(
+            timeline.actions.answers[&2].text.as_str(),
+            "initial 中文 plus"
+        );
         assert_eq!(timeline.actions.answer_revision(2), revision);
         assert!(
             matches!(&timeline.rows.back().unwrap().block,crate::document::Block::Live(text) if text=="initial 中文 plus")
@@ -1371,7 +1424,6 @@ mod tests {
                             &self.timeline.actions,
                             &self.timeline.projection,
                             marker.ordinal,
-                            false,
                             &self.caps,
                             0.,
                         );

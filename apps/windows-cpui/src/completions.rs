@@ -277,7 +277,7 @@ impl Conversation {
         let model_query = !trigger.command
             && state.pasted.as_ref() != Some(&trigger)
             && !owner.3.is_empty()
-            && text[..trigger.start].matches('`').count() % 2 == 0;
+            && text[..trigger.start].matches('`').count().is_multiple_of(2);
         if model_query && state.epoch_models != Some(state.epoch) {
             state.epoch_models = Some(state.epoch);
             self.rpc(
@@ -360,7 +360,7 @@ impl Conversation {
                         });
                     }
                 }
-                if self.product.routes.get(&self.selected).is_none()
+                if !self.product.routes.contains_key(&self.selected)
                     && self.builtin_side_question()
                     && "btw".contains(&trigger.query)
                     && !state.choices.iter().any(|c| c.label == "/btw")
@@ -543,12 +543,14 @@ impl Conversation {
                                 ui.spinner().size(12);
                             }
                             let icon = assets::icon_color_at(ui, "x", false, muted, 13.);
+                            let close = tr("关闭候选", "Close suggestions");
                             if ui
-                                .button(tr("关闭候选", "Close suggestions"))
+                                .button(close)
                                 .small()
                                 .ghost()
                                 .icon(&icon)
                                 .icon_only()
+                                .tooltip(close)
                                 .clicked()
                             {
                                 ui.close_popover();
@@ -1500,7 +1502,7 @@ fn count(n: u64) -> String {
     let s = n.to_string();
     let mut out = String::new();
     for (i, digit) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i) % 3 == 0 {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
             out.push(',');
         }
         out.push(digit);
@@ -1816,7 +1818,7 @@ impl Conversation {
             if let Some(target) = data["unknownTarget"].as_str()
                 && target != self.selected
                 && ui
-                    .button(&format!(
+                    .button(format!(
                         "{} · {}",
                         tr("已核对，切换至", "I checked · use"),
                         target.split(':').next().unwrap_or(target)
@@ -2048,18 +2050,16 @@ impl Conversation {
                 }
             });
             ui.row().w_fill().items_center().gap(6).children(|ui| {
-                if self.product.usage_view.model.is_some()
+                if (self.product.usage_view.model.is_some()
                     || data["limit"].is_number()
-                    || data["warning"].is_number()
-                {
-                    if ui
+                    || data["warning"].is_number())
+                    && ui
                         .button(if zh { "重置周期" } else { "Reset period" })
                         .small()
                         .ghost()
                         .clicked()
-                    {
-                        self.product.usage_view.confirm_reset = true;
-                    }
+                {
+                    self.product.usage_view.confirm_reset = true;
                 }
                 ui.spacer();
                 if ui
@@ -2312,7 +2312,7 @@ impl Conversation {
                     zh,
                 );
                 for (model, totals) in models.iter().skip(start).take(8) {
-                    ui.text(&format!(
+                    ui.text(format!(
                         "{} · {} {} · {} {}",
                         model,
                         tr("输入", "Input"),

@@ -16,6 +16,154 @@ pub(crate) struct Store {
     error: String,
 }
 
+pub(crate) struct Write {
+    epoch: u64,
+    serial: u64,
+    values: Map<String, Value>,
+    unread: Option<u64>,
+}
+impl Store {
+    pub(crate) fn reset_transport(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.writing = None;
+        self.reading = false;
+        self.during_read.clear();
+        self.unread = None;
+        self.unread_ack = None;
+    }
+    pub(crate) fn begin_read(&mut self) {
+        self.reading = true;
+        self.during_read = self.dirty.clone();
+    }
+    fn owns(&self, write: &Write) -> bool {
+        write.epoch == self.epoch && self.writing == Some(write.serial)
+    }
+}
+impl Conversation {
+    pub(crate) fn preferences_read_failed(&mut self) {
+        let store = &mut self.product.pref_store;
+        store.reading = false;
+        store.during_read.clear();
+        if let Some(revision) = store.unread_ack.take() {
+            self.product.notices.acknowledge(revision);
+        }
+        self.flush_prefs();
+    }
+    pub(crate) fn queue_prefs(&mut self, patch: Map<String, Value>) {
+        let store = &mut self.product.pref_store;
+        for (key, value) in patch {
+            if store.reading && key != "unreadCompleted" {
+                store.during_read.insert(key.clone(), value.clone());
+            }
+            store.dirty.insert(key, value);
+        }
+    }
+    pub(crate) fn flush_prefs(&mut self) {
+        let store = &mut self.product.pref_store;
+        if !self.product.ready
+            || !self.product.connected
+            || store.reading
+            || store.writing.is_some()
+            || store.dirty.is_empty()
+        {
+            return;
+        }
+        store.next = store.next.wrapping_add(1);
+        store.writing = Some(store.next);
+        let write = Write {
+            epoch: store.epoch,
+            serial: store.next,
+            values: store.dirty.clone(),
+            unread: store.unread.take(),
+        };
+        self.rpc(
+            "prefs.set",
+            json!({"prefs":self.product.prefs}),
+            Pending::Preferences(write),
+        );
+    }
+    pub(crate) fn flush_pane_prefs(&mut self) {
+        if !self.product.resize_prefs.is_empty() {
+            self.product.resize_prefs.clear();
+            self.flush_prefs();
+        }
+    }
+    pub(crate) fn queue_unread(&mut self, revision: u64) {
+        self.product.pref_store.unread = Some(revision);
+        self.queue_prefs(Map::from_iter([(
+            "unreadCompleted".into(),
+            self.product.prefs["unreadCompleted"].clone(),
+        )]));
+        self.flush_prefs();
+    }
+    pub(crate) fn receive_preferences(&mut self, raw: Value) {
+        let mut prefs = raw.as_object().cloned().unwrap_or_default();
+        let store = &mut self.product.pref_store;
+        for (key, value) in store.dirty.iter().chain(&store.during_read) {
+            if key != "unreadCompleted" {
+                prefs.insert(key.clone(), value.clone());
+            }
+        }
+        self.product.prefs = Value::Object(prefs);
+        // Unread edits are per thread, including removals. A stale whole map
+        // must not erase another thread restored by this read.
+        self.product
+            .notices
+            .merge_unconfirmed(&mut self.product.prefs);
+        if store.dirty.contains_key("unreadCompleted") {
+            store.dirty.insert(
+                "unreadCompleted".into(),
+                self.product.prefs["unreadCompleted"].clone(),
+            );
+        }
+        store.reading = false;
+        store.during_read.clear();
+        if let Some(revision) = store.unread_ack.take() {
+            self.product.notices.acknowledge(revision);
+        }
+        self.product.ready = true;
+        self.flush_prefs();
+    }
+    pub(crate) fn preferences_written(&mut self, write: Write) {
+        let store = &mut self.product.pref_store;
+        if !store.owns(&write) {
+            return;
+        }
+        store.writing = None;
+        store
+            .dirty
+            .retain(|key, value| write.values.get(key) != Some(value));
+        if let Some(revision) = write.unread {
+            if store.reading {
+                store.unread_ack = Some(revision);
+            } else {
+                self.product.notices.acknowledge(revision);
+            }
+        }
+        if !store.error.is_empty() && self.status == store.error {
+            self.status.clear();
+        }
+        store.error.clear();
+        self.flush_prefs();
+    }
+    pub(crate) fn preferences_rejected(&mut self, write: Write, message: String) {
+        let store = &mut self.product.pref_store;
+        if !store.owns(&write) {
+            return;
+        }
+        store.writing = None;
+        if let Some(revision) = write.unread {
+            self.product.notices.reject(revision);
+        }
+        if let Some(revision) = store.unread.take() {
+            self.product.notices.reject(revision);
+        }
+        store.error = format!("Could not save preferences: {message}");
+        self.status = store.error.clone();
+        // Retain edits for the next user edit or reconnect, without a retry loop.
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -227,152 +375,5 @@ mod tests {
                 && node.label() == Some(assets::t("ssh.title")))
         );
         assert_eq!(d.app.product.prefs["sshRecent"], json!(["retained"]));
-    }
-}
-pub(crate) struct Write {
-    epoch: u64,
-    serial: u64,
-    values: Map<String, Value>,
-    unread: Option<u64>,
-}
-impl Store {
-    pub(crate) fn reset_transport(&mut self) {
-        self.epoch = self.epoch.wrapping_add(1);
-        self.writing = None;
-        self.reading = false;
-        self.during_read.clear();
-        self.unread = None;
-        self.unread_ack = None;
-    }
-    pub(crate) fn begin_read(&mut self) {
-        self.reading = true;
-        self.during_read = self.dirty.clone();
-    }
-    fn owns(&self, write: &Write) -> bool {
-        write.epoch == self.epoch && self.writing == Some(write.serial)
-    }
-}
-impl Conversation {
-    pub(crate) fn preferences_read_failed(&mut self) {
-        let store = &mut self.product.pref_store;
-        store.reading = false;
-        store.during_read.clear();
-        if let Some(revision) = store.unread_ack.take() {
-            self.product.notices.acknowledge(revision);
-        }
-        self.flush_prefs();
-    }
-    pub(crate) fn queue_prefs(&mut self, patch: Map<String, Value>) {
-        let store = &mut self.product.pref_store;
-        for (key, value) in patch {
-            if store.reading && key != "unreadCompleted" {
-                store.during_read.insert(key.clone(), value.clone());
-            }
-            store.dirty.insert(key, value);
-        }
-    }
-    pub(crate) fn flush_prefs(&mut self) {
-        let store = &mut self.product.pref_store;
-        if !self.product.ready
-            || !self.product.connected
-            || store.reading
-            || store.writing.is_some()
-            || store.dirty.is_empty()
-        {
-            return;
-        }
-        store.next = store.next.wrapping_add(1);
-        store.writing = Some(store.next);
-        let write = Write {
-            epoch: store.epoch,
-            serial: store.next,
-            values: store.dirty.clone(),
-            unread: store.unread.take(),
-        };
-        self.rpc(
-            "prefs.set",
-            json!({"prefs":self.product.prefs}),
-            Pending::Preferences(write),
-        );
-    }
-    pub(crate) fn flush_pane_prefs(&mut self) {
-        if !self.product.resize_prefs.is_empty() {
-            self.product.resize_prefs.clear();
-            self.flush_prefs();
-        }
-    }
-    pub(crate) fn queue_unread(&mut self, revision: u64) {
-        self.product.pref_store.unread = Some(revision);
-        self.queue_prefs(Map::from_iter([(
-            "unreadCompleted".into(),
-            self.product.prefs["unreadCompleted"].clone(),
-        )]));
-        self.flush_prefs();
-    }
-    pub(crate) fn receive_preferences(&mut self, raw: Value) {
-        let mut prefs = raw.as_object().cloned().unwrap_or_default();
-        let store = &mut self.product.pref_store;
-        for (key, value) in store.dirty.iter().chain(&store.during_read) {
-            if key != "unreadCompleted" {
-                prefs.insert(key.clone(), value.clone());
-            }
-        }
-        self.product.prefs = Value::Object(prefs);
-        // Unread edits are per thread, including removals. A stale whole map
-        // must not erase another thread restored by this read.
-        self.product
-            .notices
-            .merge_unconfirmed(&mut self.product.prefs);
-        if store.dirty.contains_key("unreadCompleted") {
-            store.dirty.insert(
-                "unreadCompleted".into(),
-                self.product.prefs["unreadCompleted"].clone(),
-            );
-        }
-        store.reading = false;
-        store.during_read.clear();
-        if let Some(revision) = store.unread_ack.take() {
-            self.product.notices.acknowledge(revision);
-        }
-        self.product.ready = true;
-        self.flush_prefs();
-    }
-    pub(crate) fn preferences_written(&mut self, write: Write) {
-        let store = &mut self.product.pref_store;
-        if !store.owns(&write) {
-            return;
-        }
-        store.writing = None;
-        store
-            .dirty
-            .retain(|key, value| write.values.get(key) != Some(value));
-        if let Some(revision) = write.unread {
-            if store.reading {
-                store.unread_ack = Some(revision);
-            } else {
-                self.product.notices.acknowledge(revision);
-            }
-        }
-        if !store.error.is_empty() && self.status == store.error {
-            self.status.clear();
-        }
-        store.error.clear();
-        self.flush_prefs();
-    }
-    pub(crate) fn preferences_rejected(&mut self, write: Write, message: String) {
-        let store = &mut self.product.pref_store;
-        if !store.owns(&write) {
-            return;
-        }
-        store.writing = None;
-        if let Some(revision) = write.unread {
-            self.product.notices.reject(revision);
-        }
-        if let Some(revision) = store.unread.take() {
-            self.product.notices.reject(revision);
-        }
-        store.error = format!("Could not save preferences: {message}");
-        self.status = store.error.clone();
-        // Retain edits for the next user edit or reconnect, without a retry loop.
     }
 }

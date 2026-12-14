@@ -5,7 +5,7 @@ use std::{
 };
 
 use arco_agent_api::Result;
-use axum::{http::uri::Authority, Router};
+use axum::{Router, http::uri::Authority};
 use tokio::{net::TcpListener, sync::oneshot, task::JoinHandle};
 
 use crate::{bad_request, internal};

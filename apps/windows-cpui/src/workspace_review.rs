@@ -28,57 +28,6 @@ pub(super) fn xs_theme(ui: &Ui<'_>) -> cpui::Theme {
     theme
 }
 
-#[cfg(test)]
-mod markdown_selection_tests {
-    use super::*;
-
-    #[test]
-    fn rendered_text_selection_uses_source_blocks_and_rejects_incomplete_lines() {
-        let point = |part, byte| cpui::SelectionPoint {
-            order: [0, part, 0],
-            byte,
-        };
-        let selection = cpui::SelectionRange {
-            start: point(1, 2),
-            end: point(3, 4),
-        };
-        let ranges = [(1, 1), (3, 4), (3, 4), (6, 8)];
-        assert_eq!(
-            markdown_selection_range(&ranges, 8, selection),
-            Some((3, 8))
-        );
-        assert_eq!(markdown_selection_range(&ranges, 7, selection), None);
-        assert_eq!(
-            markdown_selection_range(
-                &ranges,
-                8,
-                cpui::SelectionRange {
-                    start: selection.end,
-                    end: selection.start
-                }
-            ),
-            Some((3, 8))
-        );
-    }
-    #[test]
-    fn jumping_to_a_source_note_leaves_the_file_history_for_the_source() {
-        let mut app = Conversation::default();
-        app.workspace.preview_history = Some("a.rs".into());
-        app.jump_to_note(ReviewNote {
-            id: "note".into(),
-            snapshot: "file".into(),
-            side: ReviewSide::Source,
-            path: "a.rs".into(),
-            start_line: 12,
-            end_line: 12,
-            text: "check".into(),
-        });
-        assert_eq!(app.workspace.preview_history, None);
-        assert!(app.workspace.source);
-        assert_eq!(app.workspace.note_jump, Some(("source".into(), 12)));
-    }
-}
-
 impl Conversation {
     pub(super) fn source_line_menu(
         &mut self,
@@ -291,7 +240,7 @@ impl Conversation {
             .as_ref()
             .map(|(s, a, b)| (s.as_str(), (*a).max(*b)));
         if last == Some((side, line)) {
-            self.workspace.note_anchor = Some(response.rect());
+            self.workspace.note_anchor = Some(response);
         }
         if self.workspace.note_blocked || self.note_pending() {
             return response;
@@ -473,6 +422,12 @@ impl Conversation {
         if !(self.workspace.selection.as_ref()).is_some_and(|(side, _, _)| side != "context") {
             return;
         }
+        // Rendered Markdown and offscreen lines use the docked form. They
+        // must dismiss just like the anchored form, without losing a draft.
+        if !self.note_pending() && ui.take_key(cpui::Key::Escape) {
+            self.dismiss_review_selection(ui);
+            return;
+        }
         // One key in both places keeps the comment input's focus and caret when scrolling moves
         // the form between the popover and the dock.
         const COMPOSER_KEY: &str = "workspace-review-composer";
@@ -485,16 +440,17 @@ impl Conversation {
         let border = assets::color(&palette["border"]);
         let radius = ui.theme().radius_lg;
         let width = ui.window_size().0.min(336. + 16.) - 16.;
-        ui.overlay(cpui::Place::Below(anchor))
+        ui.overlay_for(&anchor, cpui::Place::Below(anchor.rect()))
             .w(width)
             .bg(surface)
             .border(1, border)
             .rounded(radius)
             .shadow_md()
             .children(|ui| ui.global_key(COMPOSER_KEY, |ui| self.review_form(ui)));
-        if !self.note_pending() && ui.take_key(cpui::Key::Escape) {
-            self.workspace.selection = None;
-        }
+    }
+    fn dismiss_review_selection(&mut self, ui: &mut Ui<'_>) {
+        self.workspace.selection = None;
+        ui.clear_document_selection(("workspace-markdown", self.workspace.detail_revision));
     }
     fn review_form(&mut self, ui: &mut Ui<'_>) {
         let Some((side, start, end)) = self
@@ -557,7 +513,7 @@ impl Conversation {
                         .disabled(pending)
                         .clicked()
                     {
-                        self.workspace.selection = None;
+                        self.dismiss_review_selection(ui);
                     }
                     if ui
                         .button(assets::t("common.save"))
@@ -631,5 +587,56 @@ impl Conversation {
         let new = gap["newLine"].as_u64().unwrap_or(0) + offset;
         self.workspace.context_pending = true;
         self.rpc("workspace.gitReviewContext",json!({"cwd":self.workspace.cwd,"path":self.workspace.path,"oldPath":self.workspace.old_path,"snapshot":review["snapshot"],"oldLine":old,"newLine":new,"count":count}),Pending::Context{generation:self.workspace.detail_revision,snapshot:review["snapshot"].as_str().unwrap_or("").into(),old_line:old as u32,new_line:new as u32,count});
+    }
+}
+
+#[cfg(test)]
+mod markdown_selection_tests {
+    use super::*;
+
+    #[test]
+    fn rendered_text_selection_uses_source_blocks_and_rejects_incomplete_lines() {
+        let point = |part, byte| cpui::SelectionPoint {
+            order: [0, part, 0],
+            byte,
+        };
+        let selection = cpui::SelectionRange {
+            start: point(1, 2),
+            end: point(3, 4),
+        };
+        let ranges = [(1, 1), (3, 4), (3, 4), (6, 8)];
+        assert_eq!(
+            markdown_selection_range(&ranges, 8, selection),
+            Some((3, 8))
+        );
+        assert_eq!(markdown_selection_range(&ranges, 7, selection), None);
+        assert_eq!(
+            markdown_selection_range(
+                &ranges,
+                8,
+                cpui::SelectionRange {
+                    start: selection.end,
+                    end: selection.start
+                }
+            ),
+            Some((3, 8))
+        );
+    }
+    #[test]
+    fn jumping_to_a_source_note_leaves_the_file_history_for_the_source() {
+        let mut app = Conversation::default();
+        app.workspace.preview_history = Some("a.rs".into());
+        app.jump_to_note(ReviewNote {
+            id: "note".into(),
+            snapshot: "file".into(),
+            side: ReviewSide::Source,
+            path: "a.rs".into(),
+            start_line: 12,
+            end_line: 12,
+            text: "check".into(),
+        });
+        assert_eq!(app.workspace.preview_history, None);
+        assert!(app.workspace.source);
+        assert_eq!(app.workspace.note_jump, Some(("source".into(), 12)));
     }
 }

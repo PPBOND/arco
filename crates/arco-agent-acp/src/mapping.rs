@@ -7,10 +7,10 @@ use std::{
 
 use arco_agent_api::{AgentError, Result, SessionRecord};
 use arco_proto::{
-    rpc::ErrorCode, ConfigCategory, ConfigChoice, ConfigOption, ContentBlock, SlashCommand,
-    ThreadSource, ToolCall, ToolContent, ToolKind, ToolLocation, ToolStatus,
+    ConfigCategory, ConfigChoice, ConfigOption, ContentBlock, SlashCommand, ThreadSource, ToolCall,
+    ToolContent, ToolKind, ToolLocation, ToolStatus, rpc::ErrorCode,
 };
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 pub fn string(value: &Value, key: &str) -> Option<String> {
     value[key].as_str().map(str::to_owned)
@@ -341,9 +341,11 @@ impl Config {
     pub fn request(&self, id: &str, value: &str) -> Result<(&'static str, Value)> {
         if self.modern.iter().any(|option| option.id == id) {
             let value = if self.boolean.iter().any(|option| option == id) {
-                json!(value
-                    .parse::<bool>()
-                    .map_err(|_| bad_content("Invalid ACP boolean value"))?)
+                json!(
+                    value
+                        .parse::<bool>()
+                        .map_err(|_| bad_content("Invalid ACP boolean value"))?
+                )
             } else {
                 json!(value)
             };

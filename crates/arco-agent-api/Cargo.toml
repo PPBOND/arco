@@ -20,7 +20,7 @@ arco-proto = { path = "../arco-proto" }
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
-winreg = "0.55"
+winreg = "0.56"
 windows-sys = { version = "0.61", features = [
     "Win32_Globalization",
     "Win32_Security",

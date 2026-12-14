@@ -7,13 +7,13 @@
 
 use arco_agent_api::Result;
 use gix::{
+    ObjectId,
     bstr::{BStr, BString, ByteSlice},
     diff::{
-        blob::{sources::byte_lines, Diff, InternedInput},
+        blob::{Diff, InternedInput, sources::byte_lines},
         tree_with_rewrites::Change,
     },
     objs::tree::EntryMode,
-    ObjectId,
 };
 
 use super::is_binary;

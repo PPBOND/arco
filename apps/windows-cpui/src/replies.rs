@@ -25,6 +25,8 @@ pub(crate) struct Selection {
     text: String,
     anchor: (f32, f32),
     open: bool,
+    detached: bool,
+    pressing_action: bool,
 }
 impl Selection {
     fn refresh(
@@ -36,14 +38,16 @@ impl Selection {
             let replaced = self.range.is_some_and(|range| {
                 timeline.actions.answer_revision(range.start.order[0]) != self.revision
             });
-            if !self.open || replaced {
+            if !self.open || replaced || !self.detached {
                 self.range = None;
                 self.revision = None;
                 self.text.clear();
                 self.open = false;
+                self.detached = false;
             }
             return false;
         };
+        self.detached = false;
         let Some(revision) = timeline.actions.answer_revision(range.start.order[0]) else {
             self.range = None;
             self.revision = None;
@@ -71,7 +75,7 @@ fn xs_theme(ui: &Ui<'_>) -> cpui::Theme {
     theme.spacing = 5.6;
     theme
 }
-fn action_button(ui: &mut Ui<'_>, icon: &str, label: &'static str) -> bool {
+fn action_button(ui: &mut Ui<'_>, icon: &str, label: &'static str) -> Response {
     let icon = assets::icon_color_at(ui, icon, false, ui.theme().foreground, 14.);
     let theme = xs_theme(ui);
     ui.with_theme(theme, |ui| {
@@ -80,13 +84,13 @@ fn action_button(ui: &mut Ui<'_>, icon: &str, label: &'static str) -> bool {
             .icon_size(14.)
             .ghost()
             .small()
-            .clicked()
+            .response()
     })
 }
 /// Two buttons of 7 + 14 + 4 + label + 7 px, 2 px apart, inside 4 px padding and a 1 px border.
 fn popover_width(ui: &Ui<'_>) -> f32 {
     let font = cpui::Font::new(cpui::FontKind::Ui, 12.);
-    let label = |key| ui.font_system().measure(font, &assets::t(key)).ceil() + 32.;
+    let label = |key| ui.font_system().measure(font, assets::t(key)).ceil() + 32.;
     label("selection.quote") + label("selection.reply") + 12.
 }
 impl Conversation {
@@ -105,23 +109,38 @@ impl Conversation {
             };
         }
         let group = ("conversation", &self.selected);
-        self.timeline.sync_document_selection(ui, group);
-        let selection = ui.document_selection(group).filter(|(range, dragging)| {
+        let detached = self.timeline.sync_document_selection(ui, group);
+        let current = ui.document_selection(group);
+        let selection = current.filter(|(range, dragging)| {
             !dragging
                 && range.start.order[0] == range.end.order[0]
                 && self.timeline.actions.is_answer(range.start.order[0])
         });
-        if state.refresh(&self.timeline, selection.map(|(range, _)| range)) {
+        // CPUI clears the text selection on pointer down, before an action
+        // clicks on release. Keep that snapshot only for the pressed button.
+        let pressed = ui.input().pressed;
+        let interacting = state.open && (state.pressing_action || pressed);
+        if current.is_some() {
+            state.detached = false;
+        } else if detached && state.open {
+            state.detached = true;
+        }
+        if !interacting && state.refresh(&self.timeline, selection.map(|(range, _)| range)) {
             let width = ui.window_size().0;
             let (x, y) = ui.pointer().unwrap_or((width / 2., 96.));
             // Centred above the pointer like the original's popover on the selection; the window
             // edge keeps it inside.
             state.anchor = (x - popover_width(ui) / 2., y - 48.);
         }
-        if ui.input().scroll != 0. {
+        if ui.input().scroll != 0.
+            || ui.input().scroll_x != 0.
+            || ui.input().secondary
+            || ui.input().cancel
+        {
             state.open = false;
         }
         let mut action = None;
+        let mut holding = false;
         ui.global_key("answer-selection-actions", |ui| {
             ui.popover(trigger)
                 .open(&mut state.open)
@@ -130,17 +149,27 @@ impl Conversation {
                 .dialog(assets::t("selection.quote"))
                 .children(|ui| {
                     ui.row().p(4).gap(2).children(|ui| {
-                        if action_button(ui, "quote", "selection.quote") {
+                        let quote = action_button(ui, "quote", "selection.quote");
+                        let reply = action_button(ui, "reply", "selection.reply");
+                        holding = quote.pressed() || reply.pressed();
+                        if quote.clicked() {
                             action =
                                 Some(crate::history_actions::Action::Quote(state.text.clone()));
                         }
-                        if action_button(ui, "reply", "selection.reply") {
+                        if reply.clicked() {
                             action =
                                 Some(crate::history_actions::Action::Reply(state.text.clone()));
                         }
                     });
                 });
         });
+        // The trigger spans the entire history, so a click in the answer
+        // is not an outside click as far as the generic popover is concerned.
+        if interacting && !holding {
+            state.open = false;
+            ui.request_repaint_after(std::time::Duration::ZERO);
+        }
+        state.pressing_action = holding && state.open;
         if action.is_some() {
             state.open = false;
             ui.clear_document_selection(("conversation", &self.selected));
@@ -351,6 +380,17 @@ mod tests {
         assert!(state.open);
     }
     #[test]
+    fn clearing_a_selection_discards_the_quote_and_reselecting_it_reopens() {
+        let mut timeline = crate::timeline::Timeline::default();
+        timeline.set(answer("before text", false));
+        let mut state = Selection::default();
+        state.refresh(&timeline, Some(selected()));
+        state.refresh(&timeline, None);
+        assert!(!state.open && state.text.is_empty() && state.range.is_none());
+        assert!(state.refresh(&timeline, Some(selected())));
+        assert!(state.open);
+    }
+    #[test]
     fn an_unmappable_live_selection_keeps_its_detached_quote_snapshot() {
         let mut timeline = crate::timeline::Timeline::default();
         timeline.set(answer("", true));
@@ -363,6 +403,7 @@ mod tests {
         assert_eq!(state.text, "**");
         timeline.delta("answer", "text**\n\n");
         assert_eq!(timeline.track_selection(Some(range)), Some(None));
+        state.detached = true;
         state.refresh(&timeline, None);
         assert_eq!(state.text, "**");
         assert!(state.open);
