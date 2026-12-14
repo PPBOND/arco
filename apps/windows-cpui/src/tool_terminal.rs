@@ -3,6 +3,9 @@ use arco_proto::{ToolCall, ToolContent, ToolKind};
 use cpui::Ui;
 use std::time::{Duration, Instant};
 
+const FONT_SIZE: f32 = 13.;
+const LINE_HEIGHT: f32 = 21.;
+
 #[derive(Default)]
 struct Layout {
     viewport: f32,
@@ -57,11 +60,15 @@ impl Terminal {
                     ui.row()
                         .w_fill()
                         .px(12)
-                        .py(6)
+                        .py(9)
                         .gap(8)
                         .items_start()
                         .children(|ui| {
-                            ui.text("$").mono().text_size(12.).line_height(19.5).muted();
+                            ui.text("$")
+                                .mono()
+                                .text_size(FONT_SIZE)
+                                .line_height(LINE_HEIGHT)
+                                .muted();
                             // A long command has an intrinsic minimum width larger than the
                             // card. Reserve both labels before allowing the command to wrap.
                             let status = exit.map(|code| {
@@ -81,9 +88,9 @@ impl Terminal {
                                     )
                                     .ceil()
                             };
-                            let labels = measure("$", 12.)
+                            let labels = measure("$", FONT_SIZE)
                                 + 8.
-                                + status.as_ref().map_or(0., |(_, s)| measure(s, 10.) + 8.);
+                                + status.as_ref().map_or(0., |(_, s)| measure(s, 11.) + 8.);
                             let room = (ui.available_width() - labels).max(1.);
                             ui.column().w_fill().max_w(room).children(|ui| {
                                 ui.selection_block(
@@ -92,8 +99,8 @@ impl Terminal {
                                     |ui| {
                                         ui.text(command)
                                             .mono()
-                                            .text_size(12.)
-                                            .line_height(19.5)
+                                            .text_size(FONT_SIZE)
+                                            .line_height(LINE_HEIGHT)
                                             .w_fill()
                                             .selectable();
                                     },
@@ -102,7 +109,7 @@ impl Terminal {
                             if let Some((code, label)) = status {
                                 ui.text(label)
                                     .mono()
-                                    .text_size(10.)
+                                    .text_size(11.)
                                     .text_color(if code == 0 {
                                         theme.muted_foreground
                                     } else {
@@ -113,11 +120,12 @@ impl Terminal {
                     ui.column().w_fill().h(1).bg(theme.border).children(|_| {});
                 }
                 if !output.is_empty() || running {
-                    ui.column().w_fill().px(12).py(8).children(|ui| {
+                    ui.column().w_fill().px(12).py(9).children(|ui| {
                         let scale = ui.theme().text_scale;
-                        let pitch = 19.5 * scale;
+                        let pitch = LINE_HEIGHT * scale;
+                        let ink = theme.foreground.mix(theme.background, 0.24);
                         let geometry = (
-                            ui.theme().text_size(12.).to_bits(),
+                            ui.theme().text_size(FONT_SIZE).to_bits(),
                             ui.available_width().to_bits(),
                             ui.font_system().revision(),
                         );
@@ -153,7 +161,7 @@ impl Terminal {
                                         } else {
                                             text
                                         })
-                                        .text_color(crate::work_header::token("secondaryLabel"));
+                                        .text_color(ink);
                                         if cursor {
                                             let phase = self.cursor.elapsed().as_secs_f32()
                                                 * std::f32::consts::PI;
@@ -165,8 +173,8 @@ impl Terminal {
                                         }
                                     })
                                     .font(cpui::FontKind::Mono)
-                                    .text_size(12.)
-                                    .line_height(19.5)
+                                    .text_size(FONT_SIZE)
+                                    .line_height(LINE_HEIGHT)
                                     .w(cpui::Sizing::Percent(1.))
                                     .selectable();
                                 },
@@ -301,19 +309,6 @@ fn shell_name(path: &str) -> bool {
     })
 }
 pub(crate) fn caption(call: &ToolCall) -> String {
-    if call.kind == ToolKind::Execute {
-        let mut lines = unwrap_shell(&call.title)
-            .split('\n')
-            .filter(|s| !s.trim().is_empty());
-        let Some(first) = lines.next() else {
-            return call.title.clone();
-        };
-        return if lines.next().is_some() {
-            format!("{first} …")
-        } else {
-            first.into()
-        };
-    }
     if call.kind == ToolKind::Edit && !call.title.contains(['.', '/', '\\']) {
         let mut names = Vec::new();
         let mut count = 0;
@@ -371,11 +366,12 @@ mod tests {
         assert_eq!(unwrap_shell(&ordinary), ordinary);
     }
     #[test]
-    fn captions_abbreviate_multiline_commands_and_up_to_three_diff_names() {
-        let mut call:ToolCall=serde_json::from_value(serde_json::json!({"callId":"call","kind":"execute","title":"pwsh -Command 'echo one\necho two'","status":"completed","content":[],"locations":[],"childThreadIds":[]})).unwrap();
-        assert_eq!(caption(&call), "echo one …");
-        call.kind = ToolKind::Edit;
-        call.title = "Edit files".into();
+    fn captions_abbreviate_up_to_three_diff_names() {
+        let mut call: ToolCall = serde_json::from_value(serde_json::json!({
+            "callId":"call","kind":"edit","title":"Edit files","status":"completed",
+            "content":[],"locations":[],"childThreadIds":[]
+        }))
+        .unwrap();
         call.content = (0..5)
             .map(|i| ToolContent::Diff {
                 path: format!("C:/work/file{i}.rs"),

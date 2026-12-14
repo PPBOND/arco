@@ -23,6 +23,9 @@ use crate::{
     transport_error, unavailable,
 };
 
+#[path = "recovery.rs"]
+mod recovery;
+
 pub(crate) struct Live {
     app: Arc<App>,
     id: String,
@@ -38,6 +41,9 @@ pub(crate) struct Live {
 struct State {
     closed: bool,
     active: Option<String>,
+    recovery: recovery::Recovery,
+    failed: bool,
+    reported_error: Option<String>,
     last_completed: Option<String>,
     closed_turns: HashSet<String>,
     revision: u64,
@@ -60,13 +66,41 @@ struct TurnTiming {
     started_at: Instant,
     baseline: Option<u64>,
     latest: Option<u64>,
+    // Without a pre-turn baseline, only the interval between two reports is known.
+    first_report: Option<(u64, Instant)>,
+    window: Option<arco_proto::OutputSpeed>,
     ended_at: Option<Instant>,
     valid: bool,
 }
 impl TurnTiming {
+    fn observe(&mut self, total: u64, now: Instant) {
+        let previous = self.latest.or(self.baseline);
+        if previous.is_some_and(|count| total < count) {
+            self.valid = false;
+        }
+        self.latest = Some(total);
+        if !self.valid || self.ended_at.is_some() || previous == Some(total) {
+            return;
+        }
+        let (start, at) = self
+            .baseline
+            .map(|count| (count, self.started_at))
+            .unwrap_or_else(|| *self.first_report.get_or_insert((total, now)));
+        self.window = output_speed::sample_delta(
+            start,
+            total,
+            at,
+            now,
+            arco_proto::OutputSpeedBasis::CounterWindow,
+        );
+    }
+
     fn sample(&self) -> Option<arco_proto::OutputSpeed> {
         if !self.valid {
             return None;
+        }
+        if self.ended_at.is_none() || self.baseline.is_none() {
+            return self.window;
         }
         output_speed::sample_delta(
             self.baseline?,
@@ -78,12 +112,24 @@ impl TurnTiming {
     }
 }
 impl State {
-    fn begin_output(&mut self, now: Instant) {
+    fn begin_output(&mut self, now: Instant, fresh_thread: bool) {
+        self.failed = false;
+        self.reported_error = None;
+        self.recovery.progress(now);
         self.usage.output_speed = None;
         self.output_timing = Some(TurnTiming {
             id: None,
             started_at: now,
-            baseline: self.usage.total.as_ref().and_then(|usage| usage.output),
+            // Only thread/start establishes zero. Resumed and forked threads may
+            // have prior output even if no counters have arrived in this session.
+            baseline: self
+                .usage
+                .total
+                .as_ref()
+                .and_then(|usage| usage.output)
+                .or(fresh_thread.then_some(0)),
+            first_report: None,
+            window: None,
             latest: None,
             ended_at: None,
             valid: true,
@@ -101,7 +147,7 @@ impl State {
                 if self.output_timing.as_ref().is_none_or(|timing| {
                     timing.id.as_deref().is_some_and(|previous| previous != id)
                 }) {
-                    self.begin_output(now);
+                    self.begin_output(now, false);
                 }
                 if let Some(timing) = &mut self.output_timing {
                     timing.id = Some(id.into());
@@ -116,14 +162,7 @@ impl State {
                         return false;
                     }
                     if let Some(total) = params["tokenUsage"]["total"]["outputTokens"].as_u64() {
-                        if timing
-                            .latest
-                            .or(timing.baseline)
-                            .is_some_and(|previous| total < previous)
-                        {
-                            timing.valid = false;
-                        }
-                        timing.latest = Some(total);
+                        timing.observe(total, now);
                     } else {
                         timing.valid = false;
                     }
@@ -239,6 +278,9 @@ impl Live {
                 .rev()
                 .find(|turn| turn["status"] == "inProgress")
                 .and_then(|turn| string(turn, "id"));
+            if state.active.is_some() {
+                state.recovery.progress(Instant::now());
+            }
             self.emit(SessionEvent::Status(status(&state, &thread["status"])));
         }
         if let Some(title) = string(thread, "name").filter(|title| !title.is_empty()) {
@@ -254,6 +296,7 @@ impl Live {
         input: Value,
         extra: Value,
         mode: Option<&str>,
+        fresh_thread: bool,
     ) -> Result<()> {
         arco_agent_api::claim_prompt(self)?;
         let (collaboration, mut local_user) = {
@@ -262,7 +305,7 @@ impl Live {
             let collaboration = mode
                 .map(|mode| self.catalog.collaboration(mode, &state.selected))
                 .transpose()?;
-            state.begin_output(Instant::now());
+            state.begin_output(Instant::now(), fresh_thread);
             self.emit(SessionEvent::Usage(state.usage.clone()));
             state.cancelling = false;
             let user = Self::reserve_local_user(&mut state, content, None)?;
@@ -295,6 +338,13 @@ impl Live {
                             && state.last_completed.as_deref() != Some(&id)
                             && turn["status"] == "inProgress"
                         {
+                            // Some servers acknowledge the turn before sending turn/started.
+                            if let Some(timing) = &mut state.output_timing
+                                && timing.id.is_none()
+                            {
+                                timing.id = Some(id.clone());
+                            }
+                            state.recovery.progress(Instant::now());
                             state.active = Some(id);
                             live.emit(SessionEvent::Status(status(&state, &Value::Null)));
                         }
@@ -406,6 +456,7 @@ impl Live {
                 });
             }
         }
+        state.recovery.progress(Instant::now());
         self.emit(SessionEvent::Item(pending.item.clone()));
         state.pending.insert(interaction::key(&pending.id), pending);
         self.emit(SessionEvent::Status(ThreadStatus::AwaitingInput));
@@ -417,59 +468,85 @@ impl Live {
         if state.closed {
             return;
         }
+        let now = Instant::now();
         let turn = params["turnId"].as_str();
-        if !state.time_output(method, params, Instant::now()) {
+        if method == "turn/completed" {
+            let end = &params["turn"];
+            if let Some(active) = &state.active
+                && end["id"].as_str().is_some_and(|id| id != active)
+            {
+                // Never publish an old end into the live timeline, even transiently:
+                // the core drains queued prompts as soon as it receives a TurnEnd.
+                if let Some(id) = end["id"].as_str() {
+                    state.closed_turns.insert(id.to_owned());
+                }
+                return;
+            }
+            if end["id"].as_str().is_none()
+                || !matches!(
+                    end["status"].as_str(),
+                    Some("completed" | "interrupted" | "failed")
+                )
+            {
+                state.recovery.suspect();
+                return;
+            }
+        }
+        if !state.time_output(method, params, now) {
             self.emit(SessionEvent::Usage(state.usage.clone()));
             return;
         }
+        if method.starts_with("item/") || method == "turn/plan/updated" {
+            if turn.is_some_and(|id| {
+                state.active.as_deref() != Some(id) && state.closed_turns.contains(id)
+            }) {
+                return;
+            }
+            if turn.is_none() || turn == state.active.as_deref() {
+                state.recovery.progress(now);
+            }
+        }
         match method {
             "turn/started" => {
+                let Some(id) = string(&params["turn"], "id") else {
+                    return;
+                };
+                state.recovery.progress(now);
+                state.failed = false;
                 self.emit(SessionEvent::Usage(state.usage.clone()));
                 state.revision += 1;
-                state.active = string(&params["turn"], "id");
+                state.active = Some(id);
                 self.emit(SessionEvent::Status(status(&state, &Value::Null)));
             }
-            "turn/completed" => {
-                let turn = &params["turn"];
-                let id = turn["id"].as_str();
-                if id.is_none() || id == state.last_completed.as_deref() {
+            "turn/completed" => self.finish_turn(&mut state, &params["turn"]),
+            "thread/status/changed" => {
+                let native = &params["status"];
+                if state.active.is_some()
+                    && matches!(native["type"].as_str(), Some("idle" | "systemError"))
+                {
+                    // An idle signal can race a new turn or precede its final items.
+                    state.recovery.suspect();
                     return;
                 }
-                let confirmed = state.active.as_deref() == id;
-                state.last_completed = id.map(str::to_owned);
-                let usage = (state.usage_turn.as_deref() == id)
-                    .then(|| state.usage.last_turn.clone())
-                    .flatten();
-                if let Some(end) = mapping::turn_end(turn, usage) {
-                    let end_item_id = end.id.clone();
-                    self.emit(SessionEvent::Item(end));
-                    if confirmed {
-                        self.emit(SessionEvent::TurnConfirmed { end_item_id });
-                    }
-                }
-                self.emit(SessionEvent::Usage(state.usage.clone()));
-                state.revision += 1;
-                if state.active.as_deref() == id {
-                    state.active = None;
-                    state.cancelling = false;
-                }
-                state.items.retain(|_, item| item.turn_id.as_deref() != id);
-                let State {
-                    items, reasoning, ..
-                } = &mut *state;
-                reasoning.retain(|id, _| items.contains_key(id));
-                if !state.pending.is_empty() || state.active.is_some() {
-                    self.emit(SessionEvent::Status(status(&state, &Value::Null)));
-                } else {
-                    self.emit(SessionEvent::Status(if turn["status"] == "failed" {
-                        ThreadStatus::Error
-                    } else {
-                        ThreadStatus::Idle
-                    }));
-                }
+                self.emit(SessionEvent::Status(status(&state, native)));
             }
-            "thread/status/changed" => {
-                self.emit(SessionEvent::Status(status(&state, &params["status"])))
+            "error" => {
+                if turn.is_some() && state.active.as_deref() != turn {
+                    return;
+                }
+                if params["willRetry"] == true {
+                    state.recovery.progress(now);
+                    self.turn_notice(
+                        &mut state,
+                        turn,
+                        arco_proto::NoticeLevel::Info,
+                        "Codex is retrying the request.",
+                    );
+                } else {
+                    state.recovery.suspect();
+                    let text = params["error"]["message"].as_str().unwrap_or("Codex error");
+                    self.turn_error(&mut state, turn, text);
+                }
             }
             "thread/settings/updated" => {
                 let settings = &params["threadSettings"];
@@ -587,6 +664,78 @@ impl Live {
                 }
             }
         }
+    }
+
+    fn turn_notice(
+        &self,
+        state: &mut State,
+        turn: Option<&str>,
+        level: arco_proto::NoticeLevel,
+        message: &str,
+    ) {
+        state.counter += 1;
+        self.emit(SessionEvent::Item(draft(
+            &format!("notice:{}", state.counter),
+            turn,
+            mapping::notice(level, message, &Value::Null),
+        )));
+    }
+
+    fn turn_error(&self, state: &mut State, turn: Option<&str>, message: &str) {
+        if state.reported_error.as_deref() != Some(message) {
+            state.reported_error = Some(message.to_owned());
+            self.turn_notice(state, turn, arco_proto::NoticeLevel::Error, message);
+        }
+    }
+
+    // Both push notifications and verified recovery use this ordered terminal path.
+    fn finish_turn(&self, state: &mut State, turn: &Value) {
+        let Some(id) = turn["id"].as_str() else {
+            return;
+        };
+        let confirmed = state.active.as_deref() == Some(id);
+        let usage = (state.usage_turn.as_deref() == Some(id))
+            .then(|| state.usage.last_turn.clone())
+            .flatten();
+        let Some(end) = mapping::turn_end(turn, usage) else {
+            return;
+        };
+        state.last_completed = Some(id.to_owned());
+        state.failed = turn["status"] == "failed";
+        if state.failed
+            && let Some(message) = turn["error"]["message"].as_str()
+        {
+            self.turn_error(state, Some(id), message);
+        }
+        // A terminal turn cannot still be awaiting one of its own permission replies.
+        state.pending.retain(|_, pending| {
+            if pending.item.turn_id.as_deref() == Some(id)
+                || (confirmed && pending.item.turn_id.is_none())
+            {
+                self.emit(SessionEvent::Item(
+                    pending.clone().resolved(RequestResolution::Cancelled),
+                ));
+                false
+            } else {
+                true
+            }
+        });
+        let end_item_id = end.id.clone();
+        self.emit(SessionEvent::Item(end));
+        if confirmed {
+            self.emit(SessionEvent::TurnConfirmed { end_item_id });
+        }
+        self.emit(SessionEvent::Usage(state.usage.clone()));
+        state.revision += 1;
+        if confirmed {
+            state.active = None;
+            state.cancelling = false;
+        }
+        state
+            .items
+            .retain(|_, item| item.turn_id.as_deref() != Some(id));
+        state.reasoning.retain(|id, _| state.items.contains_key(id));
+        self.emit(SessionEvent::Status(status(state, &Value::Null)));
     }
 
     fn item_update(&self, state: &mut State, raw: &Value, turn: Option<&str>, started: bool) {
@@ -777,6 +926,10 @@ impl Session for Live {
         Some(self.catalog.options(&self.state.lock().unwrap().selected))
     }
 
+    fn can_send_during_turn(&self, _: &[ContentBlock], awaiting_input: bool) -> bool {
+        !awaiting_input && !self.state.lock().unwrap().recovery.uncertain()
+    }
+
     async fn send(&self, content: Vec<ContentBlock>) -> Result<()> {
         arco_agent_api::preparing_prompt();
         let content = mapping::without_file_hints(content);
@@ -785,6 +938,12 @@ impl Session for Live {
         let active = {
             let state = self.state.lock().unwrap();
             check_open(&state)?;
+            if state.recovery.uncertain() && state.active.is_some() {
+                return Err(AgentError::new(
+                    ErrorCode::Busy,
+                    "Checking the current Codex turn. Wait for the result before steering.",
+                ));
+            }
             state.active.clone()
         };
         if let Some(turn) = active {
@@ -829,7 +988,8 @@ impl Session for Live {
             }
             Ok(())
         } else {
-            self.start_turn(content, input, json!({}), None).await
+            self.start_turn(content, input, json!({}), None, false)
+                .await
         }
     }
 
@@ -960,7 +1120,13 @@ impl Session for Live {
             .call("thread/unsubscribe", json!({"threadId": self.id}))
             .await;
         let mut app = self.app.state.lock().unwrap();
-        app.threads.remove(&self.id);
+        if app
+            .threads
+            .get(&self.id)
+            .is_some_and(|live| std::ptr::eq(live.as_ptr(), self))
+        {
+            app.threads.remove(&self.id);
+        }
         self.close(None);
     }
 
@@ -1003,7 +1169,7 @@ fn update_access(selected: &mut BTreeMap<String, String>, response: &Value, sand
 fn status(state: &State, native: &Value) -> ThreadStatus {
     if !state.pending.is_empty() || !array(&native["activeFlags"]).is_empty() {
         ThreadStatus::AwaitingInput
-    } else if native["type"] == "systemError" {
+    } else if state.failed || native["type"] == "systemError" {
         ThreadStatus::Error
     } else if state.active.is_some() || native["type"] == "active" {
         ThreadStatus::Running
@@ -1086,14 +1252,56 @@ mod output_timing_tests {
         );
     }
     #[test]
+    fn fresh_thread_reports_first_turn_and_duplicate_counts_do_not_slow_it() {
+        let now = Instant::now();
+        let mut s = State::default();
+        s.begin_output(now, true);
+        start(&mut s, "a", now);
+        total(&mut s, "a", 120, now + Duration::from_secs(2));
+        total(&mut s, "a", 120, now + Duration::from_secs(3));
+        assert_eq!(s.usage.output_speed.unwrap().per_second(), Some(60.));
+        end(&mut s, "a", "completed", now + Duration::from_secs(4));
+        assert_eq!(s.usage.output_speed.unwrap().per_second(), Some(30.));
+    }
+
+    #[test]
+    fn resumed_thread_counts_only_observed_deltas_and_discards_cancelled_windows() {
+        for status in ["completed", "failed", "interrupted"] {
+            let now = Instant::now();
+            let mut s = State::default();
+            start(&mut s, "a", now);
+            total(&mut s, "a", 10000, now + Duration::from_secs(1));
+            assert!(s.usage.output_speed.is_none());
+            total(&mut s, "a", 10100, now + Duration::from_secs(3));
+            let window = s.usage.output_speed.unwrap();
+            assert_eq!(
+                window.basis,
+                Some(arco_proto::OutputSpeedBasis::CounterWindow)
+            );
+            assert_eq!(window.per_second(), Some(50.));
+            end(&mut s, "a", status, now + Duration::from_secs(5));
+            total(&mut s, "a", 10110, now + Duration::from_secs(6));
+            assert_eq!(
+                s.usage.output_speed,
+                (status == "completed").then_some(window)
+            );
+        }
+    }
+
+    #[test]
     fn turn_rate_pairs_total_counter_difference_with_full_turn_time() {
         let mut s = State::default();
         let now = Instant::now();
         total(&mut s, "previous", 100, now);
-        s.begin_output(now);
+        s.begin_output(now, false);
         start(&mut s, "a", now + Duration::from_secs(1));
         total(&mut s, "a", 500, now + Duration::from_secs(9));
-        assert!(s.usage.output_speed.is_none());
+        let live = s.usage.output_speed.unwrap();
+        assert_eq!(
+            live.basis,
+            Some(arco_proto::OutputSpeedBasis::CounterWindow)
+        );
+        assert_eq!((live.tokens, live.ms), (400, 9000));
         end(&mut s, "a", "completed", now + Duration::from_secs(10));
         let speed = s.usage.output_speed.unwrap();
         assert_eq!(speed.tokens, 400);
@@ -1105,7 +1313,7 @@ mod output_timing_tests {
         let mut s = State::default();
         let now = Instant::now();
         total(&mut s, "previous", 100, now);
-        s.begin_output(now);
+        s.begin_output(now, false);
         start(&mut s, "a", now);
         start(&mut s, "a", now + Duration::from_secs(5));
         end(&mut s, "a", "completed", now + Duration::from_secs(10));
@@ -1120,12 +1328,12 @@ mod output_timing_tests {
         let mut s = State::default();
         let now = Instant::now();
         total(&mut s, "previous", 100, now);
-        s.begin_output(now);
+        s.begin_output(now, false);
         start(&mut s, "a", now);
         total(&mut s, "a", 200, now + Duration::from_secs(1));
         end(&mut s, "a", "completed", now + Duration::from_secs(2));
         s.last_completed = Some("a".into());
-        s.begin_output(now + Duration::from_secs(3));
+        s.begin_output(now + Duration::from_secs(3), false);
         start(&mut s, "b", now + Duration::from_secs(3));
         assert!(!total(&mut s, "a", 220, now + Duration::from_secs(4)));
         assert_eq!(s.usage.total.as_ref().unwrap().output, Some(200));
@@ -1137,7 +1345,7 @@ mod output_timing_tests {
         total(&mut s, "b", 400, now + Duration::from_secs(5));
         end(&mut s, "b", "completed", now + Duration::from_secs(6));
         assert!(s.usage.output_speed.is_none());
-        s.begin_output(now + Duration::from_secs(7));
+        s.begin_output(now + Duration::from_secs(7), false);
         start(&mut s, "c", now + Duration::from_secs(7));
         end(&mut s, "c", "failed", now + Duration::from_secs(8));
         total(&mut s, "c", 500, now + Duration::from_secs(9));
@@ -1150,14 +1358,14 @@ mod output_timing_tests {
         total(&mut s, "previous", 100, now);
         for (i, id) in [(0, "a"), (1, "b")] {
             let t = now + Duration::from_secs(i * 3);
-            s.begin_output(t);
+            s.begin_output(t, false);
             start(&mut s, id, t);
             total(&mut s, id, 200 + i * 100, t + Duration::from_secs(1));
             end(&mut s, id, "completed", t + Duration::from_secs(2));
             s.last_completed = Some(id.into());
         }
         let t = now + Duration::from_secs(6);
-        s.begin_output(t);
+        s.begin_output(t, false);
         start(&mut s, "c", t);
         assert!(!s.time_output(
             "turn/started",
@@ -1177,7 +1385,7 @@ mod output_timing_tests {
             if case != 0 {
                 total(&mut s, "previous", 100, now);
             }
-            s.begin_output(now);
+            s.begin_output(now, false);
             start(&mut s, "a", now);
             total(
                 &mut s,

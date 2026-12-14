@@ -1511,7 +1511,7 @@ fn count(n: u64) -> String {
 }
 
 impl Conversation {
-    pub(crate) fn usage_button(&mut self, ui: &mut Ui<'_>) {
+    pub(crate) fn usage_button(&mut self, ui: &mut Ui<'_>, compact: bool) {
         let zh = assets::language(&self.product.prefs).starts_with("zh");
         let label = if zh { "用量" } else { "Usage" };
         let title = if zh {
@@ -1520,12 +1520,8 @@ impl Conversation {
             "Conversation usage"
         };
         let chart = assets::usage_icon(ui);
-        let trigger = ui
-            .button(label)
-            .icon(&chart)
-            .icon_size(16.)
-            .ghost()
-            .small()
+        let button = ui.button(label).icon(&chart).icon_size(16.).ghost().small();
+        let trigger = if compact { button.icon_only() } else { button }
             .tooltip(if zh {
                 "查看 Token 用量和预算"
             } else {

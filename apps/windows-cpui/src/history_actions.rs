@@ -39,6 +39,7 @@ pub(crate) struct Index {
     settled: BTreeSet<u64>,
     answer_ids: HashMap<String, u64>,
     ends: BTreeMap<u64, Item>,
+    last_disconnect: Option<u64>,
 }
 impl Index {
     pub(crate) fn cache_bytes(&self, limit: usize) -> Option<usize> {
@@ -187,6 +188,9 @@ impl Index {
                     self.answer_ids.remove(&previous.id);
                 }
                 self.answer_ids.insert(item.id.clone(), item.ordinal);
+            }
+            ItemKind::Notice { .. } if item.id.starts_with("arco:disconnect:") => {
+                self.last_disconnect = Some(self.last_disconnect.unwrap_or(0).max(item.ordinal));
             }
             ItemKind::TurnEnd { .. } => {
                 self.ends.insert(item.ordinal, item.clone());
@@ -421,6 +425,7 @@ fn message_row(
                     action = Some(Action::Edit(item.clone()));
                 }
             } else {
+                let copy = index.has_answer(ordinal, projection);
                 let mut duration = None;
                 let mut tokens = None;
                 if let Some(end) = end
@@ -431,6 +436,17 @@ fn message_row(
                     } = &end.kind
                 {
                     let stop = match stop_reason {
+                        arco_proto::StopReason::EndTurn
+                            if copy
+                                && !caps.running
+                                && index.settled.last().copied() > projection.last_work()
+                                && index
+                                    .ends
+                                    .last_key_value()
+                                    .is_some_and(|(n, _)| *n == ordinal) =>
+                        {
+                            Some("notify.finished")
+                        }
                         arco_proto::StopReason::EndTurn => None,
                         arco_proto::StopReason::Cancelled => Some("item.stop.cancelled"),
                         arco_proto::StopReason::MaxTokens => Some("item.stop.max_tokens"),
@@ -444,6 +460,8 @@ fn message_row(
                             .text_color(crate::work_header::token(
                                 if *stop_reason == arco_proto::StopReason::Error {
                                     "errorForeground"
+                                } else if *stop_reason == arco_proto::StopReason::EndTurn {
+                                    "secondaryLabel"
                                 } else {
                                     "warningForeground"
                                 },
@@ -461,7 +479,6 @@ fn message_row(
                                 .replace("{output}", &format_tokens(usage.output))
                         });
                 }
-                let copy = index.has_answer(ordinal, projection);
                 let fork = end.filter(|_| caps.idle).and_then(|end| {
                     let turn = end.turn_id.clone().filter(|_| caps.fork.at_turn);
                     let whole = caps.fork.whole
@@ -545,7 +562,131 @@ pub(crate) struct Target {
     result: Option<arco_proto::rpc::RewindFilesResult>,
     error: String,
 }
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Incomplete {
+    Disconnected,
+    Interrupted,
+    Failed,
+    NoAnswer,
+    Unknown,
+}
+
+impl Index {
+    // Inspect the indexed tail only. A progress update before the last command
+    // is not a final answer, and older pages cannot displace the newest turn.
+    fn incomplete(&self, last_work: Option<u64>, live: bool) -> Option<Incomplete> {
+        let answer = self.settled.last().copied();
+        let user = self.users.last_key_value().map(|(n, _)| *n);
+        let end = self.ends.last_key_value();
+        let boundary = end.map(|(n, _)| *n);
+        let activity = last_work.max(user).max(answer);
+        if self.last_disconnect > activity.max(boundary) {
+            return Some(Incomplete::Disconnected);
+        }
+        if activity > boundary {
+            return (!live && last_work > answer.max(user)).then_some(Incomplete::Unknown);
+        }
+        let ItemKind::TurnEnd { stop_reason, .. } = &end?.1.kind else {
+            return None;
+        };
+        use arco_proto::StopReason;
+        match stop_reason {
+            StopReason::Cancelled => Some(Incomplete::Interrupted),
+            StopReason::Error => Some(Incomplete::Failed),
+            StopReason::EndTurn if last_work.max(user) > answer => Some(Incomplete::NoAnswer),
+            _ => None,
+        }
+    }
+}
+
 impl Conversation {
+    pub(crate) fn incomplete_turn(&mut self, ui: &mut Ui<'_>, inset: f32) {
+        let Some(thread) = self.product.thread.as_ref() else {
+            return;
+        };
+        if self.opening
+            || !self.snapshot_ready
+            || thread.id != self.selected
+            || crate::work_projection::running(Some(thread))
+            || !(thread.agent_id == "codex"
+                || arco_core::registry::is_codex_profile(&thread.agent_id))
+        {
+            return;
+        }
+        let timeline = &self.timeline;
+        let work = timeline.projection.last_work();
+        let Some(reason) = timeline.actions.incomplete(work, thread.live) else {
+            return;
+        };
+        let id = &self.selected;
+        let zh = assets::language(&self.product.prefs).starts_with("zh");
+        let tr = |cn, en| if zh { cn } else { en };
+        let label = match reason {
+            Incomplete::NoAnswer => tr(
+                "本轮已结束，未收到最终回复",
+                "Turn ended without a final answer",
+            ),
+            Incomplete::Interrupted => tr("本轮已停止", "Turn interrupted"),
+            Incomplete::Failed => tr("本轮执行失败", "Turn failed"),
+            Incomplete::Disconnected => tr(
+                "连接已断开，任务结果尚未确认",
+                "Connection lost. The outcome is unconfirmed.",
+            ),
+            Incomplete::Unknown => tr("历史记录缺少结束信息", "No recorded outcome for this turn"),
+        };
+        let prompt = tr(
+            "请先核对上一次任务的执行结果，避免重复已完成的操作。继续未完成的部分并汇报结果。",
+            "Check the previous task's results first. Avoid repeating completed actions, continue any unfinished work, and report the outcome.",
+        );
+        let ready = self.composer_enabled()
+            && self.product.queue.is_empty()
+            && self.drafts.get(id).is_none_or(String::is_empty)
+            && self.product.attachments.get(id).is_none_or(Vec::is_empty)
+            && self.product.replies.get(id).is_none_or(Vec::is_empty)
+            && self.product.reviews.get(id).is_none_or(Vec::is_empty)
+            && !self.product.routes.contains_key(id);
+        let theme = ui.theme();
+        let mut resume = false;
+        ui.row()
+            .w_fill()
+            .mx(inset)
+            .rounded(12)
+            .bg(theme.background.mix(theme.foreground, 0.04))
+            .pl(12)
+            .pr(6)
+            .py(6)
+            .gap(8)
+            .items_center()
+            .children(|ui| {
+                let icon = assets::icon_color_at(
+                    ui,
+                    "triangle-alert",
+                    false,
+                    crate::work_header::token("warningForeground"),
+                    15.,
+                );
+                ui.image(&icon).size(15, 15);
+                ui.text(label).w_fill().text_size(13.).line_height(20.);
+                if ready {
+                    let mut accent = ui.theme();
+                    accent.foreground = accent.accent;
+                    accent.font_size_sm = 13.;
+                    resume = ui.with_theme(accent, |ui| {
+                        ui.button(tr("继续任务", "Continue"))
+                            .small()
+                            .ghost()
+                            .tooltip(prompt)
+                            .clicked()
+                    });
+                }
+            });
+        if resume {
+            // Reuse the normal draft/receipt path. No command or previous prompt is replayed.
+            self.drafts.insert(self.selected.clone(), prompt.into());
+            self.send_draft();
+        }
+    }
+
     fn restore_history_draft(&mut self, thread: &str, content: Vec<ContentBlock>) -> bool {
         let mut text = Vec::new();
         let mut attachments = Vec::new();
@@ -1034,6 +1175,53 @@ mod tests {
             },
         )
     }
+    #[test]
+    fn only_the_latest_turn_without_a_final_answer_can_be_continued() {
+        use arco_proto::StopReason;
+        let mut index = Index::default();
+        index.set(&user(1, "a"));
+        index.set(&answer(2, "a"));
+        let end = |n, stop_reason| {
+            item(
+                n,
+                "a",
+                ItemKind::TurnEnd {
+                    stop_reason,
+                    duration_ms: None,
+                    usage: None,
+                },
+            )
+        };
+        index.set(&end(4, StopReason::EndTurn));
+        assert_eq!(index.incomplete(Some(3), true), Some(Incomplete::NoAnswer));
+        assert_eq!(index.incomplete(None, true), None);
+        index.set(&end(4, StopReason::Cancelled));
+        assert_eq!(index.incomplete(None, true), Some(Incomplete::Interrupted));
+        index.set(&end(4, StopReason::Error));
+        assert_eq!(index.incomplete(None, true), Some(Incomplete::Failed));
+        index.set(&user(5, "b"));
+        assert_eq!(index.incomplete(None, false), None);
+        assert_eq!(index.incomplete(Some(6), false), Some(Incomplete::Unknown));
+        assert_eq!(index.incomplete(Some(6), true), None);
+        let mut closed = item(
+            7,
+            "b",
+            ItemKind::Notice {
+                level: arco_proto::NoticeLevel::Error,
+                text: "closed".into(),
+                detail: None,
+            },
+        );
+        closed.id = "arco:disconnect:42".into();
+        index.set(&closed);
+        assert_eq!(
+            index.incomplete(Some(6), false),
+            Some(Incomplete::Disconnected)
+        );
+        index.set(&answer(8, "b"));
+        assert_eq!(index.incomplete(Some(6), false), None);
+    }
+
     #[test]
     fn only_turn_openers_are_editable_and_partial_oldest_turn_is_excluded() {
         let mut index = Index::default();

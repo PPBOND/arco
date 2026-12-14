@@ -1621,6 +1621,7 @@ impl Thread {
         let usage_before = state.usage.clone();
         let mut closed_session = None;
         let mut bump_updated = true;
+        let mut diagnostic = None;
         let event = match event {
             SessionEvent::TurnConfirmed { end_item_id } => {
                 if state.confirm_turn_end(end_item_id) {
@@ -1631,6 +1632,11 @@ impl Thread {
                 return true;
             }
             SessionEvent::Item(draft) => {
+                if let ItemKind::TurnEnd { stop_reason, .. } = &draft.kind
+                    && *stop_reason != StopReason::EndTurn
+                {
+                    diagnostic = Some(format!("native end {stop_reason:?}"));
+                }
                 state.session_items = true;
                 if matches!(
                     draft.kind,
@@ -1701,15 +1707,30 @@ impl Thread {
                 state.generation += 1;
                 state.queue_held = !state.queue.is_empty();
                 state.cancel_pending(&core, |_| true);
-                if error.is_some() && was_active && !shutting_down {
+                let codex = state.summary.agent_id == "codex"
+                    || crate::registry::is_codex_profile(&state.summary.agent_id);
+                if was_active && !shutting_down && (error.is_some() || codex) {
                     state.status = ThreadStatus::Error;
-                    error.map(|text| state.notice(text))
+                    diagnostic = Some("connection closed during active work".into());
+                    Some(state.item(ItemDraft {
+                        id: format!("arco:disconnect:{generation}"),
+                        ts: Some(now()),
+                        turn_id: None,
+                        kind: ItemKind::Notice {
+                            level: NoticeLevel::Error,
+                            text: error.unwrap_or_else(|| {
+                                "Codex connection closed before the turn ended.".into()
+                            }),
+                            detail: None,
+                        },
+                    }))
                 } else {
-                    if let Some(text) = &error {
-                        core.home
-                            .log(&format!("Idle session {} closed: {text}", state.summary.id));
+                    if error.is_some() {
+                        diagnostic = Some("inactive session closed".into());
                     }
-                    state.status = ThreadStatus::Idle;
+                    if state.status != ThreadStatus::Error {
+                        state.status = ThreadStatus::Idle;
+                    }
                     bump_updated = false;
                     None
                 }
@@ -1735,7 +1756,19 @@ impl Thread {
             core.index_requested.notify_one();
         }
         let closed_log = closed_session.map(|session| (state.summary.id.clone(), session));
+        let diagnostic = diagnostic.map(|reason| {
+            format!(
+                "Thread {} generation={generation} seq={} {status_before:?}->{:?}: {reason}",
+                state.summary.id, state.seq, state.status
+            )
+        });
         drop(state);
+        // Log only exceptional transitions. Never write a prompt, command, or provider
+        // error body to the diagnostic file, or wait for file I/O under the timeline lock.
+        if let Some(message) = diagnostic {
+            let core = core.clone();
+            tokio::task::spawn_blocking(move || core.home.log(&message));
+        }
         if let Some((id, session)) = closed_log {
             self.persist_log(&core, &id, &session, generation);
         }
@@ -2618,6 +2651,12 @@ impl Thread {
             state.session.clone()
         };
         if let Some(session) = session {
+            let thread = self.state.lock().unwrap().summary.id.clone();
+            tokio::task::spawn_blocking(move || {
+                core.home.log(&format!(
+                    "Thread {thread}: interrupt requested through Arco"
+                ))
+            });
             session.interrupt().await?;
         }
         Ok(())

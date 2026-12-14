@@ -18,6 +18,92 @@ impl App for Page {
 }
 
 #[test]
+fn continuation_is_opt_in_and_never_submits_existing_draft_content() {
+    use arco_proto::{Item, ItemKind, StopReason};
+    let (mut d, mut rx) = existing_picker(true);
+    let app = &mut d.app.0;
+    let owner = app.selected.clone();
+    app.timeline.set(Item {
+        id: "end".into(),
+        ordinal: 10,
+        ts: None,
+        turn_id: Some("stopped".into()),
+        kind: ItemKind::TurnEnd {
+            stop_reason: StopReason::Error,
+            usage: None,
+            duration_ms: Some(15000),
+        },
+    });
+    settle(&mut d);
+    assert!(!has(&d, Role::Button, "继续任务"));
+    assert_eq!(d.app.0.drafts[&owner], "  继续上一步  ");
+    d.app.0.drafts.clear();
+    d.app.0.product.thread.as_mut().unwrap().status = arco_proto::ThreadStatus::Running;
+    settle(&mut d);
+    assert!(!has(&d, Role::Button, "继续任务"));
+    d.app.0.product.thread.as_mut().unwrap().status = arco_proto::ThreadStatus::Error;
+    settle(&mut d);
+    d.app.0.product.queue.push(arco_proto::QueuedMessage {
+        id: "held".into(),
+        content: vec![arco_proto::ContentBlock::Text {
+            text: "held".into(),
+        }],
+    });
+    settle(&mut d);
+    assert!(!has(&d, Role::Button, "继续任务"));
+    d.app.0.product.queue.clear();
+    settle(&mut d);
+    save(&mut d, "turn-resume");
+    assert!(has(&d, Role::Button, "继续任务"));
+    assert!(!rpcs(&mut rx).iter().any(|(_, m, _)| *m == "threads.send"));
+    d.click(Role::Button, "继续任务");
+    settle(&mut d);
+    let sends = rpcs(&mut rx)
+        .into_iter()
+        .filter(|(_, m, _)| *m == "threads.send")
+        .collect::<Vec<_>>();
+    assert_eq!(sends.len(), 1);
+    assert_eq!(sends[0].2["threadId"], owner);
+    assert!(
+        sends[0].2["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("避免重复")
+    );
+}
+
+#[test]
+fn blank_space_in_editor_focuses_the_draft() {
+    for (offset_x, offset_y) in [(0., 18.), (8., 6.), (-8., 6.)] {
+        let (mut d, _rx) = existing_picker(true);
+        d.app.0.drafts.clear();
+        let owner = d.app.0.selected.clone();
+        settle(&mut d);
+        d.click_at((600., 84.));
+        d.frame();
+        assert!(!d.app.0.product.composer_focused);
+        let bounds = d
+            .node(Role::MultilineTextInput, t("native.messageLabel"))
+            .bounds()
+            .unwrap();
+        let x = if offset_x == 0. {
+            (bounds.x0 + bounds.x1) * 0.5
+        } else if offset_x > 0. {
+            bounds.x1 + offset_x
+        } else {
+            bounds.x0 + offset_x
+        };
+        d.click_at((x as f32, (bounds.y1 + offset_y) as f32));
+        d.type_text("继续");
+        assert_eq!(
+            d.app.0.drafts.get(&owner).map(String::as_str),
+            Some("继续"),
+            "{bounds:?} {offset_x}"
+        );
+    }
+}
+
+#[test]
 fn slash_discovers_native_skills_and_inserts_the_provider_spelling() {
     let (mut d, mut rx) = existing_picker(true);
     let app = &mut d.app.0;

@@ -172,6 +172,69 @@ fn app_server() {
                 }
                 json!({"thread": {"id": format!("thread-{started}"), "status": {"type": "idle"}}, "model": "fixture"})
             }
+            "turn/start" if matches!(scenario.as_deref(), Some("recovery" | "race")) => {
+                let thread = "thread-1";
+                let next = params["input"][0]["text"] == "next";
+                let turn = if next { "next" } else { "running" };
+                send(
+                    json!({"id":message["id"],"result":{"turn":{"id":turn,"status":"inProgress"}}}),
+                );
+                send(event(
+                    "turn/started",
+                    json!({"threadId":thread,"turn":{"id":turn}}),
+                ));
+                if next {
+                    send(event(
+                        "turn/completed",
+                        json!({"threadId":thread,"turn":{"id":turn,"status":"failed","error":{"message":"native failure"}}}),
+                    ));
+                    send(event(
+                        "thread/status/changed",
+                        json!({"threadId":thread,"status":{"type":"idle"}}),
+                    ));
+                    send(event("thread/closed", json!({"threadId":thread})));
+                } else {
+                    send(event(
+                        "turn/completed",
+                        json!({"threadId":thread,"turn":{"id":"older","status":"completed"}}),
+                    ));
+                    send(event(
+                        "thread/status/changed",
+                        json!({"threadId":thread,"status":{"type":"systemError"}}),
+                    ));
+                    send(event(
+                        "thread/status/changed",
+                        json!({"threadId":thread,"status":{"type":"idle"}}),
+                    ));
+                    send(event(
+                        "thread/name/updated",
+                        json!({"threadId":thread,"threadName":"probe now"}),
+                    ));
+                }
+                continue;
+            }
+            "thread/turns/list" if matches!(scenario.as_deref(), Some("recovery" | "race")) => {
+                assert_eq!(params["limit"], 1);
+                assert_eq!(params["sortDirection"], "desc");
+                if scenario.as_deref() == Some("race") {
+                    // A real answer and terminal event win over the older probe response.
+                    send(event(
+                        "item/completed",
+                        json!({"threadId":"thread-1","turnId":"running","item":{"id":"live","type":"agentMessage","text":"live answer"}}),
+                    ));
+                    send(event(
+                        "turn/completed",
+                        json!({"threadId":"thread-1","turn":{"id":"running","status":"completed"}}),
+                    ));
+                    json!({"data":[{"id":"running","status":"failed"}]})
+                } else {
+                    json!({"data":[{"id":"running","status":"completed"}]})
+                }
+            }
+            "thread/items/list" if matches!(scenario.as_deref(), Some("recovery" | "race")) => {
+                assert_eq!(params["turnId"], "running");
+                json!({"data":[{"item":{"type":"agentMessage","id":"recovered","text":"final answer"}}]})
+            }
             "turn/start" if params["threadId"] == "thread-1" => {
                 assert_eq!(
                     params,
@@ -451,6 +514,8 @@ fn text(text: &str) -> ContentBlock {
 
 async fn test_adapter() {
     if !env::args().any(|arg| arg == "managed-steer") {
+        test_turn_recovery("recovery").await;
+        test_turn_recovery("race").await;
         test_warm_and_parallel_catalog().await;
         test_info_rate_limits().await;
     }
@@ -813,6 +878,83 @@ async fn test_adapter() {
     assert!(agent.info().await.error.is_none());
     agent.shutdown().await;
     println!("Codex app-server fixture passed");
+}
+
+async fn test_turn_recovery(scenario: &str) {
+    let mut spec = SpawnSpec::new(env::current_exe().unwrap());
+    spec.args.push(scenario.into());
+    let agent = CodexAgent::from_spec(Some(spec));
+    let (sink, mut events) = mpsc::unbounded_channel();
+    let session = agent
+        .start(
+            StartRequest {
+                cwd: PathBuf::from("scratch"),
+                options: BTreeMap::new(),
+                content: vec![text("first")],
+            },
+            sink,
+        )
+        .await
+        .unwrap();
+    loop {
+        match recv(&mut events).await {
+            SessionEvent::Title(t) if t == "probe now" => break,
+            SessionEvent::Item(item) if matches!(item.kind, ItemKind::TurnEnd { .. }) => {
+                panic!("old end escaped")
+            }
+            SessionEvent::Status(ThreadStatus::Error) => {
+                panic!("unverified system error ended a turn")
+            }
+            _ => {}
+        }
+    }
+    assert!(!session.can_send_during_turn(&[], false));
+    assert!(session.send(vec![text("blocked")]).await.is_err());
+    agent.maintain().await;
+    agent.maintain().await;
+    let mut answer = false;
+    loop {
+        match recv(&mut events).await {
+            SessionEvent::Item(item) if item.id == "recovered" || item.id == "live" => {
+                assert_eq!(
+                    item.id,
+                    if scenario == "race" {
+                        "live"
+                    } else {
+                        "recovered"
+                    }
+                );
+                answer = true;
+            }
+            SessionEvent::TurnConfirmed { end_item_id } => {
+                assert_eq!(end_item_id, "running:end");
+                assert!(answer);
+                break;
+            }
+            _ => {}
+        }
+    }
+    session.send(vec![text("next")]).await.unwrap();
+    let mut failed = false;
+    let mut details = false;
+    loop {
+        match recv(&mut events).await {
+            SessionEvent::Item(item) => {
+                if let ItemKind::Notice { text, .. } = item.kind {
+                    details |= text == "native failure";
+                } else if matches!(item.kind, ItemKind::TurnEnd { .. }) {
+                    assert_eq!(item.turn_id.as_deref(), Some("next"));
+                }
+            }
+            SessionEvent::Status(ThreadStatus::Error) => failed = true,
+            SessionEvent::Status(ThreadStatus::Idle) if failed => panic!("error overwritten"),
+            SessionEvent::Closed { .. } => break,
+            _ => {}
+        }
+    }
+    assert!(failed && details);
+    assert!(session.send(vec![text("closed")]).await.is_err());
+    agent.shutdown().await;
 }
 
 async fn test_warm_and_parallel_catalog() {

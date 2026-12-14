@@ -408,6 +408,7 @@ impl Agent for CodexAgent {
                 input,
                 turn_options,
                 req.options.get("mode").map(String::as_str),
+                true,
             )
             .await
         {
@@ -526,6 +527,21 @@ impl Agent for CodexAgent {
                 format!("Codex thread/revert: {}", error.message),
             )
         })
+    }
+
+    async fn maintain(&self) {
+        // The existing maintenance tick never waits for a provider response.
+        let Ok(apps) = self.apps.try_lock() else {
+            return;
+        };
+        for app in apps.values() {
+            let Ok(state) = app.state.try_lock() else {
+                continue;
+            };
+            for live in state.threads.values().filter_map(Weak::upgrade) {
+                live.check_silent_turn();
+            }
+        }
     }
 
     async fn shutdown(&self) {
@@ -978,7 +994,16 @@ impl App {
                             let _ = app.refresh_limits().await;
                         });
                     } else if let Some(id) = params["threadId"].as_str() {
-                        if let Some(live) = state.threads.get(id).and_then(Weak::upgrade) {
+                        if method == "thread/closed"
+                            || (method == "thread/status/changed"
+                                && params["status"]["type"] == "notLoaded")
+                        {
+                            if let Some(live) =
+                                state.threads.remove(id).and_then(|weak| weak.upgrade())
+                            {
+                                live.close(Some("Codex unloaded the thread. Check its last result before continuing.".into()));
+                            }
+                        } else if let Some(live) = state.threads.get(id).and_then(Weak::upgrade) {
                             live.notification(&method, &params);
                         }
                     } else if mapping::global_notice(&method) {

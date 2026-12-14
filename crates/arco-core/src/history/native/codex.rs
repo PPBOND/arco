@@ -584,14 +584,29 @@ pub(in crate::history) fn fallback(
             if parts.is_empty() && !known_empty {
                 parts.extend(state_rollout(root, id, profile)?);
             }
-            read_rollouts(&parts, id, projection.is_none())
+            let last_turn = projection
+                .as_ref()
+                .and_then(|p| p.items.last())
+                .and_then(|i| i.turn_id.as_deref());
+            read_rollouts_for_projection(&parts, id, projection.is_none(), last_turn)
         },
         Ok,
     );
     arco_agent_api::blocking::check()?;
     if let Some(mut transcript) = projection {
-        if let Ok(rollout) = rollout {
+        if let Ok(mut rollout) = rollout {
             transcript.usage = rollout.usage;
+            // A compressed rollout can already contain the matching terminal item.
+            if let Some(end) = rollout.items.pop()
+                && matches!(end.kind, ItemKind::TurnEnd { .. })
+                && end.turn_id.is_some()
+                && transcript
+                    .items
+                    .last()
+                    .is_some_and(|tail| tail.turn_id == end.turn_id)
+            {
+                transcript.items.push(end);
+            }
         }
         return Ok(Some(transcript));
     }
@@ -687,12 +702,91 @@ struct UsagePayload {
     r#type: String,
     #[serde(default)]
     info: Value,
+    turn_id: Option<String>,
+    duration_ms: Option<u64>,
+}
+
+// Both history readers already walk the same events. Track one turn alongside
+// that pass so reopening a thread never needs a second scan or a wall clock.
+#[derive(Default)]
+struct RolloutMeter {
+    usage: ThreadUsage,
+    previous: Option<u64>,
+    active: Option<(String, u64)>,
+}
+
+impl RolloutMeter {
+    // Returns true only when the event supplied a new usage snapshot.
+    fn observe(&mut self, kind: &str, turn: Option<&str>, ms: Option<u64>, info: &Value) -> bool {
+        match kind {
+            "task_started" | "turn_started" => {
+                self.usage.output_speed = None;
+                self.active = turn
+                    .zip(self.previous.take())
+                    .map(|(id, count)| (id.to_owned(), count));
+            }
+            "token_count" => {
+                let Some(mut snapshot) = rollout_usage(info) else {
+                    return false;
+                };
+                let count = snapshot.total.as_ref().and_then(|t| t.output);
+                if let Some((id, start)) = &self.active
+                    && (turn.is_some_and(|t| t != id)
+                        || count.is_none_or(|n| n < self.previous.unwrap_or(*start)))
+                {
+                    self.active = None;
+                }
+                if count.is_some() && count == self.previous {
+                    snapshot.output_speed = self.usage.output_speed;
+                }
+                self.previous = count;
+                self.usage = snapshot;
+                return true;
+            }
+            "task_complete" | "turn_complete" => {
+                let Some((id, start)) = self.active.take() else {
+                    return false;
+                };
+                if Some(id.as_str()) == turn
+                    && let Some(ms) = ms.filter(|ms| *ms > 0)
+                    && let Some(tokens) = self
+                        .previous
+                        .and_then(|end| end.checked_sub(start))
+                        .filter(|n| *n > 0)
+                {
+                    self.usage.output_speed = Some(arco_proto::OutputSpeed {
+                        tokens,
+                        ms,
+                        approximate: true,
+                        basis: Some(arco_proto::OutputSpeedBasis::TurnAverage),
+                        elapsed_micros: ms.checked_mul(1000),
+                    });
+                }
+            }
+            "turn_aborted" | "turn_failed" => {
+                self.active = None;
+                self.usage.output_speed = None;
+                self.previous = None;
+            }
+            _ => {}
+        }
+        false
+    }
 }
 
 fn read_rollouts(parts: &[PathBuf], id: &str, include_items: bool) -> Result<Transcript> {
+    read_rollouts_for_projection(parts, id, include_items, None)
+}
+
+fn read_rollouts_for_projection(
+    parts: &[PathBuf],
+    id: &str,
+    include_items: bool,
+    projected_turn: Option<&str>,
+) -> Result<Transcript> {
     let mut items: Vec<ItemDraft> = Vec::new();
     let mut positions = HashMap::new();
-    let mut usage = ThreadUsage::default();
+    let mut meter = RolloutMeter::default();
     let mut turn_usage = None;
     let mut active_turn = None;
     for path in parts {
@@ -700,11 +794,34 @@ fn read_rollouts(parts: &[PathBuf], id: &str, include_items: bool) -> Result<Tra
         if !include_items {
             for event in json_lines::<UsageEvent>(path)? {
                 let event = event?;
-                if event.r#type == "event_msg"
-                    && event.payload.r#type == "token_count"
-                    && let Some(snapshot) = rollout_usage(&event.payload.info)
-                {
-                    usage = snapshot;
+                if event.r#type == "event_msg" {
+                    let payload = event.payload;
+                    meter.observe(
+                        &payload.r#type,
+                        payload.turn_id.as_deref(),
+                        payload.duration_ms,
+                        &payload.info,
+                    );
+                    // Reuse the existing usage scan. Only the last projected turn may
+                    // receive a marker, and only with an exact, explicit native ID.
+                    if let Some(turn) = projected_turn
+                        && payload.turn_id.as_deref() == Some(turn)
+                    {
+                        let reason = match payload.r#type.as_str() {
+                            "task_complete" | "turn_complete" => StopReason::EndTurn,
+                            "turn_aborted" => StopReason::Cancelled,
+                            "turn_failed" => StopReason::Error,
+                            _ => continue,
+                        };
+                        items.clear();
+                        items.push(ItemDraft::turn_end(
+                            turn,
+                            reason,
+                            None,
+                            payload.duration_ms,
+                            None,
+                        ));
+                    }
                 }
             }
             continue;
@@ -717,12 +834,21 @@ fn read_rollouts(parts: &[PathBuf], id: &str, include_items: bool) -> Result<Tra
             arco_agent_api::blocking::check()?;
             let row = row?;
             let payload = &row["payload"];
-            if row["type"] == "event_msg" && payload["type"] == "token_count" {
-                if let Some(snapshot) = rollout_usage(&payload["info"]) {
-                    turn_usage.clone_from(&snapshot.last_turn);
-                    usage = snapshot;
+            if row["type"] == "event_msg"
+                && let Some(kind) = payload["type"].as_str()
+            {
+                let counted = meter.observe(
+                    kind,
+                    payload["turn_id"].as_str(),
+                    payload["duration_ms"].as_u64(),
+                    &payload["info"],
+                );
+                if kind == "token_count" {
+                    if counted {
+                        turn_usage.clone_from(&meter.usage.last_turn);
+                    }
+                    continue;
                 }
-                continue;
             }
             if row["type"] == "turn_context" {
                 if let Some(turn_id) = string(payload, "turn_id") {
@@ -757,12 +883,16 @@ fn read_rollouts(parts: &[PathBuf], id: &str, include_items: bool) -> Result<Tra
                     }
                     continue;
                 }
-                Some("turn_aborted") if row["type"] == "event_msg" => {
+                Some("turn_aborted" | "turn_failed") if row["type"] == "event_msg" => {
                     let previous = active_turn.take();
                     if let Some(turn) = string(payload, "turn_id").or(previous) {
                         let item = ItemDraft::turn_end(
                             &turn,
-                            StopReason::Cancelled,
+                            if payload["type"] == "turn_failed" {
+                                StopReason::Error
+                            } else {
+                                StopReason::Cancelled
+                            },
                             ts,
                             payload["duration_ms"].as_u64(),
                             turn_usage.take(),
@@ -853,7 +983,7 @@ fn read_rollouts(parts: &[PathBuf], id: &str, include_items: bool) -> Result<Tra
     arco_agent_api::blocking::check()?;
     Ok(Transcript {
         items,
-        usage,
+        usage: meter.usage,
         ..Transcript::default()
     })
 }
@@ -1749,6 +1879,73 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn rollout_failure_is_a_terminal_error_not_a_successful_answer() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("events.jsonl");
+        fs::write(
+            &path,
+            r#"{"type":"event_msg","payload":{"type":"task_started","turn_id":"a"}}
+{"type":"event_msg","payload":{"type":"turn_failed","turn_id":"a","duration_ms":3000}}"#,
+        )
+        .unwrap();
+        let paths = std::slice::from_ref(&path);
+        let matching = read_rollouts_for_projection(paths, "fixture", false, Some("a")).unwrap();
+        assert!(matches!(
+            matching.items[0].kind,
+            ItemKind::TurnEnd {
+                stop_reason: StopReason::Error,
+                ..
+            }
+        ));
+        assert!(
+            read_rollouts_for_projection(paths, "fixture", false, Some("b"))
+                .unwrap()
+                .items
+                .is_empty()
+        );
+        let transcript = read_rollouts(&[path], "fixture", true).unwrap();
+        assert!(matches!(
+            transcript.items.last().unwrap().kind,
+            ItemKind::TurnEnd {
+                stop_reason: StopReason::Error,
+                duration_ms: Some(3000),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn restores_only_measurable_completed_turns_in_both_rollout_readers() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("usage.jsonl");
+        let history = r#"{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"output_tokens":9000}}}}
+{"type":"event_msg","payload":{"type":"task_started","turn_id":"a"}}
+{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"output_tokens":9100}}}}
+{"type":"event_msg","payload":{"type":"task_complete","turn_id":"a","duration_ms":2000}}
+"#;
+        for include_items in [true, false] {
+            let speed = |data: &str| {
+                fs::write(&path, data).unwrap();
+                read_rollouts(std::slice::from_ref(&path), "fixture", include_items)
+                    .unwrap()
+                    .usage
+                    .output_speed
+            };
+            let sample = speed(history).unwrap();
+            assert_eq!(sample.per_second(), Some(50.));
+            assert_eq!(
+                sample.basis,
+                Some(arco_proto::OutputSpeedBasis::TurnAverage)
+            );
+            assert!(speed(&history.replace("9100", "8900")).is_none());
+            assert!(speed(&history.replace("2000", "0")).is_none());
+            assert!(speed(&history.replace("task_complete", "turn_aborted")).is_none());
+            assert!(speed(&history.replacen("\"a\"", "\"b\"", 1)).is_none());
+            assert!(speed(history.split_once('\n').unwrap().1).is_none());
+        }
     }
 
     #[test]

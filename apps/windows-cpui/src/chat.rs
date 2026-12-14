@@ -1805,6 +1805,136 @@ fn quota_card(
     (view != used).then_some(view)
 }
 
+// Keep formatting the operands and building the details off the streaming path.
+fn speed_card(ui: &mut Ui<'_>, speed: arco_proto::OutputSpeed, label: &str, hint: &str, zh: bool) {
+    use arco_proto::OutputSpeedBasis;
+    let theme = ui.theme();
+    let tr = |cn, en| if zh { cn } else { en };
+    let elapsed = speed
+        .elapsed_micros
+        .map_or(speed.ms as f64 / 1000., |us| us as f64 / 1_000_000.);
+    let duration = if elapsed < 0.001 {
+        format!("{} µs", speed.elapsed_micros.unwrap_or_default())
+    } else if elapsed < 1. {
+        format!("{:.2} ms", elapsed * 1000.)
+    } else {
+        format!("{elapsed:.2} s")
+    };
+    let (interval, note) = match speed.basis {
+        Some(OutputSpeedBasis::TurnAverage) => (
+            tr("整轮耗时", "Full turn"),
+            tr(
+                "按整轮输出量估算，耗时包含等待和工具执行。",
+                "Includes time spent waiting and running tools during the turn.",
+            ),
+        ),
+        Some(OutputSpeedBasis::CounterWindow) => (
+            tr("观测时长", "Sample time"),
+            tr(
+                "按原生计数的增量估算。输出量可能包含推理和工具参数。",
+                "Based on observed counter changes. Output may include reasoning and tool arguments.",
+            ),
+        ),
+        None => (tr("耗时", "Elapsed"), hint),
+    };
+    let number = |ui: &mut Ui<'_>, caption: &str, value: &str| {
+        ui.column().w_fill().gap(4).items_center().children(|ui| {
+            ui.text(caption).text_size(12.).line_height(18.).muted();
+            ui.text(value)
+                .text_size(15.)
+                .line_height(22.)
+                .font_medium()
+                .tabular_nums(true);
+        });
+    };
+    ui.column().w_fill().gap(12).children(|ui| {
+        ui.row().w_fill().items_center().gap(7).children(|ui| {
+            let icon = assets::icon_color_at(ui, "output-speed", false, theme.accent, 18.);
+            ui.image(&icon).size(18, 18);
+            ui.text(tr("输出速度", "Output rate"))
+                .text_size(14.)
+                .font_medium();
+            ui.spacer();
+            ui.text(label)
+                .text_size(15.)
+                .font_medium()
+                .tabular_nums(true);
+        });
+        ui.row()
+            .w_fill()
+            .items_center()
+            .py(11)
+            .px(8)
+            .gap(6)
+            .rounded(10)
+            .bg(theme
+                .foreground
+                .alpha(if theme.is_dark() { 0.08 } else { 0.045 }))
+            .children(|ui| {
+                number(
+                    ui,
+                    tr("输出增量", "Output"),
+                    &format!("{} tokens", speed.tokens),
+                );
+                ui.text("÷").text_size(19.).muted();
+                number(ui, interval, &duration);
+            });
+        ui.text(note)
+            .w_fill()
+            .text_size(13.)
+            .line_height(21.)
+            .muted();
+    });
+}
+
+fn speed_meter(ui: &mut Ui<'_>, speed: arco_proto::OutputSpeed, rate: f64, zh: bool) {
+    let hint = assets::t(match speed.basis {
+        Some(arco_proto::OutputSpeedBasis::CounterWindow) => "composer.speedCounter",
+        Some(arco_proto::OutputSpeedBasis::TurnAverage) => "composer.speedTurn",
+        None if speed.approximate => "composer.speedApprox",
+        None => "composer.speedStreamed",
+    });
+    let label = format!("{rate:.1} t/s");
+    let gauge = assets::speed_icon(ui);
+    let mut theme = ui.theme();
+    theme.font_size_sm = 12.;
+    theme.foreground = theme.muted_foreground;
+    theme.control_height_sm = 24.;
+    theme.spacing = 4.;
+    let trigger = ui.with_theme(theme, |ui| {
+        ui.button(&label)
+            .icon(&gauge)
+            .icon_size(16.)
+            .small()
+            .ghost()
+            .response()
+    });
+    ui.aria_description(&trigger, hint);
+    let width = (ui.window_size().0 - 32.)
+        .min(320. * theme.text_scale)
+        .max(200.);
+    let card = ui
+        .popover(&trigger)
+        .side(cpui::Side::Top)
+        .align(cpui::Align::End)
+        .w(width)
+        .compact()
+        .dialog(&label)
+        .children(|ui| {
+            ui.column()
+                .w_fill()
+                .p(16)
+                .children(|ui| speed_card(ui, speed, &label, hint, zh));
+        });
+    if card.is_none() {
+        ui.hover_card(&trigger)
+            .side(cpui::Side::Top)
+            .align(cpui::Align::End)
+            .w(width)
+            .children(|ui| speed_card(ui, speed, &label, hint, zh));
+    }
+}
+
 /// Match the bar to the displayed percentage. Return its anchor for the quota card.
 /// The context ring keeps its independent text tooltip.
 fn usage_meter(
@@ -2287,7 +2417,7 @@ impl Conversation {
             });
         }
         if let Some(error) = self.draft_error().map(str::to_owned) {
-            ui.row().w_fill().gap(4).children(|ui| {
+            ui.row().w_fill().mx(inset).gap(4).children(|ui| {
                 ui.text(error).text_sm().w_fill();
                 if ui.button(assets::t("common.retry")).small().clicked() {
                     self.retry_drafts();
@@ -2307,12 +2437,13 @@ impl Conversation {
             }
         }
         self.approvals(ui);
-        self.queued(ui);
+        self.incomplete_turn(ui, inset);
+        self.queued(ui, inset);
         if self.product.pending.values().any(|pending| {
             matches!(pending,
             Pending::Attachment { thread, .. } if thread == &selected)
         }) {
-            ui.row().w_fill().gap(4).children(|ui| {
+            ui.row().w_fill().mx(inset).gap(4).children(|ui| {
                 ui.spinner().size(12);
                 ui.text(assets::t("common.loading")).text_sm().muted();
             });
@@ -2400,11 +2531,10 @@ impl Conversation {
         let docked = false;
         // An opaque tray avoids blending or repainting a shadow on each keystroke.
         // Release both side insets when the compact Plan switch needs the last two pixels.
-        let tray_padding = if ui.available_width() - 2. * inset < 360. {
-            0
-        } else {
-            1
-        };
+        let tray_width = ui.available_width() - 2. * inset;
+        let compact_usage =
+            tray_width < 540. * theme.text_scale && self.product.usage.output_speed.is_some();
+        let tray_padding = if tray_width < 360. { 0 } else { 1 };
         let tray = theme
             .background
             .mix(theme.foreground, if theme.is_dark() { 0.05 } else { 0.035 });
@@ -2424,14 +2554,15 @@ impl Conversation {
             .rounded(18)
             .gap(0)
             .children(|ui| {
-                ui.column()
+                let (_, card) = ui
+                    .column()
                     .w_fill()
                     .disabled(creating)
                     .border(1, edge)
                     .rounded(16)
                     .bg(theme.surface)
                     .gap(0)
-                    .children(|ui| {
+                    .children_with_response(|ui| {
                         if has_replies {
                             ui.column()
                                 .w_fill()
@@ -2819,6 +2950,15 @@ impl Conversation {
                                 });
                             });
                     });
+                // Child controls handle their own hits. The card receives only the empty
+                // space around the editor, including padding below a single line.
+                if card.clicked()
+                    && !creating
+                    && let Some(input) = composer_input
+                {
+                    ui.focus(&input);
+                    self.product.composer_focused = true;
+                }
                 // Where the conversation runs on the left, what it uses on the right; the first
                 // icon lines up with the card's add button.
                 ui.row()
@@ -2827,13 +2967,13 @@ impl Conversation {
                     .px(8)
                     .pt(2)
                     .pb(3)
-                    .gap(12)
+                    .gap(if compact_usage { 4 } else { 12 })
                     .items_center()
                     .children(|ui| {
                         self.place_controls(ui, selected.is_empty());
                         self.usage_footer(ui);
                         if !selected.is_empty() {
-                            self.usage_button(ui);
+                            self.usage_button(ui, compact_usage);
                         }
                     });
             });
@@ -3560,13 +3700,8 @@ impl Conversation {
             .filter(|(used, window)| *used > 0 && *window > 0);
         let show_limits = prefs["composerShowLimits"] != false && !limits.is_empty();
         let show_context = prefs["composerShowContext"] != false && context.is_some();
-        if !show_limits
-            && !show_context
-            && usage
-                .output_speed
-                .and_then(|speed| speed.per_second())
-                .is_none()
-        {
+        let speed = usage.output_speed.and_then(|s| Some((s, s.per_second()?)));
+        if !show_limits && !show_context && speed.is_none() {
             return;
         }
         let palette = assets::current_palette();
@@ -3663,29 +3798,8 @@ impl Conversation {
                     &details,
                 );
             }
-            if let Some((speed, rate)) = usage
-                .output_speed
-                .and_then(|speed| Some((speed, speed.per_second()?)))
-            {
-                let hint = match speed.basis {
-                    Some(arco_proto::OutputSpeedBasis::CounterWindow) => "composer.speedCounter",
-                    Some(arco_proto::OutputSpeedBasis::TurnAverage) => "composer.speedTurn",
-                    None if speed.approximate => "composer.speedApprox",
-                    None => "composer.speedStreamed",
-                };
-                let label = format!(
-                    "{}{rate:.1} tok/s",
-                    if speed.approximate { "≈" } else { "" }
-                );
-                let label = if speed.basis == Some(arco_proto::OutputSpeedBasis::TurnAverage) {
-                    assets::t("composer.speedAverage").replace("{value}", &label)
-                } else {
-                    label
-                };
-                ui.text(label)
-                    .text_size(12.)
-                    .muted()
-                    .tooltip(assets::t(hint));
+            if let Some((speed, rate)) = speed {
+                speed_meter(ui, speed, rate, assets::language(prefs).starts_with("zh"));
             }
         });
         if let Some(used) = changed {
@@ -3737,42 +3851,155 @@ impl Conversation {
             }
         }
     }
-    fn queued(&mut self, ui: &mut Ui<'_>) {
+    fn queued(&mut self, ui: &mut Ui<'_>, inset: f32) {
         if self.product.queue.is_empty() {
             return;
         }
         let queue = std::mem::take(&mut self.product.queue);
-        // A long queue scrolls in a band of its own instead of pushing the message out of view.
-        ui.scroll().w_fill().max_h(176).gap(0).children(|ui| {
-            for message in &queue {
-                self.queued_row(ui, message);
-            }
-        });
+        let can_steer = self.product.thread.is_some()
+            && self
+                .composer_agent()
+                .is_some_and(|a| a.capabilities.mid_turn_input);
+        let theme = ui.theme();
+        // Use the same column as the editor, including in split and wide conversations.
+        ui.column()
+            .w_fill()
+            .mx(inset)
+            .rounded(14)
+            .border(1, theme.border)
+            .bg(theme.background.mix(theme.foreground, 0.025))
+            .clip_children()
+            .children(|ui| {
+                ui.scroll().w_fill().max_h(176).gap(0).children(|ui| {
+                    for (i, message) in queue.iter().enumerate() {
+                        if i > 0 {
+                            ui.column()
+                                .w_fill()
+                                .mx(12)
+                                .h(1)
+                                .bg(theme.border)
+                                .children(|_| {});
+                        }
+                        ui.key(&message.id, |ui| self.queued_row(ui, message, can_steer));
+                    }
+                });
+            });
         self.product.queue = queue;
     }
-    fn queued_row(&mut self, ui: &mut Ui<'_>, message: &arco_proto::QueuedMessage) {
-        ui.row().w_fill().px(16).gap(8).items_center().children(|ui| {
-                let text=message.content.iter().filter_map(|c|if let ContentBlock::Text{text}=c{Some(text.as_str())}else{None}).collect::<Vec<_>>().join("\n");
-                let attached = attachment_summary(&message.content);
-                if text.trim().is_empty() {
-                    ui.text(attached.as_deref().unwrap_or_default()).w_fill().text_sm().truncate();
-                } else {
-                    ui.text(&text).w_fill().text_sm().line_clamp(2);
-                    if let Some(attached) = &attached {
-                        let font = cpui::Font::ui(ui.theme().text_size(11.));
-                        let width = (ui.font_system().measure(font, attached).ceil() + 1.).min(160.);
-                        ui.text(attached).text_size(11.).muted().w(width).truncate();
+
+    fn queued_row(
+        &mut self,
+        ui: &mut Ui<'_>,
+        message: &arco_proto::QueuedMessage,
+        can_steer: bool,
+    ) {
+        let mut parts = message.content.iter().filter_map(|c| match c {
+            ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        });
+        let mut text = std::borrow::Cow::Borrowed(parts.next().unwrap_or_default());
+        for part in parts {
+            let text = text.to_mut();
+            text.push('\n');
+            text.push_str(part);
+        }
+        let attached = attachment_summary(&message.content);
+        let editing = self.product.pending.values().any(|pending| {
+            matches!(pending, Pending::EditQueue {thread, queue_id, ..}
+                if thread == &self.selected && queue_id == &message.id)
+        });
+        let theme = ui.theme();
+        let compact = ui.available_width() < 480. * theme.text_scale;
+        ui.row()
+            .w_fill()
+            .pl(14)
+            .pr(8)
+            .py(8)
+            .gap(10)
+            .items_center()
+            .children(|ui| {
+                let label = assets::t("composer.queued");
+                let icon = assets::icon_color_at(ui, "layers", false, theme.muted_foreground, 15.);
+                ui.image(&icon).size(15, 15).aria_label(label);
+                if !compact {
+                    ui.text(label).text_size(12.).muted();
+                }
+                ui.column().w_fill().gap(2).children(|ui| {
+                    let empty = text.trim().is_empty();
+                    let preview = if empty {
+                        attached.as_deref().unwrap_or_default()
+                    } else {
+                        text.as_ref()
+                    };
+                    ui.text(preview)
+                        .w_fill()
+                        .text_size(14.)
+                        .line_height(21.)
+                        .line_clamp(2);
+                    if !empty && let Some(attached) = &attached {
+                        ui.text(attached).text_size(12.).muted().w_fill().truncate();
                     }
-                }
-                let editing=self.product.pending.values().any(|pending|matches!(pending,Pending::EditQueue{thread,queue_id,..} if thread==&self.selected&&queue_id==&message.id));
-                if ui.button(crate::assets::t("composer.editQueued")).ghost().small().disabled(editing).clicked(){
-                    if message.content.iter().any(|part|matches!(part,ContentBlock::Image{data,..} if data.as_ref().is_none_or(|data|data.is_empty()))){self.status=assets::t("composer.editQueuedImageUnavailable").to_owned();}
-                    else{self.rpc("threads.editQueued",json!({"threadId":self.selected,"queueId":message.id}),Pending::EditQueue{thread:self.selected.clone(),queue_id:message.id.clone(),content:message.content.clone()});let owner=self.selected.clone();self.mark_draft(&owner);}
-                }
-                if assets::button(ui,"x",crate::assets::t("composer.cancelQueued")){self.action("threads.cancelQueued",json!({"threadId":self.selected,"queueId":message.id}));}
-                if self.product.thread.as_ref().and_then(|thread|self.product.agents.iter().find(|agent|agent.id==thread.agent_id)).is_some_and(|agent|agent.capabilities.mid_turn_input)&&ui.button(crate::assets::t("composer.steer")).ghost().small().clicked(){self.action("threads.steerQueued",json!({"threadId":self.selected,"queueId":message.id}));}
+                });
+                ui.row()
+                    .gap(2)
+                    .items_center()
+                    .disabled(editing)
+                    .children(|ui| {
+                        self.queue_actions(ui, message, can_steer, compact);
+                    });
             });
     }
+
+    fn queue_actions(
+        &mut self,
+        ui: &mut Ui<'_>,
+        message: &arco_proto::QueuedMessage,
+        can_steer: bool,
+        compact: bool,
+    ) {
+        let params = |thread: &str| json!({"threadId": thread, "queueId": message.id});
+        if assets::button(ui, "pencil", assets::t("composer.editQueued")) {
+            if message.content.iter().any(|part| {
+                matches!(part, ContentBlock::Image { data, .. } if data.as_ref().is_none_or(String::is_empty))
+            }) {
+                self.status = assets::t("composer.editQueuedImageUnavailable").to_owned();
+            } else {
+                let owner = self.selected.clone();
+                self.rpc(
+                    "threads.editQueued",
+                    params(&self.selected),
+                    Pending::EditQueue {
+                        thread: owner.clone(),
+                        queue_id: message.id.clone(),
+                        content: message.content.clone(),
+                    },
+                );
+                self.mark_draft(&owner);
+            }
+        }
+        if assets::button(ui, "x", assets::t("composer.cancelQueued")) {
+            self.action("threads.cancelQueued", params(&self.selected));
+        }
+        if can_steer {
+            let label = assets::t("composer.steer");
+            let mut tint = composer_style::controls(ui);
+            tint.foreground = tint.accent;
+            tint.font_size_sm = 13.;
+            let icon = assets::icon_color_at(ui, "arrow-up", false, tint.accent, 14.);
+            let send = ui.with_theme(tint, |ui| {
+                let button = ui.button(label).icon(&icon).icon_size(14.).small().ghost();
+                if compact {
+                    button.icon_only().tooltip(label).clicked()
+                } else {
+                    button.clicked()
+                }
+            });
+            if send {
+                self.action("threads.steerQueued", params(&self.selected));
+            }
+        }
+    }
+
     /// The agent the composer sends to: the open conversation's, else the new one's.
     pub(crate) fn composer_agent(&self) -> Option<&arco_proto::AgentInfo> {
         let agent = self

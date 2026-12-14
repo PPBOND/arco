@@ -8,21 +8,30 @@ of output when the native agent includes them in its output counter.
 There are two explicit measurement bases:
 
 - `counterWindow`: the change between two native cumulative output counters,
-  divided by the time between their observations within one model message.
+  divided by the time between their observations in the same message or turn.
   Claude's `message_start` supplies the explicit initial counter; the final
   increasing `message_delta` supplies the endpoint. The whole initial counter
   is subtracted. Duplicate counts and a delayed `message_stop` do not extend
   that window. This is a counter-delivery rate, not an engine decode benchmark
   or a measurement starting at the first visible character.
+  Codex uses the known pre-turn counter and request time when available.
+  A fresh thread starts at zero. Without a baseline, such as after resuming,
+  the first report starts the window and only later increases count.
+  A successful turn without a baseline keeps its last measured window.
 - `turnAverage`: the change in native cumulative thread output between a known
   pre-turn baseline and that turn's final usage, divided by the complete observed
   turn time. Codex does not provide an aligned first-chunk token count, so this
   includes waiting, prompt processing and tool execution. A late same-turn usage
   receipt can correct the count while the completion timestamp stays fixed.
-  Unknown baselines, counter resets and interrupted/failed turns hide the value.
+  Unknown baselines prevent a whole-turn average. Counter resets and interrupted
+  or failed turns clear both measurements.
 
-Both are marked approximate because they use client-observed monotonic time,
-not raw engine token timestamps. Time and count belong to the same message/turn.
+When reopening Codex history, Arco can recover a turn average from a matching
+recorded start and completion, cumulative output delta and native duration.
+Missing or inconsistent measurements leave the rate unavailable.
+
+Both bases are approximate. Live observations use client monotonic time.
+Restored averages use the recorded duration in milliseconds. Time and count belong to the same message/turn.
 Completed native identities reject replay. Foreign receipts cannot overwrite a
 new turn's baseline; if they make its baseline uncertain, its rate is hidden.
 Starting new work clears the previous displayed value and emits the change.

@@ -437,10 +437,25 @@ pub(crate) fn settings_icon(ui: &Ui<'_>, name: &str, tint: u32, size: f32) -> Bi
     cached_icon(ui, name, IconKind::Settings, Color::hex(tint), size)
 }
 
-/// The footer is rendered with every streamed frame. Keep the last chart
-/// bitmap directly so the closed control never constructs an owned icon key.
+// Keep a separate last bitmap for each footer icon. Streaming frames with both
+// visible should never alternate cache keys or allocate icon names.
+type FooterIcon = RefCell<Option<([u32; 5], Bitmap)>>;
+
 pub(crate) fn usage_icon(ui: &Ui<'_>) -> Bitmap {
-    thread_local! {static CHART: RefCell<Option<([u32;5],Bitmap)>>=const {RefCell::new(None)};}
+    thread_local! { static CHART: FooterIcon = const {RefCell::new(None)}; }
+    footer_icon(ui, &CHART, "usage-chart")
+}
+
+pub(crate) fn speed_icon(ui: &Ui<'_>) -> Bitmap {
+    thread_local! { static SPEED: FooterIcon = const {RefCell::new(None)}; }
+    footer_icon(ui, &SPEED, "output-speed")
+}
+
+fn footer_icon(
+    ui: &Ui<'_>,
+    cache: &'static std::thread::LocalKey<FooterIcon>,
+    name: &str,
+) -> Bitmap {
     let color = ui.theme().muted_foreground;
     let key = [
         color.r,
@@ -450,13 +465,13 @@ pub(crate) fn usage_icon(ui: &Ui<'_>) -> Bitmap {
         ui.scale_factor() * ui.zoom(),
     ]
     .map(f32::to_bits);
-    CHART.with_borrow_mut(|slot| {
+    cache.with_borrow_mut(|slot| {
         if let Some((last, image)) = slot
             && *last == key
         {
             return image.clone();
         }
-        let image = icon_color_at(ui, "usage-chart", false, color, 16.);
+        let image = icon_color_at(ui, name, false, color, 16.);
         *slot = Some((key, image.clone()));
         image
     })
@@ -514,6 +529,8 @@ fn cached_icon(ui: &Ui<'_>, name: &str, kind: IconKind, color: Color, size: f32)
             .or_insert_with(|| {
                 let source = if matches!(kind, IconKind::Agent | IconKind::SidebarAgent) {
                     product()["agents"][name][if dark { "dark" } else { "light" }].as_str()
+                } else if name == "output-speed" {
+                    Some(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M4 19a10 10 0 1 1 16 0H4Z" stroke-linejoin="round"/><path d="M12 5v1.5M5.8 9l1.3.8M12 14l5-5"/><circle cx="12" cy="14" r="1" fill="currentColor"/></svg>"#)
                 } else if name == "usage-chart" {
                     Some(r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 4v14a2 2 0 0 0 2 2h16M8 15v-4m5 4V4m5 11V8"/></svg>"#)
                 } else if name == "project-folder" {

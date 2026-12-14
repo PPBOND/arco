@@ -100,7 +100,12 @@ pub(crate) fn is_running(status: ToolStatus, ordinal: u64, cutoff: Option<u64>) 
     status == ToolStatus::InProgress && cutoff.is_none_or(|end| ordinal > end)
 }
 impl Tools<'_> {
-    pub fn show(&mut self, ui: &mut Ui<'_>, ordinal: u64) -> Option<Rc<RefCell<Picture>>> {
+    pub fn show(
+        &mut self,
+        ui: &mut Ui<'_>,
+        ordinal: u64,
+        projection: &crate::work_projection::Projection,
+    ) -> Option<Rc<RefCell<Picture>>> {
         let at = self
             .rows
             .binary_search_by(|(order, _)| order.cmp(&ordinal))
@@ -124,11 +129,29 @@ impl Tools<'_> {
         let failed = tool.call.status == ToolStatus::Failed;
         let running = is_running(tool.call.status, ordinal, self.unobserved_before);
         let danger = assets::color(&assets::current_palette()["errorForeground"]);
+        let command = tool.call.kind == ToolKind::Execute;
         let expandable = !tool.call.content.is_empty()
             || tool.call.input.is_some()
-            || tool.call.output.is_some();
+            || tool.call.output.is_some()
+            || (command && !tool.call.title.is_empty());
         let summary = tool.summary();
-        let mut hint = tool.call.title.clone();
+        let numbered;
+        let caption = if command {
+            let label = assets::t("custom.command");
+            if let Some(n) = projection.command_number(ordinal) {
+                numbered = format!("{label} {n}");
+                &numbered
+            } else {
+                label
+            }
+        } else {
+            tool.caption()
+        };
+        let mut hint = if command {
+            caption.to_owned()
+        } else {
+            tool.call.title.clone()
+        };
         if running {
             hint.push_str(" · ");
             hint.push_str(assets::t("status.running"));
@@ -161,7 +184,6 @@ impl Tools<'_> {
             }
             _ => {}
         }
-        let caption = tool.caption();
         let response = crate::work_header::Header {
             hint: Some(&hint),
             name: &tool.call.title,
@@ -172,17 +194,15 @@ impl Tools<'_> {
             expanded: expandable.then_some(state.expanded),
             clock: tool.clock.as_deref(),
         }
-        .show(
+        .tool(
             ui,
+            command,
             |ui| {
+                let ink = ui.theme().foreground.mix(ui.theme().background, 0.16);
                 ui.text(caption)
                     .text_size(14.)
-                    .line_height(22.75)
-                    .text_color(if failed {
-                        danger
-                    } else {
-                        crate::work_header::token("secondaryLabel")
-                    })
+                    .line_height(21.)
+                    .text_color(if failed { danger } else { ink })
                     .w_fill()
                     .truncate();
             },
@@ -200,6 +220,16 @@ impl Tools<'_> {
                     .tabular_nums(true);
                 }
                 match tool.call.status {
+                    ToolStatus::Completed if command => {
+                        let scale = ui.theme().text_scale;
+                        let color = crate::work_header::token("successForeground");
+                        let check = assets::icon_color_at(ui, "check", false, color, 14. * scale);
+                        ui.image(&check).size(14. * scale, 14. * scale);
+                        ui.text(assets::t("notify.finished")).text_size(12.).muted();
+                    }
+                    ToolStatus::InProgress if running && command => {
+                        ui.text(assets::t("status.running")).text_size(12.).muted();
+                    }
                     ToolStatus::Pending => {
                         ui.text(assets::t("item.pending"))
                             .text_size(12.)
@@ -247,11 +277,21 @@ impl Tools<'_> {
         if state.expanded && expandable {
             ui.column()
                 .w_fill()
-                .pl(28)
+                .pl(if command {
+                    0
+                } else {
+                    28
+                })
                 .pt(4)
                 .pb(6)
                 .gap(8)
                 .children(|ui| {
+                    // Some providers send only a title and output. Keep the script available
+                    // on demand even when they omit the terminal command field.
+                    if command && !tool.call.title.is_empty() && !tool.call.content.iter().any(|part|
+                        matches!(part, ToolContent::Terminal {command: Some(text), ..} if !text.is_empty())) {
+                        ui.text(&tool.call.title).mono().text_size(13.).line_height(21.).w_fill().selectable();
+                    }
                     let result = body(
                         ui,
                         tool,

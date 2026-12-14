@@ -213,7 +213,10 @@ impl View<'_> {
                         return None;
                     }
                     if matches!(row.block, Block::Tool(_)) {
-                        return self.tools.show(ui, row.ordinal).map(PaintAction::Picture);
+                        return self
+                            .tools
+                            .show(ui, row.ordinal, self.projection)
+                            .map(PaintAction::Picture);
                     }
                     if matches!(row.block, Block::Thought(_)) {
                         self.thought_rows
@@ -412,6 +415,12 @@ impl View<'_> {
             )
         };
         match (work(previous, previous_block), work(current, current_block)) {
+            (true, true)
+                if matches!(current_block.content(), Block::Tool(_))
+                    || matches!(previous_block.content(), Block::Tool(_)) =>
+            {
+                6.
+            }
             (true, true) => 0.,
             (true, _) | (_, true) => 8.,
             _ => 16.,

@@ -823,10 +823,7 @@ fn output_speed_footer_uses_the_precise_window_and_describes_its_basis() {
         let label = tree
             .nodes
             .iter()
-            .find(|(_, n)| {
-                n.value().is_some_and(|text| text.contains("≈50.0 tok/s"))
-                    || n.label().is_some_and(|text| text.contains("≈50.0 tok/s"))
-            })
+            .find(|(_, n)| n.value() == Some("50.0 t/s") || n.label() == Some("50.0 t/s"))
             .expect("microsecond counter rate")
             .1
             .clone();

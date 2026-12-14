@@ -658,6 +658,17 @@ impl Projection {
             preamble: record.agent && record.folded,
         })
     }
+    pub(crate) fn last_work(&self) -> Option<u64> {
+        self.records.total().work
+    }
+
+    // Count only commands in this work group, even when earlier rows are offscreen.
+    pub fn command_number(&self, ordinal: u64) -> Option<usize> {
+        let (start, span) = self.spans.floor(ordinal)?;
+        (span.header() && span.expanded && span.stats.commands > 1)
+            .then(|| self.records.range(start, ordinal).commands)
+    }
+
     pub fn position(&self, ordinal: u64, part: usize) -> usize {
         let Some((start, span)) = self.spans.floor(ordinal) else {
             return 0;
@@ -1608,6 +1619,210 @@ mod render_tests {
         assert!(d.app.0.find_reveal.is_none());
         assert!(!d.app.0.loading);
     }
+    #[test]
+    fn queued_messages_and_expanded_commands_fit_the_conversation_column() {
+        use crate::{assets, test_driver::Driver};
+        use arco_proto::{ContentBlock, QueuedMessage, ToolContent};
+        struct Pane(crate::Conversation);
+        impl App for Pane {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                assets::set_current(&self.0.product.prefs, ui.theme().is_dark());
+                ui.column().fill().children(|ui| self.0.conversation(ui));
+            }
+        }
+        let commands = [
+            r#"$ErrorActionPreference = 'Stop'; $installRoot = [IO.Path]::GetFullPath((Join-Path $env:LOCALAPPDATA "Arco\bin"))"#,
+            r#"$ErrorActionPreference = 'Stop'; Get-ChildItem -Path $installRoot -Filter "arco*.exe""#,
+        ];
+        for (width, dark, name) in [
+            (1152., false, "queue-light"),
+            (880., true, "queue-dark"),
+            (390., false, "queue-narrow"),
+        ] {
+            let mut app = crate::render_tests::conversation_fixture();
+            app.timeline = Default::default();
+            app.snapshot_ready = true;
+            app.product.connected = true;
+            app.product.prefs["theme"] = json!(if dark { "dark" } else { "light" });
+            app.product.usage.output_speed = Some(arco_proto::OutputSpeed {
+                tokens: 640,
+                ms: 10000,
+                approximate: true,
+                basis: Some(arco_proto::OutputSpeedBasis::TurnAverage),
+                elapsed_micros: None,
+            });
+            app.product.usage.last_turn = Some(arco_proto::TokenUsage {
+                input: Some(12000),
+                context_window: Some(100000),
+                ..Default::default()
+            });
+            app.product.agents.push(serde_json::from_value(json!({"id":"codex","name":"Codex","kind":"codex","installed":true,"auth":{"state":"ok","methods":[]},"capabilities":{"imageInput":true,"midTurnInput":true,"resume":true,"listSessions":true}})).unwrap());
+            for (i, command) in commands.iter().enumerate() {
+                let mut step = tool(1 + i as u64);
+                let ItemKind::ToolCall(call) = &mut step.kind else {
+                    unreachable!()
+                };
+                call.title = command.to_string();
+                call.content.push(ToolContent::Terminal {
+                    command: Some(command.to_string()),
+                    cwd: None,
+                    output: "Arco.exe\n".into(),
+                    output_deferred: None,
+                    exit_code: Some(0),
+                });
+                app.timeline.set(step);
+            }
+            app.timeline.set(item(
+                3,
+                ItemKind::AgentMessage {
+                    text: "已找到桌面安装目录，正在核对程序路径。".into(),
+                    streaming: false,
+                },
+            ));
+            app.product.queue.push(QueuedMessage {
+                id: "queue-one".into(),
+                content: vec![ContentBlock::Text {
+                    text: "还有上下文都给我配置为 1m，950k 再压缩".into(),
+                }],
+            });
+            if width < 900. {
+                app.product.queue.push(QueuedMessage {
+                    id: "queue-two".into(),
+                    content: vec![
+                        ContentBlock::Text {
+                            text: "检查日志并保留完整的配置文件和安装记录。".repeat(5),
+                        },
+                        ContentBlock::File {
+                            name: None,
+                            path: "C:/work/logs/install.log".into(),
+                        },
+                    ],
+                });
+            }
+            let (backend, mut recorded) = crate::backend::Backend::recording();
+            app.backend = Some(backend);
+            let height = if width < 480. { 850. } else { 620. };
+            let mut d = Driver {
+                r: cpui::Offscreen::with_fonts(
+                    width,
+                    height,
+                    1.,
+                    &assets::fonts(&app.product.prefs),
+                )
+                .unwrap(),
+                ctx: cpui::Context::new(cpui::Theme {
+                    motion: 0.,
+                    ..assets::theme(&app.product.prefs, dark)
+                }),
+                app: Pane(app),
+            };
+            for _ in 0..4 {
+                d.frame();
+            }
+            let label = "已执行 2 步 · 运行 2 条命令";
+            d.click(Role::Button, label);
+            for _ in 0..4 {
+                d.frame();
+            }
+            crate::render_tests::save(&d.r, name);
+            let nodes = d.nodes();
+            let speed = d.node(Role::Button, "64.0 t/s").bounds().unwrap();
+            assert!(
+                speed.height() <= 28. && speed.x1 <= width as f64,
+                "{speed:?}"
+            );
+            for (command, label) in commands.iter().zip(["命令 1", "命令 2"]) {
+                let button = d.node(Role::Button, command);
+                assert!(
+                    button
+                        .description()
+                        .is_some_and(|tip| tip.starts_with(label))
+                );
+            }
+            assert!(!nodes.iter().any(|(_, n)| {
+                n.role() != Role::Button
+                    && n.value()
+                        .or_else(|| n.label())
+                        .is_some_and(|v| v.contains("$installRoot"))
+            }));
+            let [first, second] = commands.map(|c| d.node(Role::Button, c).bounds().unwrap());
+            assert!(
+                first.height() >= 36. && second.y0 - first.y1 >= 4.,
+                "{first:?}, {second:?}"
+            );
+            let edit = d.node(Role::Button, "退回编辑").bounds().unwrap();
+            let steer = d.node(Role::Button, "引导").bounds().unwrap();
+            let inset = ((width - 736.) * 0.5).max(20.) as f64;
+            assert!(
+                edit.x1 < steer.x0 && steer.x1 <= width as f64 - inset,
+                "{edit:?} {steer:?}"
+            );
+            assert!(second.x0 >= inset && second.x1 <= width as f64 - inset);
+            d.click(Role::Button, commands[0]);
+            for _ in 0..4 {
+                d.frame();
+            }
+            crate::render_tests::save(&d.r, &format!("{name}-detail"));
+            assert_eq!(d.node(Role::Button, commands[0]).is_expanded(), Some(true));
+            assert!(
+                d.nodes()
+                    .iter()
+                    .any(|(_, n)| n.value() == Some(commands[0]))
+            );
+            if width == 1152. {
+                d.ctx.input.pointer = Some((
+                    ((speed.x0 + speed.x1) * 0.5) as f32,
+                    ((speed.y0 + speed.y1) * 0.5) as f32,
+                ));
+                d.frame();
+                std::thread::sleep(std::time::Duration::from_millis(550));
+            } else {
+                d.click(Role::Button, "64.0 t/s");
+            }
+            for _ in 0..4 {
+                d.frame();
+            }
+            crate::render_tests::save(&d.r, &format!("{name}-speed"));
+            let details = d.nodes();
+            for text in ["640 tokens", "10.00 s"] {
+                let bounds = details
+                    .iter()
+                    .find_map(|(_, n)| {
+                        (n.value() == Some(text) || n.label() == Some(text))
+                            .then(|| n.bounds())
+                            .flatten()
+                    })
+                    .expect(text);
+                assert!(bounds.x0 >= 0. && bounds.x1 <= width as f64 && bounds.y1 < speed.y0);
+            }
+            d.ctx.input.pointer = None;
+            if width != 1152. {
+                d.click(Role::Button, "64.0 t/s");
+            }
+            for _ in 0..4 {
+                d.frame();
+            }
+            for (button, method) in [
+                ("引导", "threads.steerQueued"),
+                ("取消", "threads.cancelQueued"),
+                ("退回编辑", "threads.editQueued"),
+            ] {
+                d.click(Role::Button, button);
+                let mut sent = false;
+                while let Ok(command) = recorded.try_recv() {
+                    if let crate::backend::Command::Rpc(_, name, params) = command
+                        && name == method
+                    {
+                        assert_eq!(params["queueId"], "queue-one");
+                        assert_eq!(params["threadId"], d.app.0.selected);
+                        sent = true;
+                    }
+                }
+                assert!(sent, "missing {method}");
+            }
+        }
+    }
+
     #[test]
     fn expanded_work_groups_keep_a_virtual_window_and_fit_large_text() {
         let mut f = fixture();

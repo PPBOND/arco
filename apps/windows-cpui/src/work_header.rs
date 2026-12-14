@@ -16,6 +16,14 @@ pub(crate) struct Header<'a> {
     pub expanded: Option<bool>,
     pub clock: Option<&'a str>,
 }
+#[derive(Clone, Copy, PartialEq)]
+enum Style {
+    Plain,
+    Summary,
+    Tool,
+    Command,
+}
+
 impl Header<'_> {
     pub fn show(
         self,
@@ -23,26 +31,56 @@ impl Header<'_> {
         label: impl FnOnce(&mut Ui<'_>),
         trailing: impl FnOnce(&mut Ui<'_>),
     ) -> Response {
-        self.render(ui, label, trailing, false)
+        self.render(ui, label, trailing, Style::Plain)
+    }
+    pub fn tool(
+        self,
+        ui: &mut Ui<'_>,
+        command: bool,
+        label: impl FnOnce(&mut Ui<'_>),
+        trailing: impl FnOnce(&mut Ui<'_>),
+    ) -> Response {
+        self.render(
+            ui,
+            label,
+            trailing,
+            if command { Style::Command } else { Style::Tool },
+        )
     }
     pub fn summary(self, ui: &mut Ui<'_>, label: impl FnOnce(&mut Ui<'_>)) -> Response {
-        self.render(ui, label, |_| {}, true)
+        self.render(ui, label, |_| {}, Style::Summary)
     }
     fn render(
         self,
         ui: &mut Ui<'_>,
         label: impl FnOnce(&mut Ui<'_>),
         trailing: impl FnOnce(&mut Ui<'_>),
-        summary: bool,
+        style: Style,
     ) -> Response {
-        let scale = ui.theme().text_scale;
+        let summary = style == Style::Summary;
+        let tool = matches!(style, Style::Tool | Style::Command);
+        let theme = ui.theme();
+        let scale = theme.text_scale;
         let wide = ui.window_size().0 >= 640.;
         let mut label_width = None;
         let response = ui.disclosure_row(self.name, self.expanded, |ui, response| {
             ui.row()
                 .w_fill()
-                .min_h(24. * scale)
-                .gap(6)
+                .min_h(if tool { 38. } else { 24. } * scale)
+                .when(tool, |row| {
+                    let emphasis = if response.hovered() || response.focused() {
+                        0.085
+                    } else if self.expanded == Some(true) {
+                        0.065
+                    } else {
+                        0.035
+                    };
+                    row.px(9)
+                        .py(6)
+                        .rounded(9)
+                        .bg(theme.background.mix(theme.foreground, emphasis))
+                })
+                .gap(if tool { 8 } else { 6 })
                 .items_center()
                 .children(|ui| {
                     let disclosure = |ui: &mut Ui<'_>| {
@@ -91,6 +129,9 @@ impl Header<'_> {
                         });
                     ui.column().w_fill().children(|ui| {
                         label(ui);
+                        if style == Style::Command {
+                            return;
+                        }
                         // A hit-testable column would capture presses intended for the disclosure.
                         let strip = ui.canvas(cpui::Sizing::FILL, 0).pointer_events_none();
                         label_width = Some(strip.paint(|_| {}).rect().w);
@@ -118,12 +159,18 @@ impl Header<'_> {
             Some(clock) => std::borrow::Cow::Owned(format!("{hint} · {clock}")),
             None => std::borrow::Cow::Borrowed(hint),
         };
-        // A tooltip that repeats a label in full is noise; it shows only what the row cuts off or
-        // abbreviates, such as the later lines of a command.
+        // Command titles can contain entire scripts. Keep them accessible without
+        // reintroducing the preview as a tooltip or measuring the script on hover.
+        if style == Style::Command {
+            ui.aria_description(&response, tip);
+            return response;
+        }
         let font = cpui::Font::ui(ui.theme().text_size(14.));
-        let cut = label_width.is_none_or(|w| ui.font_system().measure(font, self.shown) > w + 0.5);
         let abbreviated = self.shown != self.name && !self.shown.contains(self.name);
-        if cut || abbreviated || (self.clock.is_some() && !wide) {
+        if abbreviated
+            || (self.clock.is_some() && !wide)
+            || label_width.is_none_or(|w| ui.font_system().measure(font, self.shown) > w + 0.5)
+        {
             ui.tooltip(&response, tip);
         } else {
             ui.aria_description(&response, tip);
