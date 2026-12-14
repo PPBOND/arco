@@ -1880,7 +1880,9 @@ mod tests {
 
     #[test]
     fn inline_preview_requires_a_workspace_raster_file() {
-        let root = tempfile::tempdir().unwrap();
+        // macOS spells the system temp directory through /var, a symlink.
+        // Only the explicit link inside this fixture should fail O_NOFOLLOW.
+        let root = tempfile::tempdir_in(files::normalize(&std::env::temp_dir())).unwrap();
         fs::write(root.path().join("diagram.png"), b"\x89PNG\r\n\x1a\ndata").unwrap();
         assert!(matches!(
             read_inline_image(root.path(), "diagram.png").unwrap(),
@@ -2153,8 +2155,9 @@ mod tests {
 
     /// A repository at `<temp>/<name>` on branch `main` whose commits carry the given dates.
     fn dated_repo(parent: &Path, name: &str) -> (PathBuf, impl Fn(&[&str], i64) -> String) {
-        let root = files::normalize(&parent.join(name));
+        let root = parent.join(name);
         fs::create_dir(&root).unwrap();
+        let root = files::normalize(&root);
         let cwd = root.clone();
         let git = move |args: &[&str], date: i64| {
             let date = format!("@{date} +0000");
@@ -2213,7 +2216,7 @@ mod tests {
 
     #[tokio::test]
     async fn new_worktrees_start_detached_at_their_base_and_failures_leave_nothing() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = tempfile::tempdir_in(files::normalize(&std::env::temp_dir())).unwrap();
         let (root, git) = dated_repo(temp.path(), "my repo");
         let slots = files::normalize(&temp.path().join("slots"));
         fs::create_dir(&slots).unwrap();
