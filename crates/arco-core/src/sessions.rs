@@ -294,6 +294,21 @@ pub(crate) fn is_active_summary(thread: &ThreadSummary) -> bool {
     ) || (thread.status == ThreadStatus::Error && thread.unseen_failure_id.is_some())
 }
 
+/// A snapshot for explicit desktop quit. Never include command lines, message
+/// bodies, credentials or paths in process descriptions.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ExitWork {
+    Running(String),
+    AwaitingInput(String),
+    Queued(String, usize),
+    SideQuestions(String, usize),
+    Background {
+        agent: String,
+        pid: Option<u32>,
+        count: Option<usize>,
+    },
+}
+
 #[derive(Default)]
 pub(crate) struct Sessions(Mutex<HashMap<String, Arc<Thread>>>);
 
@@ -468,6 +483,32 @@ impl Sessions {
                 || thread.route_gate.try_write().is_err()
                 || thread.operations.try_lock().is_err()
         })
+    }
+
+    pub(crate) fn exit_work(&self) -> Vec<ExitWork> {
+        let mut work = Vec::new();
+        let mut seen = HashSet::new();
+        for thread in self.snapshot() {
+            let (session, agent) = {
+                let state = thread.state.lock().unwrap();
+                state.collect_exit_work(&mut work);
+                let Some(session) = &state.session else {
+                    continue;
+                };
+                (session.clone(), state.summary.agent_id.clone())
+            };
+            // Codex and ACP can have many sessions attached to the same runtime.
+            // Inspect its job only once, outside all session locks.
+            let pid = session.runtime_pid();
+            if pid.is_some_and(|id| !seen.insert(id)) {
+                continue;
+            }
+            let count = session.exit_background_count();
+            if count != Some(0) {
+                work.push(ExitWork::Background { agent, pid, count });
+            }
+        }
+        work
     }
 
     pub(crate) fn has_active_work(&self) -> bool {
@@ -3620,6 +3661,37 @@ impl Timeline {
         Ok(self.summary.clone())
     }
 
+    fn collect_exit_work(&self, work: &mut Vec<ExitWork>) {
+        let title = || {
+            let title = self.summary.title.trim();
+            let label = if title.is_empty() {
+                &self.summary.agent_id
+            } else {
+                title
+            };
+            label
+                .chars()
+                .take(120)
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .collect()
+        };
+        // A historical request can be unresolved without a runtime that could
+        // answer it. Queued prompts and side questions still need protection.
+        if self.session.is_some() {
+            if !self.pending.is_empty() || self.status == ThreadStatus::AwaitingInput {
+                work.push(ExitWork::AwaitingInput(title()));
+            } else if self.status == ThreadStatus::Running {
+                work.push(ExitWork::Running(title()));
+            }
+        }
+        if !self.queue.is_empty() || self.steering_queue.is_some() {
+            work.push(ExitWork::Queued(title(), self.queue.len().max(1)));
+        }
+        if self.side_questions > 0 {
+            work.push(ExitWork::SideQuestions(title(), self.side_questions));
+        }
+    }
+
     fn can_release_idle(&self, idle: Duration) -> bool {
         !self.has_work() && self.last_activity.elapsed() >= idle
     }
@@ -5319,6 +5391,60 @@ mod tests {
         );
         Sessions::trim(&mut threads, seen + DORMANT_IDLE, &HashSet::new());
         assert!(threads.is_empty());
+    }
+
+    #[test]
+    fn quit_protects_live_turns_until_they_finish() {
+        let sessions = Sessions::default();
+        let thread = dormant("live", 10, Instant::now());
+        sessions
+            .0
+            .lock()
+            .unwrap()
+            .insert("codex:live".into(), thread.clone());
+        {
+            let mut state = thread.state.lock().unwrap();
+            state.session = Some(Arc::new(QuietSession));
+            state.status = ThreadStatus::Running;
+        }
+        assert!(matches!(&sessions.exit_work()[..],[ExitWork::Running(name)] if name == "live"));
+        thread.state.lock().unwrap().status = ThreadStatus::AwaitingInput;
+        assert!(matches!(
+            &sessions.exit_work()[..],
+            [ExitWork::AwaitingInput(_)]
+        ));
+        thread.state.lock().unwrap().status = ThreadStatus::Idle;
+        assert!(sessions.exit_work().is_empty());
+    }
+
+    #[test]
+    fn quit_ignores_detached_history_but_preserves_unsent_work() {
+        let sessions = Sessions::default();
+        let thread = dormant("old", 10, Instant::now());
+        sessions
+            .0
+            .lock()
+            .unwrap()
+            .insert("old".into(), thread.clone());
+        {
+            let mut state = thread.state.lock().unwrap();
+            state.status = ThreadStatus::AwaitingInput;
+            state.pending.insert("stale".into(), 0);
+        }
+        assert!(sessions.exit_work().is_empty());
+        {
+            let mut state = thread.state.lock().unwrap();
+            state.side_questions = 1;
+            state.queue_held = true;
+            state.queue.push_back(QueuedMessage {
+                id: "queued".into(),
+                content: vec![],
+            });
+        }
+        assert!(matches!(
+            &sessions.exit_work()[..],
+            [ExitWork::Queued(_, 1), ExitWork::SideQuestions(_, 1)]
+        ));
     }
 
     #[test]

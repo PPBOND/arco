@@ -219,6 +219,13 @@ impl Peer {
         self.process.begin_user_work();
     }
 
+    pub fn runtime_pid(&self) -> u32 {
+        self.process.id()
+    }
+    pub fn exit_background_count(&self) -> Option<usize> {
+        self.process.exit_background_count(true)
+    }
+
     pub fn background_processes(&self) -> usize {
         self.process.background_processes()
     }

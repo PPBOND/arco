@@ -705,6 +705,14 @@ pub trait Session: Send + Sync + 'static {
     }
     async fn detach(&self);
     fn wire_log(&self) -> Arc<WireLog>;
+    /// Sessions on a shared runtime report the same process tree.
+    fn runtime_pid(&self) -> Option<u32> {
+        None
+    }
+    /// None means the process list could not be verified.
+    fn exit_background_count(&self) -> Option<usize> {
+        Some(self.background_processes())
+    }
     /// Live descendants that appeared after the runtime began processing prompts.
     fn background_processes(&self) -> usize {
         0

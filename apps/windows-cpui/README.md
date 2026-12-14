@@ -27,7 +27,7 @@ The script writes the standalone executable, per-user installer and SHA-256 chec
 
 ### SDK and product assets
 
-[prepare-sdk.mjs](prepare-sdk.mjs) pins [CPUI v0.3.0](https://github.com/DEEIX-AI/cpui/releases/tag/v0.3.0) at commit `6987c46fff839ce23111bcb3754d167e0b4d6978`. It applies the [upstream performance fixes](../../third_party/cpui/upstream-0.3.patch) and [Arco integration](../../third_party/cpui/arco-0.3.patch) in order. The expected tree under `.orchestra/cpui-sdk` is `ffe37c7358506e206806ed2e1b88143f9feb940b`. The SDK includes the CPUI 0.3 test harness for integration tests. The app tests retain their [direct frame driver](src/test_driver.rs) for precise input control.
+[prepare-sdk.mjs](prepare-sdk.mjs) pins [CPUI v0.3.0](https://github.com/DEEIX-AI/cpui/releases/tag/v0.3.0) at commit `6987c46fff839ce23111bcb3754d167e0b4d6978`. It applies the [upstream performance fixes](../../third_party/cpui/upstream-0.3.patch), [Arco integration](../../third_party/cpui/arco-0.3.patch) and [caret painting](../../third_party/cpui/caret-0.3.patch) in order. The expected tree under `.orchestra/cpui-sdk` is `c4553d616bd8330bcefd899ddf03a72be4f7dae1`. The SDK includes the CPUI 0.3 test harness for integration tests. The app tests retain their [direct frame driver](src/test_driver.rs) for precise input control.
 
 A clean, recognized 0.1.4 SDK is moved to a sibling directory ending in `-previous` only after the replacement is verified. Keep this backup for rollback. On a mismatch, preserve the entire modified SDK before preparing a fresh one. To build an older release use a separate checkout with its own preparation script. The [notices](../../third_party/cpui/README.md) describe the patches and licenses.
 

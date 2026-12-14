@@ -537,6 +537,16 @@ mod tests {
         app
     }
     #[test]
+    fn quit_counts_connecting_tabs_but_not_exited_or_empty_tabs() {
+        let mut app = fixture();
+        assert!(!app.ssh.has_sessions());
+        app.ssh.pending = Some(2);
+        assert_eq!(app.ssh.live_titles().collect::<Vec<_>>(), ["same"]);
+        app.ssh.tabs[1].exited = Some(0);
+        assert!(!app.ssh.has_sessions());
+    }
+
+    #[test]
     fn disconnect_dialog_cancel_and_confirm_follow_the_requested_session() {
         struct Prompt(Conversation, bool);
         impl App for Prompt {

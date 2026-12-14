@@ -7,7 +7,7 @@ use std::{
     io,
     mem::{size_of, size_of_val},
     os::windows::{
-        ffi::OsStrExt,
+        ffi::{OsStrExt, OsStringExt},
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
         process::ExitStatusExt,
     },
@@ -33,7 +33,8 @@ use windows_sys::Win32::{
             GetProcessTimes, INFINITE, InitializeProcThreadAttributeList,
             LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcess, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
             PROC_THREAD_ATTRIBUTE_JOB_LIST, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
-            STARTF_USESTDHANDLES, STARTUPINFOEXW, UpdateProcThreadAttribute, WaitForSingleObject,
+            QueryFullProcessImageNameW, STARTF_USESTDHANDLES, STARTUPINFOEXW,
+            UpdateProcThreadAttribute, WaitForSingleObject,
         },
     },
 };
@@ -81,21 +82,30 @@ impl Tree {
             let ids = unsafe { std::slice::from_raw_parts(list.ProcessIdList.as_ptr(), count) };
             return Ok(ids
                 .iter()
-                .map(|&pid| {
+                .filter_map(|&pid| {
                     let pid = pid as u32;
-                    (pid, started_at(pid).unwrap_or(0))
+                    // Job membership can briefly outlive process termination. An access
+                    // failure is not evidence of exit, so keep unknown identities.
+                    live_start(pid).unwrap_or(Some(0)).map(|time| (pid, time))
                 })
                 .collect());
         }
     }
 }
 
-fn started_at(pid: u32) -> Option<u64> {
+fn open_process(pid: u32) -> io::Result<OwnedHandle> {
     let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
     if process.is_null() {
-        return None;
+        return Err(io::Error::last_os_error());
     }
-    let process = unsafe { OwnedHandle::from_raw_handle(process) };
+    Ok(unsafe { OwnedHandle::from_raw_handle(process) })
+}
+
+fn live_start(pid: u32) -> io::Result<Option<u64>> {
+    let process = match open_process(pid) {
+        Err(e) if e.raw_os_error() == Some(87) => return Ok(None), // ERROR_INVALID_PARAMETER: PID no longer exists
+        other => other?,
+    };
     let mut created = FILETIME::default();
     let mut exited = FILETIME::default();
     let mut kernel = FILETIME::default();
@@ -108,9 +118,68 @@ fn started_at(pid: u32) -> Option<u64> {
             &mut kernel,
             &mut user,
         )
+    })?;
+    if exited.dwHighDateTime != 0 || exited.dwLowDateTime != 0 {
+        return Ok(None);
+    }
+    Ok(Some(
+        (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime),
+    ))
+}
+
+fn image_path(pid: u32) -> Option<std::path::PathBuf> {
+    let handle = open_process(pid).ok()?;
+    let mut path = [0u16; 1024];
+    let mut len = path.len() as u32;
+    checked(unsafe {
+        QueryFullProcessImageNameW(handle.as_raw_handle(), 0, path.as_mut_ptr(), &mut len)
     })
     .ok()?;
-    Some((u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
+    Some(OsString::from_wide(&path[..len as usize]).into())
+}
+
+// Only the bundled host next to a live Codex executable in this job is
+// infrastructure. Its children (shells, servers, etc.) are counted independently.
+fn bundled_hosts(paths: &[(u32, std::path::PathBuf)]) -> std::collections::HashSet<u32> {
+    let directories: std::collections::HashSet<_> = paths
+        .iter()
+        .filter(|(_, p)| {
+            p.file_name()
+                .is_some_and(|n| n.eq_ignore_ascii_case("codex.exe"))
+        })
+        .filter_map(|(_, p)| p.parent())
+        .collect();
+    paths
+        .iter()
+        .filter(|(_, p)| {
+            p.file_name()
+                .is_some_and(|n| n.eq_ignore_ascii_case("codex-code-mode-host.exe"))
+                && p.parent().is_some_and(|dir| directories.contains(dir))
+        })
+        .map(|(pid, _)| *pid)
+        .collect()
+}
+
+pub(super) fn exclude_codex_hosts(leader: u32, members: &mut Vec<super::ProcessIdentity>) {
+    let paths: Vec<_> = std::iter::once(leader)
+        .chain(members.iter().map(|m| m.0))
+        .filter_map(|pid| image_path(pid).map(|path| (pid, path)))
+        .collect();
+    let hosts = bundled_hosts(&paths);
+    members.retain(|(pid, _)| !hosts.contains(pid));
+}
+
+#[test]
+fn only_bundled_codex_hosts_are_exempt() {
+    let paths = [
+        (1, "C:/vendor/bin/codex.exe".into()),
+        (2, "C:/vendor/bin/codex-code-mode-host.exe".into()),
+        (3, "C:/work/codex-code-mode-host.exe".into()),
+        (4, "C:/vendor/bin/node.exe".into()),
+        (5, "C:/vendor/bin/pwsh.exe".into()),
+    ];
+    assert_eq!(bundled_hosts(&paths), std::collections::HashSet::from([2]));
+    assert!(bundled_hosts(&paths[1..]).is_empty());
 }
 
 pub(super) struct Spawned<Wait> {

@@ -2523,12 +2523,10 @@ impl Conversation {
                 agent_name
             },
         );
-        // A terminal docked right below has its own rule and header: the composer's usual
-        // breathing room above the window edge would only widen the gap between them.
         #[cfg(windows)]
-        let docked = self.ssh.open;
+        let bottom = if self.ssh.in_gutter { 8 } else { 4 };
         #[cfg(not(windows))]
-        let docked = false;
+        let bottom = 8;
         // An opaque tray avoids blending or repainting a shadow on each keystroke.
         // Release both side insets when the compact Plan switch needs the last two pixels.
         let tray_width = ui.available_width() - 2. * inset;
@@ -2546,8 +2544,8 @@ impl Conversation {
         ui.column()
             .w_fill()
             .mx(inset)
-            .mt(12)
-            .mb(if docked { 4 } else { 12 })
+            .mt(if self.product.queue.is_empty() { 12 } else { 6 })
+            .mb(bottom)
             .bg(tray)
             .py(1)
             .px(tray_padding)
@@ -2654,8 +2652,8 @@ impl Conversation {
                         ui.column()
                             .w_fill()
                             .px(16)
-                            .pt(16)
-                            .pb(4)
+                            .pt(15)
+                            .pb(3)
                             .min_h(if switching { 50 } else { 76 })
                             .children(|ui| {
                                 self.route_panel(ui, &mut draft, &mut draft_changed);
@@ -3865,12 +3863,12 @@ impl Conversation {
         ui.column()
             .w_fill()
             .mx(inset)
-            .rounded(14)
+            .rounded(11)
             .border(1, theme.border)
             .bg(theme.background.mix(theme.foreground, 0.025))
             .clip_children()
             .children(|ui| {
-                ui.scroll().w_fill().max_h(176).gap(0).children(|ui| {
+                ui.scroll().w_fill().max_h(144).gap(0).children(|ui| {
                     for (i, message) in queue.iter().enumerate() {
                         if i > 0 {
                             ui.column()
@@ -3914,8 +3912,8 @@ impl Conversation {
             .w_fill()
             .pl(14)
             .pr(8)
-            .py(8)
-            .gap(10)
+            .py(4)
+            .gap(8)
             .items_center()
             .children(|ui| {
                 let label = assets::t("composer.queued");
@@ -3933,8 +3931,8 @@ impl Conversation {
                     };
                     ui.text(preview)
                         .w_fill()
-                        .text_size(14.)
-                        .line_height(21.)
+                        .text_size(13.)
+                        .line_height(19.)
                         .line_clamp(2);
                     if !empty && let Some(attached) = &attached {
                         ui.text(attached).text_size(12.).muted().w_fill().truncate();

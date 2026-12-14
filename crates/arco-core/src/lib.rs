@@ -22,6 +22,7 @@ mod voice;
 pub mod workspace;
 
 pub use service::{Core, WindowTheme};
+pub use sessions::ExitWork;
 
 /// Lowercase SHA-256 used by persisted file names and content fingerprints.
 pub fn sha256_hex(bytes: &[u8]) -> String {

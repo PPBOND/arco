@@ -15,6 +15,7 @@ mod continuity;
 mod core_host;
 #[path = "../../desktop/src-tauri/src/desktop_state.rs"]
 mod desktop_state;
+mod quit;
 mod host_runtime {
     pub use reqwest::Url;
     pub use tokio::spawn;
@@ -136,6 +137,7 @@ enum ExitAction {
 
 #[derive(Default)]
 struct Conversation {
+    quit_check: quit::Check,
     core: std::sync::Weak<arco_core::Core>,
     core_runtime: Option<tokio::runtime::Handle>,
     draft_warmup: Option<chat::DraftWarmup>,
@@ -2471,17 +2473,8 @@ impl App for Conversation {
             if end_session {
                 self.request_shutdown();
             } else if quit {
-                if self.native_has_work() {
-                    shell::Shell::show(app);
-                    self.product.confirm = Some((
-                        "quit",
-                        serde_json::json!({}),
-                        assets::t("thread.detachBackgroundTitle").into(),
-                    ));
-                } else {
-                    shell::Shell::show(app);
-                    self.request_shutdown();
-                }
+                shell::Shell::show(app);
+                self.check_quit();
             }
         }
         if app.windows().is_empty() {
@@ -2509,15 +2502,7 @@ impl App for Conversation {
                 return false;
             }
         }
-        if self.native_has_work() {
-            self.product.confirm = Some((
-                "quit",
-                serde_json::json!({}),
-                assets::t("thread.detachBackgroundTitle").into(),
-            ));
-        } else {
-            self.request_shutdown();
-        }
+        self.check_quit();
         false
     }
     fn ui(&mut self, ui: &mut Ui<'_>) {
@@ -2532,6 +2517,10 @@ impl App for Conversation {
             } else {
                 self.shutdown_ui(ui);
             }
+            return;
+        }
+        if self.poll_quit(ui) {
+            ui.request_repaint();
             return;
         }
         self.auth_focus(ui);
@@ -2572,7 +2561,9 @@ impl Conversation {
         let mut room = ui.window_size().1;
         #[cfg(windows)]
         {
-            room -= ssh::FOOTER;
+            if !self.ssh.in_gutter {
+                room -= ssh::FOOTER;
+            }
             if self.ssh.open {
                 room -= self.ssh.shown_height;
             }
@@ -2678,6 +2669,22 @@ impl Conversation {
         }
     }
     fn desktop_panels(&mut self, ui: &mut Ui<'_>) {
+        #[cfg(windows)]
+        {
+            // Use the free space beside a centered composer. A split, full-width
+            // chat or open terminal still needs its own unobstructed footer.
+            let max = match self.product.prefs["chatWidth"].as_str() {
+                Some("wide") => 960.,
+                Some("full") => f32::INFINITY,
+                _ => 736.,
+            };
+            self.ssh.in_gutter = !self.ssh.open
+                && !self.workspace.open
+                && !self.child.visible()
+                && self.product.settings_page.is_none()
+                && !self.selected.is_empty()
+                && ui.available_width() >= max + 96.;
+        }
         ui.column().fill().gap(0).children(|ui| {
             ui.column().fill().gap(0).children(|ui| {
                 #[cfg(windows)]

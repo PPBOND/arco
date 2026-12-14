@@ -849,6 +849,10 @@ impl Core {
         self.log_native_drift();
     }
 
+    pub fn exit_work(&self) -> Vec<crate::ExitWork> {
+        self.sessions.exit_work()
+    }
+
     pub fn has_active_work(&self) -> bool {
         self.sessions.has_active_work()
     }

@@ -1,0 +1,46 @@
+diff --git a/crates/cpui/src/paint.rs b/crates/cpui/src/paint.rs
+index 2d82f93..c9586ee 100644
+--- a/crates/cpui/src/paint.rs
++++ b/crates/cpui/src/paint.rs
+@@ -453,13 +453,17 @@ fn paint_node<A: App>(
+             }
+             if *focused {
+                 let y = inner.y + caret_at.1;
++                // Use at most one logical pixel of padding above and below the caret.
++                // Keep its width, line metrics and IME anchor unchanged.
++                let extra = (inner.y - rect.y).clamp(0.0, 1.0);
+                 let bar = Rect::new(
+                     inner.x + caret_at.0,
+-                    y + (line - m.ascent - m.descent) / 2.0,
++                    y + (line - m.ascent - m.descent) / 2.0 - extra,
+                     1.5,
+-                    line,
++                    line + 2.0 * extra,
+                 );
+-                frame.rect_clipped(rule(bar, frame.scale()), 0.0, theme.accent, area);
++                let caret_clip = clip.intersect(inner.inset(0.0, -extra));
++                frame.rect_clipped(rule(bar, frame.scale()), 0.0, theme.accent, caret_clip);
+             }
+         }
+         Content::Check {
+diff --git a/crates/cpui/src/ui/text_input.rs b/crates/cpui/src/ui/text_input.rs
+index 98790f9..5b8d060 100644
+--- a/crates/cpui/src/ui/text_input.rs
++++ b/crates/cpui/src/ui/text_input.rs
+@@ -642,8 +642,15 @@ impl Widget for TextInput<'_> {
+             control.padding(&theme) * 10.0 / 14.0,
+             ((control.height(&theme) - line) / 2.0).max(2.0),
+         );
+-        let pad = if unframed { (0.0, 0.0) } else { pad };
+         let multiline = rows.is_some();
++        let pad = if !unframed {
++            pad
++        } else if multiline && !bare {
++            // The composer lends its own vertical padding to the caret.
++            (0.0, 1.0)
++        } else {
++            (0.0, 0.0)
++        };
+         // A height set by the app replaces the growing; a single line has none to set.
+         let tall = tall.filter(|_| multiline);
+         let max_rows = max_rows.filter(|_| tall.is_none());

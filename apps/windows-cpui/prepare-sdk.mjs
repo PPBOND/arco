@@ -7,8 +7,8 @@ const root=fileURLToPath(new URL("../../",import.meta.url));
 const sdk=join(root,".orchestra","cpui-sdk");
 // CPUI v0.3.0 plus the two reviewed changes from dev. Never follow a moving ref.
 const revision = "6987c46fff839ce23111bcb3754d167e0b4d6978";
-const tree = "ffe37c7358506e206806ed2e1b88143f9feb940b";
-const patches = ["upstream-0.3.patch", "arco-0.3.patch"];
+const tree = "c4553d616bd8330bcefd899ddf03a72be4f7dae1";
+const patches = ["upstream-0.3.patch", "arco-0.3.patch", "caret-0.3.patch"];
 const previous = "4da1047e52188abc401ef2c61330541dffafb34a";
 const knownTrees = new Set([
   "7326dee44f1d3847ba4a90df4b500bdea54d2dd5",
@@ -31,8 +31,10 @@ function verify(dir) {
 }
 
 function isPrevious(dir) {
-  return git(dir, "rev-parse", "HEAD") === previous &&
-    knownTrees.has(git(dir, "write-tree")) && !git(dir, "diff", "--name-only");
+  const head = git(dir, "rev-parse", "HEAD");
+  const hash = git(dir, "write-tree");
+  return ((head === previous && knownTrees.has(hash)) ||
+    (head === revision && hash === "ffe37c7358506e206806ed2e1b88143f9feb940b")) && !git(dir, "diff", "--name-only");
 }
 
 const migrate = existsSync(sdk) && isPrevious(sdk);

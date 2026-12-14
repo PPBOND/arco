@@ -12,7 +12,7 @@ pub(crate) const DEFAULT_HEIGHT: f32 = 280.;
 pub(crate) const MIN_HEIGHT: f32 = 160.;
 const HEADER: f32 = 32.;
 const INSET: f32 = 8.;
-pub(crate) const FOOTER: f32 = 36.;
+pub(crate) const FOOTER: f32 = 30.;
 // The header and a composer with two lines, its toolbar and the place row under it.
 pub(crate) const CHAT_ROOM: f32 = 256. - FOOTER;
 pub(crate) fn max_height(height: f32) -> f32 {
@@ -70,6 +70,7 @@ impl Tab {
 }
 pub struct Terminals {
     pub open: bool,
+    pub(crate) in_gutter: bool,
     pub focused: bool,
     pub(crate) height: f32,
     pub(crate) shown_height: f32,
@@ -96,6 +97,7 @@ impl Default for Terminals {
         let (tx, rx) = mpsc::channel();
         Self {
             open: false,
+            in_gutter: false,
             focused: false,
             height: DEFAULT_HEIGHT,
             shown_height: DEFAULT_HEIGHT,
@@ -124,77 +126,78 @@ impl Conversation {
         self.ssh.background = picker::terminal_background(&self.product.prefs);
         let mut trigger = None;
         let main_width = ui.available_width();
-        ui.row()
-            .w_fill()
-            .h(FOOTER)
-            .px(8)
-            .items_center()
-            .children(|ui| {
-                ui.spacer();
-                let label = assets::t("ssh.title");
-                let icon = assets::icon(ui, "square-terminal", false);
-                let badge = !self.ssh.open
-                    && self
-                        .ssh
-                        .tabs
-                        .iter()
-                        .any(|tab| tab.session.is_some() && tab.exited.is_none());
-                let mut theme = ui.theme();
-                theme.secondary = assets::color(&assets::current_palette()["accent"]);
-                // The SVG carries its color; the opened ghost fill stays flat on hover.
-                theme.secondary_foreground = theme.secondary;
-                theme.muted = theme.secondary;
-                let response = ui.with_theme(theme, |ui| {
-                    ui.row().size(28, 28).gap(0).children(|ui| {
-                        let response = ui
-                            .button(label)
-                            .icon(&icon)
-                            .icon_size(16.)
-                            .icon_only()
-                            .small()
-                            .expanded(self.ssh.open)
-                            .variant(if self.ssh.open {
-                                cpui::ButtonVariant::Secondary
-                            } else {
-                                cpui::ButtonVariant::Ghost
-                            })
-                            .tooltip(label)
-                            .response();
-                        if badge {
-                            ui.column()
-                                .absolute()
-                                .right(4)
-                                .top(4)
-                                .size(6, 6)
-                                .rounded(3)
-                                .bg(Color::hex(0x00bc7d))
-                                .children(|_| {});
-                        }
-                        response
-                    })
-                });
-                if response.clicked() {
-                    self.ssh.menu_open = false;
-                    self.ssh.host_menu_open = false;
-                    self.ssh.open = !self.ssh.open;
-                    if self.ssh.open && self.ssh.tabs.is_empty() {
-                        self.ssh.open_picker(ui, &self.product.prefs);
-                    } else {
-                        self.ssh.picker.open = false;
-                        self.ssh.password.clear();
-                        if self.ssh.open
-                            && let Some(tab) = self.ssh.tabs.get_mut(self.ssh.selected)
-                        {
-                            tab.focus_on_show = true;
-                        }
+        let footer = ui.row();
+        let footer = if self.ssh.in_gutter {
+            footer.absolute().right(0).bottom(10).w(44)
+        } else {
+            footer.w_fill()
+        };
+        footer.h(FOOTER).px(8).items_center().children(|ui| {
+            ui.spacer();
+            let label = assets::t("ssh.title");
+            let icon = assets::icon(ui, "square-terminal", false);
+            let badge = !self.ssh.open
+                && self
+                    .ssh
+                    .tabs
+                    .iter()
+                    .any(|tab| tab.session.is_some() && tab.exited.is_none());
+            let mut theme = ui.theme();
+            theme.secondary = assets::color(&assets::current_palette()["accent"]);
+            // The SVG carries its color; the opened ghost fill stays flat on hover.
+            theme.secondary_foreground = theme.secondary;
+            theme.muted = theme.secondary;
+            let response = ui.with_theme(theme, |ui| {
+                ui.row().size(28, 28).gap(0).children(|ui| {
+                    let response = ui
+                        .button(label)
+                        .icon(&icon)
+                        .icon_size(16.)
+                        .icon_only()
+                        .small()
+                        .expanded(self.ssh.open)
+                        .variant(if self.ssh.open {
+                            cpui::ButtonVariant::Secondary
+                        } else {
+                            cpui::ButtonVariant::Ghost
+                        })
+                        .tooltip(label)
+                        .response();
+                    if badge {
+                        ui.column()
+                            .absolute()
+                            .right(4)
+                            .top(4)
+                            .size(6, 6)
+                            .rounded(3)
+                            .bg(Color::hex(0x00bc7d))
+                            .children(|_| {});
                     }
-                    ui.request_repaint_after(std::time::Duration::ZERO);
-                }
-                trigger = Some(response);
-                if std::mem::take(&mut self.ssh.focus_footer) {
-                    ui.focus(&response);
-                }
+                    response
+                })
             });
+            if response.clicked() {
+                self.ssh.menu_open = false;
+                self.ssh.host_menu_open = false;
+                self.ssh.open = !self.ssh.open;
+                if self.ssh.open && self.ssh.tabs.is_empty() {
+                    self.ssh.open_picker(ui, &self.product.prefs);
+                } else {
+                    self.ssh.picker.open = false;
+                    self.ssh.password.clear();
+                    if self.ssh.open
+                        && let Some(tab) = self.ssh.tabs.get_mut(self.ssh.selected)
+                    {
+                        tab.focus_on_show = true;
+                    }
+                }
+                ui.request_repaint_after(std::time::Duration::ZERO);
+            }
+            trigger = Some(response);
+            if std::mem::take(&mut self.ssh.focus_footer) {
+                ui.focus(&response);
+            }
+        });
         if let Some(trigger) = trigger {
             ui.global_key("ssh-host-picker", |ui| {
                 self.ssh.show_picker(ui, &trigger, main_width)
@@ -344,8 +347,21 @@ impl Terminals {
             tab.focus_on_show = true;
         }
     }
+    pub fn live_titles(&self) -> impl Iterator<Item = &str> {
+        self.tabs
+            .iter()
+            .filter(|tab| {
+                tab.exited.is_none()
+                    && (self.pending == Some(tab.id)
+                        || tab
+                            .session
+                            .as_ref()
+                            .is_some_and(|session| session.exit_code().is_none()))
+            })
+            .map(|tab| tab.title.as_str())
+    }
     pub fn has_sessions(&self) -> bool {
-        self.tabs.iter().any(|t| t.exited.is_none())
+        self.live_titles().next().is_some()
     }
     fn show(&mut self, ui: &mut Ui<'_>, prefs: &serde_json::Value) {
         let bg = picker::terminal_background(prefs);
@@ -954,7 +970,7 @@ mod tests {
         assert_eq!(d.node(Role::Button, &label).is_expanded(), Some(false));
         assert_eq!(
             (bounds.x0, bounds.y0, bounds.width(), bounds.height()),
-            (1116., 688., 28., 28.)
+            (1116., 720. - (f64::from(FOOTER) + 28.) / 2., 28., 28.)
         );
         d.click(Role::Button, &label);
         d.frame();

@@ -3,10 +3,12 @@
 Arco uses [CPUI v0.3.0](https://github.com/DEEIX-AI/cpui/releases/tag/v0.3.0), commit
 `6987c46fff839ce23111bcb3754d167e0b4d6978`. Prepare it with
 `node apps/windows-cpui/prepare-sdk.mjs`. The patched Git tree is
-`ffe37c7358506e206806ed2e1b88143f9feb940b`.
+`c4553d616bd8330bcefd899ddf03a72be4f7dae1`.
 
 1. `upstream-0.3.patch` applies [anchored overlays and scroll limits](https://github.com/DEEIX-AI/cpui/commit/638eed7) and [unchanged Windows frames](https://github.com/DEEIX-AI/cpui/commit/6139787) from upstream, excluding changelog changes. The release already contains [allocation and icon optimizations](https://github.com/DEEIX-AI/cpui/commit/2f02506) and [DPI handling](https://github.com/DEEIX-AI/cpui/commit/28ac22a).
 2. `arco-0.3.patch` carries Arco's document selection, rich text, native window and taskbar behavior, GIF and audio support, controls, wheel onset and diagnostics. Windows application wakes use the frame clock. The watchdog falls back to a timer after repeated near-instant compositor ticks. Occlusion, minimization and visibility are tracked separately.
+
+3. `caret-0.3.patch` extends the painted caret into the vertical padding without widening it.
 
 The remaining 0.1.4 patches are historical inputs for earlier Arco checkouts.
 The 0.3.0 preparation script preserves a recognized 0.1.4 checkout for rollback.

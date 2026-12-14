@@ -814,6 +814,14 @@ impl Session for ClaudeSession {
         self.process.wire_log()
     }
 
+    fn runtime_pid(&self) -> Option<u32> {
+        Some(self.process.id())
+    }
+
+    fn exit_background_count(&self) -> Option<usize> {
+        self.process.exit_background_count(false)
+    }
+
     fn background_processes(&self) -> usize {
         self.process.background_processes()
     }

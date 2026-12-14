@@ -190,6 +190,28 @@ impl Process {
         })
     }
 
+    /// Explicit desktop exit only. Keep the stricter counts for detach and idle eviction.
+    pub fn exit_background_count(&self, codex: bool) -> Option<usize> {
+        let Some(initial) = self.before_first_prompt.get() else {
+            return Some(0);
+        };
+        let members = self.listed_descendants()?;
+        if members.iter().all(|id| initial.contains(id)) {
+            return Some(0);
+        }
+        #[cfg(windows)]
+        let members = if codex {
+            let mut members = members;
+            platform::exclude_codex_hosts(self.pid, &mut members);
+            members
+        } else {
+            members
+        };
+        #[cfg(not(windows))]
+        let _ = codex;
+        Some(members.iter().filter(|id| !initial.contains(id)).count())
+    }
+
     pub fn wire_log(&self) -> Arc<WireLog> {
         Arc::clone(&self.log)
     }

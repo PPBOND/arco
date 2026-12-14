@@ -1134,6 +1134,14 @@ impl Session for Live {
         self.log.clone()
     }
 
+    fn runtime_pid(&self) -> Option<u32> {
+        Some(self.app.peer.runtime_pid())
+    }
+
+    fn exit_background_count(&self) -> Option<usize> {
+        self.app.peer.exit_background_count()
+    }
+
     fn background_processes(&self) -> usize {
         self.app.peer.background_processes()
     }

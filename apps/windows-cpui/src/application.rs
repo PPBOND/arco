@@ -2789,13 +2789,22 @@ impl Conversation {
                 .title(&label)
                 .w(crate::settings::DIALOG_WIDTH);
             dialog.children(|ui| {
+                let quit = method == "quit" && params["work"].is_array();
+                let zh = assets::language(&prefs).starts_with("zh");
+                if quit {
+                    crate::quit::details(ui, &params, zh);
+                }
                 let (cancel, confirm) = crate::settings::dialog_footer(ui, |ui| {
                     let cancel = ui
                         .button(assets::text(&prefs, "common.cancel"))
                         .ghost()
                         .clicked();
                     let confirm = ui
-                        .button(assets::text(&prefs, "common.confirm"))
+                        .button(if quit {
+                            if zh { "仍要退出" } else { "Quit anyway" }.to_owned()
+                        } else {
+                            assets::text(&prefs, "common.confirm")
+                        })
                         .danger()
                         .clicked();
                     (cancel, confirm)
