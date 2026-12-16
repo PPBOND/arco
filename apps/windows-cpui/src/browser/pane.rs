@@ -107,17 +107,31 @@ impl Conversation {
         let Some(b) = self.browser.as_mut() else {
             return;
         };
+        let area = b.viewport.take().filter(|r| r.w > 1. && r.h > 1.);
+        if !open && let Some(tab) = b.tabs.get_mut(b.active) {
+            tab.sync_control(ui, false);
+            tab.hide(true);
+        }
+        for (i, tab) in b.tabs.iter_mut().enumerate() {
+            if (!open || i != b.active)
+                && let Some(delay) = tab.reduce_if_idle()
+            {
+                ui.request_repaint_after(delay);
+            }
+        }
+        if !open {
+            return;
+        }
         let Some(tab) = b.tabs.get_mut(b.active) else {
             return;
         };
-        let area = b.viewport.take().filter(|r| r.w > 1. && r.h > 1.);
 
         // Hiding a WebView fires visibilitychange. A menu in the chat pane
         // must not suspend and restore the page beside it.
-        let Some(area) = area.filter(|rect| open && !ui.overlay_covers(*rect)) else {
-            tab.sync_control(ui, open);
-            tab.hide();
-            if open && area.is_none() {
+        let Some(area) = area.filter(|rect| !ui.overlay_covers(*rect)) else {
+            tab.sync_control(ui, true);
+            tab.hide(false);
+            if area.is_none() {
                 ui.request_repaint_after(std::time::Duration::from_millis(16));
             }
             return;
@@ -129,7 +143,7 @@ impl Conversation {
         {
             tab.error = Some(format!("WebView2 · {error}"));
         }
-        tab.sync_control(ui, open);
+        tab.sync_control(ui, true);
         if had_error != tab.error.is_some() {
             ui.request_repaint();
         }
@@ -192,7 +206,7 @@ mod tests {
             );
             let assert_visible = |d: &Driver<Fixture>| {
                 let tab = &d.app.0.browser.as_ref().unwrap().tabs[0];
-                assert!(!tab.hidden);
+                assert!(tab.hidden.is_none());
                 assert!(tab.pending.is_none());
                 assert_eq!(epoch.load(Ordering::Acquire), initial);
             };

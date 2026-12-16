@@ -54,6 +54,7 @@ fn address(input: &str) -> Option<String> {
     allowed(url.as_str()).then(|| url.into())
 }
 
+mod background;
 mod control;
 mod pane;
 
@@ -65,7 +66,7 @@ struct Tab {
     pending: Option<String>,
     updates: Rc<RefCell<Option<String>>>,
     bounds: Option<(i32, i32, u32, u32)>,
-    hidden: bool,
+    hidden: Option<background::Hidden>,
     cutout: Option<[i32; 6]>,
     input_blocked: bool,
     editing: bool,
@@ -108,11 +109,11 @@ impl Browser {
     }
 
     fn activate(&mut self, index: usize) {
-        if let Some(tab) = self.tabs.get_mut(self.active) {
+        if self.active != index
+            && let Some(tab) = self.tabs.get_mut(self.active)
+        {
             tab.grant = None;
-        }
-        if let Some(old) = self.tabs.get_mut(self.active) {
-            old.hide();
+            tab.hide(true);
         }
         self.active = index;
         self.tabs[index].focus = self.tabs[index].view.is_none();
@@ -351,16 +352,6 @@ impl Browser {
 }
 
 impl Tab {
-    fn hide(&mut self) {
-        if !self.hidden
-            && let Some(view) = &self.view
-        {
-            let _ = view.focus_parent();
-            let _ = view.set_visible(false);
-            self.hidden = true;
-        }
-    }
-
     fn address_field(&mut self, ui: &mut Ui<'_>, zh: bool, empty: bool) {
         let tr = |cn, en| if zh { cn } else { en };
         let theme = ui.theme();
@@ -512,12 +503,7 @@ impl Tab {
             view.set_bounds(rect()).map_err(|e| e.to_string())?;
             self.bounds = Some(bounds);
         }
-        if self.hidden
-            && let Some(view) = &self.view
-        {
-            view.set_visible(true).map_err(|e| e.to_string())?;
-            self.hidden = false;
-        }
+        self.restore_visibility()?;
         let Some(url) = self.pending.take() else {
             return Ok(());
         };
