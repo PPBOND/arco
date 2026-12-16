@@ -3,6 +3,7 @@ use crate::{Conversation, application::Pending};
 use arco_proto::conversation::{Binding, TimelinePage};
 use serde_json::json;
 use std::{
+    cell::OnceCell,
     collections::{HashMap, HashSet},
     sync::Arc,
 };
@@ -51,8 +52,19 @@ pub(crate) struct Past {
     pub pending: bool,
     pub failed: bool,
     pub(crate) rebuilding: bool,
-    pub rows: Vec<(String, String)>,
+    pub rows: Vec<PastRow>,
     bytes: usize,
+}
+
+pub(crate) enum PastRow {
+    Segment(i64, String),
+    User(String),
+    Answer {
+        text: String,
+        blocks: OnceCell<Vec<crate::document::Block>>,
+        unverified: bool,
+    },
+    Note(String),
 }
 
 impl Past {
@@ -69,9 +81,13 @@ impl Past {
         self.first = page.first;
         self.next = page.next;
         self.before = page.page.before;
+        // Rows are stored newest first. Keep one heading per segment, even
+        // when loading a second page from the same native conversation.
+        if matches!(self.rows.last(), Some(PastRow::Segment(seq, _)) if *seq == page.page.segment) {
+            self.rows.pop();
+        }
         if page.page.rows.is_empty() {
-            self.rows.push((
-                String::new(),
+            self.rows.push(PastRow::Note(
                 if zh {
                     "这段历史暂无可读内容"
                 } else {
@@ -82,21 +98,25 @@ impl Past {
         }
         for row in page.page.rows.into_iter().rev() {
             self.bytes += row.text.len();
-            let role = match row.role.as_str() {
-                "User" if zh => "你".into(),
-                "Assistant" | "Assistant · unverified" => page.model.clone().unwrap_or(row.role),
-                _ => row.role,
-            };
-            self.rows.push((role, row.text));
+            self.rows.push(match row.role.as_str() {
+                "User" => PastRow::User(row.text),
+                "Assistant" | "Assistant · unverified" => PastRow::Answer {
+                    text: row.text,
+                    blocks: OnceCell::new(),
+                    unverified: row.role != "Assistant",
+                },
+                _ => PastRow::Note(format!("{} · {}", row.role, row.text)),
+            });
         }
         let agent = page.page.thread_id.split(':').next().unwrap_or("");
-        let model = page.model.as_deref().unwrap_or("");
-        self.rows
-            .push((String::new(), format!("{agent} · {model}")));
+        let label = match page.model.as_deref().filter(|m| !m.is_empty()) {
+            Some(model) => format!("{agent} · {model}"),
+            None => agent.to_owned(),
+        };
+        self.rows.push(PastRow::Segment(page.page.segment, label));
         if self.rows.len() >= 2048 || self.bytes >= 4 * 1024 * 1024 {
             self.next = None;
-            self.rows.push((
-                String::new(),
+            self.rows.push(PastRow::Note(
                 if zh {
                     "可在用量中按会话继续查阅"
                 } else {
@@ -107,36 +127,22 @@ impl Past {
         }
     }
 
-    pub fn paint(&self, ui: &mut cpui::Ui<'_>, index: usize, inset: f32, zh: bool) -> bool {
-        let Some((role, text)) = self.rows.get(index) else {
-            return ui.row().w_fill().justify_center().children(|ui| {
-                if self.pending {
-                    ui.spinner().size(14.);
-                    false
-                } else {
-                    ui.button(if zh {
-                        "查看更早的消息"
-                    } else {
-                        "Load earlier messages"
-                    })
-                    .small()
-                    .ghost()
-                    .clicked()
-                }
-            });
-        };
-        ui.column().w_fill().px(inset).py(8).gap(5).children(|ui| {
-            if role.is_empty() {
-                ui.row().items_center().w_fill().gap(10).children(|ui| {
-                    ui.text(text).muted().text_size(12.).truncate();
-                    ui.separator();
-                });
+    pub fn load_button(&self, ui: &mut cpui::Ui<'_>, zh: bool) -> bool {
+        ui.row().w_fill().justify_center().children(|ui| {
+            if self.pending {
+                ui.spinner().size(14.);
+                false
             } else {
-                ui.text(role).text_size(12.).font_medium().muted().w_fill();
-                ui.text(text).w_fill();
+                ui.button(if zh {
+                    "查看更早的消息"
+                } else {
+                    "Load earlier messages"
+                })
+                .small()
+                .ghost()
+                .clicked()
             }
-        });
-        false
+        })
     }
 }
 
@@ -167,5 +173,28 @@ impl Conversation {
             params,
             Pending::Past(self.selected.clone(), self.generation),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paging_one_segment_keeps_a_single_model_heading_and_source_order() {
+        let mut past = Past::default();
+        for (text, before) in [("later", Some(5)), ("earlier", None)] {
+            let page = serde_json::from_value(json!({
+                "root":"first", "revision":1, "first":0, "model":"example", "next":null,
+                "page":{"threadId":"codex:first","segment":7,"before":before,
+                    "rows":[{"role":"Assistant","text":text}]}
+            }))
+            .unwrap();
+            past.extend(page, true);
+        }
+        assert!(matches!(&past.rows[..], [
+            PastRow::Answer {text: a, blocks, ..}, PastRow::Answer {text: b, ..},
+            PastRow::Segment(7,label)
+        ] if a=="later" && b=="earlier" && label=="codex · example" && blocks.get().is_none()));
     }
 }

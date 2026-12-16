@@ -65,11 +65,15 @@ The composer shows the destination before sending. Undo keeps the draft. Sending
 
 During an active Codex turn, Steer inserts a queued message into that turn. A definite rejection keeps the message queued. If the provider loses the receipt, check native history before sending the message again.
 
+Older conversation segments use the same Markdown rendering and file links as current replies. Each segment shows its model once. Older messages remain read-only.
+
 ## Markdown comments
 
 In a Markdown file preview, drag across a passage or hover over a block and click its comment icon. Save attaches the comment to the corresponding source lines and adds it to the open conversation's draft. The message stays unsent. If the document changes while you are commenting, reload the preview and check the line range before saving.
 
 ## Built-in browser
+
+After five seconds in a background tab or a folded browser pane, Arco asks WebView2 to reduce memory use and suspend quiet pages. Playing audio exempts the page. Returning to the tab restores normal operation without navigating again. A menu or dialog briefly covering the page never starts this timer. WebView2 can retain its processes while a page sleeps. Close the last tab to release the browser session.
 
 Open the side panel from the top-right corner of the conversation and choose Web, Files, Git, or Side question when the session supports it. The same button brings back the chooser while a tool is open. Escape returns to the previous view. The sidebar globe and Ctrl+Shift+L still toggle the browser directly. Drag the divider to resize it, or double-click to reset. Folding the pane retains tabs and revokes AI control. Closing the final tab releases the browser runtime. Choose a browser when first opening a site from chat. General settings offer the system browser, the built-in browser and Ask every time. A remembered choice applies to the registrable domain, including subdomains. Localhost and loopback addresses default to Arco. Right-click any web link to choose either browser once, copy the link or forget a saved choice. Ctrl-click switches the destination for one visit. Shift-click selects Arco. Agent authentication stays in the system browser.
 

@@ -141,11 +141,25 @@ fn logical_history_appears_above_live_rows_and_ignores_stale_pages() {
         .0;
     let response = json!({"root":"claude:first","revision":2,"first":0,"model":"Opus","next":null,
       "page":{"threadId":"claude:first","segment":1,"before":null,
-      "rows":[{"role":"User","text":"先保留现有接口"},{"role":"Assistant","text":"已核对旧接口，后续只改显示层。"}]}});
+      "rows":[{"role":"User","text":"先保留现有接口"},{"role":"Assistant","text":"已核对 **旧接口**，后续只改显示层。\n\n[设计说明](https://example.org/design) · [高清原图](build/share/diagram.png)"}]}});
     d.app.0.receive_reply(query, response.clone());
     settle(&mut d);
     assert_eq!(d.app.0.product.continuity.past.rows.len(), 3);
-    assert_eq!(d.app.0.product.continuity.past.rows[1].1, "先保留现有接口");
+    assert!(
+        matches!(&d.app.0.product.continuity.past.rows[1], crate::continuity::PastRow::User(text) if text == "先保留现有接口")
+    );
+    let labels = d
+        .nodes()
+        .into_iter()
+        .filter_map(|(_, n)| n.value().or(n.label()).map(str::to_owned))
+        .collect::<Vec<_>>();
+    assert!(labels.iter().any(|s| s.contains("旧接口")));
+    assert!(labels.iter().any(|s| s.contains("设计说明")));
+    assert!(
+        !labels
+            .iter()
+            .any(|s| s.contains("**旧接口**") || s.contains("](https://") || s == "Opus")
+    );
     assert_eq!(d.app.0.drafts[&id], "  继续上一步  ");
     save(&mut d, "logical-history");
     d.app.0.product.continuity.past.next = Some(1);
@@ -166,6 +180,15 @@ fn logical_history_appears_above_live_rows_and_ignores_stale_pages() {
             .or(n.value())
             .is_some_and(|s| s.contains("先保留现有接口"))
     }));
+    settle(&mut d);
+    d.node(Role::Link, "设计说明");
+    d.click(Role::Link, "高清原图");
+    settle(&mut d);
+    assert!(rpcs(&mut rx).into_iter().any(|(_, method, params)| {
+        method == "workspace.readFile" && params["path"] == "build/share/diagram.png"
+    }));
+    assert_eq!(d.app.0.selected, id);
+    assert_eq!(d.app.0.drafts[&id], "  继续上一步  ");
     d.app.0.request_past();
     let query = d.app.0.product.next;
     d.app.0.generation += 1;

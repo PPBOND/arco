@@ -150,22 +150,27 @@ impl RowPainter<'_> {
             .show(|ui, i| {
                 if i < history_rows {
                     let index = history_rows - 1 - i;
-                    if index == 0 && !past.rows.is_empty() {
-                        let agent = self.view.group.split(':').next().unwrap_or_default();
-                        let name = self
-                            .view
-                            .tools
-                            .agents
-                            .iter()
-                            .find(|a| a.id == agent)
-                            .map_or(agent, |a| a.name.as_str());
-                        ui.column().w_fill().children(|ui| {
-                            previous |= past.paint(ui, index, inset, zh);
-                            handoff_marker(ui, inset, agent, name, zh);
+                    let Some(row) = past.rows.get(index) else {
+                        previous |= past.load_button(ui, zh);
+                        return;
+                    };
+                    ui.column()
+                        .w(cpui::Sizing::Percent(1.))
+                        .gap(0)
+                        .children(|ui| {
+                            self.past_row(ui, row, inset, zh);
+                            if index == 0 {
+                                let agent = self.view.group.split(':').next().unwrap_or_default();
+                                let name = self
+                                    .view
+                                    .tools
+                                    .agents
+                                    .iter()
+                                    .find(|a| a.id == agent)
+                                    .map_or(agent, |a| a.name.as_str());
+                                handoff_marker(ui, inset, agent, name, zh);
+                            }
                         });
-                    } else {
-                        previous |= past.paint(ui, index, inset, zh);
-                    }
                     return;
                 }
                 if i < more {
@@ -185,6 +190,78 @@ impl RowPainter<'_> {
                 );
             });
         (list, previous)
+    }
+
+    fn past_row(
+        &mut self,
+        ui: &mut Ui<'_>,
+        row: &crate::continuity::PastRow,
+        inset: f32,
+        zh: bool,
+    ) {
+        use crate::continuity::PastRow;
+        ui.column()
+            .w_fill()
+            .pl(inset + 20.)
+            .pr(inset + 24.)
+            .py(8)
+            .gap(0)
+            .children(|ui| {
+                match row {
+                    PastRow::Segment(_, title) => {
+                        ui.row().items_center().w_fill().gap(10).children(|ui| {
+                            ui.text(title).muted().text_size(12.).truncate();
+                            ui.separator();
+                        });
+                    }
+                    PastRow::Note(text) => {
+                        ui.text(text).text_sm().muted().w_fill().selectable();
+                    }
+                    PastRow::User(text) => {
+                        let (size, font) = assets::chat_style();
+                        if let Some(link) = crate::user_message::bubble(ui, text, size, font, None)
+                        {
+                            *self.clicked_link = Some(link);
+                        }
+                    }
+                    PastRow::Answer {
+                        text,
+                        blocks,
+                        unverified,
+                    } => {
+                        if *unverified {
+                            ui.text(if zh {
+                                "历史回复 · 未核实"
+                            } else {
+                                "Unverified historical reply"
+                            })
+                            .text_size(12.)
+                            .muted();
+                        }
+                        // Parse each historical reply only when it becomes visible.
+                        let blocks = blocks.get_or_init(|| crate::document::markdown(text));
+                        for (i, block) in blocks.iter().enumerate() {
+                            if i > 0 && !block.markup().is_some_and(|m| m.before.is_some()) {
+                                let gap = crate::document::block_gap(&blocks[i - 1], block);
+                                if gap > 0. {
+                                    ui.column().h(gap).children(|_| {});
+                                }
+                            }
+                            let action = crate::paint_block(
+                                ui,
+                                block,
+                                self.view.math,
+                                self.view.images,
+                                self.view.cwd,
+                            );
+                            self.paint_action(ui, action);
+                        }
+                        if assets::button(ui, "copy", assets::t("common.copy")) {
+                            ui.copy_text(text);
+                        }
+                    }
+                }
+            });
     }
 
     fn content(&mut self, ui: &mut Ui<'_>, index: usize, inset: f32, last: bool) {
@@ -240,6 +317,10 @@ impl RowPainter<'_> {
                 paint
             })
         };
+        self.paint_action(ui, paint);
+    }
+
+    fn paint_action(&mut self, ui: &mut Ui<'_>, paint: Option<PaintAction>) {
         match paint {
             Some(PaintAction::Picture(open)) => self.viewer.open(ui, open),
             Some(PaintAction::Link(link)) => *self.clicked_link = Some(link),
