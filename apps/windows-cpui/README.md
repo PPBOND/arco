@@ -59,6 +59,16 @@ For the VM connector the local tunnel check is shown separately. Reaching the
 local port does not prove that the remote memory service can answer a query.
 An enabled server can consume resources when its agent runs.
 
+## Switching agents
+
+The composer shows the destination before sending. Undo keeps the draft. Sending carries the available conversation context and uses the selected agent's permissions. The app checks the preview against the original draft, destination and session. Extra source accounts, elevated or unknown permissions, capacity warnings and recovered drafts require an inline review. Expand Details to inspect the excerpts.
+
+During an active Codex turn, Steer inserts a queued message into that turn. A definite rejection keeps the message queued. If the provider loses the receipt, check native history before sending the message again.
+
+## Markdown comments
+
+In a Markdown file preview, drag across a passage or hover over a block and click its comment icon. Save attaches the comment to the corresponding source lines and adds it to the open conversation's draft. The message stays unsent. If the document changes while you are commenting, reload the preview and check the line range before saving.
+
 ## Built-in browser
 
 Open the side panel from the top-right corner of the conversation and choose Web, Files, Git, or Side question when the session supports it. The same button brings back the chooser while a tool is open. Escape returns to the previous view. The sidebar globe and Ctrl+Shift+L still toggle the browser directly. Drag the divider to resize it, or double-click to reset. Folding the pane retains tabs and revokes AI control. Closing the final tab releases the browser runtime. Choose a browser when first opening a site from chat. General settings offer the system browser, the built-in browser and Ask every time. A remembered choice applies to the registrable domain, including subdomains. Localhost and loopback addresses default to Arco. Right-click any web link to choose either browser once, copy the link or forget a saved choice. Ctrl-click switches the destination for one visit. Shift-click selects Arco. Agent authentication stays in the system browser.
@@ -130,7 +140,7 @@ the installer hooks without writing the user's uninstall or shortcut entries.
 
 ### SDK and product assets
 
-[prepare-sdk.mjs](prepare-sdk.mjs) pins [CPUI v0.3.0](https://github.com/DEEIX-AI/cpui/releases/tag/v0.3.0) at commit `6987c46fff839ce23111bcb3754d167e0b4d6978`. It applies the [upstream performance fixes](../../third_party/cpui/upstream-0.3.patch), [Arco integration](../../third_party/cpui/arco-0.3.patch), [caret painting](../../third_party/cpui/caret-0.3.patch), [initial sticky list measurements](../../third_party/cpui/sticky-list-0.3.patch), [link menus](../../third_party/cpui/link-menu-0.3.patch), [inline web references](../../third_party/cpui/reference-0.3.patch) [image paste](../../third_party/cpui/image-paste-0.3.patch) and [formatting](../../third_party/cpui/format-0.3.patch) in order. The expected tree under `.orchestra/cpui-sdk` is `f56803a0d1944517d689fca58d9e8431f717e2eb`. The SDK includes the CPUI 0.3 test harness for integration tests. The app tests retain their [direct frame driver](src/test_driver.rs) for precise input control.
+[prepare-sdk.mjs](prepare-sdk.mjs) pins [CPUI v0.3.0](https://github.com/DEEIX-AI/cpui/releases/tag/v0.3.0) at commit `6987c46fff839ce23111bcb3754d167e0b4d6978`. It applies the [upstream performance fixes](../../third_party/cpui/upstream-0.3.patch), [Arco integration](../../third_party/cpui/arco-0.3.patch), [caret painting](../../third_party/cpui/caret-0.3.patch), [initial sticky list measurements](../../third_party/cpui/sticky-list-0.3.patch), [link menus](../../third_party/cpui/link-menu-0.3.patch), [inline web references](../../third_party/cpui/reference-0.3.patch), [image paste](../../third_party/cpui/image-paste-0.3.patch), [formatting](../../third_party/cpui/format-0.3.patch) and [native child overlay bounds](../../third_party/cpui/overlay-bounds-0.3.patch) in order. The expected tree under `.orchestra/cpui-sdk` is `2ae886be2e58de85cad312dc16d39bf2aa8d71ca`. The SDK includes the CPUI 0.3 test harness for integration tests. The app tests retain their [direct frame driver](src/test_driver.rs) for precise input control.
 
 A clean, recognized 0.1.4 SDK is moved to a sibling directory ending in `-previous` only after the replacement is verified. Keep this backup for rollback. On a mismatch, preserve the entire modified SDK before preparing a fresh one. To build an older release use a separate checkout with its own preparation script. The [notices](../../third_party/cpui/README.md) describe the patches and licenses.
 

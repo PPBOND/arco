@@ -1,6 +1,91 @@
 use super::*;
 use crate::application::WorkspaceRequest;
 
+#[cfg(windows)]
+#[test]
+fn markdown_drag_opens_one_comment_and_stages_it_in_the_original_draft() {
+    use cpui::accesskit::Role;
+    struct Page(Conversation);
+    impl cpui::App for Page {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            self.0.source_ui(ui);
+            self.0.review_composer(ui);
+        }
+    }
+    let mut app = Conversation::default();
+    app.selected = "codex:original".into();
+    app.drafts
+        .insert(app.selected.clone(), "Existing draft".into());
+    app.workspace.cwd = "C:/repo".into();
+    app.read_file("docs/design.md".into());
+    let body = format!(
+        "# 设计文档\n\n第一段需要复核。\n\n第二段涉及并发写入。\n\n{}",
+        "较长的正文，继续说明边界情况。\n\n".repeat(3200)
+    );
+    let last = body.lines().count();
+    let mut preview = file(
+        "docs/design.md",
+        FilePreviewContent::Text {
+            text: body,
+            language: Some("markdown".into()),
+            truncated: false,
+        },
+    );
+    preview["review"] = json!({"snapshot":"version-1","lastLine":last,"notes":[]});
+    app.receive_reply(app.product.next, preview);
+    let mut d = crate::test_driver::Driver::with_size(Page(app), 700., 560.);
+    for _ in 0..3 {
+        d.frame();
+    }
+    let point = |text: &str, offset: f32| {
+        let rect = d
+            .nodes()
+            .into_iter()
+            .find(|(_, n)| n.value() == Some(text))
+            .unwrap()
+            .1
+            .bounds()
+            .unwrap();
+        (rect.x0 as f32 + offset, ((rect.y0 + rect.y1) * 0.5) as f32)
+    };
+    let start = point("第一段需要复核。", 2.);
+    let end = point("第二段涉及并发写入。", 94.);
+    d.ctx.input.pointer = Some(start);
+    d.frame();
+    d.frame();
+    assert_eq!(d.app.0.workspace.markdown_hover, Some(1));
+    crate::render_tests::save(&d.r, "markdown-hover");
+    (d.ctx.input.pressed, d.ctx.input.down) = (true, true);
+    d.frame();
+    d.ctx.input.pointer = Some(end);
+    d.frame();
+    assert!(d.app.0.workspace.selection.is_none());
+    (d.ctx.input.released, d.ctx.input.down) = (true, false);
+    for _ in 0..4 {
+        d.frame();
+    }
+    assert_eq!(d.app.0.workspace.selection, Some(("source".into(), 3, 5)));
+    d.click(Role::MultilineTextInput, assets::t("review.add"));
+    d.ctx.input.text.push_str("请核对并发写入");
+    d.frame();
+    assert_eq!(d.app.0.workspace.note, "请核对并发写入");
+    d.frame();
+    crate::render_tests::save(&d.r, "markdown-comment");
+    d.click(Role::Button, assets::t("common.save"));
+    let request = d.app.0.product.next;
+    let (params, id) = d.app.0.workspace.note_attempt.clone().unwrap();
+    assert_eq!(params["snapshot"], "version-1");
+    assert_eq!(params["startLine"], 3);
+    assert_eq!(params["endLine"], 5);
+    d.app.0.receive_reply(request, json!({"id":id,"path":"docs/design.md","snapshot":"version-1","side":"source","startLine":3,"endLine":5,"text":"请核对并发写入"}));
+    for _ in 0..3 {
+        d.frame();
+    }
+    assert!(d.app.0.workspace.selection.is_none());
+    assert_eq!(d.app.0.product.composer.reviews["codex:original"].len(), 1);
+    assert_eq!(d.app.0.drafts["codex:original"], "Existing draft");
+}
+
 #[test]
 fn markdown_links_start_from_the_file_folder_and_anchors_find_their_heading_row() {
     assert_eq!(

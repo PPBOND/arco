@@ -21,6 +21,7 @@ impl Conversation {
         let blocks = std::mem::take(&mut self.workspace.markdown);
         let count = blocks.len();
         let group = ("workspace-markdown", self.workspace.detail_revision);
+        self.markdown_selection(ui, group, &blocks);
         let base = self.workspace.markdown_base();
         let mut clicked_link = None;
         let palette = assets::current_palette();
@@ -37,7 +38,6 @@ impl Conversation {
             .show(|ui, i| {
                 self.markdown_row(ui, i, &preview, &mut clicked_link);
             });
-        self.markdown_selection(ui, group, &blocks);
         self.workspace.markdown = blocks;
         if count > 0
             && let Some(anchor) = self.workspace.markdown_anchor.take()
@@ -74,13 +74,13 @@ impl Conversation {
         });
         let marked = range
             .is_some_and(|(start, end)| self.workspace.note_marks.overlaps("source", start, end));
-        let head =
-            range.filter(|_| i == 0 || self.workspace.markdown_ranges.get(i - 1).copied() != range);
-        // Web shows the comment button while its block is hovered or has notes.
-        let shown = marked
-            || self.workspace.markdown_hover.is_some_and(|hovered| {
-                self.workspace.markdown_ranges.get(hovered).copied() == range
-            });
+        // A list, table or code fence can span more than a viewport. Keep the
+        // action beside the hovered row even when the block starts offscreen.
+        let hovered = self.workspace.markdown_hover == Some(i);
+        let head = range.filter(|_| {
+            hovered || i == 0 || self.workspace.markdown_ranges.get(i - 1).copied() != range
+        });
+        let shown = marked || hovered;
         Annotation {
             range,
             active,
@@ -149,9 +149,12 @@ impl Conversation {
                 {
                     self.workspace.note_anchor = Some(block);
                 }
-                let hovered = self.workspace.markdown_hover == Some(i);
-                if block.hovered() != hovered {
-                    self.workspace.markdown_hover = block.hovered().then_some(i);
+                // Selectable text and the comment button can own the pointer.
+                let hovered = ui
+                    .pointer()
+                    .is_some_and(|(x, y)| block.rect().contains(x, y));
+                if hovered != (self.workspace.markdown_hover == Some(i)) {
+                    self.workspace.markdown_hover = hovered.then_some(i);
                     ui.request_repaint();
                 }
             });
@@ -254,7 +257,21 @@ impl Conversation {
                 .collect();
             ui.copy_text(timeline.selection_text(range));
         }
-        if ui.input().released
+        // CPUI finishes the drag after layout, after this frame's UI has run.
+        // Consume the release once, against the same file snapshot, on the next pass.
+        let released = ui.input().released && !ui.input().cancel;
+        let snapshot = self.workspace.file["review"]["snapshot"].as_str();
+        let finished = ui.local_mut(
+            (group, snapshot),
+            || false,
+            |pending| std::mem::replace(pending, released),
+        );
+        if released {
+            ui.request_repaint();
+        }
+        if finished
+            && !ui.input().pressed
+            && !ui.input().cancel
             && !self.workspace.note_blocked
             && !self.note_pending()
             && let Some((selection, false)) = ui.document_selection(group)
