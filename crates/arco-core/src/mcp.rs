@@ -243,13 +243,15 @@ mod tests {
         assert!(launch_args(&[s.clone()], false).is_empty());
         s.enabled = true;
         validate(&[s.clone()]).unwrap();
-        let args = launch_args(&[s.clone()], false);
         #[cfg(feature = "codex")]
-        assert_eq!(
-            args[1].parse::<toml_edit::DocumentMut>().unwrap()["mcp_servers"]["demo"]["args"][0]
-                .as_str(),
-            Some("a\"b")
-        );
+        {
+            let args = launch_args(std::slice::from_ref(&s), false);
+            let config = args[1].parse::<toml_edit::DocumentMut>().unwrap();
+            assert_eq!(
+                config["mcp_servers"]["demo"]["args"][0].as_str(),
+                Some("a\"b")
+            );
+        }
         assert_eq!(
             serde_json::from_str::<Value>(&launch_args(&[s.clone()], true)[1]).unwrap()["mcpServers"]
                 ["demo"]["env"]["KEY"],

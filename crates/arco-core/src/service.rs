@@ -494,18 +494,18 @@ pub(crate) fn summary(agent_id: &str, record: SessionRecord) -> ThreadSummary {
 }
 
 fn project_at(path: String) -> Project {
-    let folder = Path::new(&path);
-    #[cfg(windows)]
-    let mount = crate::ssh_projects::project(&path);
-    #[cfg(not(windows))]
-    let mount: Option<(String, bool)> = None;
-    let (name, exists) = mount.unwrap_or_else(|| {
+    let local = || {
+        let folder = Path::new(&path);
         let label = folder
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.clone());
         (label, folder.is_dir())
-    });
+    };
+    #[cfg(windows)]
+    let (name, exists) = crate::ssh_projects::project(&path).unwrap_or_else(local);
+    #[cfg(not(windows))]
+    let (name, exists) = local();
     Project {
         name,
         exists,
