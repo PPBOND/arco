@@ -164,59 +164,9 @@ fn read_summaries(path: &Path) -> rusqlite::Result<HashMap<String, Summary>> {
          app_data_dir, parent_conversation_id, raw_summary FROM conversation_summaries \
          WHERE conversation_id > ?1 ORDER BY conversation_id LIMIT ?2",
         String::new(),
-        |r| {
-            let id: String = r.get(0)?;
-            let (title, preview, modified, workspace, source, app_data_dir, parent) =
-                (1, 2, 3, 4, 5, 6, 7);
-            let text = |i: usize| -> rusqlite::Result<String> {
-                Ok(r.get::<_, Option<String>>(i)
-                    .unwrap_or_default()
-                    .unwrap_or_default())
-            };
-            Ok((
-                id,
-                (
-                    text(title)?,
-                    text(preview)?,
-                    text(modified)?,
-                    text(workspace)?,
-                    text(source)?,
-                    text(app_data_dir)?,
-                    text(parent)?,
-                    r.get::<_, Option<Vec<u8>>>(8)
-                        .unwrap_or_default()
-                        .unwrap_or_default(),
-                ),
-            ))
-        },
-        |id, (title, preview, modified, workspace, source, app_data_dir, parent, raw)| {
-            let raw = Msg(&raw);
-            let info = raw.msg(17);
-            out.insert(
-                id,
-                Summary {
-                    title,
-                    preview,
-                    updated_at: util::parse_time(&modified)
-                        .or_else(|| raw.msg(3).and_then(timestamp_ms)),
-                    created_at: raw
-                        .msg(7)
-                        .and_then(timestamp_ms)
-                        .or_else(|| info.and_then(|i| i.msg(2)).and_then(timestamp_ms)),
-                    workspace: workspace_from_json(&workspace).or_else(|| {
-                        raw.msg(9)
-                            .and_then(|w| w.text(1))
-                            .and_then(file_uri_to_path)
-                    }),
-                    source,
-                    app_data_dir,
-                    parent: Some(parent).filter(|p| !p.is_empty()),
-                    role: info
-                        .and_then(|i| i.msg(8))
-                        .and_then(|s| s.text(2))
-                        .map(str::to_owned),
-                },
-            );
+        RawSummary::read,
+        |id, row| {
+            out.insert(id, row.project());
         },
     )?;
     if has_table(&conn, "conversation_parents")? {
@@ -236,6 +186,82 @@ fn read_summaries(path: &Path) -> rusqlite::Result<HashMap<String, Summary>> {
         )?;
     }
     Ok(out)
+}
+
+struct RawSummary {
+    title: String,
+    preview: String,
+    modified: String,
+    workspace: String,
+    source: String,
+    app_data_dir: String,
+    parent: String,
+    raw: Vec<u8>,
+}
+
+impl RawSummary {
+    fn read(row: &rusqlite::Row<'_>) -> rusqlite::Result<(String, Self)> {
+        let text = |index: usize| {
+            row.get::<_, Option<String>>(index)
+                .ok()
+                .flatten()
+                .unwrap_or_default()
+        };
+        Ok((
+            row.get(0)?,
+            Self {
+                title: text(1),
+                preview: text(2),
+                modified: text(3),
+                workspace: text(4),
+                source: text(5),
+                app_data_dir: text(6),
+                parent: text(7),
+                raw: row
+                    .get::<_, Option<Vec<u8>>>(8)
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default(),
+            },
+        ))
+    }
+
+    // Decode metadata after the SQLite statement has yielded the entire batch.
+    fn project(self) -> Summary {
+        let Self {
+            title,
+            preview,
+            modified,
+            workspace,
+            source,
+            app_data_dir,
+            parent,
+            raw,
+        } = self;
+        let raw = Msg(&raw);
+        let info = raw.msg(17);
+        Summary {
+            title,
+            preview,
+            updated_at: util::parse_time(&modified).or_else(|| raw.msg(3).and_then(timestamp_ms)),
+            created_at: raw
+                .msg(7)
+                .and_then(timestamp_ms)
+                .or_else(|| info.and_then(|i| i.msg(2)).and_then(timestamp_ms)),
+            workspace: workspace_from_json(&workspace).or_else(|| {
+                raw.msg(9)
+                    .and_then(|w| w.text(1))
+                    .and_then(file_uri_to_path)
+            }),
+            source,
+            app_data_dir,
+            parent: Some(parent).filter(|p| !p.is_empty()),
+            role: info
+                .and_then(|i| i.msg(8))
+                .and_then(|s| s.text(2))
+                .map(str::to_owned),
+        }
+    }
 }
 
 /// Facts that only the conversation file itself has: used when the summary row is missing or
@@ -272,6 +298,14 @@ fn read_file_facts(path: &Path, needs_activity: bool) -> rusqlite::Result<FileFa
                 .and_then(file_uri_to_path);
         }
     }
+    read_step_activity(conn, needs_activity, facts)
+}
+
+fn read_step_activity(
+    conn: rusqlite::Connection,
+    needs_activity: bool,
+    mut facts: FileFacts,
+) -> rusqlite::Result<FileFacts> {
     if has_table(&conn, "steps")? {
         if needs_activity {
             let mut stmt =
@@ -311,125 +345,6 @@ fn read_file_facts(path: &Path, needs_activity: bool) -> rusqlite::Result<FileFa
         });
     }
     Ok(facts)
-}
-
-/// Which CLI conversations were created by which kind of `agy` run, from the CLI's own logs.
-fn cli_modes(root: &Path) -> HashMap<String, CliMode> {
-    let mut out = HashMap::new();
-    let Ok(dir) = fs::read_dir(root.join("log")) else {
-        return out;
-    };
-    for entry in dir.flatten() {
-        if arco_agent_api::blocking::cancelled() {
-            return out;
-        }
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if !name.ends_with(".log") {
-            continue;
-        }
-        let Ok(file) = fs::File::open(entry.path()) else {
-            continue;
-        };
-        let mut bytes = Vec::new();
-        if arco_agent_api::blocking::Reader(file)
-            .read_to_end(&mut bytes)
-            .is_err()
-        {
-            continue;
-        }
-        let text = String::from_utf8_lossy(&bytes);
-        let mode = if name.starts_with("acp-server") {
-            CliMode::Acp
-        } else if text.contains("printmode.go") || text.contains("Print mode:") {
-            CliMode::Print
-        } else {
-            CliMode::Interactive
-        };
-        for (pos, _) in text.match_indices("Created conversation ") {
-            if arco_agent_api::blocking::cancelled() {
-                return out;
-            }
-            let id: String = text[pos + 21..]
-                .chars()
-                .take_while(|c| c.is_ascii_hexdigit() || *c == '-')
-                .collect();
-            if !id.is_empty() {
-                out.entry(id).or_insert(mode);
-            }
-        }
-    }
-    out
-}
-
-/// The decoded items and the number of saved steps they came from.
-fn read_steps(path: &Path) -> rusqlite::Result<(Vec<arco_agent_api::ItemDraft>, usize)> {
-    let conn = open_readonly(path)?;
-    let mut builder = steps::Builder::default();
-    let mut saved = 0;
-    batches(
-        &conn,
-        "SELECT idx, step_type, status, step_payload, error_details FROM steps
-         WHERE idx > ?1 ORDER BY idx LIMIT ?2",
-        i64::MIN,
-        |row| {
-            Ok((
-                row.get(0)?,
-                (
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get::<_, Option<Vec<u8>>>(3)
-                        .unwrap_or_default()
-                        .unwrap_or_default(),
-                    row.get::<_, Option<Vec<u8>>>(4).unwrap_or_default(),
-                ),
-            ))
-        },
-        |idx, (kind, status, payload, error)| {
-            saved += 1;
-            builder.step(idx, kind, status, &payload, error.as_deref());
-        },
-    )?;
-    Ok((builder.finish(), saved))
-}
-
-/// The saved transcript of a conversation from whichever root has it, preferring one with items.
-/// A conversation without saved steps is empty rather than unknown. `None` when no root has the
-/// conversation or any root has saved steps that could not be decoded: only the agent's own
-/// replay can show it then, even if another root holds an empty copy.
-pub fn read_saved(roots: &[PathBuf], conversation_id: &str) -> Result<Option<Transcript>> {
-    let mut empty = None;
-    let mut undecoded = false;
-    let mut failure = None;
-    for root in roots {
-        match Store::open(root).read_counting_steps(conversation_id) {
-            Ok((transcript, _)) if !transcript.items.is_empty() => return Ok(Some(transcript)),
-            Ok((transcript, 0)) => {
-                empty.get_or_insert(transcript);
-            }
-            Ok(_) => undecoded = true,
-            Err(error) if matches!(error.code, ErrorCode::NotFound | ErrorCode::BadRequest) => {}
-            Err(error) => {
-                failure.get_or_insert(error);
-            }
-        }
-    }
-    match failure {
-        Some(error) => Err(error),
-        None if undecoded => Ok(None),
-        None => Ok(empty),
-    }
-}
-
-fn shorten(s: &str, max: usize) -> String {
-    let line = s
-        .lines()
-        .find(|l| !l.trim().is_empty())
-        .unwrap_or("")
-        .trim();
-    match line.char_indices().nth(max) {
-        Some((i, _)) => format!("{}…", &line[..i]),
-        None => line.to_owned(),
-    }
 }
 
 impl Store {
@@ -494,18 +409,7 @@ impl Store {
             }
             let path = entry.path();
             let summary = summaries.get(id);
-            let needs_facts = summary.is_none_or(|s| {
-                s.workspace.is_none()
-                    || s.created_at.is_none()
-                    || (s.title.trim().is_empty() && s.role.is_none())
-            });
-            let needs_activity = summary.and_then(|s| s.updated_at).is_none();
-            let facts = if needs_facts || needs_activity {
-                read_file_facts(&path, needs_activity).unwrap_or_default()
-            } else {
-                FileFacts::default()
-            };
-            let empty = Summary::default();
+            let (facts, empty) = Self::read_facts(&summary, &path);
             let s = summary.unwrap_or(&empty);
             let wal = sibling(&path, "-wal");
             let wal_time = fs::metadata(&wal)
@@ -513,43 +417,9 @@ impl Store {
                 .filter(|m| m.len() > 0)
                 .and_then(|_| mtime_ms(&wal));
             let file_time = mtime_ms(&path).max(wal_time);
-            let preview = Some(s.preview.trim())
-                .filter(|p| !p.is_empty())
-                .map(str::to_owned)
-                .or_else(|| facts.first_input.as_deref().map(|t| shorten(t, 200)));
-            let title = Some(s.title.trim())
-                .filter(|t| !t.is_empty())
-                .map(str::to_owned)
-                .or_else(|| s.role.clone())
-                .or_else(|| preview.as_deref().map(|p| shorten(p, 80)));
-            let mode = modes.get(id).copied();
-            // ACP can create a conversation just to read options, before the first prompt.
-            // Keep it discoverable under "show internal" until the first step or title appears.
-            let internal = mode == Some(CliMode::Acp)
-                && facts.empty_steps
-                && title.is_none()
-                && s.parent.is_none();
-            let source = match self.kind {
-                StoreKind::Desktop => ThreadSource::Desktop,
-                StoreKind::Cli if mode == Some(CliMode::Print) => ThreadSource::Exec,
-                StoreKind::Cli => ThreadSource::Cli,
-            };
-            let base = Some(s.source.as_str())
-                .filter(|v| !v.is_empty())
-                .or(Some(s.app_data_dir.as_str()).filter(|v| !v.is_empty()))
-                .map(str::to_owned)
-                .unwrap_or_else(|| {
-                    self.root
-                        .file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .into_owned()
-                });
-            let origin = match mode {
-                Some(CliMode::Print) => format!("{base} print"),
-                Some(CliMode::Acp) => format!("{base} acp"),
-                _ => base,
-            };
+            let (preview, title) = Self::message_preview(s, &facts);
+            let (mode, internal) = Self::classify_session(&modes, id, &facts, &title, s);
+            let (source, origin) = self.session_origin(mode, s);
             let created_at = s.created_at.or(facts.created_at);
             let native_activity = s.updated_at.or(facts.updated_at.max(created_at));
             let record = SessionRecord {
@@ -568,6 +438,41 @@ impl Store {
             };
             out.push((record.classify("antigravity"), native_activity));
         }
+        Self::sort_sessions(out)
+    }
+
+    fn session_origin(
+        &self,
+        mode: Option<CliMode>,
+        s: &Summary,
+    ) -> (arco_proto::ThreadSource, String) {
+        let source = match self.kind {
+            StoreKind::Desktop => ThreadSource::Desktop,
+            StoreKind::Cli if mode == Some(CliMode::Print) => ThreadSource::Exec,
+            StoreKind::Cli => ThreadSource::Cli,
+        };
+        let base = Some(s.source.as_str())
+            .filter(|v| !v.is_empty())
+            .or(Some(s.app_data_dir.as_str()).filter(|v| !v.is_empty()))
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                self.root
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned()
+            });
+        let origin = match mode {
+            Some(CliMode::Print) => format!("{base} print"),
+            Some(CliMode::Acp) => format!("{base} acp"),
+            _ => base,
+        };
+        (source, origin)
+    }
+
+    fn sort_sessions(
+        mut out: Vec<(arco_agent_api::SessionRecord, Option<i64>)>,
+    ) -> Result<Vec<(SessionRecord, Option<i64>)>> {
         out.sort_by(|(left, _), (right, _)| {
             right
                 .updated_at
@@ -575,6 +480,52 @@ impl Store {
                 .then_with(|| left.native_id.cmp(&right.native_id))
         });
         Ok(out)
+    }
+
+    fn read_facts(summary: &Option<&Summary>, path: &Path) -> (FileFacts, Summary) {
+        let needs_facts = summary.is_none_or(|s| {
+            s.workspace.is_none()
+                || s.created_at.is_none()
+                || (s.title.trim().is_empty() && s.role.is_none())
+        });
+        let needs_activity = summary.and_then(|s| s.updated_at).is_none();
+        let facts = if needs_facts || needs_activity {
+            read_file_facts(path, needs_activity).unwrap_or_default()
+        } else {
+            FileFacts::default()
+        };
+        let empty = Summary::default();
+        (facts, empty)
+    }
+
+    fn message_preview(s: &Summary, facts: &FileFacts) -> (Option<String>, Option<String>) {
+        let preview = Some(s.preview.trim())
+            .filter(|p| !p.is_empty())
+            .map(str::to_owned)
+            .or_else(|| facts.first_input.as_deref().map(|t| shorten(t, 200)));
+        let title = Some(s.title.trim())
+            .filter(|t| !t.is_empty())
+            .map(str::to_owned)
+            .or_else(|| s.role.clone())
+            .or_else(|| preview.as_deref().map(|p| shorten(p, 80)));
+        (preview, title)
+    }
+
+    fn classify_session(
+        modes: &HashMap<String, CliMode>,
+        id: &str,
+        facts: &FileFacts,
+        title: &Option<String>,
+        s: &Summary,
+    ) -> (Option<CliMode>, bool) {
+        let mode = modes.get(id).copied();
+        // ACP can create a conversation just to read options, before the first prompt.
+        // Keep it discoverable under "show internal" until the first step or title appears.
+        let internal = mode == Some(CliMode::Acp)
+            && facts.empty_steps
+            && title.is_none()
+            && s.parent.is_none();
+        (mode, internal)
     }
 
     /// The full transcript of one conversation, oldest first. Steps are decoded one row at a
@@ -607,3 +558,7 @@ impl Store {
         Ok((transcript, saved))
     }
 }
+
+mod transcripts;
+pub use transcripts::read_saved;
+use transcripts::*;

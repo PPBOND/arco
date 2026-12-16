@@ -316,13 +316,7 @@ impl Screen {
     }
 
     pub(crate) fn frame(&mut self, since: Option<u32>, scroll: i32) -> Option<Frame> {
-        if scroll != 0 {
-            let old = self.term.grid().display_offset();
-            self.term.scroll_display(Scroll::Delta(
-                scroll.clamp(-(HISTORY as i32), HISTORY as i32),
-            ));
-            self.dirty |= old != self.term.grid().display_offset();
-        }
+        self.scroll_viewport(scroll);
         let offset = self.term.grid().display_offset();
         let full = since != Some(self.revision) || offset != self.offset;
         if !full && !self.dirty {
@@ -335,49 +329,10 @@ impl Screen {
             _ => (true, (0..self.size.rows).collect::<Vec<_>>()),
         };
         let content = self.term.renderable_content();
-        let mut selection = Vec::new();
-        if let Some(range) = content.selection {
-            for row in 0..self.size.rows {
-                let line = Line(row as i32 - offset as i32);
-                if line < range.start.line || line > range.end.line {
-                    continue;
-                }
-                let mut start = if line == range.start.line || range.is_block {
-                    range.start.column.0
-                } else {
-                    0
-                };
-                let mut end = if line == range.end.line || range.is_block {
-                    range.end.column.0
-                } else {
-                    self.size.cols - 1
-                };
-                let cells = &self.term.grid()[line];
-                if cells[Column(start)].flags.contains(Flags::WIDE_CHAR_SPACER) {
-                    start = start.saturating_sub(1);
-                }
-                if cells[Column(end)].flags.contains(Flags::WIDE_CHAR) {
-                    end = (end + 1).min(self.size.cols - 1);
-                }
-                selection.push((row, start, end - start + 1));
-            }
-        }
+        let selection = self.visible_selection(content.selection, offset);
         let palette = Palette::new(self.background.load(Ordering::Relaxed));
         let bg = palette.color(content.colors, Color::Named(NamedColor::Background));
-        let cursor = content.cursor;
-        let cursor = match cursor.shape {
-            _ if offset != 0 => None,
-            CursorShape::Hidden => None,
-            shape => Some((
-                cursor.point.line.0 as usize,
-                cursor.point.column.0,
-                match shape {
-                    CursorShape::Underline => "underline",
-                    CursorShape::Beam => "beam",
-                    _ => "block",
-                },
-            )),
-        };
+        let cursor = Self::frame_cursor(content.cursor, offset);
         let lines = dirty_lines
             .into_iter()
             .map(|row| {
@@ -416,6 +371,70 @@ impl Screen {
         Some(frame)
     }
 
+    fn visible_selection(
+        &self,
+        selection_range: Option<alacritty_terminal::selection::SelectionRange>,
+        offset: usize,
+    ) -> Vec<(usize, usize, usize)> {
+        let mut selection = Vec::new();
+        if let Some(range) = selection_range {
+            for row in 0..self.size.rows {
+                let line = Line(row as i32 - offset as i32);
+                if line < range.start.line || line > range.end.line {
+                    continue;
+                }
+                let mut start = if line == range.start.line || range.is_block {
+                    range.start.column.0
+                } else {
+                    0
+                };
+                let mut end = if line == range.end.line || range.is_block {
+                    range.end.column.0
+                } else {
+                    self.size.cols - 1
+                };
+                let cells = &self.term.grid()[line];
+                if cells[Column(start)].flags.contains(Flags::WIDE_CHAR_SPACER) {
+                    start = start.saturating_sub(1);
+                }
+                if cells[Column(end)].flags.contains(Flags::WIDE_CHAR) {
+                    end = (end + 1).min(self.size.cols - 1);
+                }
+                selection.push((row, start, end - start + 1));
+            }
+        }
+        selection
+    }
+
+    fn frame_cursor(
+        cursor: alacritty_terminal::term::RenderableCursor,
+        offset: usize,
+    ) -> Option<(usize, usize, &'static str)> {
+        match cursor.shape {
+            _ if offset != 0 => None,
+            CursorShape::Hidden => None,
+            shape => Some((
+                cursor.point.line.0 as usize,
+                cursor.point.column.0,
+                match shape {
+                    CursorShape::Underline => "underline",
+                    CursorShape::Beam => "beam",
+                    _ => "block",
+                },
+            )),
+        }
+    }
+
+    fn scroll_viewport(&mut self, scroll: i32) {
+        if scroll != 0 {
+            let old = self.term.grid().display_offset();
+            self.term.scroll_display(Scroll::Delta(
+                scroll.clamp(-(HISTORY as i32), HISTORY as i32),
+            ));
+            self.dirty |= old != self.term.grid().display_offset();
+        }
+    }
+
     pub(crate) fn set_background(&self, background: u32) -> bool {
         let background = background & 0xffffff;
         self.background.swap(background, Ordering::Relaxed) != background
@@ -438,19 +457,10 @@ fn spans<'a>(
         if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
             continue;
         }
-        let mut fg = palette.color(colors, cell.fg);
-        let mut bg = palette.color(colors, cell.bg);
+        let fg = palette.color(colors, cell.fg);
+        let bg = palette.color(colors, cell.bg);
         let flags = cell.flags;
-        if flags.contains(Flags::INVERSE) {
-            std::mem::swap(&mut fg, &mut bg);
-        }
-        if flags.contains(Flags::DIM) {
-            fg = dim(fg, bg);
-        }
-        let style = u8::from(flags.contains(Flags::BOLD))
-            | (u8::from(flags.contains(Flags::ITALIC)) << 1)
-            | (u8::from(flags.intersects(Flags::ALL_UNDERLINES)) << 2)
-            | (u8::from(flags.contains(Flags::STRIKEOUT)) << 3);
+        let (fg, bg, style) = cell_style(fg, bg, flags);
         let width = if flags.contains(Flags::WIDE_CHAR) {
             2
         } else {
@@ -486,6 +496,25 @@ fn spans<'a>(
         text.extend(marks.iter().take(16));
         spans.push(Span(col, width, fg, bg, style, text));
     }
+    trim_background(&mut spans, default_bg);
+    spans
+}
+
+fn cell_style(mut fg: u32, mut bg: u32, flags: Flags) -> (u32, u32, u8) {
+    if flags.contains(Flags::INVERSE) {
+        std::mem::swap(&mut fg, &mut bg);
+    }
+    if flags.contains(Flags::DIM) {
+        fg = dim(fg, bg);
+    }
+    let style = u8::from(flags.contains(Flags::BOLD))
+        | (u8::from(flags.contains(Flags::ITALIC)) << 1)
+        | (u8::from(flags.intersects(Flags::ALL_UNDERLINES)) << 2)
+        | (u8::from(flags.contains(Flags::STRIKEOUT)) << 3);
+    (fg, bg, style)
+}
+
+fn trim_background(spans: &mut [Span], default_bg: u32) {
     if let Some(span) = spans
         .last_mut()
         .filter(|span| span.5.is_ascii() && span.3 == default_bg && span.4 & 12 == 0)
@@ -493,7 +522,6 @@ fn spans<'a>(
         span.1 = span.5.trim_end_matches(' ').len();
         span.5.truncate(span.1);
     }
-    spans
 }
 
 #[derive(Clone, Copy)]

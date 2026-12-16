@@ -1,0 +1,106 @@
+use super::*;
+
+#[test]
+fn a_side_question_counts_as_active_work() {
+    let sessions = Sessions::default();
+    let thread = dormant("asking", 10, Instant::now());
+    sessions
+        .0
+        .lock()
+        .unwrap()
+        .insert("codex:asking".into(), thread.clone());
+    assert!(!sessions.has_active_work());
+    thread.state.lock().unwrap().side_questions = 1;
+    assert!(sessions.has_active_work());
+    assert!(
+        !thread
+            .state
+            .lock()
+            .unwrap()
+            .can_release_idle(Duration::ZERO)
+    );
+}
+
+#[tokio::test]
+async fn native_fork_stays_attached_when_overlay_write_fails() {
+    let root = tempfile::tempdir().unwrap();
+    let home = crate::home::Home::open(root.path().join(".arco"), root.path().into()).unwrap();
+    let agent: Arc<dyn arco_agent_api::Agent> = Arc::new(QueueAgent);
+    let core = Core::new(home, crate::registry::Registry::new([agent]).unwrap());
+    core.ledger_ready().await;
+    let state = Timeline::new(new_summary("queue-fixture", "parent", "A".into(), None));
+    let thread_id = state.summary.id.clone();
+    core.sessions.insert(Arc::new(Thread::new(&core, state)));
+    let path = core.home.root().join("state.json");
+    if path.exists() {
+        std::fs::rename(&path, path.with_extension("bak")).unwrap();
+    }
+    std::fs::create_dir(&path).unwrap();
+    let (child, thread) = core
+        .fork_thread(ThreadForkParams {
+            thread_id,
+            turn_id: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(child.native_id, "live");
+    assert!(Arc::ptr_eq(&core.sessions.get(&child.id).unwrap(), &thread));
+    assert!(thread.state.lock().unwrap().session.is_some());
+    assert!(core.home.read_state(|s| !s.threads.contains_key(&child.id)));
+}
+
+#[tokio::test]
+async fn unbound_threads_ignore_a_damaged_ledger_and_managed_auth_is_single_shot() {
+    let root = tempfile::tempdir().unwrap();
+    let home = crate::home::Home::open(root.path().join(".arco"), root.path().into()).unwrap();
+    std::fs::write(home.root().join("conversations.sqlite3"), b"corrupt").unwrap();
+    let agent: Arc<dyn arco_agent_api::Agent> = Arc::new(QueueAgent);
+    let core = Core::new(home, crate::registry::Registry::new([agent]).unwrap());
+    core.ledger_ready().await;
+    assert_eq!(core.conversation_health().status, "recovery");
+    let state = Timeline::new(new_summary("queue-fixture", "legacy", "L".into(), None));
+    let thread = Arc::new(Thread::new(&core, state));
+    let s = thread.snapshot(Some(1));
+    assert!(!core.managed_thread(&s.thread.id));
+    assert!(
+        core.admit_native((s.clone(), 0), &[], None, false)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    core.admit_model_change(
+        s,
+        &ThreadSetOptionParams {
+            thread_id: "queue-fixture:legacy".into(),
+            option_id: "model".into(),
+            value: "m".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let count = AtomicU64::new(0);
+    let trace = Arc::new(arco_agent_api::SubmissionTrace::default());
+    let preflight: Result<()> = arco_agent_api::SUBMISSION_TRACE
+        .scope(
+            trace,
+            core.submit_once(&core.registry(), "queue-fixture", || async {
+                arco_agent_api::preparing_prompt();
+                Err(AgentError::new(
+                    ErrorCode::AuthRequired,
+                    "initialize refused",
+                ))
+            }),
+        )
+        .await;
+    assert_eq!(preflight.unwrap_err().code, ErrorCode::AgentUnavailable);
+    let result: Result<()> = core
+        .submit_once(&core.registry(), "queue-fixture", || async {
+            count.fetch_add(1, Ordering::SeqCst);
+            assert!(arco_agent_api::SINGLE_SUBMISSION.try_with(|_| ()).is_ok());
+            Err(AgentError::new(ErrorCode::AuthRequired, "after write"))
+        })
+        .await;
+    assert_eq!(result.unwrap_err().code, ErrorCode::DeliveryUnknown);
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+    assert!(arco_agent_api::SINGLE_SUBMISSION.try_with(|_| ()).is_err());
+}

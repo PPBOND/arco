@@ -1,0 +1,479 @@
+use super::*;
+
+#[tokio::test]
+async fn full_transport_defers_only_the_first_side_chat_request() {
+    let mut driver = ChannelDriver::new();
+    for id in 1..=32 {
+        driver
+            .commands
+            .send(Command::Rpc(id, "slow", json!({})))
+            .unwrap();
+        assert_eq!(driver.request().await["id"], id);
+    }
+    for (id, existing) in [(33, false), (34, true)] {
+        driver
+            .commands
+            .send(Command::Rpc(
+                id,
+                "threads.sideChat",
+                json!({"requireExisting":existing}),
+            ))
+            .unwrap();
+    }
+    assert!(matches!(
+        driver.update().await,
+        Update::SideChatOpenDeferred(33)
+    ));
+    assert!(matches!(driver.update().await,Update::SideChatRejected(34,code,_) if code=="busy"));
+    assert!(driver.requests.try_recv().is_err());
+    driver.finish().await;
+}
+
+#[tokio::test]
+async fn mailbox_posts_stay_coalesced_while_a_batch_is_deferred() {
+    use std::sync::atomic::AtomicUsize;
+
+    let (tx, rx) = mail::channel();
+    let mut backend = Backend::with_updates([]);
+    backend.rx = rx;
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&wakes);
+    let mailbox = Mailbox {
+        tx,
+        scheduled: Arc::clone(&backend.scheduled),
+        waker: Waker::new(move || {
+            observed.fetch_add(1, Ordering::SeqCst);
+        }),
+    };
+    let now = Instant::now();
+    mailbox.post(Update::Failed("first".into())).await;
+    assert_eq!(wakes.load(Ordering::SeqCst), 1);
+    assert!(backend.begin_drain(now));
+    assert!(matches!(backend.next_update(), Some(Update::Failed(s)) if s == "first"));
+    backend.defer_updates(now + std::time::Duration::from_millis(8));
+    mailbox.post(Update::Failed("second".into())).await;
+    assert_eq!(wakes.load(Ordering::SeqCst), 1);
+    assert!(!backend.begin_drain(now));
+    assert!(backend.begin_drain(now + std::time::Duration::from_millis(8)));
+    assert!(matches!(backend.next_update(), Some(Update::Failed(s)) if s == "second"));
+    assert!(backend.next_update().is_none());
+    mailbox.post(Update::Failed("after-empty".into())).await;
+    assert_eq!(wakes.load(Ordering::SeqCst), 2);
+    assert!(backend.begin_drain(now + std::time::Duration::from_millis(8)));
+    assert!(matches!(backend.next_update(), Some(Update::Failed(s)) if s == "after-empty"));
+    assert!(backend.next_update().is_none());
+}
+
+#[tokio::test]
+async fn deferred_resume_coalesces_deadlines_and_wakes_only_once_per_deadline() {
+    use std::time::Duration;
+
+    let (resume, resuming) = watch::channel(None);
+    let (wakes, mut observed) = queue::unbounded_channel();
+    let waker = Waker::new(move || {
+        let _ = wakes.send(Instant::now());
+    });
+    let task = tokio::spawn(async move { resume_updates(resuming, &waker).await });
+    let later = Instant::now() + Duration::from_secs(60);
+    resume.send_replace(Some(later));
+    tokio::task::yield_now().await;
+    let earlier = Instant::now() + Duration::from_millis(10);
+    resume.send_replace(Some(earlier));
+    let woke = tokio::time::timeout(Duration::from_secs(1), observed.recv())
+        .await
+        .expect("the replacement deadline must wake")
+        .expect("the scheduler remains alive");
+    assert!(woke >= earlier && woke < later);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), observed.recv())
+            .await
+            .is_err()
+    );
+    resume.send_replace(Some(Instant::now() + Duration::from_secs(60)));
+    drop(resume);
+    tokio::time::timeout(Duration::from_secs(1), task)
+        .await
+        .expect("closing the continuation channel cancels its timer")
+        .expect("the scheduler exits normally");
+}
+
+#[tokio::test]
+async fn closed_desktop_watches_park_without_polling() {
+    let (sender, receiver) = tokio::sync::watch::channel(0u32);
+    let mut watch = Some(receiver);
+    sender.send(7).unwrap();
+    assert_eq!(watch_change(&mut watch).await, 7);
+    drop(sender);
+    assert!(
+        tokio::time::timeout(
+            std::time::Duration::from_millis(1),
+            watch_change(&mut watch)
+        )
+        .await
+        .is_err()
+    );
+    assert!(watch.is_none());
+    let (sender, receiver) = tokio::sync::broadcast::channel(1);
+    let mut notifications = Some(receiver);
+    for n in 0..3 {
+        sender
+            .send(arco_proto::rpc::NotifyParams {
+                title: n.to_string(),
+                body: String::new(),
+                thread_id: None,
+            })
+            .unwrap();
+    }
+    assert_eq!(next_notification(&mut notifications).await.title, "2");
+    drop(sender);
+    assert!(
+        tokio::time::timeout(
+            std::time::Duration::from_millis(1),
+            next_notification(&mut notifications)
+        )
+        .await
+        .is_err()
+    );
+    assert!(notifications.is_none());
+}
+
+#[test]
+fn desktop_endpoints_do_not_forward_url_credentials_queries_or_fragments() {
+    let (auth, socket, token) =
+        api_urls("https://name:password@localhost:8443/ignored?private=value#token=fixture")
+            .unwrap();
+    assert_eq!(auth, "https://localhost:8443/api/auth/local");
+    assert_eq!(socket, "wss://localhost:8443/api/ws");
+    assert_eq!(token, "fixture");
+    for url in [
+        "file:///local#token=fixture",
+        "http://localhost/",
+        "http://localhost/#token=",
+    ] {
+        assert!(api_urls(url).is_err());
+    }
+}
+
+#[tokio::test]
+async fn reconnect_reauthenticates_without_replaying_an_unconfirmed_send() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let mut sends = 0;
+        for round in 0..2 {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            for _ in 0..2 {
+                let packet = socket.next().await.unwrap().unwrap();
+                let request: Value = serde_json::from_str(packet.to_text().unwrap()).unwrap();
+                let result = if request["method"] == "app.hello" {
+                    json!({"version":"fixture","protocolVersion":1,"platform":"windows","hostname":"fixture","homeDir":"C:/fixture","dataDir":"C:/fixture/data","remoteClient":false})
+                } else {
+                    json!({})
+                };
+                socket
+                    .send(Message::Text(
+                        json!({"id":request["id"],"result":result})
+                            .to_string()
+                            .into(),
+                    ))
+                    .await
+                    .unwrap();
+            }
+            if round == 0 {
+                let packet = socket.next().await.unwrap().unwrap();
+                let request: Value = serde_json::from_str(packet.to_text().unwrap()).unwrap();
+                assert_eq!(request["method"], "threads.send");
+                sends += 1;
+                socket.send(Message::Close(None)).await.unwrap();
+            } else {
+                while let Some(Ok(packet)) = socket.next().await {
+                    if packet.is_text() {
+                        let request: Value =
+                            serde_json::from_str(packet.to_text().unwrap()).unwrap();
+                        if request["method"] == "threads.send" {
+                            sends += 1;
+                        }
+                    }
+                }
+            }
+        }
+        sends
+    });
+    check_reconnect(&address).await;
+    assert_eq!(server.await.unwrap(), 1);
+}
+
+async fn check_reconnect(address: &std::net::SocketAddr) {
+    let (commands, mut rx) = queue::unbounded_channel();
+    let (updates, received) = mail::channel();
+    let mailbox = Mailbox {
+        tx: updates,
+        scheduled: Arc::new(AtomicBool::new(false)),
+        waker: Waker::new(|| {}),
+    };
+    let observe = async move {
+        let (mut connected, mut unknown) = (0, false);
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while connected < 2 || !unknown {
+                for update in received.try_iter() {
+                    match update {
+                        Update::Connected(_) => {
+                            connected += 1;
+                            if connected == 1 {
+                                commands
+                                    .send(Command::Rpc(
+                                        99,
+                                        "threads.send",
+                                        json!({"clientMessageId":"original-receipt"}),
+                                    ))
+                                    .unwrap();
+                            }
+                        }
+                        Update::Rejected(99, code, _) => unknown = code == "delivery_unknown",
+                        _ => {}
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+        drop(commands);
+    };
+    let url = format!("ws://{address}");
+    let (result, ()) = tokio::join!(
+        connections(
+            Endpoint::Web(url, json!("fixture-session")),
+            &mut rx,
+            &mailbox,
+            true
+        ),
+        observe
+    );
+    result.unwrap();
+}
+
+#[tokio::test]
+async fn slow_requests_do_not_block_later_replies_or_events() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+        let mut requests = Vec::new();
+        for _ in 0..2 {
+            let packet = socket.next().await.unwrap().unwrap();
+            requests.push(serde_json::from_str::<Value>(packet.to_text().unwrap()).unwrap());
+        }
+        socket
+            .send(Message::Text(
+                json!({"id":requests[1]["id"],"result":{"fast":true}})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+        socket
+            .send(Message::Text(
+                json!({"event":"app.resync","data":{}}).to_string().into(),
+            ))
+            .await
+            .unwrap();
+        socket
+            .send(Message::Text(
+                json!({"id":requests[0]["id"],"result":{"slow":true}})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+        let _ = socket.next().await;
+    });
+    check_concurrent_requests(&address).await;
+    server.await.unwrap();
+}
+
+async fn check_concurrent_requests(address: &std::net::SocketAddr) {
+    let (tx, mut rx) = queue::unbounded_channel();
+    let (updates, received) = mail::channel();
+    let mailbox = Mailbox {
+        tx: updates,
+        scheduled: Arc::new(AtomicBool::new(false)),
+        waker: Waker::new(|| {}),
+    };
+    let (socket, _) = tokio_tungstenite::connect_async(format!("ws://{address}"))
+        .await
+        .unwrap();
+    let mut client = Client {
+        socket: Socket::Web(Box::new(socket)),
+        mailbox: &mailbox,
+        next: 0,
+        desired: Default::default(),
+    };
+    tx.send(Command::Rpc(11, "slow", json!({}))).unwrap();
+    tx.send(Command::Rpc(22, "fast", json!({}))).unwrap();
+    let observe = async move {
+        let (mut replies, mut event) = (Vec::new(), false);
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while replies.len() < 2 || !event {
+                for update in received.try_iter() {
+                    match update {
+                        Update::Reply(id, _) => replies.push(id),
+                        Update::Event(value) if matches!(&*value, ServerEvent::AppResync {}) => {
+                            event = true
+                        }
+                        _ => {}
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(replies, vec![22, 11]);
+        drop(tx);
+    };
+    let (result, ()) = tokio::join!(client.serve(&mut rx), observe);
+    result.unwrap();
+    drop(client);
+}
+
+#[tokio::test]
+async fn in_process_core_delivers_typed_replies_errors_and_events() {
+    let directory = std::env::temp_dir().join(format!(
+        "arco-native-desktop-frames-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let home = arco_core::home::Home::open(directory.join(".arco"), directory.clone()).unwrap();
+    let core = Core::new(home, arco_core::registry::Registry::default());
+    check_desktop_delivery(core).await;
+    let _ = std::fs::remove_dir_all(directory);
+}
+
+async fn check_desktop_delivery(core: Arc<arco_core::Core>) {
+    use std::time::Duration;
+    let server = arco_core::server::Server::bind(core.clone(), Some(0))
+        .await
+        .unwrap();
+    let connector = server.desktop_connector().unwrap();
+    let (commands, mut rx) = queue::unbounded_channel();
+    let (updates, received) = mail::channel();
+    let mailbox = Mailbox {
+        tx: updates,
+        scheduled: Arc::new(AtomicBool::new(false)),
+        waker: Waker::new(|| {}),
+    };
+    let navigator = core.clone();
+    let observe = async move {
+        let (mut connected, mut projects, mut rejected, mut navigated) = (false, None, None, false);
+        tokio::time::timeout(Duration::from_secs(5), async {
+                while !(connected && projects.is_some() && rejected.is_some() && navigated) {
+                    for update in received.try_iter() {
+                        match update {
+                            Update::Connected(_) => {
+                                connected = true;
+                                commands
+                                    .send(Command::Rpc(1, "projects.list", json!({})))
+                                    .unwrap();
+                                commands
+                                    .send(Command::Rpc(2, "threads.close", json!({})))
+                                    .unwrap();
+                                navigator.emit_navigate("typed".into());
+                            }
+                            Update::Reply(1, value) => projects = Some(value),
+                            Update::Rejected(2, code, _) => rejected = Some(code),
+                            Update::Event(value) if matches!(&*value, ServerEvent::AppNavigate { thread_id } if thread_id == "typed") => navigated = true,
+                            _ => {}
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .expect("the in-process core answers and broadcasts without JSON frames");
+        assert_eq!(projects.unwrap()["projects"], json!([]));
+        assert_eq!(rejected.as_deref(), Some("bad_request"));
+        drop(commands);
+    };
+    let (result, ()) = tokio::join!(
+        connections(Endpoint::Desktop(connector), &mut rx, &mailbox, true),
+        observe
+    );
+    result.unwrap();
+    drop(server);
+    drop(core);
+}
+
+#[tokio::test]
+async fn typed_desktop_history_reaches_updates_as_the_same_values() {
+    let snapshot: ThreadOpenResult = serde_json::from_value(open_snapshot("A")).unwrap();
+    let page = ThreadItemsResult {
+        items: snapshot.items.clone(),
+        has_more: true,
+    };
+    let (incoming_tx, incoming) = queue::unbounded_channel();
+    let (outgoing, _requests) = queue::unbounded_channel();
+    let (updates, received) = mail::channel();
+    let mailbox = Mailbox {
+        tx: updates,
+        scheduled: Arc::new(AtomicBool::new(false)),
+        waker: Waker::new(|| {}),
+    };
+    let client = Client {
+        socket: Socket::Channel { incoming, outgoing },
+        mailbox: &mailbox,
+        next: 0,
+        desired: Default::default(),
+    };
+    let opened = Reply::Desktop(DesktopReply::Opened(1, Box::new(snapshot.clone())));
+    assert_eq!(opened.id(), Some(1));
+    assert!(opened.error().is_none());
+    assert_eq!(opened.opened_thread().as_deref(), Some("A"));
+    client
+        .reply(Command::Open(5, "A".into()), opened)
+        .await
+        .unwrap();
+    let Ok(Update::Opened(5, delivered)) = received.try_recv() else {
+        panic!("the typed snapshot becomes the open update");
+    };
+    assert_eq!(
+        serde_json::to_value(delivered.into_snapshot().await).unwrap(),
+        serde_json::to_value(&snapshot).unwrap()
+    );
+    assert_earlier_page(page, &client, &received).await;
+    let child = Reply::Desktop(DesktopReply::Opened(3, Box::new(snapshot.clone())));
+    client
+        .reply(
+            Command::Rpc(9, "threads.open", json!({"threadId":"A"})),
+            child,
+        )
+        .await
+        .unwrap();
+    let Ok(Update::Reply(9, value)) = received.try_recv() else {
+        panic!("a generic threads.open call still receives a JSON value");
+    };
+    assert_eq!(value, serde_json::to_value(&snapshot).unwrap());
+    drop(incoming_tx);
+}
+
+async fn assert_earlier_page(
+    page: arco_proto::rpc::ThreadItemsResult,
+    client: &crate::backend::Client<'_>,
+    received: &crate::backend::mail::Receiver,
+) {
+    let earlier = Reply::Desktop(DesktopReply::Items(2, page.clone()));
+    assert_eq!(earlier.id(), Some(2));
+    assert!(earlier.opened_thread().is_none());
+    client
+        .reply(Command::Earlier(5, "A".into(), 1, 7), earlier)
+        .await
+        .unwrap();
+    let Ok(Update::Earlier(5, delivered)) = received.try_recv() else {
+        panic!("the typed page becomes the earlier update");
+    };
+    assert_eq!(
+        serde_json::to_value(&delivered).unwrap(),
+        serde_json::to_value(&page).unwrap()
+    );
+}

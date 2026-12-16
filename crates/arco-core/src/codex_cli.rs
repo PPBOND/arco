@@ -1,5 +1,7 @@
 //! Local desktop control of Codex installations. No configuration or binary
 //! management endpoints are exposed to paired clients.
+#[path = "codex_cli/candidate.rs"]
+mod candidate;
 use super::{Core, Registry};
 use crate::{bad_request, internal, registry::is_codex_profile};
 use arco_agent_api::{AgentError, Result};
@@ -172,7 +174,7 @@ fn catalog_issue(p: &Path, cli: Option<&Path>) -> Option<String> {
     None
 }
 
-fn detect(root: &Path, home: &Path, settings: &AgentSettings, mut result: Snapshot) -> Snapshot {
+fn detect(root: &Path, home: &Path, settings: &AgentSettings, result: Snapshot) -> Snapshot {
     let system = arco_agent_codex::installed_binaries();
     let default = system.first().map(|p| path(p));
     let mut candidates: Vec<Installation> = Vec::new();
@@ -218,22 +220,36 @@ fn detect(root: &Path, home: &Path, settings: &AgentSettings, mut result: Snapsh
     }
     for p in result.current.iter().chain(result.previous.iter()) {
         add(p, false);
-        // Standalone installs often follow CodexCLI/<version>/[bin/]codex.exe.
-        if let Some(version_dir) = p.ancestors().skip(1).take(2).find(|d| {
-            d.file_name()
-                .and_then(|n| n.to_str())
-                .and_then(version)
-                .is_some()
-        }) && let (Some(dir), Ok(suffix)) = (version_dir.parent(), p.strip_prefix(version_dir))
-            && let Ok(entries) = std::fs::read_dir(dir)
-        {
-            for entry in entries.flatten().take(128) {
-                if version(&entry.file_name().to_string_lossy()).is_some() {
-                    add(&entry.path().join(suffix), false);
-                }
+        add_sibling_versions(p, &mut add);
+    }
+    finish_detection(result, candidates, default, home, settings)
+}
+
+fn add_sibling_versions(p: &Path, add: &mut impl FnMut(&Path, bool)) {
+    // Standalone installs often follow CodexCLI/<version>/[bin/]codex.exe.
+    if let Some(version_dir) = p.ancestors().skip(1).take(2).find(|d| {
+        d.file_name()
+            .and_then(|n| n.to_str())
+            .and_then(version)
+            .is_some()
+    }) && let (Some(dir), Ok(suffix)) = (version_dir.parent(), p.strip_prefix(version_dir))
+        && let Ok(entries) = std::fs::read_dir(dir)
+    {
+        for entry in entries.flatten().take(128) {
+            if version(&entry.file_name().to_string_lossy()).is_some() {
+                add(&entry.path().join(suffix), false);
             }
         }
     }
+}
+
+fn finish_detection(
+    mut result: Snapshot,
+    mut candidates: Vec<Installation>,
+    default: Option<PathBuf>,
+    home: &Path,
+    settings: &AgentSettings,
+) -> Snapshot {
     result.current = result.current.map(|p| path(&p));
     result.previous = result.previous.map(|p| path(&p));
     if let Some(p) = &result.current
@@ -316,7 +332,8 @@ impl Core {
             return Err(bad_request("Unknown Codex profile"));
         }
         let agent = self.registry().get(&id)?;
-        let mut config = self.home.settings().agents.remove(&id).unwrap_or_default();
+        let settings = self.home.settings_snapshot();
+        let mut config = settings.agents.get(&id).cloned().unwrap_or_default();
         let current = config.binary_path.clone().map(PathBuf::from);
         let version = self
             .detection
@@ -372,15 +389,15 @@ impl Core {
         action: Change,
     ) -> Result<Snapshot> {
         let guard = self.cli_switch.try_lock().map_err(|_| busy())?;
-        if self.sessions.codex_busy(&id) {
+        if self.sessions.agent_busy(&id) {
             return Err(busy());
         }
         let scan = self.codex_cli_snapshot(id.clone()).await?;
         if expected != scan.configured {
             return Err(bad_request("Selection changed. Scan again."));
         }
-        let old_settings = self.home.settings();
-        let mut next = old_settings.clone();
+        let old_settings = self.home.settings_snapshot();
+        let mut next = (*old_settings).clone();
         let cfg = next
             .agents
             .entry(id.clone())
@@ -388,96 +405,13 @@ impl Core {
                 enabled: true,
                 ..Default::default()
             });
-        let mut follow = scan.follow;
-        let chosen = match action {
-            Change::Pin(p) => {
-                follow = false;
-                Some(p)
-            }
-            Change::Follow => {
-                follow = true;
-                Some(
-                    scan.automatic
-                        .clone()
-                        .ok_or_else(|| bad_request("No installed Codex runtime"))?,
-                )
-            }
-            Change::Rollback => {
-                follow = false;
-                Some(
-                    scan.previous
-                        .clone()
-                        .ok_or_else(|| bad_request("No previous installation"))?,
-                )
-            }
-            Change::Refresh => None,
-            Change::Models(ids) => {
-                let value = models(&ids)?;
-                if value.is_empty() {
-                    cfg.env.remove(MODELS);
-                } else {
-                    cfg.env.insert(MODELS.into(), value);
-                }
-                None
-            }
-            Change::Install(_) => return Err(bad_request("Install the version first")),
-        };
-        if let Some(chosen) = &chosen {
-            let chosen = path(chosen);
-            if !scan.installed.iter().any(|c| c.path == chosen) {
-                return Err(bad_request("Codex executable no longer available"));
-            }
-            cfg.binary_path = Some(
-                chosen
-                    .to_str()
-                    .ok_or_else(|| bad_request("Invalid executable path"))?
-                    .to_owned(),
-            );
-        }
-        if !cfg.enabled {
-            return Err(bad_request("Enable this Codex profile before switching"));
-        }
+        let (chosen, follow) = Self::select_cli(&scan, cfg, action)?;
         let config = cfg.clone();
         let candidate = tokio::task::spawn_blocking(move || Registry::from_settings(&next))
             .await
             .map_err(internal)??;
         let agent = candidate.get(&id)?;
-        let verification = tokio::time::timeout(Duration::from_secs(30), async {
-            let info = agent.info().await;
-            if let Some(build) = scan
-                .installed
-                .iter()
-                .find(|c| c.managed && Some(&c.path) == chosen.as_ref())
-                && info.version != build.version
-            {
-                return Err(bad_request("Installed CLI version mismatch"));
-            }
-            if !info.installed || info.error.is_some() || info.version.is_none() {
-                return Err(bad_request("Codex startup validation failed"));
-            }
-            let catalog = agent.options(None, &BTreeMap::new()).await?;
-            if !catalog.options.iter().any(|o| {
-                o.id == "model"
-                    && o.choices
-                        .iter()
-                        .any(|c| c.group.as_deref() != Some("Manual"))
-            }) {
-                return Err(bad_request("No native models returned"));
-            }
-            Ok(info)
-        })
-        .await;
-        let info = match verification {
-            Ok(Ok(info)) => info,
-            Ok(Err(e)) => {
-                agent.shutdown().await;
-                return Err(e);
-            }
-            Err(_) => {
-                agent.shutdown().await;
-                return Err(bad_request("Codex probe timed out"));
-            }
-        };
+        let info = Self::verify_candidate(agent.as_ref(), &scan, chosen.as_ref()).await?;
         let result = self
             .commit_codex_switch(&id, &old_settings, config, &scan, follow, &candidate, info)
             .await;
@@ -509,7 +443,7 @@ impl Core {
         let _refresh = self.detection_refresh.lock().await;
         let registry = self.registry();
         let _writer = registry.exclusive(id).ok_or_else(busy)?;
-        if self.is_shutting_down() || self.sessions.has_live(id) || self.sessions.codex_busy(id) {
+        if self.is_shutting_down() || self.sessions.has_live(id) || self.sessions.agent_busy(id) {
             return Err(busy());
         }
         let (next, retired) = registry.replace_one(id, candidate);
@@ -530,6 +464,31 @@ impl Core {
                 }
                 Ok(())
             })?;
+        self.retire_runtime(id, retired, next, info).await;
+        if let Err(e) = self.home.change_state(|state| {
+            state.options.retain(|key, _| {
+                serde_json::from_str::<super::OptionKey>(key).is_ok_and(|(agent, ..)| agent != id)
+            });
+            state.codex_cli.insert(
+                id.into(),
+                json!({"path":config.binary_path,"previous":previous,"follow":follow}),
+            );
+        }) {
+            // The launch setting and registry have already been committed. Do not
+            // shut down the new runtime because an ancillary cache write failed.
+            self.home
+                .log(&format!("Could not save CLI preferences: {e}"));
+        }
+        Ok(())
+    }
+
+    async fn retire_runtime(
+        &self,
+        id: &str,
+        retired: crate::registry::Registry,
+        next: crate::registry::Registry,
+        info: arco_proto::AgentInfo,
+    ) {
         self.sessions.forget_cli_options(id);
         if let Err(e) = self.store.forget_cli_options(id) {
             self.home
@@ -552,73 +511,9 @@ impl Core {
         tokio::spawn(async move {
             retired.shutdown().await;
         });
-        if let Err(e) = self.home.change_state(|state| {
-            state.options.retain(|key, _| {
-                serde_json::from_str::<super::OptionKey>(key).is_ok_and(|(agent, ..)| agent != id)
-            });
-            state.codex_cli.insert(
-                id.into(),
-                json!({"path":config.binary_path,"previous":previous,"follow":follow}),
-            );
-        }) {
-            // The launch setting and registry have already been committed. Do not
-            // shut down the new runtime because an ancillary cache write failed.
-            self.home
-                .log(&format!("Could not save CLI preferences: {e}"));
-        }
-        Ok(())
     }
 }
 
+#[path = "codex_cli/tests.rs"]
 #[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn numeric_stable_versions_and_profile_local_models() {
-        assert!(version("0.100.0") > version("0.99.1"));
-        for value in ["1.2.3-alpha", "../1.2.3", "01.02.3", "4.2", "1.0.0-extra"] {
-            assert!(version(value).is_none());
-        }
-        assert_eq!(models(" a, a,custom/model-1 ").unwrap(), "a,custom/model-1");
-        assert!(models("a, --flag").is_err());
-    }
-    #[test]
-    fn only_follow_upgrades_and_changed_catalogs_trigger_refresh() {
-        let mut v = Snapshot {
-            current: Some("old".into()),
-            version: Some("1.0.0".into()),
-            automatic: Some("new".into()),
-            installed: vec![Installation {
-                path: "new".into(),
-                version: Some("1.1.0".into()),
-                managed: true,
-            }],
-            ..Default::default()
-        };
-        assert_eq!(v.auto_change(&v), None);
-        v.follow = true;
-        assert_eq!(v.auto_change(&v), Some(Change::Follow));
-        v.follow = false;
-        let previous = v.clone();
-        v.fingerprint = "changed".into();
-        assert_eq!(v.auto_change(&previous), Some(Change::Refresh));
-        v.configured = Some("other".into());
-        assert_eq!(v.auto_change(&previous), None);
-    }
-    #[test]
-    fn catalog_diagnostics_never_rewrite_config() {
-        let dir = tempfile::tempdir().unwrap();
-        let config = dir.path().join("config.toml");
-        let source = "model_catalog_json = 'models.json'\n";
-        std::fs::write(&config, source).unwrap();
-        let file = catalog_path(dir.path(), &AgentSettings::default())
-            .unwrap()
-            .unwrap();
-        assert_eq!(catalog_issue(&file, None).as_deref(), Some("missing"));
-        std::fs::write(&file, "bad").unwrap();
-        assert_eq!(catalog_issue(&file, None).as_deref(), Some("invalid"));
-        std::fs::write(&file, r#"{"models":[{"slug":"test"}]}"#).unwrap();
-        assert_eq!(catalog_issue(&file, None), None);
-        assert_eq!(std::fs::read_to_string(&config).unwrap(), source);
-    }
-}
+mod tests;

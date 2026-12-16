@@ -151,7 +151,7 @@ impl Conversation {
         }
     }
     pub(crate) fn request_past(&mut self) {
-        let past = &mut self.product.past;
+        let past = &mut self.product.continuity.past;
         if past.pending || self.selected.is_empty() {
             return;
         }

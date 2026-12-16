@@ -25,8 +25,8 @@ impl Conversation {
         themes.push(theme.clone());
         prefs["customThemes"] = json!(themes);
         prefs["themeId"] = theme["id"].clone();
-        prefs["theme"] = json!(self.product.theme_variant);
-        self.product.theme_preview = Some(prefs);
+        prefs["theme"] = json!(self.product.theme.variant);
+        self.product.theme.preview = Some(prefs);
     }
     pub(crate) fn edit_theme_named(&mut self, ui: &mut Ui<'_>, selected: &str, fresh: bool) {
         let custom = self.product.prefs["customThemes"]
@@ -77,152 +77,32 @@ impl Conversation {
                 }
             }
         }
-        self.product.theme_variant = match theme["appearance"].as_str() {
+        self.product.theme.variant = match theme["appearance"].as_str() {
             Some(single @ ("light" | "dark")) => single,
             _ if ui.theme().is_dark() => "dark",
             _ => "light",
         }
         .into();
         self.preview_theme(&theme);
-        self.product.theme_edit = Some(theme);
+        self.product.theme.editing = Some(theme);
         ui.open_dialog("theme-editor");
     }
     pub(crate) fn theme_dialog(&mut self, ui: &mut Ui<'_>) {
-        let Some(mut theme) = self.product.theme_edit.take() else {
+        let Some(mut theme) = self.product.theme.editing.take() else {
             return;
         };
         if !ui.is_dialog_open("theme-editor") {
-            self.product.theme_preview = None;
+            self.product.theme.preview = None;
             return;
         }
         let (mut changed, mut save, mut cancel, mut delete) = (false, false, false, false);
         ui.dialog("theme-editor")
             .title(assets::text(&self.product.prefs, "theme.editor.title"))
             .children(|ui| {
-                fn field(ui: &mut Ui<'_>, key: &'static str) {
-                    ui.text(assets::t(key))
-                        .text_size(14.)
-                        .line_height(20)
-                        .font_medium();
-                }
-                if let Value::String(name) = &mut theme["name"] {
-                    ui.column().w_fill().gap(6).children(|ui| {
-                        field(ui, "theme.editor.name");
-                        ui.text_input(name)
-                            .w_fill()
-                            .aria_label(assets::text(&self.product.prefs, "theme.editor.name"));
-                    });
-                }
-                let mut appearance = theme["appearance"].as_str().unwrap_or("both").to_owned();
-                ui.row().w_fill().gap(12).children(|ui| {
-                    ui.column().w_fill().gap(6).children(|ui| {
-                        field(ui, "theme.editor.appearance");
-                        if ui
-                            .select(
-                                &mut appearance,
-                                &[
-                                    ("both".to_owned(), assets::t("theme.editor.both")),
-                                    ("light".to_owned(), assets::t("theme.lightOnly")),
-                                    ("dark".to_owned(), assets::t("theme.darkOnly")),
-                                ],
-                            )
-                            .w_fill()
-                            .aria_label(assets::t("theme.editor.appearance"))
-                            .changed()
-                        {
-                            if appearance != "both" {
-                                self.product.theme_variant.clone_from(&appearance);
-                            }
-                            theme["appearance"] = json!(appearance);
-                            changed = true;
-                        }
-                    });
-                    ui.column().w_fill().gap(6).children(|ui| {
-                        field(ui, "theme.editor.variant");
-                        if ui
-                            .select(
-                                &mut self.product.theme_variant,
-                                &[
-                                    ("light".to_owned(), assets::t("settings.themeLight")),
-                                    ("dark".to_owned(), assets::t("settings.themeDark")),
-                                ],
-                            )
-                            .w_fill()
-                            .disabled(appearance != "both")
-                            .aria_label(assets::t("theme.editor.variant"))
-                            .changed()
-                        {
-                            changed = true;
-                        }
-                    });
-                });
-                field(ui, "theme.editor.colors");
-                let mode = self.product.theme_variant.clone();
-                if !theme[&mode].is_object() {
-                    theme[&mode] = theme[if mode == "dark" { "light" } else { "dark" }].clone();
-                }
-                for role in colors::SEEDS {
-                    ui.row().w_fill().gap(16).items_center().children(|ui| {
-                        ui.text(assets::text(
-                            &self.product.prefs,
-                            &format!("theme.role.{role}"),
-                        ))
-                        .muted()
-                        .w_fill();
-                        let mut color = theme[&mode][role]
-                            .as_str()
-                            .and_then(colors::css)
-                            .unwrap_or(cpui::Color::hex(0));
-                        if ui.color_picker(&mut color).changed() {
-                            theme[&mode][role] = json!(colors::string(color));
-                            if let Some(overrides) = theme["overrides"][&mode].as_object_mut() {
-                                overrides.remove(role);
-                                for dependency in assets::product()["seedDependents"][role]
-                                    .as_array()
-                                    .into_iter()
-                                    .flatten()
-                                {
-                                    if let Some(key) = dependency.as_str() {
-                                        overrides.remove(key);
-                                    }
-                                }
-                            }
-                            changed = true;
-                        }
-                    });
-                }
-                ui.row()
-                    .w_fill()
-                    .gap(8)
-                    .pt(4)
-                    .items_center()
-                    .children(|ui| {
-                        if ui
-                            .button(assets::text(&self.product.prefs, "theme.export"))
-                            .ghost()
-                            .clicked()
-                        {
-                            let mut export = theme.clone();
-                            export["version"] = json!(1);
-                            ui.copy_text(serde_json::to_string_pretty(&export).unwrap_or_default());
-                        }
-                        if ui
-                            .button(assets::text(&self.product.prefs, "theme.delete"))
-                            .ghost()
-                            .clicked()
-                        {
-                            ui.open_dialog("delete-theme");
-                        }
-                        ui.spacer();
-                        cancel = ui
-                            .button(assets::text(&self.product.prefs, "common.cancel"))
-                            .ghost()
-                            .clicked();
-                        save = ui
-                            .button(assets::text(&self.product.prefs, "common.save"))
-                            .primary()
-                            .clicked();
-                    });
+                self.theme_name(ui, &mut theme);
+                changed |= self.appearance_fields(ui, &mut theme);
+                changed |= self.seed_colors(ui, &mut theme);
+                (cancel, save) = self.theme_actions(ui, &theme);
             });
         let confirm = ui
             .alert_dialog(
@@ -241,19 +121,162 @@ impl Conversation {
                 .unwrap_or_default();
             themes.retain(|t| t["id"] != theme["id"]);
             themes.push(theme.clone());
-            self.pref("customThemes", json!(themes));
+            self.pref("customThemes", Value::Array(themes));
             self.pref("themeId", theme["id"].clone());
         }
         if save || cancel || delete {
-            self.product.theme_preview = None;
+            self.product.theme.preview = None;
             ui.close_dialog("theme-editor");
         } else {
             if changed {
                 self.preview_theme(&theme);
                 ui.request_repaint();
             }
-            self.product.theme_edit = Some(theme);
+            self.product.theme.editing = Some(theme);
         }
+    }
+
+    fn field(ui: &mut Ui<'_>, key: &'static str) {
+        ui.text(assets::t(key))
+            .text_size(14.)
+            .line_height(20)
+            .font_medium();
+    }
+
+    fn theme_name(&self, ui: &mut Ui<'_>, theme: &mut Value) {
+        if let Value::String(name) = &mut theme["name"] {
+            ui.column().w_fill().gap(6).children(|ui| {
+                Self::field(ui, "theme.editor.name");
+                ui.text_input(name)
+                    .w_fill()
+                    .aria_label(assets::text(&self.product.prefs, "theme.editor.name"));
+            });
+        }
+    }
+
+    fn appearance_fields(&mut self, ui: &mut Ui<'_>, theme: &mut Value) -> bool {
+        let mut changed = false;
+        let mut appearance = theme["appearance"].as_str().unwrap_or("both").to_owned();
+        ui.row().w_fill().gap(12).children(|ui| {
+            ui.column().w_fill().gap(6).children(|ui| {
+                Self::field(ui, "theme.editor.appearance");
+                if ui
+                    .select(
+                        &mut appearance,
+                        &[
+                            ("both".to_owned(), assets::t("theme.editor.both")),
+                            ("light".to_owned(), assets::t("theme.lightOnly")),
+                            ("dark".to_owned(), assets::t("theme.darkOnly")),
+                        ],
+                    )
+                    .w_fill()
+                    .aria_label(assets::t("theme.editor.appearance"))
+                    .changed()
+                {
+                    if appearance != "both" {
+                        self.product.theme.variant.clone_from(&appearance);
+                    }
+                    theme["appearance"] = json!(appearance);
+                    changed = true;
+                }
+            });
+            ui.column().w_fill().gap(6).children(|ui| {
+                Self::field(ui, "theme.editor.variant");
+                if ui
+                    .select(
+                        &mut self.product.theme.variant,
+                        &[
+                            ("light".to_owned(), assets::t("settings.themeLight")),
+                            ("dark".to_owned(), assets::t("settings.themeDark")),
+                        ],
+                    )
+                    .w_fill()
+                    .disabled(appearance != "both")
+                    .aria_label(assets::t("theme.editor.variant"))
+                    .changed()
+                {
+                    changed = true;
+                }
+            });
+        });
+        changed
+    }
+
+    fn seed_colors(&mut self, ui: &mut Ui<'_>, theme: &mut Value) -> bool {
+        let mut changed = false;
+        Self::field(ui, "theme.editor.colors");
+        let mode = self.product.theme.variant.as_str();
+        if !theme[mode].is_object() {
+            theme[mode] = theme[if mode == "dark" { "light" } else { "dark" }].clone();
+        }
+        for role in colors::SEEDS {
+            ui.row().w_fill().gap(16).items_center().children(|ui| {
+                ui.text(assets::text(
+                    &self.product.prefs,
+                    &format!("theme.role.{role}"),
+                ))
+                .muted()
+                .w_fill();
+                let mut color = theme[mode][role]
+                    .as_str()
+                    .and_then(colors::css)
+                    .unwrap_or(cpui::Color::hex(0));
+                if ui.color_picker(&mut color).changed() {
+                    theme[mode][role] = json!(colors::string(color));
+                    if let Some(overrides) = theme["overrides"][mode].as_object_mut() {
+                        overrides.remove(role);
+                        for dependency in assets::product()["seedDependents"][role]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                        {
+                            if let Some(key) = dependency.as_str() {
+                                overrides.remove(key);
+                            }
+                        }
+                    }
+                    changed = true;
+                }
+            });
+        }
+        changed
+    }
+
+    fn theme_actions(&self, ui: &mut Ui<'_>, theme: &Value) -> (bool, bool) {
+        let (mut cancel, mut save) = (false, false);
+        ui.row()
+            .w_fill()
+            .gap(8)
+            .pt(4)
+            .items_center()
+            .children(|ui| {
+                if ui
+                    .button(assets::text(&self.product.prefs, "theme.export"))
+                    .ghost()
+                    .clicked()
+                {
+                    let mut export = theme.clone();
+                    export["version"] = json!(1);
+                    ui.copy_text(serde_json::to_string_pretty(&export).unwrap_or_default());
+                }
+                if ui
+                    .button(assets::text(&self.product.prefs, "theme.delete"))
+                    .ghost()
+                    .clicked()
+                {
+                    ui.open_dialog("delete-theme");
+                }
+                ui.spacer();
+                cancel = ui
+                    .button(assets::text(&self.product.prefs, "common.cancel"))
+                    .ghost()
+                    .clicked();
+                save = ui
+                    .button(assets::text(&self.product.prefs, "common.save"))
+                    .primary()
+                    .clicked();
+            });
+        (cancel, save)
     }
 }
 

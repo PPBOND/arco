@@ -1,0 +1,98 @@
+use super::*;
+
+#[test]
+fn manual_ids_cannot_override_native_models_or_claim_speed_tiers() {
+    let mut catalog = Catalog {
+        models: vec![json!({"id":"native","displayName":"Native"})],
+        ..Default::default()
+    };
+    catalog.add_manual(&[
+        "native".into(),
+        "other:model".into(),
+        "other:model".into(),
+        "bad model".into(),
+    ]);
+    assert_eq!(catalog.models.len(), 2);
+    assert_eq!(catalog.models[0]["displayName"], "Native");
+    assert!(catalog.speeds(Some(&catalog.models[1])).is_empty());
+    assert!(
+        catalog
+            .validate("model", "other:model", &BTreeMap::new())
+            .is_ok()
+    );
+}
+
+#[test]
+fn service_tier_ids_remain_native_and_belong_to_the_effective_model() {
+    let catalog = Catalog {
+        models: vec![
+            json!({"model":"standard-model", "isDefault":true,
+                    "serviceTiers":[{"id":"priority","name":"Fast"}]}),
+            json!({"model":"fast-model", "serviceTiers":[
+                    {"id":"ultrafast","name":"Ultra fast","description":"Native tier"}]}),
+        ],
+        ..Default::default()
+    };
+    assert!(
+        catalog
+            .validate("serviceTier", "ultrafast", &BTreeMap::new())
+            .is_err()
+    );
+    let selected = BTreeMap::from([
+        ("model".into(), "fast-model".into()),
+        ("serviceTier".into(), "ultrafast".into()),
+    ]);
+    let options = catalog.options(&selected);
+    let speed = options
+        .iter()
+        .find(|option| option.id == "serviceTier")
+        .unwrap();
+    assert_eq!(speed.current_value, "ultrafast");
+    assert_eq!(
+        speed
+            .choices
+            .iter()
+            .map(|choice| choice.value.as_str())
+            .collect::<Vec<_>>(),
+        ["default", "ultrafast"]
+    );
+    assert_eq!(speed.choices[1].name, "Ultra fast");
+    assert_eq!(speed.choices[1].description.as_deref(), Some("Native tier"));
+    let (thread, turn) = catalog
+        .start_params(Path::new("scratch"), &selected)
+        .unwrap();
+    assert_eq!(thread["serviceTier"], "ultrafast");
+    assert!(thread.get("collaborationMode").is_none());
+    assert!(turn.get("collaborationMode").is_none());
+}
+
+#[test]
+fn an_empty_current_tier_catalog_does_not_reintroduce_deprecated_tiers() {
+    let mut catalog = Catalog {
+        models: vec![json!({"model":"model", "isDefault":true, "serviceTiers":[],
+                "additionalSpeedTiers":["ultrafast"]})],
+        ..Default::default()
+    };
+    assert!(
+        catalog
+            .options(&BTreeMap::new())
+            .iter()
+            .all(|option| option.id != "serviceTier")
+    );
+    catalog.models[0]
+        .as_object_mut()
+        .unwrap()
+        .remove("serviceTiers");
+    assert!(
+        catalog
+            .validate("serviceTier", "ultrafast", &BTreeMap::new())
+            .is_ok()
+    );
+    catalog.speed_disabled = true;
+    assert!(
+        catalog
+            .options(&BTreeMap::new())
+            .iter()
+            .all(|option| option.id != "serviceTier")
+    );
+}

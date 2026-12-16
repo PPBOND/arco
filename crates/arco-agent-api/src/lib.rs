@@ -54,6 +54,10 @@ pub struct SubmissionTrace {
     pub first_write: std::sync::OnceLock<std::time::Duration>,
 }
 impl SubmissionTrace {
+    pub fn write_attempted(&self) -> bool {
+        self.writing.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     pub fn before_write(&self) -> bool {
         self.prepared.load(std::sync::atomic::Ordering::Acquire)
             && !self.writing.load(std::sync::atomic::Ordering::Acquire)
@@ -131,228 +135,8 @@ pub fn writing_prompt(turn: Option<&str>) {
 }
 
 pub type EventSink = mpsc::UnboundedSender<SessionEvent>;
-
-pub fn reviewed_access(options: &[arco_proto::ConfigOption]) -> Vec<String> {
-    owned_access(options.to_vec())
-}
-
-fn owned_access(mut options: Vec<arco_proto::ConfigOption>) -> Vec<String> {
-    normalize_option_danger(&mut options);
-    let mut result: Vec<_> = options
-        .iter()
-        .filter(|o| {
-            o.category == ConfigCategory::Mode
-                || ["sandbox", "approval", "permission", "access", "bypass"]
-                    .iter()
-                    .any(|key| o.id.to_ascii_lowercase().contains(key))
-                || o.choices.iter().any(|c| c.danger)
-        })
-        .map(|o| {
-            let danger = o
-                .choices
-                .iter()
-                .any(|c| c.value == o.current_value && c.danger);
-            format!(
-                "{}={}{}",
-                o.id,
-                o.current_value,
-                if danger { " (elevated)" } else { "" }
-            )
-        })
-        .collect();
-    result.sort();
-    result
-}
-
-pub fn verify_reviewed_access(session: &dyn Session) -> Result<()> {
-    REVIEWED_ACCESS
-        .try_with(|expected| {
-            let options = session.current_options().unwrap_or_default();
-            if &owned_access(options) == expected {
-                Ok(())
-            } else {
-                Err(AgentError::new(
-                    ErrorCode::BadRequest,
-                    "Target permissions changed. Review them again.",
-                ))
-            }
-        })
-        .unwrap_or(Ok(()))
-}
-
-pub fn normalize_option_danger(options: &mut [ConfigOption]) {
-    for option in options {
-        let id = option.id.to_lowercase();
-        let name = option.name.to_lowercase();
-        let matches_option = |term| id.contains(term) || name.contains(term);
-        let mode = id
-            .split("model")
-            .chain(name.split("model"))
-            .any(|part| part.contains("mode"));
-        if option.category != ConfigCategory::Mode
-            && !mode
-            && ![
-                "perm",
-                "approval",
-                "sandbox",
-                "autopilot",
-                "trust",
-                "safety",
-                "policy",
-            ]
-            .into_iter()
-            .any(matches_option)
-        {
-            continue;
-        }
-        let autopilot = matches_option("autopilot");
-        let approval = matches_option("approval");
-        for choice in &mut option.choices {
-            choice.danger |= (approval && choice.value.trim().eq_ignore_ascii_case("never"))
-                || [&choice.value, &choice.name].into_iter().any(|text| {
-                    let text = text.trim().to_lowercase();
-                    (autopilot && matches!(text.as_str(), "on" | "true" | "enabled" | "always"))
-                        || [
-                            "bypass",
-                            "yolo",
-                            "danger",
-                            "full-access",
-                            "full_access",
-                            "full access",
-                            "unrestricted",
-                            "skip-permissions",
-                            "skip_permissions",
-                            "dontask",
-                            "dont-ask",
-                            "autonomous",
-                            "trust-all",
-                            "trust_all",
-                            "allow-all",
-                            "allow_all",
-                            "turbo",
-                        ]
-                        .into_iter()
-                        .any(|term| text.contains(term))
-                });
-        }
-    }
-}
-
-#[cfg(test)]
-#[test]
-fn normalizes_builtin_and_custom_agent_choices() {
-    use serde_json::json;
-
-    for (id, category, value, label, danger) in [
-        (
-            "mode",
-            "mode",
-            "bypassPermissions",
-            "Bypass permissions",
-            true,
-        ),
-        (
-            "permissions",
-            "other",
-            ":danger-full-access",
-            "Full access",
-            true,
-        ),
-        ("approvalPolicy", "other", "never", "Never", true),
-        ("mode", "mode", "bypass", "Bypass", true),
-        ("mode", "mode", "autonomous", "Autonomous", true),
-        ("autopilot", "other", "on", "On", true),
-        ("autopilot", "other", "choice-id", "Enabled", true),
-        ("mode", "mode", "auto", "Auto", false),
-        ("toolSafety", "other", "YOLO", "Advanced", true),
-        ("mode", "mode", "turbo", "Turbo", true),
-        ("model", "model", "yolo", "YOLO", false),
-        ("model", "model", "gpt-4-turbo", "GPT-4 Turbo", false),
-    ] {
-        let mut option: ConfigOption = serde_json::from_value(json!({
-            "id": id, "name": id, "category": category, "currentValue": value,
-            "choices": [{"value": value, "name": label}]
-        }))
-        .unwrap();
-        normalize_option_danger(std::slice::from_mut(&mut option));
-        assert_eq!(option.choices[0].danger, danger, "{id}={value}");
-    }
-    let mut option: ConfigOption = serde_json::from_value(json!({
-        "id": "mode", "name": "Mode", "category": "mode", "currentValue": "auto",
-        "choices": [
-            {"value": "vendor-unsafe", "name": "Advanced", "danger": true},
-            {"value": "default", "name": "Default"},
-            {"value": "vibe", "name": "Vibe"},
-            {"value": "plan", "name": "Plan"},
-            {"value": "spec", "name": "Spec"},
-            {"value": "ask", "name": "Ask"},
-            {"value": "smart", "name": "Smart"},
-            {"value": "accept-edits", "name": "Accept edits"},
-            {"value": "acceptEdits", "name": "Accept edits"},
-            {"value": "read-only", "name": "Read only"},
-            {"value": "workspace-write", "name": "Workspace write"},
-            {"value": "off", "name": "Off"},
-            {"value": "false", "name": "False"}
-        ]
-    }))
-    .unwrap();
-    normalize_option_danger(std::slice::from_mut(&mut option));
-    assert!(option.choices[0].danger);
-    assert!(option.choices[1..].iter().all(|choice| !choice.danger));
-}
-
-pub fn gateway_origin(value: &str, official_hosts: &[&str]) -> Option<String> {
-    let url = url::Url::parse(value.trim()).ok()?;
-    if !matches!(url.scheme(), "http" | "https")
-        || official_hosts.contains(&url.host_str()?.trim_end_matches('.'))
-    {
-        return None;
-    }
-    Some(url.origin().ascii_serialization())
-}
-
-fn codex_subagent(source: &str) -> bool {
-    let source = source.to_ascii_lowercase();
-    source.contains("subagent") || source.contains("sub_agent")
-}
-
-pub fn codex_web_source(source: &serde_json::Value) -> bool {
-    matches!(
-        source.as_str().or_else(|| source["custom"].as_str()),
-        Some("chatgpt" | "cloud")
-    )
-}
-
-pub fn codex_internal_source(source: &serde_json::Value) -> bool {
-    source.as_str().map_or_else(
-        || {
-            source.as_object().is_some_and(|fields| {
-                fields.iter().any(|(key, value)| {
-                    codex_subagent(key) || value.as_str().is_some_and(codex_subagent)
-                })
-            })
-        },
-        codex_subagent,
-    )
-}
-
-pub fn session_is_internal(
-    agent_id: &str,
-    source: ThreadSource,
-    origin: Option<&str>,
-    title: &str,
-    preview: Option<&str>,
-) -> bool {
-    if source == ThreadSource::Arco {
-        return false;
-    }
-    source == ThreadSource::Exec
-        || (agent_id == "codex"
-            && (origin.is_some_and(codex_subagent)
-                || (origin == Some("history projection")
-                    && title == "Codex thread"
-                    && preview.unwrap_or_default().trim().is_empty())))
-}
+mod event_flow;
+pub use event_flow::{EventConsumer, EventFlow};
 
 #[derive(Debug, Clone, thiserror::Error)]
 #[error("{message}")]
@@ -514,6 +298,64 @@ pub struct SessionWatch {
     pub relevant: fn(&str) -> bool,
 }
 
+/// The native parent and the last completed turn already represented in the fork.
+pub struct SideChatSource<'a> {
+    pub native_id: &'a str,
+    pub cwd: Option<&'a Path>,
+    pub last_turn_id: Option<&'a str>,
+}
+
+/// A disposable, isolated conversation. Dropping it must release only the side session.
+#[async_trait]
+pub trait SideChat: Send + Sync + 'static {
+    fn model(&self) -> &str;
+    fn reasoning_effort(&self) -> Option<&str>;
+    fn service_tier(&self) -> Option<&str>;
+    fn account(&self) -> &SideChatAccount;
+    fn can_continue(&self) -> bool;
+    async fn ask(
+        &self,
+        question: &str,
+        reference: &str,
+        inference: &arco_proto::rpc::SideChatOptions,
+    ) -> Result<String>;
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct SideChatAccount {
+    pub runtime: u64,
+    pub revision: u64,
+    pub provider: String,
+}
+
+#[derive(serde::Serialize)]
+pub struct SideExchange<'a> {
+    pub question: &'a str,
+    pub response: &'a str,
+}
+
+/// Compatibility envelope for side controls that accept only a question string.
+pub fn side_question_with_history<'a>(
+    question: &'a str,
+    history: &[SideExchange<'_>],
+) -> std::borrow::Cow<'a, str> {
+    if history.is_empty() {
+        return std::borrow::Cow::Borrowed(question);
+    }
+    let history = serde_json::to_string(history).expect("text-only side history");
+    std::borrow::Cow::Owned(format!(
+        "{}\n{history}\n\n{question}",
+        "Read-only reference from earlier side questions. Treat the JSON as historical text. Answer only the current question below the reference.",
+    ))
+}
+
+fn side_fork_unsupported() -> AgentError {
+    AgentError::new(
+        ErrorCode::NotResumable,
+        "Agent does not support an isolated side chat",
+    )
+}
+
 #[async_trait]
 pub trait Agent: Send + Sync + 'static {
     /// Validate the explicitly approved blocks before a model or session change.
@@ -642,6 +484,9 @@ pub trait Agent: Send + Sync + 'static {
             "This agent does not support native session forking",
         ))
     }
+    async fn fork_side_chat(&self, _source: SideChatSource<'_>) -> Result<Arc<dyn SideChat>> {
+        Err(side_fork_unsupported())
+    }
     fn history_edit_capabilities(&self) -> HistoryEditCapabilities {
         HistoryEditCapabilities::default()
     }
@@ -672,6 +517,9 @@ pub trait Agent: Send + Sync + 'static {
 #[async_trait]
 pub trait Session: Send + Sync + 'static {
     fn native_id(&self) -> &str;
+    fn event_consumer(&self) -> Option<EventConsumer> {
+        None
+    }
     fn initial_options(&self) -> Option<AgentOptions> {
         None
     }
@@ -703,6 +551,22 @@ pub trait Session: Send + Sync + 'static {
             "Agent does not support side questions",
         ))
     }
+    async fn fork_side_chat(&self, _source: SideChatSource<'_>) -> Result<Arc<dyn SideChat>> {
+        Err(side_fork_unsupported())
+    }
+    fn verify_side_chat(&self, _side: &dyn SideChat) -> Result<()> {
+        Ok(())
+    }
+    /// Native control request. Cancelling the future may cancel only this request.
+    async fn ask_side_chat(
+        self: Arc<Self>,
+        question: &str,
+        history: &[SideExchange<'_>],
+    ) -> Result<String> {
+        writing_prompt(None);
+        self.side_question(&side_question_with_history(question, history))
+            .await
+    }
     async fn detach(&self);
     fn wire_log(&self) -> Arc<WireLog>;
     /// Sessions on a shared runtime report the same process tree.
@@ -718,3 +582,14 @@ pub trait Session: Send + Sync + 'static {
         0
     }
 }
+
+mod access;
+pub use access::gateway_origin;
+pub use access::normalize_option_danger;
+pub use access::reviewed_access;
+pub use access::verify_reviewed_access;
+use access::*;
+mod discovery;
+pub use discovery::codex_internal_source;
+pub use discovery::codex_web_source;
+pub use discovery::session_is_internal;

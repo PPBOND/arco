@@ -1,0 +1,34 @@
+[package]
+name = "arco-mobile"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lib]
+crate-type = ["rlib", "staticlib", "cdylib"]
+
+[[bin]]
+name = "arco-bindgen"
+path = "src/bindgen.rs"
+required-features = ["bindings"]
+
+[features]
+bindings = ["ffi", "uniffi/cli"]
+ffi = ["dep:uniffi"]
+
+[dependencies]
+arco-relay-client = { path = "../arco-relay-client" }
+arco-proto = { path = "../arco-proto" }
+serde.workspace = true
+serde_json.workspace = true
+base64 = "0.22"
+tokio = { version = "1", features = ["rt-multi-thread","macros","sync","time"] }
+zeroize = "1"
+uuid = { version = "1", features = ["v4"] }
+uniffi = { version = "0.30", optional = true }
+
+[dev-dependencies]
+arco-relay-client = { path = "../arco-relay-client", features = ["test-support"] }
+arco-relay-channel = { path = "../arco-relay-channel" }

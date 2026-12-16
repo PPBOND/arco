@@ -13,6 +13,7 @@ use arco_agent_api::{
     process::{Process, SpawnSpec, Stdout},
 };
 use arco_proto::{AuthState, rpc::ErrorCode};
+use crossbeam_utils::atomic::AtomicCell;
 use serde_json::{Value, json};
 use tokio::sync::{Mutex as AsyncMutex, oneshot};
 
@@ -35,11 +36,13 @@ pub(crate) struct Connection {
     dead: AtomicBool,
     dispatch: Mutex<Dispatch>,
     pub lifecycle: AsyncMutex<()>,
-    pub auth: Mutex<AuthState>,
+    auth: AtomicCell<AuthState>,
     previous_method: Option<Arc<Mutex<Option<String>>>>,
     attempted_auth: AsyncMutex<bool>,
     signed_in: AtomicBool,
 }
+
+const _: () = assert!(AtomicCell::<AuthState>::is_lock_free());
 
 impl Connection {
     pub async fn spawn(
@@ -57,7 +60,7 @@ impl Connection {
             dead: AtomicBool::new(false),
             dispatch: Mutex::new(Dispatch::default()),
             lifecycle: AsyncMutex::new(()),
-            auth: Mutex::new(AuthState::Unknown),
+            auth: AtomicCell::new(AuthState::Unknown),
             previous_method,
             attempted_auth: AsyncMutex::new(false),
             signed_in: AtomicBool::new(false),
@@ -264,9 +267,12 @@ impl Connection {
         self.write(message).await.map_err(agent_error)
     }
 
+    pub fn auth_state(&self) -> AuthState {
+        self.auth.load()
+    }
+
     pub fn observe_auth(&self, method: &str, reply: &Reply) {
-        let mut state = self.auth.lock().unwrap();
-        *state = observed_auth(*state, self.previous_method.is_some(), method, reply);
+        record_auth(&self.auth, self.previous_method.is_some(), method, reply);
     }
 
     pub async fn authenticate(&self, method: &str) -> Result<()> {
@@ -276,7 +282,7 @@ impl Connection {
 
     pub async fn recover_auth(&self, fallback: Option<&str>) -> Result<bool> {
         let mut attempted = self.attempted_auth.lock().await;
-        if *self.auth.lock().unwrap() == AuthState::Ok {
+        if self.auth_state() == AuthState::Ok {
             return Ok(self.signed_in.load(Ordering::Acquire));
         }
         if *attempted || self.signed_in.load(Ordering::Acquire) || !self.alive() {
@@ -373,15 +379,7 @@ async fn drain(connection: Weak<Connection>, mut stdout: Stdout) {
                 connection.update(params);
             }
         } else if let Some(id) = message["id"].as_u64() {
-            let complete = connection.dispatch.lock().unwrap().pending.remove(&id);
-            if let Some(complete) = complete {
-                complete(match (message.get("result"), message.get("error")) {
-                    (Some(result), None) => Ok(result.clone()),
-                    (None, Some(error)) => Err(serde_json::from_value(error.clone())
-                        .map_or(Error::InvalidResponse, Error::Remote)),
-                    _ => Err(Error::InvalidResponse),
-                });
-            }
+            dispatch_response(&connection, id, message);
         }
     }
     if let Some(connection) = connection.upgrade() {
@@ -389,6 +387,27 @@ async fn drain(connection: Weak<Connection>, mut stdout: Stdout) {
             failure.unwrap_or_else(|| "ACP agent closed its output".into()),
         ));
     }
+}
+
+fn dispatch_response(connection: &Connection, id: u64, mut message: Value) {
+    let complete = connection.dispatch.lock().unwrap().pending.remove(&id);
+    if let Some(complete) = complete {
+        complete(match (message.get("result"), message.get("error")) {
+            (Some(_), None) => Ok(message["result"].take()),
+            (None, Some(_)) => Err(serde_json::from_value(message["error"].take())
+                .map_or(Error::InvalidResponse, Error::Remote)),
+            _ => Err(Error::InvalidResponse),
+        });
+    }
+}
+
+// Re-evaluate on a lost race. A successful list can confirm Unknown, but must
+// never overwrite a concurrent authentication failure.
+fn record_auth(auth: &AtomicCell<AuthState>, devin: bool, method: &str, reply: &Reply) {
+    let _ = auth.fetch_update(|current| {
+        let next = observed_auth(current, devin, method, reply);
+        (next != current).then_some(next)
+    });
 }
 
 fn observed_auth(state: AuthState, devin: bool, method: &str, reply: &Reply) -> AuthState {
@@ -452,6 +471,23 @@ pub(crate) fn session_error(error: Error, agent: &str, id: &str) -> AgentError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn concurrent_listing_never_clears_required_authentication() {
+        let auth = AtomicCell::new(AuthState::Unknown);
+        let failure = Err(Error::Remote(RemoteError {
+            code: -32000,
+            message: "required".into(),
+            data: None,
+        }));
+        std::thread::scope(|scope| {
+            scope.spawn(|| record_auth(&auth, false, "session/list", &Ok(Value::Null)));
+            scope.spawn(|| record_auth(&auth, false, "session/prompt", &failure));
+        });
+        assert_eq!(auth.load(), AuthState::Required);
+        record_auth(&auth, false, "authenticate", &Ok(Value::Null));
+        assert_eq!(auth.load(), AuthState::Ok);
+    }
 
     #[test]
     fn list_only_confirms_unknown_generic_auth() {

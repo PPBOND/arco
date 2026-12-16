@@ -1,0 +1,192 @@
+use super::*;
+
+impl Conversation {
+    pub(super) fn about_settings(&mut self, ui: &mut Ui<'_>) {
+        group(ui, |ui| {
+            self.version_header(ui);
+            row_divider(ui);
+            let (checking, busy) = self.update_activity();
+            self.update_controls(ui, checking, busy);
+            self.update_progress(ui, busy);
+            self.release_notes(ui);
+        });
+        self.host_info(ui);
+    }
+
+    fn version_header(&self, ui: &mut Ui<'_>) {
+        let app = &self.product.host.app_info;
+        ui.row()
+            .w_fill()
+            .px(16)
+            .py(16)
+            .gap(12)
+            .items_center()
+            .children(|ui| {
+                assets::arco_mark(ui, 32.);
+                ui.text("Arco").text_size(19.).font_semibold().w_fill();
+                let version = app
+                    .as_ref()
+                    .map(|app| app.version.as_str())
+                    .unwrap_or(env!("CARGO_PKG_VERSION"));
+                ui.text(format!("{}  {version}", assets::t("settings.version")))
+                    .text_sm()
+                    .muted()
+                    .selectable();
+            });
+    }
+    fn update_activity(&self) -> (bool, bool) {
+        let (mut checking, mut installing) = (false, false);
+        for pending in self.product.pending.values() {
+            match pending {
+                crate::application::Pending::Data("update", _, _) => checking = true,
+                crate::application::Pending::Action {
+                    method: "app.installUpdate",
+                    ..
+                } => installing = true,
+                _ => {}
+            }
+        }
+        let progress = &self.product.updates.status["progress"];
+        (
+            checking,
+            installing || progress.is_object() && progress["done"] != true,
+        )
+    }
+    fn update_controls(&mut self, ui: &mut Ui<'_>, checking: bool, busy: bool) {
+        let update = &self.product.updates.status;
+        let available = update["available"] == true;
+        let auto = update["canAutoInstall"] == true;
+        let status = update_status(update, &self.product.prefs, busy);
+        let remote = self
+            .product
+            .host
+            .app_info
+            .as_ref()
+            .is_some_and(|app| app.remote_client);
+        let title = assets::t("update.title");
+        row_with(
+            ui,
+            |ui| {
+                ui.text(title).font_medium().line_height(20).w_fill();
+            },
+            Some(&status),
+            |ui| {
+                ui.row()
+                    .gap(8)
+                    .flex_wrap()
+                    .justify_end()
+                    .items_center()
+                    .children(|ui| {
+                        if checking {
+                            ui.spinner().size(14);
+                        }
+                        if ui
+                            .button(caption(if checking {
+                                "update.checking"
+                            } else {
+                                "update.check"
+                            }))
+                            .outline()
+                            .small()
+                            .disabled(checking || busy)
+                            .clicked()
+                        {
+                            self.fetch("app.checkUpdate", json!({}), "update");
+                        }
+                        if available
+                            && !remote
+                            && ui
+                                .button(caption(if auto {
+                                    "update.installRestart"
+                                } else {
+                                    "update.downloadPage"
+                                }))
+                                .primary()
+                                .small()
+                                .disabled(busy)
+                                .clicked()
+                        {
+                            self.action("app.installUpdate", json!({}));
+                        }
+                    });
+            },
+        );
+    }
+    fn update_progress(&self, ui: &mut Ui<'_>, busy: bool) {
+        let progress = &self.product.updates.status["progress"];
+        if busy && progress["stage"] == "downloading" {
+            let total = progress["totalBytes"].as_u64().unwrap_or(0);
+            let downloaded = progress["downloadedBytes"].as_u64().unwrap_or(0);
+            if total > 0 {
+                ui.column().w_fill().px(16).pb(12).children(|ui| {
+                    ui.progress((downloaded as f64 / total as f64).clamp(0., 1.))
+                        .w_fill();
+                });
+            }
+        }
+    }
+    fn release_notes(&mut self, ui: &mut Ui<'_>) {
+        let update = &self.product.updates.status;
+        let available = update["available"] == true;
+        let latest = update["latestVersion"].as_str().unwrap_or("");
+        let mut open = None;
+        if available && (update["notes"].is_string() || update["releaseUrl"].is_string()) {
+            row_divider(ui);
+            ui.column().w_fill().px(16).py(12).gap(8).children(|ui| {
+                ui.row().w_fill().gap(12).items_center().children(|ui| {
+                    ui.text(
+                        assets::t("update.whatsNew").replace("{version}", &format!("v{latest}")),
+                    )
+                    .font_medium()
+                    .line_height(20)
+                    .w_fill();
+                    let mut theme = ui.theme();
+                    theme.control_height_sm = 24.;
+                    theme.font_size_sm = 12.;
+                    if let Some(url) = update["releaseUrl"].as_str()
+                        && ui.with_theme(theme, |ui| {
+                            ui.button(assets::t("update.viewRelease"))
+                                .ghost()
+                                .small()
+                                .clicked()
+                        })
+                    {
+                        open = Some(url.to_owned());
+                    }
+                });
+                if let Some(notes) = update["notes"].as_str() {
+                    ui.scroll().w_fill().max_h(288).children(|ui| {
+                        ui.text(notes).w_fill().selectable();
+                    });
+                }
+            });
+        }
+        if let Some(url) = open {
+            self.open_link(&url);
+        }
+    }
+    fn host_info(&self, ui: &mut Ui<'_>) {
+        if let Some(app) = &self.product.host.app_info {
+            group(ui, |ui| {
+                row(ui, "settings.dataDir", None, |ui| {
+                    ui.text(&app.data_dir)
+                        .mono()
+                        .text_size(12.)
+                        .muted()
+                        .truncate()
+                        .text_align(cpui::Align::End)
+                        .w_fill()
+                        .tooltip(&app.data_dir);
+                });
+                row_divider(ui);
+                row(ui, "settings.host", None, |ui| {
+                    value_text(ui, &format!("{} · {}", app.hostname, app.platform));
+                });
+                row_divider(ui);
+                row(ui, "settings.protocol", None, |ui| {
+                    value_text(ui, &format!("v{}", app.protocol_version));
+                });
+            });
+        }
+    }
+}

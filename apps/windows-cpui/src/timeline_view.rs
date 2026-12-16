@@ -11,6 +11,90 @@ pub(crate) struct Located {
     raw: usize,
 }
 
+/// The same physical row is used for status checks, selection and painting.
+#[derive(Clone, Copy)]
+struct MessageRow<'a> {
+    row: &'a timeline::Row,
+    position: usize,
+    preamble: bool,
+}
+
+impl MessageRow<'_> {
+    fn code_line(
+        &self,
+        rows: &imbl::Vector<timeline::Row>,
+        projection: &work_projection::Projection,
+    ) -> crate::CodeLine {
+        let near = |at: usize| {
+            rows.get(at)
+                .filter(|other| other.ordinal == self.row.ordinal)
+                .map(|other| &other.block)
+        };
+        let at = self.position;
+        match self.row.block.content() {
+            Block::Highlighted(_) => crate::CodeLine::before(near(at + 1)),
+            Block::Live(_) if !projection.current_output(self.row.ordinal) => {
+                crate::CodeLine::Quiet
+            }
+            Block::Live(_) => crate::CodeLine::of(
+                at.checked_sub(1).and_then(near),
+                &self.row.block,
+                near(at + 1),
+                near(at + 2),
+            ),
+            _ => crate::CodeLine::Inside,
+        }
+    }
+}
+
+#[test]
+fn old_partial_reply_stops_scheduling_caret_frames() {
+    use arco_proto::{Item, ItemKind};
+    use cpui::{App, Context, Offscreen, Theme};
+    struct Page(timeline::Timeline);
+    impl App for Page {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            // Paint the same stale row even when new messages arrive below it.
+            let row = &self.0.rows[0];
+            let message = MessageRow {
+                row,
+                position: 0,
+                preamble: false,
+            };
+            paint_block_sized(
+                ui,
+                &row.block,
+                &mut Math::default(),
+                &mut inline_images::Images::default(),
+                "",
+                crate::BlockStyle::Message,
+                message.code_line(&self.0.rows, &self.0.projection),
+            );
+        }
+    }
+    let partial = |ordinal| Item {
+        id: format!("reply-{ordinal}"),
+        ordinal,
+        turn_id: None,
+        ts: None,
+        kind: ItemKind::AgentMessage {
+            text: "unfinished".into(),
+            streaming: true,
+        },
+    };
+    let mut page = Page(timeline::Timeline::default());
+    page.0.set(partial(1));
+    let mut ctx = Context::new(Theme::light());
+    let mut target = Offscreen::new(360., 100., 1.).unwrap();
+    page.0.projection.set_running(true);
+    assert!(ctx.frame(&mut target, &mut page).wake.is_some());
+    page.0.projection.set_running(false);
+    assert!(ctx.frame(&mut target, &mut page).wake.is_none());
+    page.0.set(partial(2));
+    page.0.projection.set_running(true);
+    assert!(ctx.frame(&mut target, &mut page).wake.is_none());
+}
+
 #[test]
 fn located_rows_match_binary_search_across_folds_gaps_and_jumps() {
     use work_projection::Visible;
@@ -93,6 +177,25 @@ pub(crate) struct View<'a> {
     pub responding: Option<&'a std::collections::HashSet<String>>,
 }
 impl View<'_> {
+    pub(super) fn ends_message(&self, visible: work_projection::Visible, position: usize) -> bool {
+        matches!(visible, work_projection::Visible::Item { ordinal, .. }
+            if self.rows.get(position + 1).is_none_or(|next| next.ordinal != ordinal))
+    }
+
+    pub(super) fn locate_row(
+        &mut self,
+        index: usize,
+        visible: work_projection::Visible,
+    ) -> (usize, f32) {
+        let previous = self
+            .previous
+            .filter(|(at, _)| *at + 1 == index)
+            .map(|(_, row)| row);
+        let current = Located::resolve(self.rows, visible, previous);
+        self.previous = Some((index, current));
+        (current.raw, self.spacing(index, current, previous))
+    }
+
     pub fn row_with_response(
         &mut self,
         ui: &mut Ui<'_>,
@@ -101,269 +204,286 @@ impl View<'_> {
         inset: f32,
         toggle: &mut Option<u64>,
     ) -> (Option<PaintAction>, Response, usize) {
-        let mut result = None;
-        let (ordinal, part) = visible.anchor();
-        let previous = self
-            .previous
-            .filter(|(at, _)| *at + 1 == index)
-            .map(|(_, row)| row);
-        let current = Located::resolve(self.rows, visible, previous);
-        self.previous = Some((index, current));
-        let position = current.raw;
-        let space = self.spacing(index, current, previous);
-        let (_, response) = ui
+        let (position, space) = self.locate_row(index, visible);
+        let (result, response) = ui
             .column()
             .w_fill()
             .pl(inset + 20.)
             .pr(inset + 24.)
-            .pt(
-                if matches!(
-                    visible,
-                    work_projection::Visible::Item { indented: true, .. }
-                ) {
-                    0.
-                } else {
-                    space
-                },
-            )
-            .children_with_response(|ui| {
-                let work_projection::Visible::Item {
-                    indented, preamble, ..
-                } = visible
-                else {
-                    if let work_projection::Visible::Group {
-                        ordinal,
-                        expanded,
-                        live,
-                        stats,
-                    } = visible
-                        && work_log::group(ui, expanded, live, stats)
-                    {
-                        *toggle = Some(ordinal);
-                    }
-                    return;
-                };
-                let row = &self.rows[position];
-                if matches!(row.block.content(), Block::TurnEnd) {
-                    return;
+            .pt(row_padding(visible, space))
+            .children_with_response(|ui| self.row_content(ui, visible, position, space, toggle));
+        (result, response, position)
+    }
+
+    pub(super) fn row_content(
+        &mut self,
+        ui: &mut Ui<'_>,
+        visible: work_projection::Visible,
+        position: usize,
+        space: f32,
+        toggle: &mut Option<u64>,
+    ) -> Option<PaintAction> {
+        match visible {
+            work_projection::Visible::Group {
+                ordinal,
+                expanded,
+                live,
+                stats,
+            } => {
+                if work_log::group(ui, expanded, live, stats) {
+                    *toggle = Some(ordinal);
                 }
-                if let Block::Answered(rows) = row.block.content() {
-                    user_message::answered_card(
+                None
+            }
+            work_projection::Visible::Item {
+                indented, preamble, ..
+            } => {
+                let message = MessageRow {
+                    row: &self.rows[position],
+                    position,
+                    preamble,
+                };
+                if self.special_row(ui, message) {
+                    return None;
+                }
+                Self::with_indent(ui, indented, space, |ui| self.draw_item(ui, message))
+            }
+        }
+    }
+
+    fn with_indent(
+        ui: &mut Ui<'_>,
+        indented: bool,
+        space: f32,
+        mut draw: impl FnMut(&mut Ui<'_>) -> Option<PaintAction>,
+    ) -> Option<PaintAction> {
+        let mut action = None;
+        if indented {
+            let room = (ui.available_width() - 12. - 8. - 1.).max(1.);
+            ui.row()
+                .w_fill()
+                .pl(12)
+                .gap(8)
+                .items_stretch()
+                .children(|ui| {
+                    let color = ui.theme().border.alpha(0.7);
+                    ui.column().w(1).bg(color).children(|_| {});
+                    ui.column()
+                        .w_fill()
+                        .max_w(room)
+                        .gap(0)
+                        .pt(space)
+                        .children(|ui| action = draw(ui));
+                });
+        } else {
+            action = draw(ui);
+        }
+        action
+    }
+
+    fn special_row(&mut self, ui: &mut Ui<'_>, message: MessageRow<'_>) -> bool {
+        let MessageRow { row, preamble, .. } = message;
+        let content = row.block.content();
+        if matches!(content, Block::TurnEnd) {
+            return true;
+        }
+        if let Block::Answered(rows) = content {
+            user_message::answered_card(ui, rows, Some((self.group, row.ordinal, row.part)));
+            return true;
+        }
+        if let Block::CodeFold(hidden) = content {
+            let size = if preamble {
+                12.
+            } else {
+                crate::assets::chat_style().0
+            };
+            let clicked = match &row.block {
+                Block::Markup { layout, .. } => {
+                    crate::document_view::markup(ui, layout, size, |ui| {
+                        crate::code_fold(ui, *hidden)
+                    })
+                }
+                _ => crate::code_fold(ui, *hidden),
+            };
+            if clicked {
+                self.folds.code = Some((row.ordinal, row.part));
+            }
+            return true;
+        }
+        if let Block::Note(name) = content
+            && self.projection.is_user(row.ordinal)
+        {
+            user_message::attachment(ui, name);
+            return true;
+        }
+        false
+    }
+    fn draw_item(&mut self, ui: &mut Ui<'_>, message: MessageRow<'_>) -> Option<PaintAction> {
+        let row = message.row;
+        if let Block::Request(id) = &row.block {
+            if let Some(request) = self.requests.get(id)
+                && let Some(resolution) = crate::chat::request_form(
+                    ui,
+                    (self.group.into(), id.clone()),
+                    request,
+                    self.forms,
+                    !self.tools.connected
+                        || self
+                            .responding
+                            .is_some_and(|pending| pending.contains(&request.request_id)),
+                )
+            {
+                self.responses
+                    .push((request.request_id.clone(), resolution));
+            }
+            return None;
+        }
+        if matches!(row.block, Block::Tool(_)) {
+            return self
+                .tools
+                .show(ui, row.ordinal, self.projection)
+                .map(PaintAction::Picture);
+        }
+        if matches!(row.block, Block::Thought(_)) {
+            self.thought_rows
+                .binary_search_by(|(ordinal, _)| ordinal.cmp(&row.ordinal))
+                .ok()
+                .and_then(|at| self.thoughts.get_mut(&self.thought_rows[at].1))
+                .and_then(|thought| {
+                    thought.show(
                         ui,
-                        rows,
-                        Some((self.group, row.ordinal, row.part)),
-                    );
-                    return;
-                }
-                if let Block::CodeFold(hidden) = row.block.content() {
-                    let size = if preamble {
-                        12.
-                    } else {
-                        crate::assets::chat_style().0
-                    };
-                    let clicked = match &row.block {
-                        Block::Markup { layout, .. } => {
-                            crate::document_view::markup(ui, layout, size, |ui| {
-                                crate::code_fold(ui, *hidden)
-                            })
-                        }
-                        _ => crate::code_fold(ui, *hidden),
-                    };
-                    if clicked {
-                        self.folds.code = Some((ordinal, part));
-                    }
-                    return;
-                }
-                let near = |at: Option<usize>| {
-                    at.and_then(|at| self.rows.get(at))
-                        .filter(|near| near.ordinal == ordinal)
-                        .map(|near| &near.block)
-                };
-                let line = crate::CodeLine::of(
-                    near(position.checked_sub(1)),
-                    &row.block,
-                    near(Some(position + 1)),
-                    near(Some(position + 2)),
-                );
-                // A file attached to a user message: a chip beside the bubble, as the original
-                // shows it inside.
-                if let Block::Note(name) = row.block.content()
-                    && self.projection.is_user(ordinal)
-                {
-                    user_message::attachment(ui, name);
-                    return;
-                }
-                let mut draw = |ui: &mut Ui<'_>| {
-                    if let Block::Request(id) = &row.block {
-                        if let Some(request) = self.requests.get(id)
-                            && let Some(resolution) = crate::chat::request_form(
-                                ui,
-                                (self.group.into(), id.clone()),
-                                request,
-                                self.forms,
-                                !self.tools.connected
-                                    || self.responding.is_some_and(|pending| {
-                                        pending.contains(&request.request_id)
-                                    }),
-                            )
-                        {
-                            self.responses
-                                .push((request.request_id.clone(), resolution));
-                        }
-                        return None;
-                    }
-                    if matches!(row.block, Block::Tool(_)) {
-                        return self
-                            .tools
-                            .show(ui, row.ordinal, self.projection)
-                            .map(PaintAction::Picture);
-                    }
-                    if matches!(row.block, Block::Thought(_)) {
-                        self.thought_rows
-                            .binary_search_by(|(ordinal, _)| ordinal.cmp(&row.ordinal))
-                            .ok()
-                            .and_then(|at| self.thoughts.get_mut(&self.thought_rows[at].1))
-                            .and_then(|thought| {
-                                thought.show(
+                        self.math,
+                        self.images,
+                        self.cwd,
+                        self.group,
+                        row.ordinal,
+                        self.projection.current_output(row.ordinal),
+                    )
+                })
+        } else {
+            self.draw_message(ui, message)
+        }
+    }
+    fn draw_message(&mut self, ui: &mut Ui<'_>, message: MessageRow<'_>) -> Option<PaintAction> {
+        let MessageRow { row, preamble, .. } = message;
+        let mut paint = |ui: &mut Ui<'_>| {
+            ui.selection_block(
+                ("conversation", self.group),
+                [row.ordinal, row.part as u64, 0],
+                |ui| self.selectable_content(ui, message),
+            )
+        };
+        // Keep code, attachments, and user bubbles in the existing
+        // theme without allocating a nested theme scope per row.
+        let mut theme = ui.theme();
+        if preamble {
+            theme.foreground = theme.muted_foreground;
+        } else {
+            let fade = match row.block.content() {
+                Block::Table(_, true) => 0.30,
+                Block::Table(_, false) => 0.18,
+                Block::Paragraph(..) | Block::Live(_) if theme.is_dark() => 0.06,
+                Block::Paragraph(..) | Block::Live(_) => 0.12,
+                _ => return paint(ui),
+            };
+            theme.foreground = theme.foreground.mix(theme.background, fade);
+        }
+        ui.with_theme(theme, paint)
+    }
+    fn selectable_content(
+        &mut self,
+        ui: &mut Ui<'_>,
+        message: MessageRow<'_>,
+    ) -> Option<PaintAction> {
+        let MessageRow { row, preamble, .. } = message;
+        if let Block::User(text) = &row.block {
+            let (size, font) = crate::assets::chat_style();
+            let fold = (&mut *self.folds, (row.ordinal, row.part));
+            return user_message::bubble(ui, text, size, font, Some(fold)).map(PaintAction::Link);
+        }
+        let line = message.code_line(self.rows, self.projection);
+        if !self.tools.wrap
+            && let Block::Highlighted(runs) = row.block.content()
+        {
+            return self.unwrapped_code(ui, message, line, runs);
+        }
+        paint_block_sized(
+            ui,
+            &row.block,
+            self.math,
+            self.images,
+            self.cwd,
+            if preamble {
+                crate::BlockStyle::Preamble
+            } else {
+                crate::BlockStyle::Message
+            },
+            line,
+        )
+    }
+    fn unwrapped_code(
+        &mut self,
+        ui: &mut Ui<'_>,
+        message: MessageRow<'_>,
+        line: crate::CodeLine,
+        runs: &[crate::document::Run],
+    ) -> Option<PaintAction> {
+        let MessageRow {
+            row,
+            position,
+            preamble,
+        } = message;
+        let size = if preamble {
+            12.
+        } else {
+            crate::assets::chat_style().0
+        };
+        let last = line == crate::CodeLine::Last;
+        let mut draw_code = |ui: &mut Ui<'_>| {
+            crate::code_card(ui, false, last, |ui| {
+                let link = self
+                    .folds
+                    .unwrapped(ui, self.rows, position, runs, size, |ui| {
+                        ui.column()
+                            .w_fill()
+                            .px(12)
+                            .pt(2)
+                            .pb(if last { 1. } else { 2. })
+                            .children(|ui| {
+                                crate::runs(
                                     ui,
+                                    runs,
+                                    size * 0.9,
+                                    false,
                                     self.math,
-                                    self.images,
-                                    self.cwd,
-                                    self.group,
-                                    row.ordinal,
+                                    cpui::FontKind::Mono,
                                 )
                             })
-                    } else {
-                        let mut paint = |ui: &mut Ui<'_>| {
-                            ui.selection_block(
-                                ("conversation", self.group),
-                                [row.ordinal, row.part as u64, 0],
-                                |ui| {
-                                    if let Block::User(text) = &row.block {
-                                        let (size, font) = crate::assets::chat_style();
-                                        let fold = (&mut *self.folds, (row.ordinal, row.part));
-                                        return user_message::bubble(
-                                            ui,
-                                            text,
-                                            size,
-                                            font,
-                                            Some(fold),
-                                        )
-                                        .map(PaintAction::Link);
-                                    }
-                                    if !self.tools.wrap
-                                        && let Block::Highlighted(runs) = row.block.content()
-                                    {
-                                        let size = if preamble {
-                                            12.
-                                        } else {
-                                            crate::assets::chat_style().0
-                                        };
-                                        let last = line == crate::CodeLine::Last;
-                                        let mut draw_code = |ui: &mut Ui<'_>| {
-                                            crate::code_card(ui, false, last, |ui| {
-                                                let link = self.folds.unwrapped(
-                                                    ui,
-                                                    self.rows,
-                                                    position,
-                                                    runs,
-                                                    size,
-                                                    |ui| {
-                                                        ui.column()
-                                                            .w_fill()
-                                                            .px(12)
-                                                            .pt(2)
-                                                            .pb(if last { 1. } else { 2. })
-                                                            .children(|ui| {
-                                                                crate::runs(
-                                                                    ui,
-                                                                    runs,
-                                                                    size * 0.9,
-                                                                    false,
-                                                                    self.math,
-                                                                    cpui::FontKind::Mono,
-                                                                )
-                                                            })
-                                                    },
-                                                );
-                                                if line == crate::CodeLine::Fading {
-                                                    let surface = crate::code_surface();
-                                                    ui.column()
-                                                        .absolute()
-                                                        .inset(0)
-                                                        .bg_gradient(cpui::Gradient::linear(
-                                                            180.,
-                                                            surface.alpha(0.),
-                                                            surface.alpha(0.85),
-                                                        ))
-                                                        .children(|_| {});
-                                                }
-                                                link.map(PaintAction::Link)
-                                            })
-                                        };
-                                        return match &row.block {
-                                            Block::Markup { layout, .. } => {
-                                                crate::document_view::markup(
-                                                    ui, layout, size, draw_code,
-                                                )
-                                            }
-                                            _ => draw_code(ui),
-                                        };
-                                    }
-                                    paint_block_sized(
-                                        ui,
-                                        &row.block,
-                                        self.math,
-                                        self.images,
-                                        self.cwd,
-                                        preamble.then_some(12.),
-                                        line,
-                                    )
-                                },
-                            )
-                        };
-                        // Keep code, attachments, and user bubbles in the existing
-                        // theme without allocating a nested theme scope per row.
-                        let mut theme = ui.theme();
-                        if preamble {
-                            theme.foreground = theme.muted_foreground;
-                        } else {
-                            let fade = match row.block.content() {
-                                Block::Table(_, true) => 0.30,
-                                Block::Table(_, false) => 0.18,
-                                Block::Paragraph(..) | Block::Live(_) if theme.is_dark() => 0.06,
-                                Block::Paragraph(..) | Block::Live(_) => 0.12,
-                                _ => return paint(ui),
-                            };
-                            theme.foreground = theme.foreground.mix(theme.background, fade);
-                        }
-                        ui.with_theme(theme, paint)
-                    }
-                };
-                let mut action = None;
-                if indented {
-                    let room = (ui.available_width() - 12. - 8. - 1.).max(1.);
-                    ui.row()
-                        .w_fill()
-                        .pl(12)
-                        .gap(8)
-                        .items_stretch()
-                        .children(|ui| {
-                            let color = ui.theme().border.alpha(0.7);
-                            ui.column().w(1).bg(color).children(|_| {});
-                            ui.column()
-                                .w_fill()
-                                .max_w(room)
-                                .gap(0)
-                                .pt(space)
-                                .children(|ui| action = draw(ui));
-                        });
-                } else {
-                    action = draw(ui);
+                    });
+                if line == crate::CodeLine::Fading {
+                    Self::fade_code(ui);
                 }
-                result = action;
-            });
-        (result, response, position)
+                link.map(PaintAction::Link)
+            })
+        };
+        match &row.block {
+            Block::Markup { layout, .. } => {
+                crate::document_view::markup(ui, layout, size, draw_code)
+            }
+            _ => draw_code(ui),
+        }
+    }
+    fn fade_code(ui: &mut Ui<'_>) {
+        let surface = crate::code_surface();
+        ui.column()
+            .absolute()
+            .inset(0)
+            .bg_gradient(cpui::Gradient::linear(
+                180.,
+                surface.alpha(0.),
+                surface.alpha(0.85),
+            ))
+            .children(|_| {});
     }
     fn spacing(&self, index: usize, current: Located, previous: Option<Located>) -> f32 {
         let Some(previous) = previous.or_else(|| {
@@ -374,6 +494,16 @@ impl View<'_> {
         };
         let current_block = &self.rows[current.raw].block;
         let previous_block = &self.rows[previous.raw].block;
+        self.block_spacing(current_block, previous_block, current, previous)
+    }
+
+    fn block_spacing(
+        &self,
+        current_block: &crate::document::Block,
+        previous_block: &crate::document::Block,
+        current: Located,
+        previous: Located,
+    ) -> f32 {
         let (current, previous) = (current.visible, previous.visible);
         let ordinal = current.anchor().0;
         let before = previous.anchor().0;
@@ -425,5 +555,16 @@ impl View<'_> {
             (true, _) | (_, true) => 8.,
             _ => 16.,
         }
+    }
+}
+
+pub(super) fn row_padding(visible: work_projection::Visible, space: f32) -> f32 {
+    if matches!(
+        visible,
+        work_projection::Visible::Item { indented: true, .. }
+    ) {
+        0.
+    } else {
+        space
     }
 }

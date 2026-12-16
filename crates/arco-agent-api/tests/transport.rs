@@ -56,32 +56,38 @@ fn main() {
             let _ = process.wait().await;
         }),
         _ => runtime().block_on(async {
-            tokio::time::timeout(Duration::from_secs(25), async {
-                round_trip().await;
-                println!("line round-trip and wire log ... ok");
-                json_rpc(Version::V2).await;
-                json_rpc(Version::Bare).await;
-                println!("JSON-RPC with and without version field ... ok");
-                background_work_spans_turns().await;
-                println!("background process tracking across turns ... ok");
-                tree_shutdown(TreeShutdown::Drop, "fixture-tree").await;
-                tree_shutdown(TreeShutdown::Kill, "fixture-tree").await;
-                tree_shutdown(TreeShutdown::Stop, "fixture-tree").await;
-                println!("process tree drop, kill and stop ... ok");
-                host_death("fixture-tree", 2).await;
-                println!("process tree after hard host exit ... ok");
-                #[cfg(any(target_os = "linux", target_os = "macos"))]
-                {
-                    tree_shutdown(TreeShutdown::Drop, "fixture-detached-tree").await;
-                    tree_shutdown(TreeShutdown::Stop, "fixture-detached-tree").await;
-                    host_death("fixture-detached-tree", 3).await;
-                    println!("setsid descendants after drop, stop and hard host exit ... ok");
-                }
-            })
-            .await
-            .expect("transport tests timed out");
+            run_transport_tests().await;
         }),
     }
+}
+
+async fn run_transport_tests() {
+    tokio::time::timeout(Duration::from_secs(25), async {
+        round_trip().await;
+        println!("line round-trip and wire log ... ok");
+        json_rpc(Version::V2).await;
+        json_rpc(Version::Bare).await;
+        late_reply_cancellation().await;
+        println!("RPC cancellation before and after stdin admission ... ok");
+        println!("JSON-RPC with and without version field ... ok");
+        background_work_spans_turns().await;
+        println!("background process tracking across turns ... ok");
+        tree_shutdown(TreeShutdown::Drop, "fixture-tree").await;
+        tree_shutdown(TreeShutdown::Kill, "fixture-tree").await;
+        tree_shutdown(TreeShutdown::Stop, "fixture-tree").await;
+        println!("process tree drop, kill and stop ... ok");
+        host_death("fixture-tree", 2).await;
+        println!("process tree after hard host exit ... ok");
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            tree_shutdown(TreeShutdown::Drop, "fixture-detached-tree").await;
+            tree_shutdown(TreeShutdown::Stop, "fixture-detached-tree").await;
+            host_death("fixture-detached-tree", 3).await;
+            println!("setsid descendants after drop, stop and hard host exit ... ok");
+        }
+    })
+    .await
+    .expect("transport tests timed out");
 }
 
 fn runtime() -> tokio::runtime::Runtime {
@@ -292,6 +298,40 @@ fn rpc(versioned: bool) {
     }
 }
 
+fn poll_once_then_cancel(future: impl Future) {
+    let mut future = std::pin::pin!(future);
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(future.as_mut().poll(&mut context).is_pending());
+}
+
+async fn late_reply_cancellation() {
+    let mut spec = fixture("fixture-rpc");
+    spec.args.push("bare".into());
+    let (process, stdout) = Process::spawn(spec, Arc::default()).unwrap();
+    let (peer, mut incoming) = Peer::new(process, stdout, Version::Bare);
+    assert_incoming_messages(&mut incoming).await;
+    // The current-thread runtime cannot drain stdin until we yield. Fill its 32 slots.
+    tokio::task::yield_now().await;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    poll_once_then_cancel(
+        peer.request_with_late_reply("echo", Some(json!(1)), move |reply| {
+            tx.send(reply.as_ref().unwrap().clone()).unwrap();
+        }),
+    );
+    for _ in 1..32 {
+        poll_once_then_cancel(peer.request("echo", None));
+    }
+    let permits = Arc::new(tokio::sync::Semaphore::new(16));
+    for _ in 0..16 {
+        let permit = permits.clone().try_acquire_owned().unwrap();
+        poll_once_then_cancel(peer.request_with_late_reply("echo", None, move |_| drop(permit)));
+    }
+    assert_eq!(permits.available_permits(), 16);
+    assert_eq!(rx.await.unwrap(), json!(1));
+    let _ = peer.request("disconnect", None).await;
+    assert!(peer.wait().await.unwrap().success());
+}
+
 async fn json_rpc(version: Version) {
     let mut spec = fixture("fixture-rpc");
     spec.args.push(match version {
@@ -300,29 +340,7 @@ async fn json_rpc(version: Version) {
     });
     let (process, stdout) = Process::spawn(spec, Arc::default()).unwrap();
     let (peer, mut incoming) = Peer::new(process, stdout, version);
-    assert_eq!(
-        incoming.recv().await,
-        Some(Incoming::Notification {
-            method: "unknown/notification".into(),
-            params: Some(json!({"value":1})),
-        })
-    );
-    assert_eq!(
-        incoming.recv().await,
-        Some(Incoming::Request {
-            id: Id::String("server-1".into()),
-            method: "unknown/request".into(),
-            params: None,
-        })
-    );
-    assert_eq!(
-        incoming.recv().await,
-        Some(Incoming::Request {
-            id: Id::Null,
-            method: "another/request".into(),
-            params: None,
-        })
-    );
+    assert_incoming_messages(&mut incoming).await;
     peer.respond(Id::String("server-1".into()), Ok(Value::Null))
         .await
         .unwrap();
@@ -363,6 +381,32 @@ async fn json_rpc(version: Version) {
     ));
     assert!(peer.wait().await.unwrap().success());
     assert!(incoming.recv().await.is_none());
+}
+
+async fn assert_incoming_messages(incoming: &mut arco_agent_api::jsonrpc::IncomingMessages) {
+    assert_eq!(
+        incoming.recv().await,
+        Some(Incoming::Notification {
+            method: "unknown/notification".into(),
+            params: Some(json!({"value":1})),
+        })
+    );
+    assert_eq!(
+        incoming.recv().await,
+        Some(Incoming::Request {
+            id: Id::String("server-1".into()),
+            method: "unknown/request".into(),
+            params: None,
+        })
+    );
+    assert_eq!(
+        incoming.recv().await,
+        Some(Incoming::Request {
+            id: Id::Null,
+            method: "another/request".into(),
+            params: None,
+        })
+    );
 }
 
 enum TreeShutdown {

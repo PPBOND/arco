@@ -20,6 +20,15 @@ On 2.1.330, a prompt-free `--no-session-persistence` probe reported `applied.eff
 
 File rewind sends `rewind_files` with `user_message_id` and `dry_run`; checkpoints exist because Arco passes `CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING=true`. The schema in the 2.1.337 executable answers `{canRewind, error?, filesChanged?, insertions?, deletions?, skippedLinks?}`, where `skippedLinks` is a count of files left alone for link safety. A preview carries the file list and line counts but never `skippedLinks`. A real rewind answers only `canRewind` and `skippedLinks` (0 when nothing was skipped). Arco requires only `canRewind`, because the files have already changed when the reply arrives.
 
+Desktop BTW sends `side_question` to an already attached session. Claude's
+native control supplies the current main context and runs the side request
+without tools. The pinned SDK 0.3.346 sends earlier questions and answers in
+`history`. Arco uses that field with CLI 2.1.346 or later and quotes a bounded
+set of earlier exchanges in the question on older versions. Claude's control has
+no fixed main-context, model, reasoning-effort or speed override. Closing sends `control_cancel_request` for the
+side request ID and drops any late result. Older CLI versions may finish the
+provider call after the panel closes. The main session is not interrupted.
+
 ## Trimmed native wire
 
 IDs below are replaced with placeholders. Hook and initialization payloads are reduced to the fields shown. The markers in brackets summarize data present in the wire.

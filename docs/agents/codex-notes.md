@@ -57,6 +57,39 @@ Trimmed handshake and history probe from the installed server:
 
 ## Validation
 
+Desktop BTW requires Codex app-server 0.177.4 or later. Its `thread/fork` uses
+`ephemeral: true` and `excludeTurns: true` through the source's app-server.
+The source's app-server must be running. Opening or sending to a side panel
+does not launch another Codex process.
+`excludeTurns` affects the response, so the native fork retains its inherited
+history. The side fork uses a known completed turn boundary when available.
+During the first running turn the server can fork the persisted prefix without a
+turn cutoff. The desktop sends visible progress that the fork missed in a
+separate quoted reference with the next side question.
+
+The side chat takes the model, effort and speed from the observed running turn
+when available. For a quiet thread it reads the configured model and reasoning
+effort from `thread/read` and takes known speed from the live session's native
+start, resume or settings response. `thread/read` has no speed field. An explicit
+null tier reports Standard and the Fast alias reports `priority`. The fork
+keeps these settings for source verification. GPT-6.2 Sol side questions can
+override effort and Standard/Fast speed on the child's `turn/start`. The side
+reader checks native notifications against that turn's effective values.
+When speed is unknown, Arco omits the fork override
+and accepts a fork that reports Standard. If the native fork cannot honor a
+known tier, Arco releases it before sending a prompt. A source setting change
+requires a fresh side handle. A detached thread has no per-turn inference
+telemetry.
+
+The fork confirms the effective model, provider, effort and speed when known,
+read-only sandbox, and never-approve policy before any prompt is sent. Thread-local config
+disables shell, configured MCP servers, apps, plugins, hooks, delegation and
+other active integrations. The side turn uses the same restrictions and routes
+host requests to a deny response. `thread_unload_delay_secs: 0` is set only in
+the ephemeral fork's configuration. Closing an active side turn sends
+`turn/interrupt` for that turn and `thread/unsubscribe` for that fork. The
+provider's account quota remains the quota for the same account.
+
 The fake app-server verifies bare envelopes, the exact prompt payload, explicit
 option forwarding, command approval, live terminal output, steering, interruption,
 usage, history paging and reading, resume, and recovery after process exit.

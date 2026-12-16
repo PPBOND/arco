@@ -1,0 +1,22 @@
+name: Arco
+targets:
+  Arco:
+    type: application
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - Arco
+      - generated/ArcoMobile.swift
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.arco.controller
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_NSCameraUsageDescription: Scan a temporary invitation from your Arco host.
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
+        SWIFT_VERSION: "5.0"
+        SWIFT_INCLUDE_PATHS: "$(SRCROOT)/generated"
+        OTHER_SWIFT_FLAGS: "$(inherited) -Xcc -fmodule-map-file=$(SRCROOT)/generated/ArcoMobileFFI.modulemap"
+        LIBRARY_SEARCH_PATHS: "$(inherited) $(SRCROOT)/generated"
+        OTHER_LDFLAGS: "$(inherited) -larco_mobile -framework Security -framework SystemConfiguration -liconv"

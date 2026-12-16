@@ -1,4 +1,11 @@
 /target/
+/apps/windows-cpui/target/
+# Local Windows installation in the checkout root.
+/arco-desktop.exe
+/uninstall.exe
+/WebView2Loader.dll
+/licenses/cpui/
+/licenses/fonts/
 node_modules/
 dist/
 *.log

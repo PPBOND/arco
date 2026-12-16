@@ -1,0 +1,489 @@
+use super::*;
+
+impl Conversation {
+    pub(crate) fn conversation_height(&self, ui: &Ui<'_>) -> f32 {
+        let mut room = ui.window_size().1;
+        #[cfg(windows)]
+        {
+            if self.ssh.footer == ssh::Footer::Below {
+                room -= ssh::FOOTER;
+            }
+            if self.ssh.open {
+                room -= self.ssh.shown_height;
+            }
+        }
+        let sidebar = if self.product.prefs["sidebarCollapsed"] == true {
+            48.
+        } else {
+            self.product.prefs["sidebarWidth"].as_f64().unwrap_or(256.) as f32
+        };
+        if self.panel_picker {
+            return room.max(0.);
+        }
+        if self.side_open() {
+            if ui.window_size().0 - sidebar < side_questions::SPLIT_MIN {
+                room *= side_questions::STACK_CHAT_SHARE;
+            }
+        } else if self.workspace.open
+            && !self.child.visible()
+            && !self.workspace_sheet_needed(ui)
+            && ui.window_size().0 - sidebar < 768.
+        {
+            room *= 0.58;
+        }
+        room.max(0.)
+    }
+
+    pub(super) fn desktop_content(&mut self, ui: &mut Ui<'_>) {
+        #[cfg(windows)]
+        if self.product.settings_page.is_none() && (self.panel_picker || self.browser_open()) {
+            self.split_side_panel(ui);
+            return;
+        }
+        if self.product.settings_page.is_some() {
+            self.settings_ui(ui);
+        } else if self.side_open() {
+            let width = ui.available_width();
+            if width >= side_questions::SPLIT_MIN {
+                self.side_split(ui, width);
+            } else {
+                let height = self.conversation_height(ui);
+                ui.column().fill().gap(0).children(|ui| {
+                    ui.column()
+                        .w_fill()
+                        .h(height)
+                        .gap(0)
+                        .children(|ui| self.conversation(ui));
+                    ui.separator();
+                    self.side_ui(ui, false);
+                });
+            }
+        } else {
+            let width = ui.available_width();
+            if self.child.visible() && ui.window_size().0 >= 768. {
+                self.split_child(ui, width);
+            } else if self.child.visible() || self.workspace_sheet_needed(ui) {
+                self.conversation(ui);
+            } else if self.workspace.open && width >= 768. {
+                self.split_workspace(ui, width);
+            } else if self.workspace.open {
+                let chat_height = self.conversation_height(ui);
+                ui.column().fill().gap(0).children(|ui| {
+                    ui.column()
+                        .w_fill()
+                        .h(chat_height)
+                        .gap(0)
+                        .children(|ui| self.conversation(ui));
+                    ui.separator();
+                    self.workspace_ui(ui);
+                });
+            } else {
+                self.conversation(ui);
+            }
+        }
+    }
+
+    fn split_child(&mut self, ui: &mut Ui<'_>, width: f32) {
+        let before = child::drawer_width(
+            ui.window_size().0,
+            width,
+            self.product.prefs["drawerWidth"].as_f64().map(|v| v as f32),
+        );
+        let mut chat = width - before - 1.;
+        let minimum = (width - (ui.window_size().0 * 0.72).floor()).max(0.);
+        let (_, divider) = ui
+            .resizable(&mut chat)
+            .divider_width(1.)
+            .resize_on_release()
+            .min(minimum)
+            .min_rest(340.)
+            .first(|ui| self.conversation(ui))
+            .second_with_response(|ui| self.child_ui(ui));
+        if divider.double_clicked() {
+            self.pref("drawerWidth", serde_json::json!(480));
+        } else if (width - chat - 1. - before).abs() > 0.01 {
+            self.pane_pref(
+                "drawerWidth",
+                serde_json::json!((width - chat - 1.).round()),
+            );
+        }
+    }
+
+    fn split_workspace(&mut self, ui: &mut Ui<'_>, width: f32) {
+        // Only the right pane needs space for the collapsed terminal button.
+        #[cfg(windows)]
+        if !self.ssh.open {
+            self.ssh.footer = ssh::Footer::Workspace;
+        }
+        let max = match self.product.prefs["chatWidth"].as_str() {
+            Some("wide") => 960.,
+            Some("full") => width,
+            _ => 736.,
+        };
+        let git = matches!(self.workspace.tab.as_str(), "changes" | "history" | "graph");
+        let key = if git {
+            "gitChatWidth"
+        } else {
+            "workspaceChatWidth"
+        };
+        let saved = self.product.prefs[key].as_f64().map(|w| w as f32);
+        let ordinary = if git {
+            workspace::git_chat_width(width, max, saved)
+        } else {
+            workspace::chat_width(width, max, saved)
+        };
+        let markdown = self.workspace.markdown_open();
+        let before = if markdown {
+            workspace::markdown_split(width, ordinary, self.workspace.markdown_chat_width)
+        } else {
+            ordinary
+        };
+        let mut chat = before;
+        let (_, divider) = ui
+            .resizable(&mut chat)
+            .divider_width(1.)
+            .resize_on_release()
+            .min(320.)
+            .min_rest(if git { workspace::GIT_MIN_WIDTH } else { 340. })
+            .first(|ui| self.conversation(ui))
+            .second_with_response(|ui| self.workspace_pane(ui));
+        if markdown {
+            if divider.double_clicked() {
+                self.workspace.markdown_chat_width = None;
+            } else if (chat - before).abs() > 0.01 {
+                self.workspace.markdown_chat_width = Some(chat);
+            }
+        } else if divider.double_clicked() {
+            self.pref(key, serde_json::Value::Null);
+        } else if (chat - before).abs() > 0.01 {
+            self.pane_pref(key, serde_json::json!(chat));
+        }
+    }
+
+    fn workspace_pane(&mut self, ui: &mut Ui<'_>) {
+        #[cfg(windows)]
+        if self.ssh.footer == ssh::Footer::Workspace {
+            ui.column().fill().gap(0).pb(ssh::FOOTER).children(|ui| {
+                self.workspace_ui(ui);
+            });
+            return;
+        }
+        self.workspace_ui(ui);
+    }
+
+    pub(super) fn desktop_panels(&mut self, ui: &mut Ui<'_>) {
+        #[cfg(windows)]
+        if self.product.settings_page.is_none() && self.remote_active() {
+            self.ssh.focused = false;
+            self.relay.computers.as_mut().unwrap().content(ui);
+            return;
+        }
+        #[cfg(windows)]
+        {
+            // A horizontal workspace split takes over the footer in desktop_content.
+            let max = match self.product.prefs["chatWidth"].as_str() {
+                Some("wide") => 960.,
+                Some("full") => f32::INFINITY,
+                _ => 736.,
+            };
+            self.ssh.footer = if !self.ssh.open
+                && !self.panel_picker
+                && !self.browser_open()
+                && !self.side_open()
+                && !self.workspace.open
+                && !self.child.visible()
+                && self.product.settings_page.is_none()
+                && !self.selected.is_empty()
+                && ui.available_width() >= max + 96.
+            {
+                ssh::Footer::Gutter
+            } else {
+                ssh::Footer::Below
+            };
+        }
+        ui.column().fill().gap(0).children(|ui| {
+            ui.column().fill().gap(0).children(|ui| {
+                #[cfg(windows)]
+                if self.ssh.open {
+                    self.split_terminal(ui);
+                } else {
+                    self.ssh.focused = false;
+                    ui.global_key("desktop-content", |ui| self.desktop_content(ui));
+                }
+                #[cfg(not(windows))]
+                ui.global_key("desktop-content", |ui| self.desktop_content(ui));
+            });
+            #[cfg(windows)]
+            self.ssh_footer(ui);
+        });
+    }
+
+    #[cfg(windows)]
+    fn split_terminal(&mut self, ui: &mut Ui<'_>) {
+        let mut height = self.ssh.height;
+        let max = ssh::max_height(ui.window_size().1);
+        let minimum = ssh::MIN_HEIGHT.min(max);
+        let min_rest = (ui.window_size().1 - ssh::FOOTER - minimum).clamp(0., ssh::CHAT_ROOM);
+        let (_, divider) = ui
+            .resizable(&mut height)
+            .vertical()
+            .size_second()
+            .divider_width(0.)
+            .resize_on_release()
+            .aria_label(assets::t("ssh.resize"))
+            .keyboard_step(24.)
+            .min(minimum)
+            .max(max)
+            .min_rest(min_rest)
+            .first_with_size(|ui, shown| {
+                self.ssh.shown_height = shown;
+                ui.global_key("desktop-content", |ui| self.desktop_content(ui))
+            })
+            .second_with_response(|ui| self.ssh_ui(ui));
+        let next = if divider.double_clicked() {
+            ssh::DEFAULT_HEIGHT
+        } else {
+            height
+        };
+        if next != self.ssh.height {
+            ui.request_repaint_after(std::time::Duration::ZERO);
+        }
+        self.ssh.height = next;
+    }
+
+    pub(super) fn render(&mut self, ui: &mut Ui<'_>) {
+        self.expire_sessions();
+        if let Some(expiry) = self.recent.next_expiry() {
+            ui.request_repaint_after(expiry.saturating_duration_since(Instant::now()));
+        }
+        #[cfg(windows)]
+        self.voice_tick(ui);
+        self.inline_images.begin(self.product.connected);
+        self.configure_frame(ui);
+        #[cfg(windows)]
+        self.poll_computers(ui);
+        let collapsed = self.sidebar_collapsed(ui);
+        self.navigation_panels(ui, collapsed);
+        self.desktop_overlays(ui);
+        #[cfg(windows)]
+        let terminal_focused = self.ssh.open && self.ssh.focused;
+        #[cfg(not(windows))]
+        let terminal_focused = false;
+        #[cfg(windows)]
+        let voice_enabled = !self.remote_active()
+            && !terminal_focused
+            && !ui.has_overlay()
+            && !self.child.sheet_opened
+            && !self.workspace.sheet_opened
+            && self.product.settings_page.is_none()
+            && self.composer_enabled();
+        #[cfg(windows)]
+        self.voice_keys(ui, voice_enabled);
+        if !terminal_focused && ui.input().preedit.is_empty() {
+            self.desktop_shortcuts(ui, collapsed);
+        }
+        if !ui.input().down && !self.product.resize_prefs.is_empty() {
+            self.flush_pane_prefs();
+        }
+        #[cfg(windows)]
+        if self.browser.is_some() {
+            self.sync_browser(ui);
+        }
+        appearance::paint_grain(
+            ui,
+            self.product
+                .theme
+                .preview
+                .as_ref()
+                .unwrap_or(&self.product.prefs),
+        );
+    }
+
+    pub(super) fn configure_frame(&mut self, ui: &mut Ui<'_>) {
+        if let Some(text) = assets::badge_text(self.product.host.badge) {
+            ui.set_badge(text);
+        } else {
+            ui.clear_badge();
+        }
+        let prefs = self
+            .product
+            .theme
+            .preview
+            .as_ref()
+            .unwrap_or(&self.product.prefs);
+        ui.set_themes(assets::theme(prefs, false), assets::theme(prefs, true));
+        // The original's WebView glided each wheel notch. Of the other transitions only those
+        // that answer the pointer run: popovers, menus and tooltips fade in from what opened
+        // them, and hover highlights ease. Keyboard-driven changes, dialogs, lists and pages
+        // stay instant.
+        ui.set_wheel_glide(true);
+        ui.set_overlay_motion(OVERLAY_SECONDS);
+        ui.set_hover_motion(HOVER_SECONDS);
+        ui.set_appearance(assets::appearance(prefs));
+        ui.set_locale(assets::locale(prefs));
+        assets::set_current(prefs, ui.theme().is_dark());
+        let zoom = self.product.prefs["uiZoom"]
+            .as_f64()
+            .unwrap_or(1.)
+            .clamp(0.8, 1.5) as f32;
+        if (ui.zoom() - zoom).abs() > 0.001 {
+            ui.set_zoom(zoom);
+        }
+    }
+
+    pub(crate) fn sidebar_collapsed(&self, _ui: &Ui<'_>) -> bool {
+        #[cfg(windows)]
+        if self.side_panel_needs_room(_ui.window_size().0) {
+            return true;
+        }
+        self.product.prefs["sidebarCollapsed"] == true
+    }
+
+    pub(crate) fn toggle_sidebar(&mut self, ui: &mut Ui<'_>, collapsed: bool) {
+        #[cfg(windows)]
+        if collapsed && self.side_panel_needs_room(ui.window_size().0) {
+            if self.panel_picker {
+                self.panel_picker = false;
+            }
+            if self.browser_open() {
+                self.show_browser(ui, None);
+            }
+        }
+        self.pref("sidebarCollapsed", serde_json::json!(!collapsed));
+        ui.request_repaint();
+    }
+
+    fn navigation_panels(&mut self, ui: &mut Ui<'_>, collapsed: bool) {
+        // Settings owns the navigation column until Back. Leave the project
+        // sidebar's width, collapsed state and active conversation intact.
+        if self.product.settings_page.is_some() {
+            self.panel_picker = false;
+            self.close_side_chat();
+            self.desktop_panels(ui);
+        } else {
+            let before = if collapsed {
+                48.
+            } else {
+                self.product.prefs["sidebarWidth"].as_f64().unwrap_or(256.) as f32
+            };
+            // The stored sidebar width includes its one-pixel border.
+            let mut sidebar = before - 1.;
+            let (_, divider) = ui
+                .resizable(&mut sidebar)
+                .divider_width(1.)
+                .resize_on_release()
+                .min(if collapsed { 47. } else { 199. })
+                .max(if collapsed { 47. } else { 419. })
+                .min_rest(480.)
+                .first(|ui| self.sidebar(ui))
+                .second_with_response(|ui| self.desktop_panels(ui));
+            if divider.double_clicked() {
+                self.pref("sidebarWidth", serde_json::json!(256));
+            } else if !collapsed && (sidebar + 1. - before).abs() > 0.01 {
+                self.pane_pref("sidebarWidth", serde_json::json!(sidebar + 1.));
+            }
+        }
+    }
+
+    fn desktop_overlays(&mut self, ui: &mut Ui<'_>) {
+        if let Some(panel) = &mut self.product.worktrees.project_picker.branch_panel {
+            panel.end_frame();
+        }
+        #[cfg(windows)]
+        if self.web_comment.is_some() {
+            self.web_comment_card(ui);
+        }
+        self.dialogs(ui);
+        self.child_sheet(ui);
+        self.workspace_sheet(ui);
+        self.raw_dialog(ui);
+        self.image_dialog(ui);
+        let requests = self.inline_images.requests();
+        if self.product.connected {
+            for key in requests {
+                self.rpc(
+                    "workspace.inlineImage",
+                    serde_json::json!({"cwd":key.0,"path":key.1}),
+                    application::Pending::InlineImage(key),
+                );
+            }
+            if let Some(delay) = self.inline_images.retry_after() {
+                ui.request_repaint_after(delay);
+            }
+        }
+        self.theme_dialog(ui);
+        chrome::controls(ui);
+    }
+
+    fn desktop_shortcuts(&mut self, ui: &mut Ui<'_>, collapsed: bool) {
+        let overlay = ui.has_overlay();
+        #[cfg(windows)]
+        if self.remote_active() && self.product.settings_page.is_none() {
+            if !overlay && ui.shortcut_pressed(cpui::Shortcut::command('b')) {
+                self.toggle_sidebar(ui, collapsed);
+            }
+            return;
+        }
+        if self.panel_picker
+            && !overlay
+            && ui.input().preedit.is_empty()
+            && ui.take_key(cpui::Key::Escape)
+        {
+            self.panel_picker = false;
+            ui.request_repaint();
+            return;
+        }
+        #[cfg(windows)]
+        if !overlay && ui.shortcut_pressed(cpui::Shortcut::command('l').shift()) {
+            self.show_browser(ui, None);
+        }
+        if (!overlay || ui.is_dialog_open("search"))
+            && (ui.shortcut_pressed(cpui::Shortcut::command('k'))
+                || ui.shortcut_pressed(cpui::Shortcut::command('k').shift()))
+        {
+            if ui.is_dialog_open("search") {
+                ui.close_dialog("search");
+            } else {
+                ui.open_dialog("search");
+            }
+            ui.request_repaint_after(std::time::Duration::ZERO);
+        }
+        if !overlay && ui.shortcut_pressed(cpui::Shortcut::command('p')) {
+            self.show_workspace("files");
+            ui.request_repaint_after(std::time::Duration::ZERO);
+        }
+        if !overlay
+            && !self.selected.is_empty()
+            && self.product.settings_page.is_none()
+            && ui.shortcut_pressed(cpui::Shortcut::command('f'))
+        {
+            self.product.finder.open = true;
+            ui.request_repaint_after(std::time::Duration::ZERO);
+        }
+        if !overlay
+            && self.product.settings_page.is_none()
+            && ui.shortcut_pressed(cpui::Shortcut::command('b').shift())
+            && (self.side_open() || self.side_supported())
+        {
+            if self.side_open() {
+                self.close_side_chat();
+            } else {
+                self.open_side_chat();
+            }
+            ui.request_repaint_after(std::time::Duration::ZERO);
+        }
+        if !overlay
+            && self.product.settings_page.is_none()
+            && ui.shortcut_pressed(cpui::Shortcut::command('b'))
+        {
+            self.toggle_sidebar(ui, collapsed);
+        }
+        if !overlay
+            && self.product.settings_page.is_some()
+            && ui.shortcut_pressed(cpui::Shortcut::new(cpui::Key::Escape))
+        {
+            self.product.settings_page = None;
+            ui.request_repaint_after(std::time::Duration::ZERO);
+        }
+    }
+}

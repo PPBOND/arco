@@ -199,15 +199,7 @@ pub(super) fn spawn(
         .as_ref()
         .map_err(|code| io::Error::from_raw_os_error(*code))?;
     let job = create_job()?;
-    let (application, mut command) = if is_batch_script(spec.program.as_ref()) {
-        let comspec = resolve_comspec();
-        (
-            Some(terminated(&comspec)?),
-            batch_command_line(&comspec, spec.program.as_os_str(), &spec.args)?,
-        )
-    } else {
-        (None, command_line(spec.program.as_os_str(), &spec.args)?)
-    };
+    let (application, mut command) = launch_command(&spec)?;
     let cwd = spec
         .cwd
         .map(|path| terminated(path.as_os_str()))
@@ -222,22 +214,8 @@ pub(super) fn spawn(
         child_stderr.as_raw_handle(),
     ];
     let jobs = [root.as_raw_handle(), job.as_raw_handle()];
-    let mut attrs = Attributes::new()?;
-    for handle in handles {
-        checked(unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) })?;
-    }
-    attrs.set(PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &handles)?;
-    attrs.set(PROC_THREAD_ATTRIBUTE_JOB_LIST, &jobs)?;
-
-    let mut startup = STARTUPINFOEXW::default();
-    startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
-    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
-    [
-        startup.StartupInfo.hStdInput,
-        startup.StartupInfo.hStdOutput,
-        startup.StartupInfo.hStdError,
-    ] = handles;
-    startup.lpAttributeList = attrs.as_ptr();
+    let mut attrs = inherit_handles(&handles, &jobs)?;
+    let startup = startup_info(handles, &mut attrs);
     let mut info = PROCESS_INFORMATION::default();
     checked(unsafe {
         CreateProcessW(
@@ -269,6 +247,41 @@ pub(super) fn spawn(
                 .map_err(io::Error::other)?
         },
     })
+}
+
+fn launch_command(spec: &SpawnSpec) -> io::Result<(Option<Vec<u16>>, Vec<u16>)> {
+    Ok(if is_batch_script(spec.program.as_ref()) {
+        let comspec = resolve_comspec();
+        (
+            Some(terminated(&comspec)?),
+            batch_command_line(&comspec, spec.program.as_os_str(), &spec.args)?,
+        )
+    } else {
+        (None, command_line(spec.program.as_os_str(), &spec.args)?)
+    })
+}
+
+fn inherit_handles(handles: &[HANDLE; 3], jobs: &[HANDLE; 2]) -> io::Result<Attributes> {
+    let mut attrs = Attributes::new()?;
+    for &handle in handles {
+        checked(unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) })?;
+    }
+    attrs.set(PROC_THREAD_ATTRIBUTE_HANDLE_LIST, handles)?;
+    attrs.set(PROC_THREAD_ATTRIBUTE_JOB_LIST, jobs)?;
+    Ok(attrs)
+}
+
+fn startup_info(handles: [HANDLE; 3], attrs: &mut Attributes) -> STARTUPINFOEXW {
+    let mut startup = STARTUPINFOEXW::default();
+    startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    [
+        startup.StartupInfo.hStdInput,
+        startup.StartupInfo.hStdOutput,
+        startup.StartupInfo.hStdError,
+    ] = handles;
+    startup.lpAttributeList = attrs.as_ptr();
+    startup
 }
 
 fn checked(result: i32) -> io::Result<()> {

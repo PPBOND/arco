@@ -11,13 +11,7 @@ use arco_proto::{
 use base64::{Engine, engine::general_purpose::STANDARD};
 use cpui::{Context, FrameOutput, FrameTimes, Offscreen, Theme};
 use serde_json::{Value, json};
-use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::Duration,
-};
+use std::time::Duration;
 
 const WIDTH: f32 = 1152.;
 const HEIGHT: f32 = 720.;
@@ -214,56 +208,7 @@ fn conversation_items(count: usize, tail: &str) -> Vec<Item> {
     let mut items = Vec::with_capacity(count);
     let mut turn = 0;
     while items.len() < count {
-        let mut content = vec![ContentBlock::Text {
-            text: if turn % 5 == 4 {
-                prose(turn + 11, 9)
-            } else {
-                prose(turn + 11, 1)
-            },
-        }];
-        if turn % 40 == 7 {
-            content.push(ContentBlock::Image {
-                mime_type: "image/png".into(),
-                data: Some(icon.clone()),
-                uri: None,
-            });
-        }
-        let mut next = |kind| {
-            let ordinal = items.len() as u64;
-            items.push(item(ordinal, turn, kind));
-        };
-        next(ItemKind::UserMessage { content });
-        if turn % 3 == 0 {
-            for tool in 0..1 + turn % 2 {
-                next(ItemKind::ToolCall(ToolCall {
-                    call_id: format!("call-{turn}-{tool}"),
-                    kind: ToolKind::Execute,
-                    name: Some("shell".into()),
-                    title: format!("cargo check -p module_{turn}_{tool}"),
-                    status: ToolStatus::Completed,
-                    input: None,
-                    output: None,
-                    content: vec![ToolContent::Terminal {
-                        command: Some(format!("cargo check -p module_{turn}_{tool}")),
-                        cwd: None,
-                        output: terminal(turn, 24),
-                        output_deferred: None,
-                        exit_code: Some(0),
-                    }],
-                    locations: vec![],
-                    child_thread_ids: vec![],
-                }));
-            }
-        }
-        next(ItemKind::AgentMessage {
-            text: answer(turn),
-            streaming: false,
-        });
-        next(ItemKind::TurnEnd {
-            stop_reason: StopReason::EndTurn,
-            usage: None,
-            duration_ms: Some(1200 + turn as u64),
-        });
+        append_turn(turn, &icon, &mut items);
         turn += 1;
     }
     items.truncate(count);
@@ -277,6 +222,59 @@ fn conversation_items(count: usize, tail: &str) -> Vec<Item> {
         },
     );
     items
+}
+
+fn append_turn(turn: usize, icon: &str, items: &mut Vec<arco_proto::Item>) {
+    let mut content = vec![ContentBlock::Text {
+        text: if turn % 5 == 4 {
+            prose(turn + 11, 9)
+        } else {
+            prose(turn + 11, 1)
+        },
+    }];
+    if turn % 40 == 7 {
+        content.push(ContentBlock::Image {
+            mime_type: "image/png".into(),
+            data: Some(icon.to_owned()),
+            uri: None,
+        });
+    }
+    let mut next = |kind| {
+        let ordinal = items.len() as u64;
+        items.push(item(ordinal, turn, kind));
+    };
+    next(ItemKind::UserMessage { content });
+    if turn.is_multiple_of(3) {
+        for tool in 0..1 + turn % 2 {
+            next(ItemKind::ToolCall(ToolCall {
+                call_id: format!("call-{turn}-{tool}"),
+                kind: ToolKind::Execute,
+                name: Some("shell".into()),
+                title: format!("cargo check -p module_{turn}_{tool}"),
+                status: ToolStatus::Completed,
+                input: None,
+                output: None,
+                content: vec![ToolContent::Terminal {
+                    command: Some(format!("cargo check -p module_{turn}_{tool}")),
+                    cwd: None,
+                    output: terminal(turn, 24),
+                    output_deferred: None,
+                    exit_code: Some(0),
+                }],
+                locations: vec![],
+                child_thread_ids: vec![],
+            }));
+        }
+    }
+    next(ItemKind::AgentMessage {
+        text: answer(turn),
+        streaming: false,
+    });
+    next(ItemKind::TurnEnd {
+        stop_reason: StopReason::EndTurn,
+        usage: None,
+        duration_ms: Some(1200 + turn as u64),
+    });
 }
 
 struct Page(Conversation);
@@ -509,302 +507,6 @@ fn emit(name: &str, results: Value) {
     );
 }
 
-/// Opening a conversation from the sidebar, as the app does: its newest page of 50 items
-/// arrives, is prepared off the UI thread and applied, then the tail is laid out and drawn.
-/// Switching back to a conversation still in the hot cache restores it without a read.
-#[test]
-#[ignore]
-fn perf_open_and_switch() {
-    let mut results = Vec::new();
-    for size in sizes() {
-        let a = conversation_items(size, "tail-marker-a");
-        let b = conversation_items(size, "tail-marker-b");
-        let mut conversation = base();
-        let (ida, idb) = ("codex:perf-a", "codex:perf-b");
-        conversation.upsert(vec![summary(ida, "Perf A"), summary(idb, "Perf B")]);
-        conversation.selected = String::new();
-        conversation.product.thread = None;
-        let mut bench = Bench::new(conversation, true);
-        bench.clock = None;
-        bench.settle(10, None);
-        let (mut cold, mut cold_frames, mut hot, mut hot_frames) =
-            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-        let mut samples = Samples::default();
-        for run in 0..RUNS * 2 {
-            let (id, items, tail) = if run % 2 == 0 {
-                (ida, &a, "tail-marker-a")
-            } else {
-                (idb, &b, "tail-marker-b")
-            };
-            // The first visit to each reads it; later ones restore it from the hot cache, until
-            // the cache is cleared every other round to read again.
-            if run % 4 == 0 {
-                bench.conversation().recent.clear();
-            }
-            let woke = Arc::new(AtomicBool::new(false));
-            let waker = {
-                let woke = woke.clone();
-                cpui::Waker::new(move || woke.store(true, Ordering::Release))
-            };
-            let started = Instant::now();
-            let mut excluded = Duration::ZERO;
-            bench.conversation().open(id.into());
-            let cached = !bench.conversation().opening;
-            if !cached {
-                let generation = bench.conversation().generation;
-                let page = ThreadOpenResult {
-                    thread: summary(id, if id == ida { "Perf A" } else { "Perf B" }),
-                    items: items[items.len() - 50..].to_vec(),
-                    has_more: true,
-                    seq: 0,
-                    options: vec![],
-                    commands: vec![],
-                    usage: Default::default(),
-                    queue: vec![],
-                };
-                bench
-                    .conversation()
-                    .update_model(Update::opened(generation, page));
-            }
-            let mut frames = 0;
-            loop {
-                let delay = bench.conversation().poll_history(waker.clone());
-                let (elapsed, phases, output) = bench.frame();
-                samples.push(elapsed, phases);
-                frames += 1;
-                let check = Instant::now();
-                let done = !bench.conversation().opening
-                    && !bench
-                        .conversation()
-                        .history
-                        .active(history_load::Lane::Main)
-                    && bench.label_visible(tail);
-                excluded += check.elapsed();
-                if done || frames > 600 {
-                    break;
-                }
-                // The app sleeps until the next due time or the worker's wake; while it waits
-                // for the worker, an animation on screen is drawn once per display frame.
-                let waiting = bench
-                    .conversation()
-                    .history
-                    .active(history_load::Lane::Main);
-                let wait = match delay {
-                    Some(delay) => Some(delay),
-                    None if waiting && output.repaint => Some(FRAME),
-                    None if waiting => Some(Duration::from_secs(1)),
-                    None => None,
-                };
-                if let Some(wait) = wait {
-                    let until = Instant::now() + wait;
-                    while Instant::now() < until && !woke.swap(false, Ordering::AcqRel) {
-                        std::thread::sleep(Duration::from_micros(200));
-                    }
-                }
-            }
-            let total = (started.elapsed() - excluded).as_secs_f64() * 1000.;
-            if cached {
-                hot.push(total);
-                hot_frames.push(frames as f64);
-            } else {
-                cold.push(total);
-                cold_frames.push(frames as f64);
-            }
-            bench.settle(30, None);
-        }
-        results.push(json!({
-            "messages": size,
-            "cold_open_ms": stats(&cold),
-            "cold_open_frames": stats(&cold_frames),
-            "hot_switch_ms": stats(&hot),
-            "hot_switch_frames": stats(&hot_frames),
-            "frames": report(&samples),
-        }));
-    }
-    emit("open_and_switch", json!(results));
-}
-
-/// Opening a conversation whose whole history is already in memory, as after reading it back to
-/// the start: the first frame lays out the tail of every one of its rows.
-#[test]
-#[ignore]
-fn perf_open_loaded() {
-    let mut results = Vec::new();
-    for size in sizes() {
-        let items = conversation_items(size, "tail-marker-loaded");
-        let mut times = Vec::new();
-        let mut frames = Vec::new();
-        let mut samples = Samples::default();
-        let mut bench = Bench::new(loaded(&items), true);
-        for _ in 0..RUNS {
-            bench.reopen();
-            let started = Instant::now();
-            let mut excluded = Duration::ZERO;
-            let mut count = 0;
-            loop {
-                let (elapsed, phases, output) = bench.frame();
-                samples.push(elapsed, phases);
-                count += 1;
-                let check = Instant::now();
-                let done = !output.repaint && bench.label_visible("tail-marker-loaded");
-                excluded += check.elapsed();
-                if done || count > 120 {
-                    break;
-                }
-            }
-            times.push((started.elapsed() - excluded).as_secs_f64() * 1000.);
-            frames.push(count as f64);
-        }
-        results.push(json!({
-            "messages": size,
-            "open_ms": stats(&times),
-            "open_frames": stats(&frames),
-            "frames": report(&samples),
-        }));
-    }
-    emit("open_loaded", json!(results));
-}
-
-/// The wheel turned a notch every frame for 200 frames up through history and 200 back down.
-#[test]
-#[ignore]
-fn perf_wheel_scroll() {
-    let mut results = Vec::new();
-    for size in sizes() {
-        let items = conversation_items(size, "tail-marker-wheel");
-        let (mut up, mut down) = (Samples::default(), Samples::default());
-        let mut bench = Bench::new(loaded(&items), true);
-        for _ in 0..RUNS {
-            bench.reopen();
-            bench.settle(30, None);
-            bench.wheel(-60., 200, &mut up);
-            bench.wheel(60., 200, &mut down);
-        }
-        results.push(json!({
-            "messages": size,
-            "up": report(&up),
-            "down": report(&down),
-        }));
-    }
-    emit("wheel_scroll", json!(results));
-}
-
-/// A page up at a time, 20 times, then 20 pages down; then a jump far back through the rail and
-/// the jump to the latest message. Each counts the frames until the view is still.
-#[test]
-#[ignore]
-fn perf_page_and_jump() {
-    let mut results = Vec::new();
-    for size in sizes() {
-        let items = conversation_items(size, "tail-marker-page");
-        let mut page = Samples::default();
-        let (mut page_ms, mut page_frames) = (Vec::new(), Vec::new());
-        let (mut far_ms, mut far_frames) = (Vec::new(), Vec::new());
-        let (mut latest_ms, mut latest_frames) = (Vec::new(), Vec::new());
-        let label = assets::text(&prefs(), "thread.jumpLatest");
-        let mut bench = Bench::new(loaded(&items), true);
-        for _ in 0..RUNS {
-            bench.reopen();
-            bench.settle(30, None);
-            bench.ctx.input.pointer = Some(bench.chat_center());
-            for step in 0..40 {
-                let sign = if step < 20 { -1. } else { 1. };
-                bench.ctx.input.scroll = sign * HEIGHT * 0.875;
-                bench.ctx.input.scroll_notches = false;
-                let started = Instant::now();
-                let frames = bench.settle(120, Some(&mut page));
-                page_ms.push(started.elapsed().as_secs_f64() * 1000.);
-                page_frames.push(frames as f64);
-            }
-            let ordinal = items[items.len() / 2].ordinal;
-            bench.conversation().restore = Some((ordinal, 0, 0.));
-            let started = Instant::now();
-            let frames = bench.settle(120, None);
-            far_ms.push(started.elapsed().as_secs_f64() * 1000.);
-            far_frames.push(frames as f64);
-            let jump = bench
-                .ctx
-                .accessibility()
-                .nodes
-                .iter()
-                .find(|(_, n)| {
-                    n.role() == cpui::accesskit::Role::Button && n.label() == Some(label.as_str())
-                })
-                .and_then(|(_, n)| n.bounds())
-                .expect("jump to latest");
-            let at = (
-                ((jump.x0 + jump.x1) / 2.) as f32,
-                ((jump.y0 + jump.y1) / 2.) as f32,
-            );
-            bench.ctx.input.pointer = Some(at);
-            (bench.ctx.input.pressed, bench.ctx.input.down) = (true, true);
-            bench.frame();
-            let started = Instant::now();
-            (bench.ctx.input.released, bench.ctx.input.down) = (true, false);
-            let frames = bench.settle(120, None);
-            latest_ms.push(started.elapsed().as_secs_f64() * 1000.);
-            latest_frames.push(frames as f64);
-            assert!(bench.label_visible("tail-marker-page"));
-        }
-        results.push(json!({
-            "messages": size,
-            "page_ms": stats(&page_ms),
-            "page_frames": stats(&page_frames),
-            "page": report(&page),
-            "far_jump_ms": stats(&far_ms),
-            "far_jump_frames": stats(&far_frames),
-            "jump_latest_ms": stats(&latest_ms),
-            "jump_latest_frames": stats(&latest_frames),
-        }));
-    }
-    emit("page_and_jump", json!(results));
-}
-
-/// An answer streaming at the end: 200 frames, each adding a chunk of mixed prose, code and a
-/// table, while the view follows it.
-#[test]
-#[ignore]
-fn perf_streaming() {
-    let mut results = Vec::new();
-    for size in sizes() {
-        let items = conversation_items(size, "tail-marker-stream");
-        let mut samples = Samples::default();
-        let mut bench = Bench::new(loaded(&items), true);
-        for run in 0..RUNS {
-            bench.reopen();
-            bench.settle(30, None);
-            let ordinal = (items.len() + run) as u64;
-            let id = format!("perf-{ordinal}");
-            bench.conversation().timeline.set(item(
-                ordinal,
-                usize::MAX / 2,
-                ItemKind::AgentMessage {
-                    text: String::new(),
-                    streaming: true,
-                },
-            ));
-            bench.settle(5, None);
-            let mut text = String::new();
-            for chunk in stream_chunks().iter().take(200) {
-                bench.conversation().timeline.delta(&id, chunk);
-                text.push_str(chunk);
-                let (elapsed, phases, _) = bench.frame();
-                samples.push(elapsed, phases);
-            }
-            bench.conversation().timeline.set(item(
-                ordinal,
-                usize::MAX / 2,
-                ItemKind::AgentMessage {
-                    text,
-                    streaming: false,
-                },
-            ));
-        }
-        results.push(json!({"messages": size, "stream": report(&samples)}));
-    }
-    emit("streaming", json!(results));
-}
-
 fn stream_chunks() -> Vec<String> {
     let mut source = String::new();
     for turn in 0..6 {
@@ -826,327 +528,118 @@ fn stream_chunks() -> Vec<String> {
     chunks
 }
 
-/// The frames the optimizations must leave identical: the tail, wheel positions up through the
-/// history and back, the middle of a glide, page steps, a rail jump, the jump back, an opened
-/// conversation and a finished stream. Deterministic: the frame clock is fixed.
-#[test]
-#[ignore]
-fn perf_snapshots() {
-    let size = sizes().into_iter().min().unwrap_or(3_000);
-    let items = conversation_items(size, "tail-marker-snap");
-    let mut bench = Bench::new(loaded(&items), true);
-    bench.settle(30, None);
-    bench.decode_images();
-    bench.snapshot("tail");
-    let mut ignored = Samples::default();
-    for (step, frames) in [(1, 7), (2, 40), (3, 80), (4, 120)] {
-        bench.wheel(-60., frames, &mut ignored);
-        bench.snapshot(&format!("wheel-up-{step}-glide"));
-        bench.settle(60, None);
-        bench.decode_images();
-        bench.snapshot(&format!("wheel-up-{step}"));
-    }
-    bench.wheel(60., 90, &mut ignored);
-    bench.settle(60, None);
-    bench.decode_images();
-    bench.snapshot("wheel-down");
-    bench.ctx.input.pointer = Some(bench.chat_center());
-    for step in 0..6 {
-        bench.ctx.input.scroll = -HEIGHT * 0.875;
-        bench.ctx.input.scroll_notches = false;
-        bench.settle(120, None);
-        if step % 2 == 1 {
-            bench.decode_images();
-            bench.snapshot(&format!("page-up-{step}"));
-        }
-    }
-    let ordinal = items[items.len() / 3].ordinal;
-    bench.conversation().restore = Some((ordinal, 0, 0.));
-    bench.settle(120, None);
-    bench.decode_images();
-    bench.snapshot("rail-jump");
-    bench.wheel(-60., 30, &mut ignored);
-    bench.settle(60, None);
-    bench.decode_images();
-    bench.snapshot("rail-jump-wheel");
-    let label = assets::text(&prefs(), "thread.jumpLatest");
-    let jump = bench
-        .ctx
-        .accessibility()
-        .nodes
-        .iter()
-        .find(|(_, n)| {
-            n.role() == cpui::accesskit::Role::Button && n.label() == Some(label.as_str())
-        })
-        .and_then(|(_, n)| n.bounds())
-        .expect("jump to latest");
-    bench.ctx.input.pointer = Some((
-        ((jump.x0 + jump.x1) / 2.) as f32,
-        ((jump.y0 + jump.y1) / 2.) as f32,
-    ));
-    (bench.ctx.input.pressed, bench.ctx.input.down) = (true, true);
-    bench.frame();
-    (bench.ctx.input.released, bench.ctx.input.down) = (true, false);
-    bench.settle(120, None);
-    bench.ctx.input.pointer = Some(bench.chat_center());
-    bench.settle(30, None);
-    bench.snapshot("jump-latest");
-    let ordinal = items.len() as u64;
-    let id = format!("perf-{ordinal}");
-    bench.conversation().timeline.set(item(
-        ordinal,
-        usize::MAX / 2,
-        ItemKind::AgentMessage {
-            text: String::new(),
-            streaming: true,
-        },
-    ));
-    let chunks = stream_chunks();
-    let mut text = String::new();
-    for chunk in chunks.iter().take(160) {
-        bench.conversation().timeline.delta(&id, chunk);
-        text.push_str(chunk);
-        bench.frame();
-    }
-    bench.conversation().timeline.set(item(
-        ordinal,
-        usize::MAX / 2,
-        ItemKind::AgentMessage {
-            text,
-            streaming: false,
-        },
-    ));
-    bench.conversation().arrivals.clear();
-    bench.settle(60, None);
-    bench.snapshot("stream-finished");
-    for (name, motion) in [("open", true), ("open-still", false)] {
-        let mut bench = Bench::new(loaded(&items[items.len() - 50..]), motion);
-        bench.settle(30, None);
-        bench.decode_images();
-        bench.snapshot(name);
-    }
-}
+#[path = "conversation_perf_tests/navigation.rs"]
+mod navigation;
+#[path = "conversation_perf_tests/selection.rs"]
+mod selection;
+mod wheel;
 
-fn select_answer() -> (Bench, cpui::accesskit::Rect) {
-    let items = conversation_items(40, "tail-marker-selection");
-    let mut bench = Bench::new(loaded(&items), false);
-    bench.settle(30, None);
-    let lines: Vec<(f32, f32, f32)> = bench
-        .ctx
-        .accessibility()
-        .nodes
-        .iter()
-        .filter(|(_, n)| {
-            n.value()
-                .is_some_and(|v| LATIN.iter().chain(&CJK).any(|s| v.contains(s)))
-        })
-        .filter_map(|(_, n)| n.bounds())
-        .filter(|b| b.y0 > 60. && b.y1 < f64::from(HEIGHT) - 160. && b.width() > 200.)
-        .map(|b| (b.x0 as f32, b.y0 as f32, b.y1 as f32))
-        .collect();
-    let dialog = |bench: &Bench| {
-        bench
-            .ctx
-            .accessibility()
-            .nodes
-            .iter()
-            .find(|(_, n)| n.role() == cpui::accesskit::Role::Dialog)
-            .and_then(|(_, n)| n.bounds())
-    };
-    let mut shown = None;
-    for (x, top, _) in lines.into_iter().take(8) {
-        let y = top + 8.;
-        bench.ctx.input.pointer = Some((x + 4., y));
-        bench.ctx.input.pressed = true;
-        bench.ctx.input.down = true;
-        bench.frame();
-        bench.ctx.input.pressed = false;
-        for step in 1..=6 {
-            bench.ctx.input.pointer = Some((x + 4. + step as f32 * 30., y));
-            bench.frame();
-        }
-        bench.ctx.input.down = false;
-        bench.ctx.input.released = true;
-        bench.frame();
-        bench.ctx.input.released = false;
-        bench.settle(30, None);
-        if let Some(bounds) = dialog(&bench) {
-            shown = Some(bounds);
-            break;
-        }
-    }
-    let bounds = shown.expect("selecting answer text shows its actions");
-    (bench, bounds)
-}
+const WEB_LINKS: &str = "我核对一下你上次做到的矩阵转置练习链接。\n\n- [Google Comprehensive Rust 中文教程](https://google.github.io/comprehensive-rust/zh-CN/)\n- [上次学到的位置：矩阵转置练习](https://google.github.io/comprehensive-rust/zh-CN/tuples-and-arrays/exercise.html)\n- [Rust Playground 在线编译器](https://play.rust-lang.org/)";
 
 #[test]
-fn selection_actions_follow_cancellation_and_still_accept_clicks() {
-    fn click(bench: &mut Bench, x: f32, y: f32) {
-        bench.ctx.input.pointer = Some((x, y));
-        bench.frame();
-        bench.ctx.input.pressed = true;
-        bench.ctx.input.down = true;
-        bench.frame();
-        bench.ctx.input.pressed = false;
-        bench.frame();
-        bench.ctx.input.down = false;
-        bench.ctx.input.released = true;
-        bench.frame();
-        bench.ctx.input.released = false;
-        bench.settle(12, None);
-    }
-    for event in ["click", "escape", "scroll", "switch", "quote", "reply"] {
-        let (mut bench, bounds) = select_answer();
-        let x = (bounds.x0 + bounds.width() * 0.5) as f32;
-        let y = (bounds.y0 + bounds.height() * 0.5) as f32;
-        match event {
-            "click" => click(&mut bench, x, y + 32.),
-            "escape" => bench.ctx.input.keys.push(cpui::Key::Escape),
-            "scroll" => bench.ctx.input.scroll = 60.,
-            "switch" => bench.reopen(),
-            "quote" => click(&mut bench, x - bounds.width() as f32 / 4., y),
-            "reply" => click(&mut bench, x + bounds.width() as f32 / 4., y),
-            _ => unreachable!(),
-        }
-        bench.frame();
-        bench.ctx.input.scroll = 0.;
-        bench.settle(12, None);
-        let app = bench.conversation();
-        assert_eq!(app.product.reply_open, event == "reply", "{event}");
-        assert_eq!(
-            app.drafts
-                .get(&app.selected)
-                .is_some_and(|d| d.starts_with("> ")),
-            event == "quote",
-            "{event}"
-        );
-        if event != "reply" {
-            assert!(
-                !bench
-                    .ctx
-                    .accessibility()
-                    .nodes
-                    .iter()
-                    .any(|(_, n)| n.role() == cpui::accesskit::Role::Dialog),
-                "{event}"
-            );
-        }
-    }
-}
-
-/// Selecting part of an answer shows the quote and reply actions in a popover as narrow as its
-/// two buttons, as in the original; with `ARCO_SNAPSHOT_DIR` it writes the frame.
-#[test]
-#[ignore]
-fn snapshot_selection_actions() {
-    let (bench, bounds) = select_answer();
-    bench.snapshot("selection-actions");
-    println!(
-        "selection actions {:.0}x{:.0}",
-        bounds.width(),
-        bounds.height()
-    );
-    assert!(
-        (90.0..170.0).contains(&bounds.width()),
-        "{}",
-        bounds.width()
-    );
-    assert!(
-        (30.0..40.0).contains(&bounds.height()),
-        "{}",
-        bounds.height()
-    );
-}
-
-#[test]
-fn answered_questions_render_as_readable_history() {
-    let question = "这套工具支持 Windows、macOS 和 Linux。你希望如何安装？";
-    let answer = "先预演迁移，再共享个人技能，保留各端特例。";
-    let data = serde_json::json!([{
-        "questionItemId": r#"["request_user_input_async","call_history",0]"#,
-        "question":question, "answer":answer
-    }]);
-    let envelope =
-        format!("<send_user_message_question_reply>\n{data}\n</send_user_message_question_reply>");
-    let message = item(
-        1,
-        1,
-        ItemKind::UserMessage {
-            content: vec![ContentBlock::Text {
-                text: envelope.clone(),
-            }],
-        },
-    );
-    let reply = item(2, 1, ItemKind::AgentMessage {
-        text: "已完成优化。**Codex、Claude Code、agy 现在共用一套个人技能库**，三个客户端均已识别全部 91 个技能。\n\n**一、提示词优化效果**\n\n| 优化对象 | 优化前 | 优化后 | 降幅 |\n| --- | ---: | ---: | ---: |\n| 91 个个人技能描述 | 7,334 | 1,528 | 79% |\n| 91 个个人技能入口 | 223,357 | 93,068 | 58% |\n| 36 个工程仓库技能入口 | 77,462 | 20,313 | 74% |\n| Codex 全局提示词 | 1,288 | 626 | 51% |\n\n迁移完成后，仍可在各客户端单独配置例外。".into(),streaming:false
-    });
-    for (width, dark, name) in [
-        (1152., false, "chat-light"),
-        (1152., true, "chat-dark"),
-        (390., false, "chat-narrow"),
-    ] {
-        let mut app = loaded(&[message.clone(), reply.clone()]);
-        app.product.prefs = json!({"language":"zh","theme":if dark{"dark"}else{"light"},"chatFontSize":14.0,"sidebarCollapsed":width < 680.});
+fn web_link_labels_and_targets_survive_rendering() {
+    use cpui::accesskit::Role;
+    for dark in [false, true] {
+        let mut app = loaded(&[item(
+            1,
+            1,
+            ItemKind::AgentMessage {
+                text: format!(
+                    "{WEB_LINKS}\n\n也可以在 [Rust 官网](https://www.rust-lang.org/) 阅读文档，或访问 https://play.rust-lang.org/?edition=2024 。"
+                ),
+                streaming: false,
+            },
+        )]);
+        app.product.thread.as_mut().unwrap().title = "矩阵转置练习".into();
+        app.product.prefs["language"] = json!("zh");
+        app.product.prefs["sidebarCollapsed"] = json!(true);
+        app.product.prefs["theme"] = json!(if dark { "dark" } else { "light" });
         let mut bench = Bench::new(app, false);
-        bench.ctx = Context::new(Theme {
-            motion: 0.,
-            ..if dark { Theme::dark() } else { Theme::light() }
-        });
         bench.target = Offscreen::with_fonts(
-            width,
-            930.,
+            760.,
+            500.,
             SCALE,
             &assets::fonts(&bench.page.0.product.prefs),
         )
         .unwrap();
-        if width < 680. {
-            // A narrow conversation is a pane in a split, not a full desktop window.
-            struct Pane(Conversation);
-            impl App for Pane {
-                fn ui(&mut self, ui: &mut Ui<'_>) {
-                    assets::set_current(&self.0.product.prefs, ui.theme().is_dark());
-                    ui.column().fill().children(|ui| self.0.conversation(ui));
-                }
-            }
-            let mut pane = Pane(std::mem::take(&mut bench.page.0));
-            for _ in 0..8 {
-                bench.ctx.frame(&mut bench.target, &mut pane);
-            }
-            bench.page.0 = pane.0;
-        } else {
-            bench.settle(24, None);
-        }
-        bench.snapshot(name);
-        let nodes = bench.ctx.accessibility().nodes;
-        for label in [question, answer] {
-            let node = nodes
-                .iter()
-                .find(|(_, n)| n.value() == Some(label))
-                .expect("visible question and response");
-            let bounds = node.1.bounds().unwrap();
+        bench.settle(16, None);
+        let tree = bench.ctx.accessibility();
+        let links: Vec<_> = tree
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.role() == Role::Link)
+            .collect();
+        for label in [
+            "Google Comprehensive Rust 中文教程",
+            "上次学到的位置：矩阵转置练习",
+            "Rust Playground 在线编译器",
+            "Rust 官网",
+        ] {
             assert!(
-                bounds.x0 >= 0. && bounds.x1 <= f64::from(width) + 1.,
-                "{bounds:?}"
+                links.iter().any(|(_, n)| n.label() == Some(label)),
+                "{label}"
             );
         }
-        assert!(
-            !nodes
-                .iter()
-                .any(|(_, n)| n.value().is_some_and(|s| s.contains("questionItemId")))
+        crate::render_tests::save(
+            &bench.target,
+            if dark { "links-dark" } else { "links-light" },
         );
+        let rect = links
+            .iter()
+            .find(|(_, n)| n.label() == Some("Rust Playground 在线编译器"))
+            .unwrap()
+            .1
+            .bounds()
+            .unwrap();
+        bench.ctx.input.pointer = Some((
+            (rect.x0 + rect.x1) as f32 / 2.,
+            (rect.y0 + rect.y1) as f32 / 2.,
+        ));
+        bench.settle(16, None);
+        if !dark {
+            crate::render_tests::save(&bench.target, "links-hover");
+        }
+        // The icon uses the link's original hit target, with no extra label.
+        bench.ctx.input.pointer = Some((rect.x0 as f32 + 5., (rect.y0 + rect.y1) as f32 / 2.));
+        bench.ctx.input.secondary = true;
+        bench.frame();
+        bench.settle(10, None);
+        assert!(
+            bench
+                .ctx
+                .accessibility()
+                .nodes
+                .iter()
+                .any(|(_, node)| node.role() == Role::MenuItemCheckBox)
+        );
+        assert!(bench.label_visible("play.rust-lang.org"));
     }
-    assert_eq!(
-        user_message::copy_text(&envelope),
-        format!("{question}\n{answer}")
+}
+
+#[test]
+#[ignore = "manual web-link scrolling benchmark"]
+fn perf_web_link_scroll() {
+    let items = (1..=120)
+        .map(|n| {
+            item(
+                n,
+                n as usize,
+                ItemKind::AgentMessage {
+                    text: WEB_LINKS.to_owned(),
+                    streaming: false,
+                },
+            )
+        })
+        .collect::<Vec<_>>();
+    let mut bench = Bench::new(loaded(&items), false);
+    bench.settle(16, None);
+    let mut samples = Samples::default();
+    for _ in 0..3 {
+        bench.wheel(-36., 32, &mut samples);
+        bench.wheel(36., 32, &mut samples);
+    }
+    println!(
+        "PERF {}",
+        json!({"test":"web_links","window":[1440,900],"runs":3,"results":report(&samples)})
     );
-    for text in [
-        format!("example {envelope}"),
-        envelope.replace("call_history", ""),
-        envelope.replace("request_user_input_async", "other"),
-        envelope.replace("questionItemId", "unknown"),
-        envelope.replace("[{", "[null,{"),
-    ] {
-        assert!(user_message::answers(&text).is_none());
-        assert_eq!(user_message::copy_text(&text), text);
-    }
 }

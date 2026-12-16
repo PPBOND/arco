@@ -178,10 +178,6 @@ pub async fn release_notes(version: &str) -> Option<String> {
 /// blocks, nested download sections and "Full Changelog" lines are dropped; fenced code is
 /// kept as written.
 pub fn release_highlights(body: &str) -> Option<String> {
-    struct Line<'a> {
-        text: &'a str,
-        heading: Option<(usize, String)>,
-    }
     let heading = |line: &str| {
         let trimmed = line.trim_start();
         let level = trimmed.chars().take_while(|&c| c == '#').count();
@@ -204,7 +200,7 @@ pub fn release_highlights(body: &str) -> Option<String> {
                 fence = None;
             }
             if !details {
-                lines.push(Line {
+                lines.push(ReleaseLine {
                     text,
                     heading: None,
                 });
@@ -217,7 +213,7 @@ pub fn release_highlights(body: &str) -> Option<String> {
                 details = false;
             } else if parsed.is_some() {
                 details = false;
-                lines.push(Line {
+                lines.push(ReleaseLine {
                     text,
                     heading: parsed,
                 });
@@ -230,11 +226,15 @@ pub fn release_highlights(body: &str) -> Option<String> {
             details = !trimmed.to_ascii_lowercase().contains("</details>");
             continue;
         }
-        lines.push(Line {
+        lines.push(ReleaseLine {
             text,
             heading: parsed,
         });
     }
+    highlights_section(lines)
+}
+
+fn highlights_section(lines: Vec<ReleaseLine<'_>>) -> Option<String> {
     let is_downloads = |title: &str| {
         title.starts_with("download")
             || title.starts_with("install")
@@ -280,6 +280,11 @@ pub fn release_highlights(body: &str) -> Option<String> {
         .join("\n");
     let notes = notes.trim();
     (!notes.is_empty()).then(|| notes.to_owned())
+}
+
+struct ReleaseLine<'a> {
+    text: &'a str,
+    heading: Option<(usize, String)>,
 }
 
 pub fn normalize_version(version: &str) -> &str {

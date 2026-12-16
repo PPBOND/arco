@@ -1,7 +1,10 @@
 //! `prefs.set` replaces one device's complete document. Keep explicit edits until
 //! delivery is confirmed, and merge reads before writing a replacement snapshot.
+use crate::application::SettingsRequest;
 use crate::{Conversation, application::Pending};
-use serde_json::{Map, Value, json};
+#[cfg(test)]
+use serde_json::json;
+use serde_json::{Map, Value};
 
 #[derive(Default)]
 pub(crate) struct Store {
@@ -78,8 +81,11 @@ impl Conversation {
         };
         self.rpc(
             "prefs.set",
-            json!({"prefs":self.product.prefs}),
-            Pending::Preferences(write),
+            Value::Object(Map::from_iter([(
+                "prefs".into(),
+                self.product.prefs.clone(),
+            )])),
+            Pending::Settings(SettingsRequest::Preferences(write)),
         );
     }
     pub(crate) fn flush_pane_prefs(&mut self) {

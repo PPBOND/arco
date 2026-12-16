@@ -1,0 +1,87 @@
+diff --git a/crates/cpui/src/ui/popup.rs b/crates/cpui/src/ui/popup.rs
+index 147245a..5cb9874 100644
+--- a/crates/cpui/src/ui/popup.rs
++++ b/crates/cpui/src/ui/popup.rs
+@@ -454,6 +454,14 @@ impl<'a> Ui<'a> {
+         }
+     }
+ 
++    /// A shared menu for dynamic targets such as individual links in a virtual list.
++    /// Set opening only on the frame that received the secondary click.
++    pub fn pointer_menu(&mut self, key: impl Hash, opening: bool) -> ContextMenu<'_, 'a> {
++        let mut target = self.respond(Id::ROOT.with(("pointer menu", key)));
++        target.secondary_clicked = opening && !self.disabled;
++        self.context_menu(&target)
++    }
++
+     /// Opens the dialog `key`; [`Ui::dialog`] or [`Ui::alert_dialog`] shows it from the next pass.
+     ///
+     /// However the dialog, sheet or drawer closes, focus then goes back to the widget that had
+diff --git a/crates/cpui/src/ui/rich_text.rs b/crates/cpui/src/ui/rich_text.rs
+index 5c58a71..4d65bbd 100644
+--- a/crates/cpui/src/ui/rich_text.rs
++++ b/crates/cpui/src/ui/rich_text.rs
+@@ -51,6 +51,7 @@ pub struct RichText<K> {
+     /// The key of the link or tag clicked this frame, until taken by `clicked_key`.
+     clicked: Option<K>,
+     any_clicked: bool,
++    secondary: Option<K>,
+     /// The key of the link or tag middle-clicked this frame, until taken.
+     middle_clicked: Option<K>,
+     any_middle_clicked: bool,
+@@ -91,6 +92,7 @@ pub struct RichTextUi<'u, 'a, K> {
+     links: usize,
+     clicked: Option<K>,
+     any_clicked: bool,
++    secondary: Option<K>,
+     middle_clicked: Option<K>,
+     any_middle_clicked: bool,
+     hovered: bool,
+@@ -182,6 +184,7 @@ impl<'a> Ui<'a> {
+             links,
+             clicked: None,
+             any_clicked: false,
++            secondary: None,
+             middle_clicked: None,
+             any_middle_clicked: false,
+             hovered: false,
+@@ -189,6 +192,7 @@ impl<'a> Ui<'a> {
+         build(&mut t);
+         let (clicked, any_clicked, hovered) = (t.clicked, t.any_clicked, t.hovered);
+         let (middle_clicked, any_middle_clicked) = (t.middle_clicked, t.any_middle_clicked);
++        let secondary = t.secondary;
+         let rich = RichText {
+             id,
+             text: text..self.ctx.strings.len() as u32,
+@@ -196,6 +200,7 @@ impl<'a> Ui<'a> {
+             links: links as u32..self.ctx.links.len() as u32,
+             clicked,
+             any_clicked,
++            secondary,
+             middle_clicked,
+             any_middle_clicked,
+             hovered,
+@@ -241,6 +246,8 @@ impl<K> RichTextUi<'_, '_, K> {
+         if response.clicked || ui.activated(focused) {
+             self.any_clicked = true;
+             self.clicked.get_or_insert(key);
++        } else if response.secondary_clicked {
++            self.secondary.get_or_insert(key);
+         } else if response.middle_clicked {
+             self.any_middle_clicked = true;
+             self.middle_clicked.get_or_insert(key);
+@@ -862,6 +869,14 @@ impl<K> Element<'_, '_, RichText<K>> {
+         key.filter(|_| response.clicked)
+     }
+ 
++    /// Like key_with_response, also reporting the exact secondary-clicked run.
++    pub fn pointer_key(mut self) -> (Option<K>, Response) {
++        let secondary = self.spec().secondary.take();
++        let (key, mut response) = self.key_with_response();
++        response.secondary_clicked = secondary.is_some();
++        (secondary.filter(|_| response.secondary_clicked).or(key), response)
++    }
++
+     /// Places the paragraph and returns the key of the link or tag clicked with the middle
+     /// button this frame, such as one to open in a new tab. A middle click does not take focus.
+     /// A trackpad has no middle button: as browsers do, also open in a new tab on a click while

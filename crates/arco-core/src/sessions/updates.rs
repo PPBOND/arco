@@ -1,0 +1,292 @@
+use super::{
+    AgentError, Arc, ConfigCategory, ConfigOption, ContentBlock, Core, ErrorCode, Item, ItemDraft,
+    ItemKind, NEXT_FAILURE, NoticeLevel, Ordering, QueuedMessage, RETAINED_EVENTS,
+    RequestResolution, Result, ServerEvent, StopReason, ThreadEvent, ThreadStatus, Timeline, now,
+};
+
+impl Timeline {
+    pub(super) fn item(&mut self, draft: ItemDraft) -> ThreadEvent {
+        self.apply_item(draft, false, true).unwrap()
+    }
+
+    pub(super) fn load_items(&mut self, drafts: Vec<ItemDraft>) {
+        Arc::make_mut(&mut self.items).reserve(drafts.len());
+        self.by_id.reserve(drafts.len());
+        for draft in drafts {
+            self.apply_item(draft, false, false);
+        }
+    }
+
+    pub(super) fn apply_item(
+        &mut self,
+        mut draft: ItemDraft,
+        from_history: bool,
+        emit: bool,
+    ) -> Option<ThreadEvent> {
+        if let ItemKind::ToolCall(call) = &draft.kind
+            && !call.child_thread_ids.is_empty()
+        {
+            self.native_children
+                .insert(call.call_id.clone(), call.child_thread_ids.clone());
+        }
+        self.decorate(&mut draft.kind);
+        let next = self.items.len();
+        let index = *self.by_id.entry(draft.id.clone()).or_insert(next);
+        let item = Item {
+            id: draft.id,
+            ordinal: index as u64 + 1,
+            ts: draft.ts,
+            turn_id: draft.turn_id,
+            kind: draft.kind,
+        };
+        self.apply_turn_status(&item, from_history, index);
+        if let ItemKind::Request(request) = &item.kind {
+            if request.resolution.is_none() {
+                if emit && !from_history {
+                    self.relay.request(&request.request_id);
+                }
+                self.pending.insert(request.request_id.clone(), index);
+            } else {
+                self.relay.resolve(&request.request_id);
+                self.pending.remove(&request.request_id);
+            }
+        }
+        let event = emit.then(|| {
+            if index == next {
+                ThreadEvent::ItemAdded { item: item.clone() }
+            } else {
+                ThreadEvent::ItemUpdated { item: item.clone() }
+            }
+        });
+        if emit && !from_history {
+            self.index_pending.item(index, true);
+        }
+        if index == next {
+            Arc::make_mut(&mut self.items).push(item);
+        } else {
+            Arc::make_mut(&mut self.items)[index] = item;
+        }
+        event
+    }
+
+    fn apply_turn_status(&mut self, item: &arco_proto::Item, from_history: bool, index: usize) {
+        if let ItemKind::TurnEnd {
+            stop_reason, usage, ..
+        } = &item.kind
+        {
+            let update_turn_status = !from_history
+                || !self.items.get(index + 1..).is_some_and(|later| {
+                    later
+                        .iter()
+                        .any(|later| matches!(later.kind, ItemKind::TurnEnd { .. }))
+                });
+            if update_turn_status {
+                if !from_history {
+                    self.relay.turn = None;
+                }
+                self.status = if *stop_reason == StopReason::Error {
+                    ThreadStatus::Error
+                } else {
+                    ThreadStatus::Idle
+                };
+                if let Some(usage) = usage {
+                    self.usage.last_turn = Some(usage.clone());
+                }
+            }
+        }
+    }
+
+    pub(super) fn delta(&mut self, item_id: String, delta: String) -> Option<ThreadEvent> {
+        let index = *self.by_id.get(&item_id)?;
+        match &mut Arc::make_mut(&mut self.items)[index].kind {
+            ItemKind::AgentMessage { text, .. } => {
+                let previous_size = text.len().max(32).ilog2();
+                text.push_str(&delta);
+                // Checkpoint at doubling sizes while text is arriving, then flush its final tail.
+                self.index_pending
+                    .item(index, text.len().max(32).ilog2() != previous_size);
+            }
+            ItemKind::Reasoning { text, .. } => text.push_str(&delta),
+            ItemKind::ToolCall(call) => {
+                call.append_output(&delta);
+                self.index_pending.item(index, false);
+            }
+            _ => return None,
+        }
+        Some(ThreadEvent::TextDelta { item_id, delta })
+    }
+
+    pub(super) fn remove_queued(&mut self, core: &Core, queue_id: &str) -> bool {
+        let Some(index) = self.queue.iter().position(|entry| entry.id == queue_id) else {
+            return false;
+        };
+        self.queue_ops.remove(queue_id);
+        self.queue_owners.remove(queue_id);
+        let _ = self.queue.remove(index);
+        self.queue_held &= !self.queue.is_empty();
+        self.queue_stopped &= self.queue_held;
+        self.emit_queue(core);
+        true
+    }
+
+    pub(super) fn enqueue(
+        &mut self,
+        core: &Core,
+        content: Vec<ContentBlock>,
+        attempt: Option<(String, String)>,
+    ) -> Result<()> {
+        if self.queue.len() >= 32 {
+            return Err(AgentError::new(
+                ErrorCode::Busy,
+                "Thread input queue is full",
+            ));
+        }
+        self.queue_seq += 1;
+        let id = format!("q:{}", self.queue_seq);
+        if let Some((owner, _)) = &attempt {
+            self.queue_owners.insert(id.clone(), owner.clone());
+        }
+        self.queue.push_back(QueuedMessage { id, content });
+        self.queue_held = false;
+        self.record_send(attempt);
+        self.emit_queue(core);
+        Ok(())
+    }
+
+    pub(super) fn clear_queue(&mut self, core: &Core) {
+        self.queue_held = false;
+        self.queue_stopped = false;
+        if !self.queue.is_empty() {
+            self.queue_ops.clear();
+            self.queue_owners.clear();
+            self.queue.clear();
+            self.emit_queue(core);
+        }
+    }
+
+    pub(super) fn emit_queue(&mut self, core: &Core) {
+        let messages = self.queue.iter().cloned().collect();
+        self.emit(core, ThreadEvent::Queue { messages });
+    }
+
+    pub(super) fn notice(&mut self, text: String) -> ThreadEvent {
+        self.notice_with_level(NoticeLevel::Error, text)
+    }
+
+    pub(super) fn notice_with_level(&mut self, level: NoticeLevel, text: String) -> ThreadEvent {
+        self.item(ItemDraft {
+            id: format!("arco:notice:{}", self.items.len()),
+            ts: Some(now()),
+            turn_id: None,
+            kind: ItemKind::Notice {
+                level,
+                text,
+                detail: None,
+            },
+        })
+    }
+
+    /// Options the agent's session reported; they are remembered for the thread.
+    pub(super) fn set_options(&mut self, options: &[ConfigOption]) {
+        self.show_options(options);
+        self.options_live = true;
+        self.index_pending.options();
+    }
+
+    /// Options shown until the session reports its own.
+    pub(super) fn show_options(&mut self, options: &[ConfigOption]) {
+        self.options = options.to_vec();
+        if let Some(model) = options
+            .iter()
+            .find(|option| option.category == ConfigCategory::Model)
+        {
+            self.summary.model = Some(model.current_value.clone());
+        }
+    }
+
+    pub(super) fn resolve(
+        &mut self,
+        id: &str,
+        resolution: RequestResolution,
+    ) -> Option<ThreadEvent> {
+        let item = &mut Arc::make_mut(&mut self.items)[self.pending.remove(id)?];
+        self.relay.resolve(id);
+        if let ItemKind::Request(request) = &mut item.kind {
+            request.resolution = Some(resolution);
+        }
+        if self.pending.is_empty() && self.status == ThreadStatus::AwaitingInput {
+            self.status = ThreadStatus::Running;
+        }
+        Some(ThreadEvent::ItemUpdated { item: item.clone() })
+    }
+
+    pub(super) fn cancel_pending(&mut self, core: &Core, matches: impl Fn(&Item) -> bool) {
+        let requests: Vec<_> = self
+            .pending
+            .iter()
+            .filter(|&(_, index)| matches(&self.items[*index]))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for request in requests {
+            if let Some(event) = self.resolve(&request, RequestResolution::Cancelled) {
+                self.emit(core, event);
+            }
+        }
+    }
+
+    pub(super) fn update_status(&mut self) {
+        if self.status != ThreadStatus::Error {
+            self.summary.unseen_failure_id = None;
+        }
+        self.summary.status = if self.pending.is_empty() {
+            self.status
+        } else {
+            ThreadStatus::AwaitingInput
+        };
+    }
+
+    pub(super) fn update_live_status(&mut self, previous: ThreadStatus) {
+        if self.status == ThreadStatus::Error && previous != ThreadStatus::Error {
+            self.summary.unseen_failure_id = Some(crate::home::secret(16).unwrap_or_else(|_| {
+                let next = NEXT_FAILURE.fetch_add(1, Ordering::Relaxed);
+                format!("{}:{next}", now())
+            }));
+        }
+        self.update_status();
+    }
+
+    pub(super) fn emit(&mut self, core: &Core, event: ThreadEvent) {
+        self.seq += 1;
+        let event = Arc::new(ServerEvent::Thread {
+            thread_id: self.summary.id.clone(),
+            seq: self.seq,
+            event,
+        });
+        if self.events.len() == RETAINED_EVENTS {
+            self.events.pop_front();
+        }
+        self.events.push_back(event.clone());
+        core.broadcast(event);
+    }
+
+    pub(super) fn changed(&mut self, core: &Core) {
+        self.summary.updated_at = self.summary.updated_at.max(now());
+        self.changed_without_bump(core);
+    }
+
+    pub(super) fn changed_without_bump(&mut self, core: &Core) {
+        self.emit(
+            core,
+            ThreadEvent::Summary {
+                thread: core.overlay(self.summary.clone()),
+            },
+        );
+        self.publish_change(core);
+    }
+
+    pub(super) fn publish_change(&mut self, core: &Core) {
+        self.index_pending.summary();
+        core.index_requested.notify_one();
+        core.publish_thread_change(self.summary.clone());
+    }
+}

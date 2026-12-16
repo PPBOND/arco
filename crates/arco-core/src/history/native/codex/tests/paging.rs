@@ -1,0 +1,95 @@
+use super::*;
+
+#[test]
+fn typed_page_preserves_sparse_untyped_rows_and_lookahead() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(
+        "CREATE TABLE thread_items(thread_id TEXT, rollout_ordinal INTEGER, item_type TEXT,
+          item_json, turn_id TEXT, started_at_ms INTEGER, created_at_ms INTEGER,
+          completed_at_ms INTEGER, PRIMARY KEY(thread_id, rollout_ordinal))",
+    )
+    .unwrap();
+    for (n, kind) in [(1, None), (7, Some("")), (20, Some("agentMessage"))] {
+        conn.execute(
+            "INSERT INTO thread_items VALUES('a',?1,?2,?3,NULL,NULL,NULL,NULL)",
+            (
+                n,
+                kind,
+                json!({"id":n.to_string(),"type":"agentMessage","text":"hello"}).to_string(),
+            ),
+        )
+        .unwrap();
+    }
+    // Unsupported rows must not even ask SQLite to convert the payload to text.
+    conn.execute_batch(
+        "INSERT INTO thread_items VALUES('a',22,'imageGeneration',zeroblob(65536),NULL,NULL,NULL,NULL);
+         INSERT INTO thread_items VALUES('a',4,'mcpToolCall',zeroblob(1),NULL,NULL,NULL,NULL);",
+    ).unwrap();
+    let latest = read_projection_page(&conn, "a", u64::MAX, 2, true).unwrap();
+    assert_eq!(
+        latest.items.iter().map(|i| i.ordinal).collect::<Vec<_>>(),
+        [8, 21]
+    );
+    assert!(latest.has_more);
+    let previous = read_projection_page(&conn, "a", 8, 1, false).unwrap();
+    assert_eq!(previous.items[0].ordinal, 2);
+    assert!(!previous.has_more);
+}
+
+#[test]
+#[ignore = "paired Windows page read timings on a synthetic 69 MiB database"]
+fn projection_first_page_cost() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("thread_history_1.sqlite");
+    seed_large_projection(&path);
+    let bytes = std::fs::metadata(&path).unwrap().len();
+    let mut baseline = None;
+    for filtered in [false, true, true, false] {
+        let conn = open_readonly(&path).unwrap();
+        let start = std::time::Instant::now();
+        let page = if filtered {
+            read_projection_page(&conn, "a", u64::MAX, 50, true).unwrap()
+        } else {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT item_json, turn_id, coalesce(started_at_ms,created_at_ms),
+                 completed_at_ms, rollout_ordinal FROM thread_items
+                 WHERE thread_id=?1 AND rollout_ordinal>=0 AND rollout_ordinal<?2
+                 ORDER BY rollout_ordinal DESC",
+                )
+                .unwrap();
+            decode_page(&mut stmt, "a", u64::MAX, 50, true).unwrap()
+        };
+        let us = start.elapsed().as_micros();
+        assert_eq!(page.items.len(), 50);
+        assert!(page.has_more);
+        let body = serde_json::to_vec(&page).unwrap();
+        assert_eq!(baseline.get_or_insert_with(|| body.clone()), &body);
+        println!("projection bytes={bytes} filtered={filtered} us={us}");
+    }
+}
+
+fn seed_large_projection(path: &std::path::Path) {
+    let conn = Connection::open(path).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE thread_items(thread_id TEXT, rollout_ordinal INTEGER, item_type TEXT,
+          item_json TEXT, turn_id TEXT, started_at_ms INTEGER, created_at_ms INTEGER,
+          completed_at_ms INTEGER, PRIMARY KEY(thread_id, rollout_ordinal)); BEGIN",
+    )
+    .unwrap();
+    let big = json!({"id":"tool","type":"mcpToolCall","result":"x".repeat(1024*1024)}).to_string();
+    let mut insert = conn
+        .prepare("INSERT INTO thread_items VALUES ('a',?1,?2,?3,NULL,NULL,NULL,NULL)")
+        .unwrap();
+    for n in 0..3450 {
+        if n % 50 == 49 {
+            insert.execute((n, "mcpToolCall", &big)).unwrap();
+        } else {
+            let msg = json!({"type":"agentMessage","id":n.to_string(),"text":"Plain answer"});
+            insert
+                .execute((n, "agentMessage", msg.to_string()))
+                .unwrap();
+        }
+    }
+    conn.execute_batch("COMMIT").unwrap();
+}

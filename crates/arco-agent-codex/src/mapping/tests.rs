@@ -1,0 +1,106 @@
+use serde_json::json;
+
+use super::*;
+
+#[test]
+fn enabled_skills_insert_codex_mentions() {
+    let result = json!({ "data": [{ "cwd": "/repo", "errors": [], "skills": [
+        { "name": "pdf:pdf", "path": "/a/pdf/SKILL.md", "enabled": true,
+          "description": "Long text", "interface": { "shortDescription": "Read PDFs\nmore" } },
+        { "name": "review", "path": "/repo/.agents/skills/review/SKILL.md", "enabled": true, "scope": "repo",
+          "description": "Review code" },
+        { "name": "review", "path": "/home/.codex/skills/review/SKILL.md", "enabled": true,
+          "description": "" },
+        { "name": "off", "path": "/a/off/SKILL.md", "enabled": false, "description": "x" },
+        { "name": "has space", "path": "/a/s/SKILL.md", "enabled": true, "description": "x" },
+        { "name": "Path", "path": "/a/p/SKILL.md", "enabled": true, "description": "x" },
+        { "name": "pdf:pdf", "path": "/a/pdf/SKILL.md", "enabled": true, "description": "dup" },
+        { "name": "review", "path": "/odd (x)/SKILL.md", "enabled": true, "description": "x" },
+        { "name": "paren", "path": "/a (b)/SKILL.md", "enabled": true, "description": "x" },
+    ]}]});
+    let targets = skill_mentions(&result);
+    let inserts: Vec<_> = targets
+        .iter()
+        .map(|target| target.insert.as_str())
+        .collect();
+    assert_eq!(
+        inserts,
+        [
+            "$pdf:pdf",
+            "[$review](/repo/.agents/skills/review/SKILL.md)",
+            "[$review](/home/.codex/skills/review/SKILL.md)",
+            "$paren",
+        ]
+    );
+    assert_eq!(targets[0].description.as_deref(), Some("Read PDFs"));
+    assert_eq!(
+        targets[1].description.as_deref(),
+        Some("repo · /repo/.agents/skills/review")
+    );
+    assert_eq!(
+        targets[2].description.as_deref(),
+        Some("/home/.codex/skills/review")
+    );
+    assert!(
+        targets
+            .iter()
+            .all(|target| target.kind == MentionKind::Skill)
+    );
+}
+
+#[test]
+fn file_hints_stay_in_the_text() {
+    let input = input(vec![
+        ContentBlock::Text {
+            text: "Read @skills/x/SKILL.md".into(),
+        },
+        ContentBlock::File {
+            path: "skills/x/SKILL.md".into(),
+            name: None,
+        },
+    ])
+    .unwrap();
+    assert_eq!(
+        input,
+        json!([{ "type": "text", "text": "Read @skills/x/SKILL.md", "text_elements": [] }])
+    );
+}
+#[test]
+fn downgrades_startup_config_notices_to_info_only() {
+    let level =
+        |method: &str, text: &str| match notification_notice(method, &json!({ "message": text })) {
+            Some(ItemKind::Notice { level, .. }) => level,
+            other => panic!("unexpected notice for {method}: {other:?}"),
+        };
+
+    assert_eq!(
+        level(
+            "warning",
+            "Codex is ignoring 1 unrecognized configuration setting."
+        ),
+        NoticeLevel::Info
+    );
+    assert_eq!(
+        level(
+            "warning",
+            "Under-development features enabled: async_compaction."
+        ),
+        NoticeLevel::Info
+    );
+    assert_eq!(
+        level("configWarning", "Deprecated setting"),
+        NoticeLevel::Info
+    );
+    assert_eq!(level("deprecationNotice", "Old flag"), NoticeLevel::Info);
+    assert_eq!(
+        level(
+            "warning",
+            "Codex compacted the conversation to stay within the context window."
+        ),
+        NoticeLevel::Warning
+    );
+    assert_eq!(
+        level("guardianWarning", "Blocked shell action"),
+        NoticeLevel::Warning
+    );
+}

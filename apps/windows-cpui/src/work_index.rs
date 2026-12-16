@@ -264,6 +264,23 @@ impl<V: Measured> Index<V> {
         key.checked_sub(1)
             .map_or(Totals::default(), |end| self.range(0, end))
     }
+    // Row keys and drawing only need a prefix count, not tool and usage
+    // aggregates. Follow one search path and read the subtree row counts.
+    pub fn rows_before(&self, key: u64) -> usize {
+        let mut node = self.root.as_deref();
+        let mut rows = 0;
+        while let Some(n) = node {
+            if key < n.key {
+                node = n.left.as_deref();
+            } else if key == n.key {
+                return rows + n.left.as_deref().map_or(0, |left| left.total.rows);
+            } else {
+                node = n.right.as_deref();
+                rows += n.total.rows - node.map_or(0, |right| right.total.rows);
+            }
+        }
+        rows
+    }
     pub fn at_item(&self, mut item: usize) -> Option<(u64, &V)> {
         let mut node = self.root.as_deref();
         while let Some(n) = node {
@@ -384,6 +401,8 @@ mod tests {
                 .range(lo..=hi)
                 .fold(Totals::default(), |a, (_, b)| a + *b);
             assert_eq!(t.range(lo, hi), expected);
+            assert_eq!(t.rows_before(key), t.before(key).rows);
+            assert_eq!(t.rows_before(u64::MAX), sum.rows);
             assert_eq!(
                 t.floor(key).map(|(k, _)| k),
                 model.range(..=key).next_back().map(|(&k, _)| k)

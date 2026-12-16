@@ -150,30 +150,8 @@ impl File {
 /// the attributes, read from the work tree or, where a `.gitattributes` is missing there, from the
 /// index, and `core.autocrlf`; configured filter drivers are external commands and never run.
 fn to_git(git: &gix::Repository, path: &str, raw: Vec<u8>, staged: &Staged) -> Result<Vec<u8>> {
-    use gix::filter::plumbing::{
-        Pipeline, eol,
-        pipeline::{CrlfRoundTripCheck, Options, convert::ToGitOutcome},
-    };
-    let config = git.config_snapshot();
-    let auto_crlf = match config.string("core.autocrlf") {
-        Some(value) => Core::AUTO_CRLF
-            .try_into_autocrlf(value.as_bstr())
-            .unwrap_or_default(),
-        None => super::system_auto_crlf(),
-    };
-    let eol = config
-        .string("core.eol")
-        .and_then(|value| Core::EOL.try_into_eol(value.as_bstr()).ok());
-    let mut pipeline = Pipeline::new(
-        gix::command::Context::default(),
-        git.object_hash(),
-        Options {
-            drivers: Vec::new(),
-            eol_config: eol::Configuration { auto_crlf, eol },
-            crlf_roundtrip_check: CrlfRoundTripCheck::Skip,
-            encodings_with_roundtrip_check: Vec::new(),
-        },
-    );
+    use gix::filter::plumbing::pipeline::convert::ToGitOutcome;
+    let mut pipeline = conversion_pipeline(git);
     let mut attributes = git
         .attributes_only(&staged.attributes, AttributeSource::WorktreeThenIdMapping)
         .map_err(internal)?;
@@ -212,6 +190,34 @@ fn to_git(git: &gix::Repository, path: &str, raw: Vec<u8>, staged: &Staged) -> R
     Ok(converted.unwrap_or(raw))
 }
 
+fn conversion_pipeline(git: &gix::Repository) -> gix::filter::plumbing::Pipeline {
+    use gix::filter::plumbing::{
+        Pipeline, eol,
+        pipeline::{CrlfRoundTripCheck, Options},
+    };
+    let config = git.config_snapshot();
+    let auto_crlf = match config.string("core.autocrlf") {
+        Some(value) => Core::AUTO_CRLF
+            .try_into_autocrlf(value.as_bstr())
+            .unwrap_or_default(),
+        None => super::system_auto_crlf(),
+    };
+    let eol = config
+        .string("core.eol")
+        .and_then(|value| Core::EOL.try_into_eol(value.as_bstr()).ok());
+
+    Pipeline::new(
+        gix::command::Context::default(),
+        git.object_hash(),
+        Options {
+            drivers: Vec::new(),
+            eol_config: eol::Configuration { auto_crlf, eol },
+            crlf_roundtrip_check: CrlfRoundTripCheck::Skip,
+            encodings_with_roundtrip_check: Vec::new(),
+        },
+    )
+}
+
 #[derive(Clone)]
 struct Entry {
     start: u32,
@@ -245,7 +251,7 @@ impl Cached {
         if start == 0 || end < start {
             return Err(invalid());
         }
-        let mut result = GitBlameResult {
+        let result = GitBlameResult {
             path: file.path.clone(),
             snapshot: file.snapshot.clone(),
             file_snapshot: file.file_snapshot.clone(),
@@ -259,6 +265,17 @@ impl Cached {
         if end - start >= MAX_LINES {
             return Err(invalid());
         }
+        self.blame_blocks(start, end, repo, file, result)
+    }
+
+    fn blame_blocks(
+        &mut self,
+        start: u32,
+        end: u32,
+        repo: &Repo,
+        file: &File,
+        mut result: arco_proto::rpc::GitBlameResult,
+    ) -> Result<GitBlameResult> {
         let blocks = (start - 1) / BLOCK..=(end - 1) / BLOCK;
         let missing: Vec<u32> = blocks
             .clone()
@@ -386,44 +403,8 @@ fn blame(
     added_by: Option<ObjectId>,
     hops: usize,
 ) -> Result<Vec<Span>> {
-    let outcome = gix::blame::file(
-        &git.objects,
-        Start::Contents {
-            first_suspect: suspect,
-            contents: Cow::Borrowed(contents),
-        },
-        git.commit_graph_if_enabled().map_err(internal)?,
-        &mut git.diff_resource_cache_for_tree_diff().map_err(internal)?,
-        path,
-        gix::blame::Options {
-            diff_algorithm: git.diff_algorithm().map_err(internal)?,
-            ranges: BlameRanges::PartialFile(ranges),
-            since: None,
-            // Rename detection inside gitoxide compares every added file with every deleted one;
-            // `rename::source` only looks for this file.
-            rewrites: None,
-            debug_track_path: false,
-        },
-    )
-    .map_err(internal)?;
-    let mut spans: Vec<Span> = outcome
-        .entries
-        .into_iter()
-        .map(|entry| {
-            let new = entry.commit_id.is_null();
-            Span {
-                start: entry.start_in_blamed_file,
-                len: entry.len.get(),
-                commit: if new { added_by } else { Some(entry.commit_id) },
-                source_start: if new {
-                    entry.start_in_blamed_file
-                } else {
-                    entry.start_in_source_file
-                },
-                source_path: path.to_owned(),
-            }
-        })
-        .collect();
+    let outcome = blame_file(git, suspect, contents, path, ranges)?;
+    let mut spans = collect_spans(outcome, added_by, path);
     spans.sort_by_key(|span| span.start);
     if hops == 0 {
         return Ok(spans);
@@ -460,6 +441,10 @@ fn blame(
         )?;
         renamed.insert(commit, inner);
     }
+    resolve_renames(renamed, spans)
+}
+
+fn resolve_renames(renamed: HashMap<ObjectId, Vec<Span>>, spans: Vec<Span>) -> Result<Vec<Span>> {
     if renamed.is_empty() {
         return Ok(spans);
     }
@@ -490,6 +475,62 @@ fn blame(
         }
     }
     Ok(out)
+}
+
+fn collect_spans(
+    outcome: gix::blame::Outcome,
+    added_by: Option<ObjectId>,
+    path: &BStr,
+) -> Vec<Span> {
+    let spans: Vec<Span> = outcome
+        .entries
+        .into_iter()
+        .map(|entry| {
+            let new = entry.commit_id.is_null();
+            Span {
+                start: entry.start_in_blamed_file,
+                len: entry.len.get(),
+                commit: if new { added_by } else { Some(entry.commit_id) },
+                source_start: if new {
+                    entry.start_in_blamed_file
+                } else {
+                    entry.start_in_source_file
+                },
+                source_path: path.to_owned(),
+            }
+        })
+        .collect();
+    spans
+}
+
+fn blame_file(
+    git: &gix::Repository,
+    suspect: ObjectId,
+    contents: &[u8],
+    path: &BStr,
+    ranges: Vec<Range<u32>>,
+) -> Result<gix::blame::Outcome> {
+    let outcome = gix::blame::file(
+        &git.objects,
+        Start::Contents {
+            first_suspect: suspect,
+            contents: Cow::Borrowed(contents),
+        },
+        git.commit_graph_if_enabled().map_err(internal)?,
+        &mut git.diff_resource_cache_for_tree_diff().map_err(internal)?,
+        path,
+        gix::blame::Options {
+            diff_algorithm: git.diff_algorithm().map_err(internal)?,
+            ranges: BlameRanges::PartialFile(ranges),
+            since: None,
+            // Rename detection inside gitoxide compares every added file with every deleted one;
+            // `rename::source` only looks for this file.
+            rewrites: None,
+            debug_track_path: false,
+        },
+    )
+    .map_err(internal)?;
+    Ok(outcome)
 }
 
 /// A commit that adds a file its first parent lacks.

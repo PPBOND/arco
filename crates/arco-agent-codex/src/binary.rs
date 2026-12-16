@@ -63,6 +63,10 @@ fn resolve(path: &Path) -> Option<PathBuf> {
     {
         return None;
     }
+    resolve_sibling(path)
+}
+
+fn resolve_sibling(path: &Path) -> Option<PathBuf> {
     let directory = path.parent()?;
     let arch = match env::consts::ARCH {
         "x86_64" => ("x64", "x86_64"),

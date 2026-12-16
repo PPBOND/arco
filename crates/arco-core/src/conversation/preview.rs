@@ -1,0 +1,130 @@
+use super::{
+    AgentError, Arc, Core, ErrorCode, Intent, Preview, Reservation, Result, TransactionBehavior,
+    body_bytes, busy, check_reservation_clear, digest, internal, params, retry_record, route,
+    stage_body,
+};
+
+impl Core {
+    pub(super) async fn wait_for_turn(
+        self: &Arc<Self>,
+        owner: &crate::sessions::Thread,
+        stop: &mut tokio::sync::watch::Receiver<u64>,
+        p: &Intent,
+    ) -> Result<()> {
+        if owner.claim_route() {
+            return Ok(());
+        }
+        self.reserve_turn(p).await?;
+        let result = self.await_route_claim(owner, stop).await;
+        let id = p.thread_id.clone();
+        if let Err(error) = self
+            .ledger(move |db| {
+                retry_record(db, |db| {
+                    db.execute(
+                        "DELETE FROM reservation WHERE thread=? AND reason='waiting'",
+                        [&id],
+                    )
+                    .map_err(internal)?;
+                    Ok(())
+                })
+            })
+            .await
+        {
+            self.ledger_store
+                .interrupted
+                .lock()
+                .unwrap()
+                .insert(p.thread_id.clone());
+            return Err(error);
+        }
+        result
+    }
+
+    async fn reserve_turn(self: &Arc<Self>, p: &Intent) -> Result<()> {
+        let id = p.thread_id.clone();
+        let key = if p.client_message_id.is_empty() {
+            digest((&id, crate::now()))?
+        } else {
+            p.client_message_id.clone()
+        };
+        let copy = p.content.clone();
+        let body = tokio::task::spawn_blocking(move || body_bytes(&copy))
+            .await
+            .map_err(internal)??;
+        self.ledger(move |db| {
+            let tx = db
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(internal)?;
+            check_reservation_clear(&tx, &id)?;
+            let root = route(&tx, &id, "").map_err(internal)?.root;
+            let body = stage_body(&tx, format!("r:{id}"), &root, body)?;
+            tx.execute(
+                "INSERT INTO reservation(thread, receipt, body, reason) VALUES(?, ?, ?,
+                    'waiting')",
+                params![id, key, body],
+            )
+            .map_err(|_| {
+                AgentError::new(ErrorCode::Busy, "Recover the earlier reservation first")
+            })?;
+            tx.commit().map_err(internal)
+        })
+        .await
+    }
+
+    async fn await_route_claim(
+        &self,
+        owner: &crate::sessions::Thread,
+        stop: &mut tokio::sync::watch::Receiver<u64>,
+    ) -> Result<()> {
+        use std::sync::atomic::Ordering;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(23 * 3600);
+        // Earlier queued prompts keep their native recipient. Approval replies and
+        // interrupts remain available while this reservation owns the next send.
+        loop {
+            if owner.claim_route() {
+                break;
+            }
+            if owner.queue_blocked() && owner.reservation.load(Ordering::Acquire) != 2 {
+                return Err(AgentError::new(
+                    ErrorCode::Busy,
+                    "Discard your held messages or continue on the desktop",
+                ));
+            }
+            if self.is_shutting_down() {
+                return Err(busy());
+            }
+            tokio::select! {
+                _=tokio::time::sleep_until(deadline)=>return Err(busy()),
+                _=stop.changed()=>return Err(AgentError::new(
+                    ErrorCode::Busy,"Takeover cancelled")),
+                _=tokio::time::sleep(std::time::Duration::from_millis(200))=>{}
+            }
+        }
+
+        Ok(())
+    }
+
+    pub(crate) async fn preview(self: &Arc<Self>, p: Intent) -> Result<Preview> {
+        let _lifecycle = self.ledger_store.lifecycle.try_read().map_err(|_| busy())?;
+        let owner = self.preview_owner(&p.thread_id).await?;
+        let _gate = owner.route_gate.try_write().map_err(|_| busy())?;
+        let mut stop = owner.cancel_route.subscribe();
+        owner
+            .reservation
+            .store(1, std::sync::atomic::Ordering::Release);
+        let _reservation = Reservation(&owner.reservation);
+        // Never ask for transfer consent until the source has finished.
+        self.wait_for_turn(&owner, &mut stop, &p).await?;
+        let (p, content_key) = tokio::task::spawn_blocking(move || {
+            let key = digest(&p.content)?;
+            Ok::<_, AgentError>((p, key))
+        })
+        .await
+        .map_err(internal)??;
+        let preview = self.prepare_route(&p, &content_key).await?.2;
+        if stop.has_changed().unwrap_or(true) {
+            return Err(busy());
+        }
+        Ok(preview)
+    }
+}

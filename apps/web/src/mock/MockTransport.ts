@@ -610,6 +610,7 @@ export class MockTransport implements Transport {
 
   private handlers: { [M in Method]: (params: Params<M>) => Result<M> | Promise<Result<M>> } = {
     "app.hello": () => ({
+      relayActionsV1: false,
       version: "0.1.0-mock",
       protocolVersion: 1,
       platform: "windows",
@@ -1019,7 +1020,7 @@ export class MockTransport implements Transport {
             latestVersion: "0.4.4",
             available: true,
             canAutoInstall: true,
-            releaseUrl: "https://github.com/EveningStudy/verre/releases/tag/v0.4.4",
+            releaseUrl: "https://github.com/PPBOND/arco/releases/tag/v0.4.4",
             notes:
               "- **Find in thread:** Ctrl+F opens a find bar that counts matches across the whole thread, including history not loaded yet, and opens folded tool groups to show them.\n- **Search:** Ctrl+K matches every word as you type it and jumps to the matching message.\n- **Links and files:** links open in your browser on click; file paths open a preview, Ctrl+click opens them in your editor.\n- Fixed the scroll bar jumping at the bottom of long agent runs.\n- The search index in `~/.arco/index.db` rebuilds in the background after this update.",
             publishedAt: new Date(Date.now() - 2 * 86_400_000).toISOString(),
@@ -1029,7 +1030,7 @@ export class MockTransport implements Transport {
             latestVersion: "0.4.3",
             available: false,
             canAutoInstall: false,
-            releaseUrl: "https://github.com/EveningStudy/verre/releases/latest",
+            releaseUrl: "https://github.com/PPBOND/arco/releases/latest",
             notes: null,
             publishedAt: null,
           },

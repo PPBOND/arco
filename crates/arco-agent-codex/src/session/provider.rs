@@ -1,0 +1,312 @@
+use super::*;
+
+#[async_trait]
+impl Session for Live {
+    fn event_consumer(&self) -> Option<arco_agent_api::EventConsumer> {
+        Some(self.flow.consumer())
+    }
+
+    fn native_id(&self) -> &str {
+        &self.id
+    }
+
+    async fn fork_side_chat(
+        &self,
+        source: arco_agent_api::SideChatSource<'_>,
+    ) -> Result<Arc<dyn arco_agent_api::SideChat>> {
+        if source.native_id != self.id {
+            return Err(bad_request("Side chat source changed"));
+        }
+        let (inference, active) = {
+            let state = self.state.lock().unwrap();
+            check_open(&state)?;
+            let (inference, active) = state.side_inference();
+            (inference.clone(), active)
+        };
+        self.app.fork_side_chat(source, inference, active).await
+    }
+
+    fn verify_side_chat(&self, side: &dyn arco_agent_api::SideChat) -> Result<()> {
+        let state = self.state.lock().unwrap();
+        let (inference, _) = state.side_inference();
+        let changed = side.account().runtime != self.app.runtime_id
+            || inference
+                .model
+                .as_deref()
+                .is_some_and(|model| model != side.model())
+            || inference
+                .effort
+                .as_deref()
+                .is_some_and(|effort| side.reasoning_effort() != Some(effort))
+            || inference
+                .service_tier
+                .as_deref()
+                .is_some_and(|tier| side.service_tier() != Some(tier));
+        if changed {
+            return Err(AgentError::new(
+                ErrorCode::HistoryChanged,
+                "The main Codex runtime, model, reasoning effort or speed changed. Start a new side chat to inherit its current settings.",
+            ));
+        }
+        Ok(())
+    }
+
+    fn current_options(&self) -> Option<Vec<ConfigOption>> {
+        Some(self.catalog.options(&self.state.lock().unwrap().selected))
+    }
+
+    fn can_send_during_turn(&self, _: &[ContentBlock], awaiting_input: bool) -> bool {
+        !awaiting_input && !self.state.lock().unwrap().recovery.uncertain()
+    }
+
+    async fn send(&self, content: Vec<ContentBlock>) -> Result<()> {
+        arco_agent_api::preparing_prompt();
+        let content = mapping::without_file_hints(content);
+        let input = mapping::input(content.clone())?;
+        let _operation = self.operations.lock().await;
+        let active = {
+            let state = self.state.lock().unwrap();
+            check_open(&state)?;
+            if state.recovery.uncertain() && state.active.is_some() {
+                return Err(AgentError::new(
+                    ErrorCode::Busy,
+                    "Checking the current Codex turn. Wait for the result before steering.",
+                ));
+            }
+            state.active.clone()
+        };
+        self.submit_turn(active, content, input).await
+    }
+
+    async fn interrupt(&self) -> Result<()> {
+        let _operation = self.operations.lock().await;
+        let active = {
+            let mut state = self.state.lock().unwrap();
+            check_open(&state)?;
+            state.cancelling = state.active.is_some();
+            if let Some(timing) = &mut state.output_timing {
+                timing.valid = false;
+            }
+            state.usage.output_speed = None;
+            self.emit(SessionEvent::Usage(state.usage.clone()));
+            state.active.clone()
+        };
+        if let Some(turn) = active
+            && let Err(error) = self
+                .app
+                .call(
+                    "turn/interrupt",
+                    json!({"threadId": self.id, "turnId": turn}),
+                )
+                .await
+        {
+            self.state.lock().unwrap().cancelling = false;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    async fn set_option(&self, option_id: &str, value: &str) -> Result<Vec<ConfigOption>> {
+        let _operation = self.operations.lock().await;
+        let (mut selected, revision) = {
+            let state = self.state.lock().unwrap();
+            check_open(&state)?;
+            (state.selected.clone(), state.settings_revision)
+        };
+        self.catalog.validate(option_id, value, &selected)?;
+        let mut params = json!({"threadId": self.id});
+        match option_id {
+            "mode" => params["collaborationMode"] = self.catalog.collaboration(value, &selected)?,
+            "approvalPolicy" => params[option_id] = approval_value(value),
+            "sandbox" => {
+                selected.remove("permissions");
+                params["sandboxPolicy"] = match value {
+                    "read-only" => json!({"type": "readOnly", "networkAccess": false}),
+                    "workspace-write" => json!({
+                        "type": "workspaceWrite", "networkAccess": false, "writableRoots": [],
+                        "excludeTmpdirEnvVar": false, "excludeSlashTmp": false,
+                    }),
+                    "danger-full-access" => json!({"type": "dangerFullAccess"}),
+                    _ => return Err(bad_request("Unsupported Codex sandbox")),
+                };
+            }
+            "permissions" => {
+                selected.remove("sandbox");
+                params[option_id] = json!(value);
+            }
+            _ => params[option_id] = json!(value),
+        }
+        self.app.call("thread/settings/update", params).await?;
+        self.publish_options(selected, option_id, value, revision)
+    }
+
+    async fn respond(&self, request_id: &str, resolution: RequestResolution) -> Result<()> {
+        let _response = self.responses.lock().await;
+        let (id, payload) = {
+            let mut state = self.state.lock().unwrap();
+            check_open(&state)?;
+            let pending = state.pending.get_mut(request_id).ok_or_else(|| {
+                AgentError::new(ErrorCode::NotFound, "Codex request is no longer pending")
+            })?;
+            let payload = pending.payload(&resolution)?;
+            pending.responding = true;
+            (pending.id.clone(), payload)
+        };
+        let reply = self.app.peer.respond(id, Ok(payload)).await;
+        let mut state = self.state.lock().unwrap();
+        if let Err(error) = reply {
+            if let Some(pending) = state.pending.get_mut(request_id) {
+                pending.responding = false;
+            }
+            return Err(transport_error(error));
+        }
+        if let Some(pending) = state.pending.remove(request_id) {
+            self.emit(SessionEvent::Item(pending.resolved(resolution)));
+            self.emit(SessionEvent::Status(status(&state, &Value::Null)));
+        }
+        Ok(())
+    }
+
+    async fn detach(&self) {
+        let _operation = self.operations.lock().await;
+        let _response = self.responses.lock().await;
+        if self.state.lock().unwrap().closed {
+            return;
+        }
+        let _ = self
+            .app
+            .call("thread/unsubscribe", json!({"threadId": self.id}))
+            .await;
+        let mut app = self.app.state.lock().unwrap();
+        if app
+            .threads
+            .get(&self.id)
+            .is_some_and(|live| std::ptr::eq(live.as_ptr(), self))
+        {
+            app.threads.remove(&self.id);
+        }
+        self.close(None);
+    }
+
+    fn wire_log(&self) -> Arc<WireLog> {
+        self.log.clone()
+    }
+
+    fn runtime_pid(&self) -> Option<u32> {
+        Some(self.app.peer.runtime_pid())
+    }
+
+    fn exit_background_count(&self) -> Option<usize> {
+        self.app.peer.exit_background_count()
+    }
+
+    fn background_processes(&self) -> usize {
+        self.app.peer.background_processes()
+    }
+}
+
+impl Live {
+    fn publish_options(
+        &self,
+        mut selected: std::collections::BTreeMap<String, String>,
+        option_id: &str,
+        value: &str,
+        revision: u64,
+    ) -> Result<Vec<ConfigOption>> {
+        selected.insert(option_id.into(), value.into());
+        if option_id == "model" {
+            let options = self.catalog.options(&selected);
+            for dependent in ["effort", "serviceTier"] {
+                let supported = options.iter().any(|option| {
+                    option.id == dependent
+                        && option
+                            .choices
+                            .iter()
+                            .any(|choice| choice.value == option.current_value)
+                });
+                if !supported {
+                    selected.remove(dependent);
+                }
+            }
+        }
+        let mut state = self.state.lock().unwrap();
+        check_open(&state)?;
+        if state.settings_revision != revision {
+            return Ok(self.catalog.options(&state.selected));
+        }
+        let options = self.catalog.options(&selected);
+        state.selected = selected;
+        match option_id {
+            "serviceTier" => state.inference.service_tier = Some(canonical_tier(value).into()),
+            "effort" => state.inference.effort = Some(value.into()),
+            "model" => {
+                if state.inference.model.as_deref() != Some(value) {
+                    state.inference.effort = None;
+                    state.inference.service_tier = None;
+                }
+                state.inference.model = Some(value.into());
+            }
+            _ => {}
+        }
+        if option_id == "model" {
+            self.emit(SessionEvent::Model(Some(value.into())));
+        }
+        self.emit(SessionEvent::Options(options.clone()));
+        Ok(options)
+    }
+}
+
+impl Live {
+    async fn submit_turn(
+        &self,
+        active: Option<String>,
+        content: Vec<arco_proto::ContentBlock>,
+        input: Value,
+    ) -> Result<()> {
+        if let Some(turn) = active {
+            if arco_agent_api::SINGLE_SUBMISSION.try_with(|_| ()).is_ok() {
+                return Err(AgentError::new(
+                    ErrorCode::Busy,
+                    "Managed input requires a new Codex turn",
+                ));
+            }
+            let local_user = {
+                let mut state = self.state.lock().unwrap();
+                check_open(&state)?;
+                Self::reserve_local_user(&mut state, content, Some(&turn))?
+            };
+            let local_user_id = local_user.id.clone();
+            let live = self.app.live(&self.id).map(|live| Arc::downgrade(&live));
+            arco_agent_api::writing_prompt(Some(&turn));
+            if let Err(error) = self
+                .app
+                .call_ordered(
+                    "turn/steer",
+                    json!({
+                        "threadId": self.id, "expectedTurnId": turn, "input": input,
+                    }),
+                    move |reply| {
+                        if let (Ok(_), Some(live)) = (reply, live.and_then(|live| live.upgrade())) {
+                            let state = live.state.lock().unwrap();
+                            if !state.closed && state.pending_users.contains(&local_user.id) {
+                                live.emit(SessionEvent::Item(local_user));
+                            }
+                        }
+                    },
+                )
+                .await
+            {
+                self.state
+                    .lock()
+                    .unwrap()
+                    .pending_users
+                    .retain(|id| *id != local_user_id);
+                return Err(error);
+            }
+            Ok(())
+        } else {
+            self.start_turn(content, input, json!({}), None, false)
+                .await
+        }
+    }
+}

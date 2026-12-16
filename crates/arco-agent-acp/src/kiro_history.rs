@@ -186,32 +186,44 @@ fn read_turns(reader: impl BufRead) -> Option<Vec<NativeTurn>> {
                     duration_ms: None,
                 });
             }
-            Some("turn_end" | "usage_summary") => {
-                let Some(&index) = payload["turnId"].as_str().and_then(|id| indices.get(id)) else {
-                    continue;
-                };
-                let turn = &mut turns[index];
-                if payload["type"] == "usage_summary" {
-                    turn.duration_ms = payload["elapsedTime"].as_u64();
-                } else {
-                    let reason = match payload["stopReason"].as_str() {
-                        Some("end_turn") => StopReason::EndTurn,
-                        Some("cancelled") => StopReason::Cancelled,
-                        Some("max_tokens") => StopReason::MaxTokens,
-                        Some("refusal") => StopReason::Refusal,
-                        Some("error") => StopReason::Error,
-                        reason => {
-                            arco_agent_api::drift::report("kiro", "turn_end stopReason", reason);
-                            continue;
-                        }
-                    };
-                    turn.ended = Some((reason, mapping::timestamp(&event["timestamp"])));
-                }
+            Some("turn_end" | "usage_summary")
+                if apply_turn_event(payload, &mut indices, &mut turns, &event) =>
+            {
+                continue;
             }
             _ => {}
         }
     }
     Some(turns)
+}
+
+fn apply_turn_event(
+    payload: &Value,
+    indices: &mut HashMap<String, usize>,
+    turns: &mut [NativeTurn],
+    event: &Value,
+) -> bool {
+    let Some(&index) = payload["turnId"].as_str().and_then(|id| indices.get(id)) else {
+        return true;
+    };
+    let turn = &mut turns[index];
+    if payload["type"] == "usage_summary" {
+        turn.duration_ms = payload["elapsedTime"].as_u64();
+    } else {
+        let reason = match payload["stopReason"].as_str() {
+            Some("end_turn") => StopReason::EndTurn,
+            Some("cancelled") => StopReason::Cancelled,
+            Some("max_tokens") => StopReason::MaxTokens,
+            Some("refusal") => StopReason::Refusal,
+            Some("error") => StopReason::Error,
+            reason => {
+                arco_agent_api::drift::report("kiro", "turn_end stopReason", reason);
+                return true;
+            }
+        };
+        turn.ended = Some((reason, mapping::timestamp(&event["timestamp"])));
+    }
+    false
 }
 
 fn reconcile_turns(transcript: &mut Transcript, turns: &[NativeTurn]) {

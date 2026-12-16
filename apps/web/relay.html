@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <link rel="icon" href="./src/relay/arco.png">
+  <meta name="referrer" content="no-referrer">
+  <script>
+    function clearInvitation() {
+      if (!location.hash) return;
+      const raw = location.hash.slice(1);
+      history.replaceState(null, "", location.pathname);
+      if (window.takeArcoInvitation) window.takeArcoInvitation(raw);
+      else window.arcoInvitation = raw;
+    }
+    addEventListener("hashchange", clearInvitation);
+    clearInvitation();
+  </script>
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+  <meta name="color-scheme" content="light dark">
+  <title>Arco · Computers</title>
+</head>
+<body>
+  <div id="root"></div>
+  <script type="module" src="/src/relay/main.tsx"></script>
+</body>
+</html>

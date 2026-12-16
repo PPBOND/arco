@@ -1,7 +1,7 @@
 //! A leased projection snapshot. Never hold the mutex across SQLite or a search.
 //! Only reduced pages and searchable text are kept, never a complete terminal log.
 use super::*;
-use crate::sessions::{MessageSearch, message_text};
+use crate::transcript::{message_text, search::MessageSearch};
 use arco_proto::rpc::{ThreadFindMatch, ThreadFindResult};
 use std::sync::Arc;
 use std::{
@@ -170,28 +170,38 @@ impl ProjectionCache {
         }
         let page = reader.read(|conn| read_projection_page(conn, id, before, limit, defer))?;
         if defer && reader.version.is_some() && !page.items.is_empty() {
-            let bytes = page.items.capacity() * size_of::<Item>()
-                + page
-                    .items
-                    .iter()
-                    .map(crate::sessions::item_heap)
-                    .sum::<usize>();
-            if bytes <= PAGE_BYTES {
-                let mut total = bytes + reader.pages.iter().map(|p| p.bytes).sum::<usize>();
-                while total > PAGE_BYTES || reader.pages.len() >= 8 {
-                    total -= reader.pages.pop_back().unwrap().bytes;
-                }
-                reader.pages.push_front(Page {
-                    id: id.to_owned(),
-                    before,
-                    limit,
-                    result: page.clone(),
-                    bytes,
-                });
-            }
+            Self::cache_page(&page, &mut reader, id, before, limit);
         }
         self.give_back(reader);
         Ok(Some(page))
+    }
+
+    fn cache_page(
+        page: &arco_proto::rpc::ThreadItemsResult,
+        reader: &mut crate::history::native::codex::cache::Reader,
+        id: &str,
+        before: u64,
+        limit: usize,
+    ) {
+        let bytes = page.items.capacity() * size_of::<Item>()
+            + page
+                .items
+                .iter()
+                .map(crate::transcript::budget::item_heap)
+                .sum::<usize>();
+        if bytes <= PAGE_BYTES {
+            let mut total = bytes + reader.pages.iter().map(|p| p.bytes).sum::<usize>();
+            while total > PAGE_BYTES || reader.pages.len() >= 8 {
+                total -= reader.pages.pop_back().unwrap().bytes;
+            }
+            reader.pages.push_front(Page {
+                id: id.to_owned(),
+                before,
+                limit,
+                result: page.clone(),
+                bytes,
+            });
+        }
     }
 }
 
@@ -362,18 +372,7 @@ fn scan(
     matches: &mut Vec<ThreadFindMatch>,
     building: &mut Option<SearchText>,
 ) -> Result<()> {
-    // Codex records each item's type in its own column. Reading only messages leaves tool
-    // payloads, often most of a thread's bytes, unread; rows without a type yet are checked
-    // below as before.
-    let typed = conn
-        .query_row(
-            "SELECT 1 FROM pragma_table_info('thread_items') WHERE name='item_type'",
-            [],
-            |_| Ok(()),
-        )
-        .optional()
-        .map_err(internal)?
-        .is_some();
+    let typed = has_typed_items(conn)?;
     let mut stmt = conn
         .prepare(if typed {
             "SELECT item_json, rollout_ordinal,item_type FROM thread_items

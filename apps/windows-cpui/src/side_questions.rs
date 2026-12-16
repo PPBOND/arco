@@ -1,259 +1,569 @@
-use crate::{Conversation, assets, document::Block};
+use std::collections::{HashSet, VecDeque};
+
+use arco_proto::{
+    AgentKind,
+    rpc::{SideChatOptions, ThreadSideQuestionResult},
+};
 use cpui::Ui;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+
+use crate::{Conversation, application::Pending, assets, document::Block};
+
+mod recent;
+use recent::SavedChat;
+
+const THREADS_TO_KEEP: usize = 8;
+const ENTRIES_TO_KEEP: usize = 12;
+const QUESTION_BYTES: usize = 8 * 1024;
+const ANSWER_BYTES: usize = 32 * 1024;
+pub(crate) const SPLIT_MIN: f32 = 768.;
+pub(crate) const STACK_CHAT_SHARE: f32 = 0.55;
 
 #[derive(Default)]
 pub(crate) struct State {
-    entries: HashMap<String, Vec<Entry>>,
+    panel: Option<Box<Panel>>,
+    recent: VecDeque<SavedChat>,
     next: u64,
+    share: Option<f32>,
 }
+
 struct Entry {
     id: u64,
     question: String,
-    pending: bool,
-    error: String,
-    blocks: Vec<Block>,
+    state: Answer,
+    started: std::time::Instant,
+    duration: Option<String>,
+    blocks: Option<Vec<Block>>,
+    archived: bool,
 }
+
+enum Answer {
+    Waiting,
+    Text(String),
+    Error(String),
+    Cancelled,
+}
+
+#[derive(Clone, Copy)]
+enum Row {
+    Archive,
+    Current,
+    Question(usize),
+    Block(usize, usize),
+    Status(usize),
+}
+
+struct Panel {
+    chat: u64,
+    thread: String,
+    requested: bool,
+    ended: bool,
+    entries: Vec<Entry>,
+    rows: Vec<Row>,
+    draft: String,
+    // Owned by this pane only. Clearing, restarting or closing restores inheritance.
+    inference: SideChatOptions,
+    following: bool,
+    focus: bool,
+    input_focused: bool,
+    math: crate::Math,
+    images: crate::inline_images::Images,
+}
+
+impl Panel {
+    fn new(chat: u64, thread: String, entries: Vec<Entry>) -> Self {
+        Self {
+            chat,
+            thread,
+            requested: false,
+            ended: false,
+            entries,
+            rows: Vec::new(),
+            draft: String::new(),
+            inference: SideChatOptions::default(),
+            following: true,
+            focus: true,
+            input_focused: false,
+            math: Default::default(),
+            images: Default::default(),
+        }
+    }
+
+    fn busy(&self) -> bool {
+        self.entries
+            .last()
+            .is_some_and(|entry| matches!(entry.state, Answer::Waiting))
+    }
+
+    fn layout(&mut self) {
+        self.rows.clear();
+        let archived = self
+            .entries
+            .iter()
+            .take_while(|entry| entry.archived)
+            .count();
+        if archived > 0 && archived < self.entries.len() {
+            self.rows.push(Row::Archive);
+        }
+        for (index, entry) in self.entries.iter_mut().enumerate() {
+            if archived > 0 && index == archived {
+                self.rows.push(Row::Current);
+            }
+            self.rows.push(Row::Question(index));
+            if let Answer::Text(text) = &entry.state {
+                let blocks = entry
+                    .blocks
+                    .get_or_insert_with(|| crate::document::markdown(text));
+                self.rows
+                    .extend((0..blocks.len()).map(|block| Row::Block(index, block)));
+            }
+            self.rows.push(Row::Status(index));
+        }
+    }
+
+    fn archive(&mut self) {
+        for entry in &mut self.entries {
+            entry.archived = true;
+            if matches!(entry.state, Answer::Waiting) {
+                entry.state = Answer::Cancelled;
+            }
+        }
+    }
+}
+
+impl State {
+    fn next_chat(&mut self) -> u64 {
+        self.next += 1;
+        self.next
+    }
+}
+
+pub(crate) fn command(message: &str) -> Option<&str> {
+    command_tail(message.trim_start()).map(str::trim)
+}
+
+/// Recognizes /btw after leading whitespace has been removed, without trimming its question.
+pub(crate) fn command_tail(message: &str) -> Option<&str> {
+    let message = message.strip_prefix('/')?;
+    if !message.get(..3)?.eq_ignore_ascii_case("btw") {
+        return None;
+    }
+    let rest = &message[3..];
+    (rest.is_empty() || rest.starts_with(char::is_whitespace)).then_some(rest)
+}
+
+pub(crate) fn reserved(name: &str) -> bool {
+    name.trim_start_matches('/').eq_ignore_ascii_case("btw")
+}
+
+pub(crate) fn split_width(width: f32, share: Option<f32>) -> f32 {
+    ((width - 1.) * share.unwrap_or(0.60)).clamp(320., (width - 321.).max(320.))
+}
+
+mod panel;
+
 impl Conversation {
+    fn side_agent_kind(&self) -> Result<AgentKind, &'static str> {
+        let labels = words(&self.product.prefs);
+        let thread = self
+            .product
+            .thread
+            .as_ref()
+            .filter(|thread| thread.resumable)
+            .ok_or(labels.unsupported)?;
+        let agent = self
+            .product
+            .agents
+            .iter()
+            .find(|agent| agent.id == thread.agent_id && agent.installed)
+            .ok_or(labels.unsupported)?;
+        if agent.kind == AgentKind::Codex {
+            if agent
+                .version
+                .as_deref()
+                .is_some_and(|version| !arco_core::codex_supports_side_chat(version))
+            {
+                return Err(labels.codex_version);
+            }
+        } else if !agent.capabilities.side_question {
+            return Err(labels.unsupported);
+        } else if !thread.live {
+            return Err(labels.resume_native);
+        }
+        Ok(agent.kind)
+    }
+
     pub(crate) fn side_supported(&self) -> bool {
-        self.product.thread.as_ref().is_some_and(|thread| {
-            thread.resumable
-                && self
-                    .product
-                    .agents
-                    .iter()
-                    .any(|agent| agent.id == thread.agent_id && agent.capabilities.side_question)
-        })
+        self.side_agent_kind().is_ok()
     }
+
     pub(crate) fn builtin_side_question(&self) -> bool {
-        self.side_supported()
-            && !self
-                .product
-                .commands
-                .iter()
-                .any(|command| command.name == "btw")
+        !self.side_switch_pending() && self.side_supported()
     }
-    fn ask_side(&mut self, question: String) {
-        if !self.product.connected || !self.side_supported() || question.trim().is_empty() {
+
+    fn side_switch_pending(&self) -> bool {
+        self.product.continuity.routes.contains_key(&self.selected)
+    }
+
+    pub(crate) fn side_open(&self) -> bool {
+        self.product.side_questions.panel.is_some()
+    }
+
+    pub(crate) fn open_side_chat(&mut self) {
+        self.panel_picker = false;
+        if self.selected.is_empty() {
             return;
         }
-        let state = &mut self.product.side_questions;
-        state.next += 1;
-        let id = state.next;
-        let entries = state.entries.entry(self.selected.clone()).or_default();
-        let index = entries.len();
-        entries.push(Entry {
-            id,
-            question: question.clone(),
-            pending: true,
-            error: String::new(),
-            blocks: Vec::new(),
+        let side = &mut self.product.side_questions;
+        if let Some(panel) = &mut side.panel {
+            panel.focus = true;
+            return;
+        }
+        let panel = side.restore_panel(&self.selected);
+        side.panel = Some(Box::new(panel));
+        self.pause_workspace_for_side();
+    }
+
+    pub(crate) fn close_side_chat(&mut self) {
+        if let Some(panel) = self.take_side_panel() {
+            self.product.side_questions.retain_text(*panel);
+        }
+    }
+
+    fn take_side_panel(&mut self) -> Option<Box<Panel>> {
+        let panel = self.product.side_questions.panel.take()?;
+        self.forget_side_request(panel.chat);
+        if panel.requested && self.product.connected {
+            self.product.next += 1;
+            self.request(crate::backend::Command::Rpc(
+                self.product.next,
+                "threads.closeSideChat",
+                json!({"threadId": panel.thread, "chatId": panel.chat}),
+            ));
+        }
+        Some(panel)
+    }
+
+    fn forget_side_request(&mut self, chat: u64) {
+        self.product.pending.retain(|_, pending| {
+            !matches!(pending, Pending::SideQuestion { chat: owner, .. } if *owner == chat)
         });
-        self.rpc(
-            "threads.sideQuestion",
-            json!({"threadId":self.selected,"question":question.trim()}),
-            crate::application::Pending::SideQuestion {
-                thread: self.selected.clone(),
-                index,
-                id,
-            },
+    }
+
+    pub(crate) fn side_open_deferred(&mut self, id: u64) {
+        let Some(Pending::SideQuestion { chat, entry }) = self.product.pending.remove(&id) else {
+            return;
+        };
+        let Some(panel) = self
+            .product
+            .side_questions
+            .panel
+            .as_mut()
+            .filter(|p| p.chat == chat)
+        else {
+            return;
+        };
+        // Only local admission can prove that no handle was opened. A remote
+        // busy response or an uncertain delivery must never reset a live fork.
+        panel.requested = false;
+        self.side_reply(
+            chat,
+            entry,
+            Err(("busy".into(), "Too many pending requests".into())),
         );
     }
-    pub(crate) fn side_command(
-        &mut self,
-        message: &str,
-        attachments: &[arco_proto::ContentBlock],
-    ) -> bool {
-        if !self.builtin_side_question() {
-            return false;
+
+    pub(crate) fn side_link_lost(&mut self) {
+        let Some(mut panel) = self.product.side_questions.panel.take() else {
+            return;
+        };
+        self.forget_side_request(panel.chat);
+        if let Some(entry) = panel
+            .entries
+            .last_mut()
+            .filter(|entry| matches!(entry.state, Answer::Waiting))
+        {
+            entry.state = Answer::Error(words(&self.product.prefs).offline.into());
         }
-        let Some(rest) = message.trim().strip_prefix("/btw") else {
+        panel.ended |= panel.requested;
+        panel.requested = false;
+        if panel.ended {
+            panel.archive();
+        }
+        panel.layout();
+        self.product.side_questions.panel = Some(panel);
+    }
+
+    fn clear_side_chat(&mut self) {
+        if let Some(panel) = self.take_side_panel() {
+            let chat = self.product.side_questions.next_chat();
+            let mut next = Panel::new(chat, panel.thread, Vec::new());
+            next.following = panel.following;
+            self.product.side_questions.panel = Some(Box::new(next));
+        }
+    }
+
+    fn restart_side_chat(&mut self) {
+        let Some(mut previous) = self.take_side_panel() else {
+            return;
+        };
+        previous.archive();
+        let chat = self.product.side_questions.next_chat();
+        let mut next = Panel::new(chat, previous.thread, previous.entries);
+        next.following = previous.following;
+        next.draft = previous.draft;
+        next.layout();
+        self.product.side_questions.panel = Some(Box::new(next));
+    }
+
+    pub(crate) fn side_command(&mut self, message: &str, has_attachments: bool) -> bool {
+        let Some(question) = command(message) else {
             return false;
         };
-        if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
-            return false;
-        }
-        if attachments
-            .iter()
-            .any(|part| !matches!(part, arco_proto::ContentBlock::Text { .. }))
+        let thread = &self.selected;
+        if has_attachments
+            || self
+                .product
+                .composer
+                .reviews
+                .get(thread)
+                .is_some_and(|entries| !entries.is_empty())
+            || self
+                .product
+                .composer
+                .replies
+                .get(thread)
+                .is_some_and(|entries| !entries.is_empty())
+            || self
+                .product
+                .continuity
+                .recovered_blocks
+                .contains_key(thread)
         {
             self.status = assets::t("side.textOnly").into();
             return true;
         }
-        self.show_workspace("side");
-        if !rest.trim().is_empty() {
-            self.ask_side(rest.trim().into());
+        if self.side_switch_pending() {
+            self.status = words(&self.product.prefs).finish_switch.into();
+            return true;
         }
-        self.drafts.remove(&self.selected);
-        self.product.attachments.remove(&self.selected);
-        self.product.reviews.remove(&self.selected);
-        self.product.replies.remove(&self.selected);
-        self.product.mentioned.remove(&self.selected);
-        let thread = self.selected.clone();
-        self.mark_draft(&thread);
+        if self.selected.is_empty() {
+            self.status = words(&self.product.prefs).open_main.into();
+            return true;
+        }
+        self.open_side_chat();
+        if let Err(reason) = self.side_agent_kind() {
+            self.status = self.unsupported_side_reason(reason).into();
+            return true;
+        }
+        if question.is_empty() || self.ask_side(question, None) {
+            let thread = self.selected.clone();
+            self.drafts.remove(&thread);
+            self.mark_draft(&thread);
+        }
         true
     }
+
+    fn unsupported_side_reason(&self, reason: &'static str) -> &'static str {
+        let labels = words(&self.product.prefs);
+        if reason == labels.unsupported
+            && self
+                .product
+                .commands
+                .iter()
+                .any(|entry| reserved(&entry.name))
+        {
+            labels.conflict
+        } else {
+            reason
+        }
+    }
+
+    fn ask_side(&mut self, question: &str, retry: Option<u64>) -> bool {
+        let kind = self.side_agent_kind();
+        let labels = words(&self.product.prefs);
+        let Some(panel) = &self.product.side_questions.panel else {
+            return false;
+        };
+        let error = if let Err(reason) = kind {
+            Some(self.unsupported_side_reason(reason))
+        } else if self.side_switch_pending() {
+            Some(labels.finish_switch)
+        } else if panel.ended {
+            Some(labels.ended)
+        } else if !self.product.connected {
+            Some(labels.offline)
+        } else if question.len() > QUESTION_BYTES {
+            Some(labels.too_long)
+        } else if panel.busy() {
+            Some(labels.waiting)
+        } else {
+            None
+        };
+        if let Some(error) = error {
+            self.status = error.into();
+            return false;
+        }
+        if question.trim().is_empty() || panel.thread != self.selected {
+            return false;
+        }
+        let follow = panel.following || kind != Ok(AgentKind::Codex);
+        self.dispatch_side_question(retry, question, follow)
+    }
+
+    fn dispatch_side_question(&mut self, retry: Option<u64>, question: &str, follow: bool) -> bool {
+        let panel = self.product.side_questions.panel.as_mut().unwrap();
+        let require_existing = panel.requested;
+        panel.requested = true;
+        if let Some(id) = retry {
+            // A retry is a new operation. Move its entry to the end and reuse the original text.
+            panel.entries.retain(|entry| entry.id != id);
+        }
+        let entry = self.product.next + 1;
+        if panel.entries.len() == ENTRIES_TO_KEEP {
+            panel.entries.remove(0);
+        }
+        panel.entries.push(Entry {
+            id: entry,
+            question: question.into(),
+            state: Answer::Waiting,
+            started: std::time::Instant::now(),
+            duration: None,
+            blocks: None,
+            archived: false,
+        });
+        panel.layout();
+        let chat = panel.chat;
+        let mut params = json!({"threadId": panel.thread, "chatId": chat, "question": question, "follow": follow,
+            "requireExisting": require_existing});
+        if !panel.inference.inherits() {
+            params["inference"] = json!(&panel.inference);
+        }
+        self.rpc(
+            "threads.sideChat",
+            params,
+            Pending::SideQuestion { chat, entry },
+        );
+        true
+    }
+
     pub(crate) fn side_reply(
         &mut self,
-        thread: &str,
-        index: usize,
+        chat: u64,
         id: u64,
-        result: Result<Value, String>,
+        result: Result<Value, (String, String)>,
     ) {
-        let Some(entry) = self
+        let Some(panel) = self
             .product
             .side_questions
-            .entries
-            .get_mut(thread)
-            .and_then(|entries| entries.get_mut(index))
-            .filter(|entry| entry.id == id)
+            .panel
+            .as_mut()
+            .filter(|panel| panel.chat == chat && panel.thread == self.selected)
         else {
             return;
         };
-        entry.pending = false;
-        match result {
-            Ok(value) => {
-                match serde_json::from_value::<arco_proto::rpc::ThreadSideQuestionResult>(value) {
-                    Ok(result) => entry.blocks = crate::document::markdown(&result.answer),
-                    Err(error) => entry.error = error.to_string(),
-                }
-            }
-            Err(error) => entry.error = error,
-        }
-    }
-    pub(crate) fn side_ui(&mut self, ui: &mut Ui<'_>) {
-        let thread = self.selected.clone();
-        let supported = self.side_supported();
-        ui.column().fill().gap(0).children(|ui| {
-            ui.row()
-                .w_fill()
-                .h(48)
-                .px(12)
-                .gap(4)
-                .items_center()
-                .children(|ui| {
-                    ui.text(assets::t("side.title")).font_medium().w_fill();
-                    if assets::button(ui, "trash-2", assets::t("side.clear")) {
-                        self.product.side_questions.entries.remove(&thread);
-                    }
-                    if assets::button(ui, "x", assets::t("common.close")) {
-                        self.workspace.open = false;
-                    }
-                });
-            let entries = self
-                .product
-                .side_questions
-                .entries
-                .remove(&thread)
-                .unwrap_or_default();
-            let mut retry = None;
-            let mut open = None;
-            if entries.is_empty() {
-                ui.text(assets::t("side.empty")).text_sm().muted().w_fill();
-            }
-            ui.list(entries.len())
-                .estimated_row_height(120)
-                .fill()
-                .stick_to_end()
-                .show(|ui, i| {
-                    let entry = &entries[i];
-                    ui.key(entry.id, |ui| {
-                        ui.column().w_fill().p(16).gap(8).children(|ui| {
-                            ui.text(&entry.question).text_sm().w_fill().selectable();
-                            if entry.pending {
-                                ui.spinner().size(14);
-                            }
-                            if !entry.error.is_empty() {
-                                ui.text(&entry.error).text_sm().w_fill().selectable();
-                                if ui
-                                    .button(assets::t("common.retry"))
-                                    .small()
-                                    .disabled(!supported || !self.product.connected)
-                                    .clicked()
-                                {
-                                    retry = Some(entry.question.clone());
-                                }
-                            }
-                            if !entry.blocks.is_empty() {
-                                ui.list(entry.blocks.len())
-                                    .estimated_row_height(24)
-                                    .h((entry.blocks.len() as f32 * 32.).clamp(64., 400.))
-                                    .show(|ui, block| {
-                                        if let Some(action) = crate::paint_block(
-                                            ui,
-                                            &entry.blocks[block],
-                                            &mut self.math,
-                                            &mut self.inline_images,
-                                            &self.workspace.cwd,
-                                        ) {
-                                            open = Some(action);
-                                        }
-                                    });
-                            }
-                        })
-                    });
-                });
-            self.product
-                .side_questions
-                .entries
-                .insert(thread.clone(), entries);
-            if let Some(question) = retry {
-                self.ask_side(question);
-            }
-            if let Some(action) = open {
-                match action {
-                    crate::PaintAction::Link(link) => {
-                        self.open_link_at(&link, self.workspace.cwd.clone())
-                    }
-                    crate::PaintAction::Picture(image) => self.viewer.open(ui, image),
-                }
-            }
-            let key = format!("side:{thread}");
-            let mut text = self.product.fields.remove(&key).unwrap_or_default();
-            ui.row().w_fill().p(12).gap(4).items_end().children(|ui| {
-                let input = ui
-                    .text_input(&mut text)
-                    .multiline(2)
-                    .max_rows(6)
-                    .w_fill()
-                    .disabled(!supported)
-                    .placeholder(assets::t("side.placeholder"))
-                    .response();
-                let send = ui
-                    .button(assets::t("side.ask"))
-                    .disabled(!supported || !self.product.connected || text.trim().is_empty())
-                    .clicked()
-                    || input.submitted();
-                if send && supported && self.product.connected && !text.trim().is_empty() {
-                    self.ask_side(std::mem::take(&mut text));
-                }
-            });
-            self.product.fields.insert(key, text);
-        });
-    }
-}
-#[cfg(test)]
-mod tests {
-    use arco_proto::ContentBlock;
-    use serde_json::json;
-    #[test]
-    fn btw_keeps_a_draft_that_carries_a_file_attachment() {
-        let mut app = crate::render_tests::conversation_fixture();
-        app.product.agents = serde_json::from_value(json!([{"id":"codex","name":"Codex","kind":"codex","installed":true,"auth":{"state":"ok","methods":[]},"capabilities":{"imageInput":true,"midTurnInput":true,"resume":true,"listSessions":true,"sideQuestion":true}}])).unwrap();
-        let thread = app.selected.clone();
-        let file = ContentBlock::File {
-            path: "C:/fixture/workspace/notes.md".into(),
-            name: Some("notes.md".into()),
+        let Some(entry) = panel
+            .entries
+            .last_mut()
+            .filter(|entry| entry.id == id && matches!(entry.state, Answer::Waiting))
+        else {
+            return;
         };
-        app.drafts
-            .insert(thread.clone(), "/btw what is this?".into());
-        app.product
-            .attachments
-            .insert(thread.clone(), vec![file.clone()]);
-        assert!(app.side_command("/btw what is this?", std::slice::from_ref(&file)));
-        assert_eq!(app.product.attachments.get(&thread), Some(&vec![file]));
-        assert!(app.drafts.contains_key(&thread));
-        assert_eq!(app.status, crate::assets::t("side.textOnly"));
+        let ended = result.as_ref().err().is_some_and(|(code, _)| {
+            matches!(code.as_str(), "history_changed" | "delivery_unknown")
+        });
+        entry.state = match result.map_err(|(_, message)| message).and_then(|value| {
+            serde_json::from_value::<ThreadSideQuestionResult>(value)
+                .map_err(|error| error.to_string())
+        }) {
+            Ok(result) => {
+                let elapsed = entry.started.elapsed().as_millis() as u64;
+                entry.duration = Some(if elapsed < 1000 {
+                    "<1s".into()
+                } else {
+                    crate::history_actions::format_duration(elapsed)
+                });
+                Answer::Text(
+                    result.answer[..result
+                        .answer
+                        .floor_char_boundary(result.answer.len().min(ANSWER_BYTES))]
+                        .to_owned(),
+                )
+            }
+            Err(error) => {
+                Answer::Error(error[..error.floor_char_boundary(error.len().min(2048))].to_owned())
+            }
+        };
+        if ended {
+            panel.ended = true;
+            panel.archive();
+        }
+        panel.layout();
     }
 }
+
+mod inference;
+
+mod answers;
+mod composer;
+use answers::Actions;
+
+// Native-only labels in the same order as the bundled desktop locales.
+macro_rules! labels {
+    ($($key:ident: $row:expr,)+) => {
+        struct Words { $($key: &'static str,)+ }
+        const fn at(i: usize) -> Words { Words { $($key: $row[i],)+ } }
+    };
+}
+
+labels! {
+    follow: ["Auto","跟随","跟隨","自動","자동","Auto","Auto","Auto"],
+    fast_cost: ["Fast may use more quota","Fast 可能消耗更多额度","Fast 可能消耗更多額度","Fast は使用量が増える場合があります","Fast는 사용량이 늘 수 있습니다","Fast puede consumir más cuota","Fast kann mehr Kontingent verbrauchen","Fast peut consommer plus de quota"],
+    effort: ["Side chat reasoning","侧聊推理强度","側聊推理強度","サイドの推論強度","사이드 추론 강도","Razonamiento lateral","Nebenchat-Denkstufe","Raisonnement latéral"],
+    speed: ["Side chat speed","侧聊速度","側聊速度","サイドの速度","사이드 속도","Velocidad lateral","Nebenchat-Tempo","Vitesse latérale"],
+    effort_short: ["Reasoning","推理","推理","推論","추론","Razonar","Denken","Raisonnement"],
+    speed_short: ["Speed","速度","速度","速度","속도","Velocidad","Tempo","Vitesse"],
+    auto_only: ["No independent options for this session","当前会话未提供独立档位","目前對話未提供獨立檔位","この会話では個別設定ができません","이 대화는 개별 설정을 지원하지 않습니다","Sin ajustes independientes","Keine eigene Auswahl verfügbar","Pas de réglage indépendant"],
+    inherit: ["Follow main chat","跟随主会话","跟隨主對話","元の会話に合わせる","기본 대화 따르기","Usar el chat principal","Hauptchat übernehmen","Suivre le chat principal"],
+    private: ["Not added to the main chat","不写入主会话","不寫入主對話","メインの会話には追加されません","기본 대화에 추가되지 않음","No se añade al chat principal","Getrennt vom Hauptchat","Séparé du chat principal"],
+    answers: ["Side chat","侧聊","側聊","サイドチャット","사이드 채팅","Chat lateral","Seitenchat","Chat latéral"],
+    live: ["Latest on ask","提问时更新","提問時更新","質問時に更新","질문 시 갱신","Al preguntar","Bei Nachfrage","À la demande"],
+    fixed: ["Fixed snapshot","固定快照","固定快照","固定スナップショット","고정 스냅샷","Instantánea fija","Fester Stand","Instantané fixe"],
+    mode_hint: ["Use the latest context when asking or keep a fixed snapshot","提问时读取最新上下文，或切换为固定快照","提問時讀取最新上下文，或切換為固定快照","質問時に更新、または固定する","질문 시 갱신 또는 고정","Actualizar al preguntar o fijar","Bei Nachfrage aktualisieren oder fixieren","Actualiser à la demande ou figer"],
+    first: ["Ask a question…","问一句…","問一句…","質問する…","질문하기…","Pregunta…","Frage stellen…","Poser une question…"],
+    next: ["Follow up…","追问…","追問…","追加で質問…","추가 질문…","Otra pregunta…","Nachfragen…","Continuer…"],
+    keys: ["Enter to ask · Esc to return","Enter 提问 · Esc 回到主会话","Enter 提問 · Esc 回到主對話","Enter で質問 · Esc で戻る","Enter 질문 · Esc 돌아가기","Enter preguntar · Esc volver","Enter fragen · Esc zurück","Entrée pour demander · Échap pour revenir"],
+    waiting: ["Waiting for an answer…","正在等待侧聊回答…","正在等待側聊回答…","回答を待っています…","답변 대기 중…","Esperando la respuesta…","Antwort wird erwartet…","En attente d’une réponse…"],
+    cancelled: ["Side question cancelled","侧问已取消","側問已取消","質問をキャンセルしました","사이드 질문이 취소됨","Pregunta cancelada","Nebenfrage abgebrochen","Question annulée"],
+    offline: ["Disconnected. Reconnect to retry the question.","连接已断开，重连后可重试。","連線已中斷，重新連線後可重試。","接続が切れました。再接続してやり直してください。","연결이 끊겼습니다. 다시 연결한 뒤 재시도하세요.","Sin conexión. Vuelve a conectarte para reintentar.","Verbindung getrennt. Nach dem Verbinden erneut versuchen.","Connexion interrompue. Reconnectez-vous pour réessayer."],
+    unsupported: ["This conversation does not support side chat.","当前会话不支持侧聊。","目前的對話不支援側聊。","この会話はサイドチャットに対応していません。","이 대화는 사이드 채팅을 지원하지 않습니다.","Esta conversación no admite el chat lateral.","Diese Unterhaltung unterstützt keinen Seitenchat.","Cette conversation ne prend pas en charge le chat latéral."],
+    open_main: ["Open a conversation before asking a side question.","请先打开一个会话，再发起侧问。","請先開啟一個對話，再發起側問。","質問の前に会話を開いてください。","사이드 질문을 보내기 전에 대화를 여세요.","Abre una conversación antes de preguntar.","Vor einer Nebenfrage eine Unterhaltung öffnen.","Ouvrez une conversation avant de poser une question."],
+    finish_switch: ["Remove the selected destination before asking the current model a side question.","请先取消模型切换，再向当前模型发起侧问。","請先取消模型切換，再向目前模型發起側問。","現在のモデルに質問する前に切り替えを取り消してください。","현재 모델에 질문하기 전에 모델 전환을 취소하세요.","Cancela el cambio de modelo para preguntar al modelo actual.","Modellwechsel abbrechen, um dem aktuellen Modell eine Nebenfrage zu stellen.","Annulez le changement de modèle pour poser une question au modèle actuel."],
+    too_long: ["Side questions can use up to 8 KiB of text.","侧问最多支持 8 KiB 文本。","側問最多支援 8 KiB 文字。","質問は 8 KiB までです。","사이드 질문은 최대 8 KiB까지 입력할 수 있습니다.","Las preguntas laterales admiten hasta 8 KiB de texto.","Nebenfragen dürfen bis zu 8 KiB Text enthalten.","Les questions latérales acceptent jusqu’à 8 Kio de texte."],
+    quote_hint: ["Quote in the main draft","引用到主输入框","引用到主輸入框","元の入力欄に引用","기본 입력란에 인용","Citar en el borrador principal","Im Hauptentwurf zitieren","Citer dans le brouillon principal"],
+    resize: ["Resize side chat","调整侧聊宽度","調整側聊寬度","幅を調整","사이드 채팅 크기 조정","Ajustar el chat lateral","Seitenchat-Größe ändern","Redimensionner le chat latéral"],
+    ended: ["The original side context is no longer available. Start a new side chat to continue.","原侧聊上下文已失效。请开启新侧聊继续。","原側聊內容已失效。請開啟新側聊繼續。","元のサイドチャットを再開できません。新しいチャットを開始してください。","기존 사이드 맥락을 사용할 수 없습니다. 새 사이드 채팅을 시작하세요.","El contexto lateral original ya no está disponible. Inicia un nuevo chat lateral.","Der ursprüngliche Seitenkontext ist nicht mehr verfügbar. Starte einen neuen Seitenchat.","Le contexte latéral d’origine est indisponible. Démarrez un nouveau chat latéral."],
+    restart: ["Start new side chat","开启新侧聊","開啟新側聊","新しいサイドチャット","새 사이드 채팅 시작","Nuevo chat lateral","Neuen Seitenchat starten","Nouveau chat latéral"],
+    archive: ["Previous side chats · For reference only","旧侧聊记录 · 仅供查看","舊側聊記錄 · 僅供查看","以前のサイドチャット（閲覧のみ）","이전 사이드 채팅 · 참고용","Chats anteriores · Solo consulta","Frühere Seitenchats · Nur zur Ansicht","Chats précédents · Consultation uniquement"],
+    current: ["Current side chat","当前侧聊","目前側聊","現在のサイドチャット","현재 사이드 채팅","Chat lateral actual","Aktueller Seitenchat","Chat latéral actuel"],
+    codex_version: ["Side chat requires Codex app-server 0.177.4 or later.","侧聊需要 Codex app-server 0.177.4 或更新版本。","側聊需要 Codex app-server 0.177.4 或更新版本。","サイドチャットには Codex app-server 0.177.4 以降が必要です。","사이드 채팅에는 Codex app-server 0.177.4 이상이 필요합니다.","El chat lateral requiere Codex app-server 0.177.4 o posterior.","Der Seitenchat benötigt Codex app-server ab 0.177.4.","Le chat latéral requiert Codex app-server 0.177.4 ou ultérieur."],
+    resume_native: ["Resume the main conversation to use its native side chat.","恢复主会话后即可使用原生侧聊。","恢復主對話後即可使用原生側聊。","元の会話を再開するとサイドチャットを使えます。","기본 대화를 재개한 뒤 사이드 채팅을 사용하세요.","Reanuda la conversación principal para usar el chat lateral nativo.","Setze die Hauptunterhaltung fort, um den nativen Seitenchat zu nutzen.","Reprenez la conversation principale pour utiliser son chat latéral natif."],
+    conflict: ["This agent lists /btw but cannot run it as an isolated side chat here.","此代理提供 /btw 命令，但当前无法通过独立侧聊运行。","此代理提供 /btw 指令，但目前無法透過獨立側聊執行。","このエージェントの /btw はここでは独立して実行できません。","이 에이전트의 /btw는 여기에서 독립적으로 실행할 수 없습니다.","Este agente ofrece /btw, pero aquí no puede ejecutarlo en un chat aislado.","Dieser Agent bietet /btw, kann es hier aber nicht isoliert ausführen.","Cet agent propose /btw, mais ne peut pas l’exécuter ici dans un chat isolé."],
+}
+
+fn words(prefs: &Value) -> &'static Words {
+    static ALL: [Words; 8] = [at(0), at(1), at(2), at(3), at(4), at(5), at(6), at(7)];
+    &ALL[match assets::language(prefs) {
+        "zh" => 1,
+        "zh-Hant" => 2,
+        "ja" => 3,
+        "ko" => 4,
+        "es" => 5,
+        "de" => 6,
+        "fr" => 7,
+        _ => 0,
+    }]
+}
+
+#[cfg(test)]
+mod tests;

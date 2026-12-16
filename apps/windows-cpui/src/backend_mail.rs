@@ -3,7 +3,11 @@ use arco_proto::ThreadEvent;
 use std::{
     collections::VecDeque,
     io::{self, Write},
-    sync::{Arc, Mutex, mpsc},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
 };
 use tokio::sync::Notify;
 
@@ -42,7 +46,8 @@ impl Deltas {
 }
 
 // Count structured payloads without allocating a serialized copy. The high-volume
-// text path is O(1), and a history snapshot takes an exclusive budget without a scan.
+// text path is O(1). One snapshot can be in flight independently of the byte
+// budget for events replayed immediately after that snapshot.
 fn payload_size<T: serde::Serialize>(value: &T) -> usize {
     struct Size(usize);
     impl Write for Size {
@@ -78,17 +83,17 @@ fn weight(update: &Update) -> usize {
                 .saturating_add(delta.len()),
             other => payload_size(other),
         },
-        Update::Opened(..) | Update::Earlier(..) => MAX_BYTES,
+        Update::Opened(..) | Update::Earlier(..) => return 0,
         Update::More(threads, cursor, _) => payload_size(&(threads, cursor)),
         Update::Connected(info) => payload_size(info),
         Update::Notify(info) => payload_size(info),
         Update::Reply(_, value) => payload_size(value),
-        Update::Rejected(_, code, msg) | Update::ThreadFailed(_, code, msg) => {
-            code.len().saturating_add(msg.len())
-        }
+        Update::Rejected(_, code, msg)
+        | Update::ThreadFailed(_, code, msg)
+        | Update::SideChatRejected(_, code, msg) => code.len().saturating_add(msg.len()),
         Update::Failed(msg) | Update::Disconnected(msg) | Update::Stopped(msg) => msg.len(),
         Update::Language(lang) => lang.as_ref().map_or(0, String::len),
-        Update::Badge(_) | Update::Core(..) => 0,
+        Update::Badge(_) | Update::Core(..) | Update::SideChatOpenDeferred(_) => 0,
         Update::Deltas(run) => run.text.len(),
     };
     bytes
@@ -99,6 +104,7 @@ fn weight(update: &Update) -> usize {
 #[derive(Default)]
 struct State {
     entries: VecDeque<(Update, usize)>,
+    page_queued: bool,
     bytes: usize,
     resync: bool,
     closed: bool,
@@ -106,6 +112,9 @@ struct State {
 #[derive(Default)]
 struct Shared {
     state: Mutex<State>,
+    // Only change this hint under the queue lock, including when publishing a
+    // resync marker. A frame with no incoming work can skip the lock entirely.
+    readable: AtomicBool,
     room: Notify,
 }
 pub(super) struct Sender(Arc<Shared>);
@@ -123,7 +132,13 @@ impl Sender {
         if state.closed {
             return Some(false);
         }
-        if let Some(Update::Event(event)) = update.as_ref()
+        if matches!(update, Some(Update::Opened(..) | Update::Earlier(..))) {
+            if state.page_queued || state.entries.len() >= MAX_ENTRIES - 1 {
+                return None;
+            }
+            state.page_queued = true;
+            state.entries.push_back((update.take().unwrap(), 0));
+        } else if let Some(Update::Event(event)) = update.as_ref()
             && let ServerEvent::Thread {
                 thread_id,
                 seq,
@@ -140,6 +155,7 @@ impl Sender {
                 state
                     .entries
                     .push_back((Update::event(ServerEvent::AppResync {}), 0));
+                self.0.readable.store(true, Ordering::Release);
                 return Some(true);
             }
             if let Some((Update::Deltas(run), charge)) = state.entries.back_mut()
@@ -154,25 +170,7 @@ impl Sender {
             let Some(Update::Event(event)) = update.take() else {
                 unreachable!()
             };
-            let ServerEvent::Thread {
-                thread_id,
-                seq,
-                event: ThreadEvent::TextDelta { item_id, delta },
-            } = Arc::unwrap_or_clone(event)
-            else {
-                unreachable!()
-            };
-            let ends = vec![delta.len()];
-            state.entries.push_back((
-                Update::Deltas(Deltas {
-                    thread: thread_id,
-                    item: item_id,
-                    first: seq,
-                    text: delta,
-                    ends,
-                }),
-                cost,
-            ));
+            Self::queue_thread_event(event, &mut state, cost);
         } else {
             // Reserve one marker slot even when all queued events are reliable.
             if state.entries.len() >= MAX_ENTRIES - 1
@@ -183,11 +181,44 @@ impl Sender {
             state.entries.push_back((update.take().unwrap(), cost));
         }
         state.bytes += cost;
+        if state.entries.len() == 1 {
+            self.0.readable.store(true, Ordering::Release);
+        }
         Some(true)
+    }
+
+    fn queue_thread_event(
+        event: Arc<arco_proto::rpc::ServerEvent>,
+        state: &mut State,
+        cost: usize,
+    ) {
+        let ServerEvent::Thread {
+            thread_id,
+            seq,
+            event: ThreadEvent::TextDelta { item_id, delta },
+        } = Arc::unwrap_or_clone(event)
+        else {
+            unreachable!()
+        };
+        let ends = vec![delta.len()];
+        state.entries.push_back((
+            Update::Deltas(Deltas {
+                thread: thread_id,
+                item: item_id,
+                first: seq,
+                text: delta,
+                ends,
+            }),
+            cost,
+        ));
     }
     pub(super) async fn send(&self, update: Update) -> bool {
         let cost = weight(&update);
         let mut update = Some(update);
+        if let Some(sent) = self.push(&mut update, cost) {
+            return sent;
+        }
+        // Subscribe before retrying on a full queue to avoid missing a pop.
         loop {
             let room = self.0.room.notified();
             tokio::pin!(room);
@@ -206,16 +237,27 @@ impl Sender {
     }
     #[cfg(test)]
     pub(super) fn prime(&self, update: Update) {
-        self.0.state.lock().unwrap().entries.push_back((update, 0));
+        let mut state = self.0.state.lock().unwrap();
+        state.entries.push_back((update, 0));
+        self.0.readable.store(true, Ordering::Release);
     }
 }
 impl Receiver {
     pub(super) fn try_recv(&self) -> Result<Update, mpsc::TryRecvError> {
+        if !self.0.readable.load(Ordering::Acquire) {
+            return Err(mpsc::TryRecvError::Empty);
+        }
         let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
         let Some((update, cost)) = state.entries.pop_front() else {
             return Err(mpsc::TryRecvError::Empty);
         };
         state.bytes -= cost;
+        if matches!(update, Update::Opened(..) | Update::Earlier(..)) {
+            state.page_queued = false;
+        }
+        if state.entries.is_empty() {
+            self.0.readable.store(false, Ordering::Release);
+        }
         if cost == 0
             && matches!(&update, Update::Event(event) if matches!(event.as_ref(), ServerEvent::AppResync {}))
         {
@@ -257,6 +299,25 @@ impl Drop for Receiver {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn empty_poll_does_not_wait_for_the_queue_lock() {
+        let (tx, rx) = channel();
+        std::thread::scope(|scope| {
+            let guard = tx.0.state.lock().unwrap();
+            let (done, wait) = mpsc::channel();
+            let reader = &rx;
+            scope.spawn(move || {
+                done.send(matches!(reader.try_recv(), Err(mpsc::TryRecvError::Empty)))
+                    .unwrap()
+            });
+            let polled = wait.recv_timeout(std::time::Duration::from_secs(3));
+            drop(guard);
+            assert!(polled.unwrap());
+        });
+        tx.prime(Update::Stopped("closed".into()));
+        assert!(matches!(rx.try_recv(), Ok(Update::Stopped(_))));
+        assert!(!tx.0.readable.load(Ordering::Acquire));
+    }
     fn delta(seq: u64, text: &str) -> Update {
         Update::event(ServerEvent::Thread {
             thread_id: "t".into(),
@@ -286,6 +347,60 @@ mod tests {
             rx.try_recv(),
             Ok(Update::Event(event)) if matches!(event.as_ref(), ServerEvent::Thread { seq: 10, .. })
         ));
+    }
+    #[tokio::test]
+    async fn opening_does_not_force_a_resync_for_one_byte() {
+        let app = crate::render_tests::conversation_fixture();
+        let open = arco_proto::rpc::ThreadOpenResult {
+            thread: app.product.thread.clone().unwrap(),
+            items: vec![],
+            has_more: false,
+            seq: 1,
+            options: vec![],
+            commands: vec![],
+            queue: vec![],
+            usage: Default::default(),
+        };
+        let (tx, rx) = channel();
+        assert!(tx.send(Update::opened(1, open)).await);
+        assert!(tx.send(delta(2, "a")).await);
+        assert!(matches!(rx.try_recv(), Ok(Update::Opened(1, _))));
+        assert!(
+            matches!(rx.try_recv(), Ok(Update::Event(event)) if matches!(event.as_ref(), ServerEvent::Thread { seq: 2, .. }))
+        );
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn queued_page_leaves_room_for_replay_and_limits_concurrent_pages() {
+        use arco_proto::rpc::ThreadItemsResult;
+        let (tx, rx) = channel();
+        let page = |id| {
+            Update::Earlier(
+                id,
+                ThreadItemsResult {
+                    items: vec![],
+                    has_more: true,
+                },
+            )
+        };
+        assert!(tx.send(page(1)).await);
+        assert!(tx.send(delta(2, "a")).await);
+        assert!(tx.send(delta(3, "中")).await);
+        assert!(tx.send(Update::Badge(7)).await);
+        let mut second = Some(page(2));
+        assert_eq!(tx.push(&mut second, 0), None);
+        assert!(matches!(rx.try_recv(), Ok(Update::Earlier(1, _))));
+        assert_eq!(tx.push(&mut second, 0), Some(true));
+        let Update::Deltas(run) = rx.try_recv().unwrap() else {
+            panic!("missing replay")
+        };
+        assert_eq!((run.first, run.last(), run.text.as_str()), (2, 3, "a中"));
+        assert!(matches!(rx.try_recv(), Ok(Update::Badge(7))));
+        assert!(matches!(rx.try_recv(), Ok(Update::Earlier(2, _))));
+        assert!(rx.try_recv().is_err());
+        let state = tx.0.state.lock().unwrap();
+        assert!(!state.page_queued && !state.resync && state.bytes == 0);
     }
     #[tokio::test]
     async fn delta_overflow_posts_one_resync_and_preserves_reliable_updates() {

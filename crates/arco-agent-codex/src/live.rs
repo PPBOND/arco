@@ -18,14 +18,7 @@ use crate::{CodexAgent, catalog::Catalog};
 #[ignore = "uses one short provider prompt on the installed Codex"]
 async fn installed_per_thread_raw_log() {
     let agent = CodexAgent::default();
-    agent.list(None).await.unwrap();
-    let cwd = scratch();
-    let catalog = agent.options(Some(&cwd), &BTreeMap::new()).await.unwrap();
-    let mut options = BTreeMap::from([("model".into(), cheap_model(&catalog.options))]);
-    let dependent = agent.options(Some(&cwd), &options).await.unwrap();
-    if let Some(effort) = lowest_effort(&dependent.options) {
-        options.insert("effort".into(), effort);
-    }
+    let (cwd, options) = open_fixture(&agent).await;
     let (sink, mut events) = mpsc::unbounded_channel();
     let session = agent
         .start(
@@ -84,11 +77,62 @@ async fn installed_per_thread_raw_log() {
     agent.shutdown().await;
 }
 
+async fn open_fixture(agent: &CodexAgent) -> (PathBuf, std::collections::BTreeMap<String, String>) {
+    agent.list(None).await.unwrap();
+    let cwd = scratch();
+    let catalog = agent.options(Some(&cwd), &BTreeMap::new()).await.unwrap();
+    let mut options = BTreeMap::from([("model".into(), cheap_model(&catalog.options))]);
+    let dependent = agent.options(Some(&cwd), &options).await.unwrap();
+    if let Some(effort) = lowest_effort(&dependent.options) {
+        options.insert("effort".into(), effort);
+    }
+    (cwd, options)
+}
+
 #[tokio::test]
 #[ignore = "uses the installed Codex and two short provider prompts"]
 async fn installed_app_server() {
     let cwd = scratch();
     let agent = CodexAgent::default();
+    read_installed_history(&agent).await;
+
+    let app = agent.app().await.unwrap();
+    let catalog = Catalog::load(&app, Some(&cwd)).await.unwrap();
+    let options = catalog.options(&BTreeMap::new());
+    let chosen_model = cheap_model(&options);
+    let mut model_options = BTreeMap::from([("model".into(), chosen_model)]);
+    if let Some(effort) = lowest_effort(&catalog.options(&model_options)) {
+        model_options.insert("effort".into(), effort);
+    }
+    let (sink, mut events) = mpsc::unbounded_channel();
+    let session = agent
+        .start(
+            StartRequest {
+                cwd: cwd.clone(),
+                options: model_options.clone(),
+                content: text("Reply with exactly: OK"),
+            },
+            sink,
+        )
+        .await
+        .unwrap();
+    assert_short_answer(&mut events).await;
+    let original = session.native_id().to_owned();
+    session.detach().await;
+    let (sink, _events) = mpsc::unbounded_channel();
+    let resumed = agent.attach(&original, Some(&cwd), sink).await.unwrap();
+    assert_eq!(resumed.native_id(), original);
+    let recorded = agent.read(&original, None).await.unwrap();
+    assert!(recorded.items.iter().any(
+        |item| matches!(&item.kind, ItemKind::AgentMessage { text, .. } if text.trim() == "OK")
+    ));
+    resumed.detach().await;
+
+    check_approval_turn(&agent, cwd, model_options).await;
+    agent.shutdown().await;
+}
+
+async fn read_installed_history(agent: &CodexAgent) {
     let first_page = agent.list(None).await.unwrap();
     let existing = first_page
         .sessions
@@ -123,27 +167,9 @@ async fn installed_app_server() {
         existing.source,
         history.items.len()
     );
+}
 
-    let app = agent.app().await.unwrap();
-    let catalog = Catalog::load(&app, Some(&cwd)).await.unwrap();
-    let options = catalog.options(&BTreeMap::new());
-    let chosen_model = cheap_model(&options);
-    let mut model_options = BTreeMap::from([("model".into(), chosen_model)]);
-    if let Some(effort) = lowest_effort(&catalog.options(&model_options)) {
-        model_options.insert("effort".into(), effort);
-    }
-    let (sink, mut events) = mpsc::unbounded_channel();
-    let session = agent
-        .start(
-            StartRequest {
-                cwd: cwd.clone(),
-                options: model_options.clone(),
-                content: text("Reply with exactly: OK"),
-            },
-            sink,
-        )
-        .await
-        .unwrap();
+async fn assert_short_answer(events: &mut mpsc::UnboundedReceiver<SessionEvent>) {
     let mut answer = String::new();
     let end = tokio::time::timeout(Duration::from_secs(90), async {
         loop {
@@ -166,17 +192,13 @@ async fn installed_app_server() {
     .expect("short reply timed out");
     assert_eq!(end, StopReason::EndTurn);
     assert_eq!(answer.trim(), "OK");
-    let original = session.native_id().to_owned();
-    session.detach().await;
-    let (sink, _events) = mpsc::unbounded_channel();
-    let resumed = agent.attach(&original, Some(&cwd), sink).await.unwrap();
-    assert_eq!(resumed.native_id(), original);
-    let recorded = agent.read(&original, None).await.unwrap();
-    assert!(recorded.items.iter().any(
-        |item| matches!(&item.kind, ItemKind::AgentMessage { text, .. } if text.trim() == "OK")
-    ));
-    resumed.detach().await;
+}
 
+async fn check_approval_turn(
+    agent: &CodexAgent,
+    cwd: PathBuf,
+    mut model_options: BTreeMap<String, String>,
+) {
     let (sink, mut events) = mpsc::unbounded_channel();
     model_options.extend([
         ("approvalPolicy".into(), "untrusted".into()),
@@ -195,36 +217,7 @@ async fn installed_app_server() {
             match events.recv().await.expect("live session event") {
                 SessionEvent::Item(item) => match item.kind {
                     ItemKind::Request(request) if request.resolution.is_none() => {
-                        let RequestBody::Permission { options } = request.body else {
-                            panic!("Expected command approval");
-                        };
-                        let matches_marker = request
-                            .detail
-                            .as_deref()
-                            .is_some_and(|detail| detail.contains("approval-marker.txt"))
-                            || request.call_id.as_deref().is_some_and(|id| saw_marker_command(&log, id));
-                        if request.title != "Approve command execution" || !matches_marker {
-                            print_wire_summary(&log);
-                            panic!(
-                                "Unexpected approval request {:?} (detail present: {}, marker: {matches_marker})",
-                                request.title,
-                                request.detail.is_some()
-                            );
-                        }
-                        let once = options
-                            .iter()
-                            .find(|option| option.id == "accept")
-                            .expect("server allow-once option");
-                        assert!(!approved, "one command approval expected");
-                        session
-                            .respond(
-                                &request.request_id,
-                                RequestResolution::Selected {
-                                    option_id: once.id.clone(),
-                                },
-                            )
-                            .await
-                            .unwrap();
+                        approve_marker_command(session.as_ref(), &log, request, approved).await;
                         approved = true;
                     }
                     ItemKind::ToolCall(tool)
@@ -250,7 +243,47 @@ async fn installed_app_server() {
         "approval={approved}, command completed={command_completed}"
     );
     session.detach().await;
-    agent.shutdown().await;
+}
+
+async fn approve_marker_command(
+    session: &dyn arco_agent_api::Session,
+    log: &WireLog,
+    request: arco_proto::InteractionRequest,
+    approved: bool,
+) {
+    let RequestBody::Permission { options } = request.body else {
+        panic!("Expected command approval");
+    };
+    let matches_marker = request
+        .detail
+        .as_deref()
+        .is_some_and(|detail| detail.contains("approval-marker.txt"))
+        || request
+            .call_id
+            .as_deref()
+            .is_some_and(|id| saw_marker_command(log, id));
+    if request.title != "Approve command execution" || !matches_marker {
+        print_wire_summary(log);
+        panic!(
+            "Unexpected approval request {:?} (detail present: {}, marker: {matches_marker})",
+            request.title,
+            request.detail.is_some()
+        );
+    }
+    let once = options
+        .iter()
+        .find(|option| option.id == "accept")
+        .expect("server allow-once option");
+    assert!(!approved, "one command approval expected");
+    session
+        .respond(
+            &request.request_id,
+            RequestResolution::Selected {
+                option_id: once.id.clone(),
+            },
+        )
+        .await
+        .unwrap();
 }
 
 fn text(text: &str) -> Vec<ContentBlock> {

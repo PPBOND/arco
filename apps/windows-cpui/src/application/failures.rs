@@ -1,0 +1,450 @@
+use super::{Conversation, Pending, ToolLoad, assets, json};
+use crate::application::{CatalogueRequest, SettingsRequest, SuggestionsRequest, WorkspaceRequest};
+
+impl Conversation {
+    pub(crate) fn reject_reply(&mut self, id: u64, code: String, message: String) {
+        self.discard_draft_rpc(id);
+        if self.product.updates.auto_request == Some(id) {
+            self.product.updates.auto_request = None;
+            self.product.pending.remove(&id);
+            return;
+        }
+        let Some(pending) = self.product.pending.remove(&id) else {
+            self.show_failure(message);
+            return;
+        };
+        let mut message = message;
+        let affected = match &pending {
+            Pending::Sent { thread, .. } | Pending::RoutePreview(thread, _) => {
+                thread == &self.selected
+            }
+            _ => false,
+        };
+        if affected
+            && code != "delivery_unknown"
+            && (message.contains("Open Usage") || message.contains("reservation in Usage"))
+        {
+            self.show_route_resolution();
+        }
+        if self.timeline_failure(&pending, id, &mut message)
+            || self.composer_failure(&pending, id, &mut message)
+            || self.review_failure(&pending, &code, &mut message)
+        {
+            return;
+        }
+        self.reject_tracked(id, pending, code, message);
+    }
+    fn reject_tracked(&mut self, id: u64, pending: Pending, code: String, message: String) {
+        match pending {
+            Pending::Data(key, generation, revision) => {
+                if key == "mcp-save" {
+                    if self.product.revisions.get(key) == Some(&revision) {
+                        self.mcp_failed(&code, message);
+                    }
+                    return;
+                }
+                self.data_failure(key, generation, revision, message)
+            }
+            Pending::Sent {
+                thread,
+                method,
+                params,
+                ..
+            } => self.delivery_failure(thread, method, params, &code, message),
+            Pending::EditQueue {
+                thread, content, ..
+            } => {
+                self.mark_draft(&thread);
+                if code == "delivery_unknown" {
+                    self.restore_draft(&thread, content);
+                    self.status = assets::t("composer.editQueuedUnknown").to_owned();
+                    return;
+                }
+                self.show_failure(message);
+            }
+            Pending::Option(change) => self.option_failure(change, id, &code, message),
+            Pending::Action {
+                method, mut params, ..
+            } if code == "background_work"
+                && matches!(method, "threads.detach" | "app.installUpdate") =>
+            {
+                params["force"] = json!(true);
+                self.product.dialogs.confirm = Some((method, params, message));
+            }
+            Pending::Tool { generation, id, .. } => {
+                if generation == self.generation {
+                    self.product
+                        .tools
+                        .loads
+                        .insert(id, ToolLoad::Failed(message.clone()));
+                    self.show_failure(message);
+                }
+            }
+            _ => self.request_failure(id, pending, code, message),
+        }
+    }
+
+    fn timeline_failure(&mut self, pending: &Pending, id: u64, message: &mut String) -> bool {
+        if let Pending::Bindings(ids) = pending {
+            for id in ids {
+                self.product.continuity.logical.requested.remove(id);
+            }
+            return true;
+        }
+        if let Pending::Past(id, generation) = pending {
+            if *id == self.selected && *generation == self.generation {
+                self.product.continuity.past.pending = false;
+                if *message == "Timeline changed" && !self.product.continuity.past.rebuilding {
+                    // Keep the current rows visible until a replacement arrives.
+                    self.product.continuity.past.rebuilding = true;
+                    self.request_past();
+                } else {
+                    self.product.continuity.past.failed = true;
+                }
+            }
+            return true;
+        }
+        if let Pending::RestoreLast(id) = pending {
+            self.finish_restore(id.clone());
+            return true;
+        }
+        if matches!(pending, Pending::ActiveMember(..)) {
+            return true;
+        }
+        if let Pending::ConversationHealth(thread, generation)
+        | Pending::ConversationUsage(thread, generation) = pending
+        {
+            if thread == &self.selected
+                && *generation == self.generation
+                && self.product.usage_view.accepts(id)
+            {
+                self.product.usage_view.error = std::mem::take(message);
+            }
+            return true;
+        }
+        matches!(pending, Pending::ReservationStatus(..))
+    }
+
+    fn composer_failure(&mut self, pending: &Pending, id: u64, message: &mut String) -> bool {
+        if let Pending::Suggestions(SuggestionsRequest::SwitchTargets(request))
+        | Pending::Suggestions(SuggestionsRequest::PrepareSwitch(request)) = pending
+        {
+            let state = &mut self.product.continuity.switch_menu;
+            if state.request == *request
+                && state.generation == self.generation
+                && state.owner == self.selected
+            {
+                state.loading = false;
+                state.error = std::mem::take(message);
+            }
+            return true;
+        }
+        if let Pending::Suggestions(SuggestionsRequest::SlashCatalog(epoch)) = pending {
+            let state = &mut self.product.completions;
+            if state.epoch == *epoch {
+                state.fetching_commands = false;
+                state.commands = Some(Vec::new());
+                state.error_commands = std::mem::take(message);
+                state.dirty = true;
+            }
+            return true;
+        }
+        if let Pending::Suggestions(SuggestionsRequest::Models(epoch)) = pending {
+            let state = &mut self.product.completions;
+            if state.epoch == *epoch {
+                state.models = Some(Vec::new());
+                state.dirty = true;
+            }
+            return true;
+        }
+        matches!(
+            pending,
+            Pending::Action {
+                method: "agents.authenticate",
+                ..
+            }
+        ) && self.product.authentication.request != Some(id)
+    }
+
+    fn review_failure(&mut self, pending: &Pending, code: &str, message: &mut String) -> bool {
+        if let Pending::Workspace(WorkspaceRequest::ReviewNote { generation, .. }) = pending {
+            if *generation == self.workspace.detail_revision {
+                self.workspace.note_blocked =
+                    message.contains("snapshot changed") || message.contains("diff changed");
+                self.workspace.error = std::mem::take(message);
+            }
+            return true;
+        }
+        if let Pending::Attachment { thread, path, .. } = pending {
+            self.attach_path_hint(thread, path);
+            self.status = std::mem::take(message);
+            return true;
+        }
+        if let Pending::InlineImage(key) = pending {
+            self.inline_images.failed(
+                key.clone(),
+                matches!(code, "busy" | "disconnected" | "delivery_unknown"),
+            );
+            return true;
+        }
+        if let Pending::Workspace(WorkspaceRequest::Blame { generation, epoch }) = pending {
+            if *generation == self.workspace.detail_revision && *epoch == self.workspace.blame.epoch
+            {
+                self.workspace.blame.fail(std::mem::take(message));
+            }
+            return true;
+        }
+        if let Pending::Workspace(WorkspaceRequest::Context {
+            generation,
+            snapshot,
+            ..
+        }) = pending
+        {
+            if *generation != self.workspace.detail_revision {
+                return true;
+            }
+            self.workspace.context_pending = false;
+            if self.workspace.review["snapshot"].as_str() == Some(snapshot.as_str()) {
+                self.workspace.error = std::mem::take(message);
+            }
+            return true;
+        }
+        false
+    }
+
+    fn option_failure(
+        &mut self,
+        change: super::OptionChange,
+        id: u64,
+        code: &str,
+        message: String,
+    ) {
+        let key = (change.thread.clone(), change.option.id.clone());
+        if self.product.option_edits.get(&key) != Some(&id) {
+            return;
+        }
+        self.product.option_edits.remove(&key);
+        if change.generation == self.generation && change.thread == self.selected {
+            self.restore_option(&change);
+            self.status = if code == "not_resumable" {
+                assets::t("composer.readOnly").to_owned()
+            } else {
+                message
+            };
+        }
+    }
+
+    fn request_failure(&mut self, id: u64, pending: Pending, code: String, message: String) {
+        match pending {
+            Pending::Workspace(WorkspaceRequest::WorkspaceFiles { cwd, read }) => {
+                self.workspace_files_reply(&cwd, read, Err(message))
+            }
+            Pending::Suggestions(SuggestionsRequest::Completion {
+                epoch,
+                request,
+                files,
+            }) => self.completion_reply(epoch, request, files, Err(message)),
+            Pending::SideQuestion { chat, entry } => {
+                self.side_reply(chat, entry, Err((code, message)))
+            }
+            Pending::History { epoch, dry_run } => {
+                self.history_receipt(epoch, dry_run, Err((code, message)))
+            }
+            Pending::Child { epoch, read } => self.child_rejected(epoch, read, &code, message),
+            #[cfg(windows)]
+            Pending::Settings(SettingsRequest::Voice {
+                epoch,
+                operation,
+                cleanup,
+            }) => self.voice_reply(epoch, operation, cleanup, Err(message)),
+            Pending::Settings(SettingsRequest::Preferences(write)) => {
+                self.preferences_rejected(write, message)
+            }
+            Pending::Workspace(WorkspaceRequest::Worktrees(path)) => {
+                // A failure keeps what an earlier answer said; the next new conversation or menu
+                // asks again.
+                if !self.finish_worktree_request(&path, id) {
+                    return;
+                }
+                self.product.worktrees.cache.failed(&path);
+                self.pump_worktrees();
+            }
+            Pending::Workspace(WorkspaceRequest::GitBranches(cwd)) => {
+                self.git_branches_reply(id, cwd, Err(message))
+            }
+            Pending::Workspace(WorkspaceRequest::CreateWorktree {
+                cwd,
+                base,
+                generation,
+            }) => self.worktree_created(cwd, base, generation, Err(message)),
+            Pending::Catalogue(CatalogueRequest::Page {
+                scope, revision, ..
+            }) => {
+                self.reject_catalogue_page(scope, revision, message);
+            }
+            _ => self.show_failure(message),
+        }
+    }
+    fn reject_catalogue_page(
+        &mut self,
+        scope: crate::catalogue::Scope,
+        revision: u64,
+        message: String,
+    ) {
+        let Some(page) = self
+            .product
+            .catalogue
+            .pages
+            .get_mut(&scope)
+            .filter(|page| page.revision == revision)
+        else {
+            return;
+        };
+        page.pending = false;
+        self.product.sidebar.dirty = true;
+        self.show_failure(message);
+    }
+
+    fn data_failure(&mut self, key: &str, generation: u64, revision: u64, message: String) {
+        if !matches!(key, "ignore" | "action" | "settings-write")
+            && self.product.revisions.get(key) != Some(&revision)
+        {
+            return;
+        }
+        #[cfg(windows)]
+        if matches!(key, "relayCheck" | "relayProfile") {
+            self.relay_setup_failed();
+            return;
+        }
+        if key == "search" {
+            self.product.search.waiting = false;
+        }
+        if key == "search-item" && generation == self.generation {
+            self.search_jump = None;
+        }
+        if key == "settings-custom" {
+            self.custom_agents_failed();
+        }
+        if key == "prefs" {
+            self.preferences_read_failed();
+        }
+        if key.starts_with("workspace:") {
+            if generation == self.workspace.request_revision(key) {
+                match key {
+                    "workspace:status" => self.workspace_files_status_failed(message),
+                    "workspace:log" => self.workspace.log.fail(message),
+                    "workspace:find-commit" => {
+                        self.workspace.find_pending = false;
+                        self.workspace.find_error = message;
+                    }
+                    _ => self.workspace.error = message,
+                }
+            }
+            return;
+        }
+        if matches!(key, "options" | "mentions" | "find" | "raw") && generation != self.generation {
+            return;
+        }
+        if key == "voice" {
+            self.product.host.voice = json!({"error":message});
+            #[cfg(windows)]
+            if self.voice.refresh_again {
+                self.refresh_voice();
+            }
+            return;
+        }
+        if key == "raw" {
+            self.product.tools.raw.loading = false;
+            self.product.tools.raw.dirty = false;
+        }
+        if key == "options" && self.selected.is_empty() {
+            self.product
+                .new_options
+                .failed_with(&mut self.product.options, message.clone());
+        }
+        if key == "settings-write" && self.product.connected {
+            self.fetch("settings.get", json!({}), "settings");
+        }
+        self.show_failure(message);
+    }
+
+    fn delivery_failure(
+        &mut self,
+        thread: String,
+        method: &'static str,
+        params: serde_json::Value,
+        code: &str,
+        message: String,
+    ) {
+        self.product.pending_sends.remove(&thread);
+        if method == "conversations.submit"
+            && let Some(s) = self.product.continuity.routes.get_mut(&thread)
+        {
+            s.preview = None;
+            s.allow_access = false;
+            s.allow_transfer = false;
+            s.approved_sources.clear();
+            s.approved = false;
+        }
+        self.mark_draft(&thread);
+        if method == "conversations.submit" && message == "Review refreshed context before sending"
+        {
+            self.refresh_preview(&thread, &params);
+        }
+        if code == "delivery_unknown"
+            || (method == "conversations.submit"
+                && params["recoverOnly"] == true
+                && code != "rejected")
+        {
+            self.product.recovery.insert(thread, (method, params));
+        } else if let Some(receipt) = params["clientMessageId"].as_str() {
+            self.product.composer.review_receipts.remove(receipt);
+        }
+        self.show_failure(message);
+    }
+
+    fn refresh_preview(&mut self, thread: &str, params: &serde_json::Value) {
+        let mut updated = params.clone();
+        for key in [
+            "allowAccessChange",
+            "allowTransfer",
+            "approvedSources",
+            "approval",
+            "handoff",
+            "clientMessageId",
+        ] {
+            if let Some(map) = updated.as_object_mut() {
+                map.remove(key);
+            }
+        }
+        let review = Pending::RoutePreview(thread.to_owned(), updated.clone());
+        updated["clientMessageId"] = json!(uuid::Uuid::new_v4().to_string());
+        self.rpc("conversations.preview", updated, review);
+    }
+
+    fn show_failure(&mut self, message: String) {
+        self.status = if assets::language(&self.product.prefs).starts_with("zh") {
+            match message.as_str() {
+                s if s.starts_with("Inactive conversation member") => {
+                    "此会话已切换到其他模型，请前往当前会话。".into()
+                }
+                s if s.starts_with("Uncertain delivery") => {
+                    "消息送达状态未知，请在用量面板核对历史。".into()
+                }
+                s if s.starts_with("Rejected delivery") => {
+                    "发送被拒绝，请在用量面板选择会话。".into()
+                }
+                s if s.starts_with("Recover the earlier reservation") => {
+                    "请先在用量面板处理上次暂存的预约。".into()
+                }
+                s if s.starts_with("Native send completed") => {
+                    "原生消息可能已送达，回执保存失败。请先核对历史，切勿重复发送。".into()
+                }
+                s if s.starts_with("A managed delivery") => "正在等待上一条消息的回执。".into(),
+                _ => message,
+            }
+        } else {
+            message
+        };
+    }
+}

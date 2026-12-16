@@ -48,37 +48,7 @@ impl Segmenter {
         if samples.is_empty() {
             return None;
         }
-        let rms = (samples
-            .iter()
-            .map(|s| (*s as f64 / 32768.).powi(2))
-            .sum::<f64>()
-            / samples.len() as f64)
-            .sqrt() as f32;
-        self.level = (rms * 4.5).min(1.);
-        let threshold = if self.speaking {
-            (self.noise * 1.7).max(0.01)
-        } else {
-            (self.noise * 2.5).max(0.015)
-        };
-        let speech = rms > threshold;
-        if speech {
-            self.speaking = true;
-            self.silence = 0;
-        } else if self.speaking {
-            self.silence += samples.len();
-            if self.silence >= RATE * 650 / 1000 {
-                self.speaking = false;
-            }
-        } else {
-            self.noise = (self.noise * 0.96 + rms * 0.04).clamp(0.004, 0.035);
-        }
-        if !self.ever {
-            self.fallback_count += samples.len();
-            self.fallback.push_back(samples.clone());
-            while self.fallback_count > LIMIT && self.fallback.len() > 1 {
-                self.fallback_count -= self.fallback.pop_front().unwrap().len();
-            }
-        }
+        let (rms, speech) = self.measure_speech(&samples);
         if speech {
             self.heard = true;
             self.ever = true;
@@ -121,6 +91,41 @@ impl Segmenter {
             .iter()
             .any(|c| c.speech)
             .then(|| chunks.into_iter().map(|c| c.samples).collect())
+    }
+
+    fn measure_speech(&mut self, samples: &[i16]) -> (f32, bool) {
+        let rms = (samples
+            .iter()
+            .map(|s| (*s as f64 / 32768.).powi(2))
+            .sum::<f64>()
+            / samples.len() as f64)
+            .sqrt() as f32;
+        self.level = (rms * 4.5).min(1.);
+        let threshold = if self.speaking {
+            (self.noise * 1.7).max(0.01)
+        } else {
+            (self.noise * 2.5).max(0.015)
+        };
+        let speech = rms > threshold;
+        if speech {
+            self.speaking = true;
+            self.silence = 0;
+        } else if self.speaking {
+            self.silence += samples.len();
+            if self.silence >= RATE * 650 / 1000 {
+                self.speaking = false;
+            }
+        } else {
+            self.noise = (self.noise * 0.96 + rms * 0.04).clamp(0.004, 0.035);
+        }
+        if !self.ever {
+            self.fallback_count += samples.len();
+            self.fallback.push_back(samples.to_vec());
+            while self.fallback_count > LIMIT && self.fallback.len() > 1 {
+                self.fallback_count -= self.fallback.pop_front().unwrap().len();
+            }
+        }
+        (rms, speech)
     }
     fn cut(&self) -> usize {
         let mut last_long = None;

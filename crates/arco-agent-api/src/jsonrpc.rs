@@ -10,7 +10,7 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Number, Value, json};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::oneshot;
 
 use crate::{
     WireLog,
@@ -108,7 +108,8 @@ pub enum Incoming {
     },
 }
 
-pub type IncomingMessages = mpsc::UnboundedReceiver<Incoming>;
+mod inbox;
+pub use inbox::IncomingMessages;
 type Reply = Result<Value, Error>;
 type Completion = Box<dyn FnOnce(Reply) + Send>;
 type PendingMap = Mutex<Option<HashMap<u64, Completion>>>;
@@ -141,7 +142,7 @@ impl Peer {
         version: Version,
         ordered: bool,
     ) -> (Self, IncomingMessages) {
-        let (incoming, messages) = mpsc::unbounded_channel();
+        let (incoming, messages) = inbox::channel();
         let pending = Arc::new(Mutex::new(Some(HashMap::new())));
         tokio::spawn(read_messages(
             stdout,
@@ -170,6 +171,27 @@ impl Peer {
         params: Option<Value>,
         received: impl FnOnce(&Reply) + Send + 'static,
     ) -> Result<Value, Error> {
+        self.request_inner(method, params, received, false).await
+    }
+
+    /// For operations that allocate a native resource. Even if the caller stops waiting, the
+    /// reply handler can dispose of the resource. The caller must bound outstanding handlers.
+    pub async fn request_with_late_reply(
+        &self,
+        method: &str,
+        params: Option<Value>,
+        received: impl FnOnce(&Reply) + Send + 'static,
+    ) -> Result<Value, Error> {
+        self.request_inner(method, params, received, true).await
+    }
+
+    async fn request_inner(
+        &self,
+        method: &str,
+        params: Option<Value>,
+        received: impl FnOnce(&Reply) + Send + 'static,
+        retain: bool,
+    ) -> Result<Value, Error> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (send, response) = oneshot::channel();
         self.pending
@@ -184,8 +206,24 @@ impl Peer {
                     let _ = send.send(reply);
                 }),
             );
-        let pending = PendingRequest(&self.pending, id);
-        self.write(call(Some(id), method, params)).await?;
+        let mut pending = PendingRequest {
+            map: &self.pending,
+            id,
+            retain_on_cancel: false,
+        };
+        let line = self.encode(call(Some(id), method, params));
+        // Cancellation before admission cannot produce a reply. Once enqueued, a
+        // cancelled caller may still need to dispose of a resource created by the agent.
+        if let Err(error) = self
+            .process
+            .send_line_with_receipt(line, || {
+                pending.retain_on_cancel = retain;
+            })
+            .await
+        {
+            pending.retain_on_cancel = false;
+            return Err(error.into());
+        }
         let result = response.await.map_err(|_| Error::Unconfirmed)?;
         drop(pending);
         result
@@ -246,21 +284,31 @@ impl Peer {
         self.process.kill().await
     }
 
-    async fn write(&self, mut envelope: Value) -> Result<(), Error> {
+    fn encode(&self, mut envelope: Value) -> String {
         if self.version == Version::V2 {
             envelope["jsonrpc"] = json!("2.0");
         }
-        self.process.send_line(envelope.to_string()).await?;
+        envelope.to_string()
+    }
+
+    async fn write(&self, envelope: Value) -> Result<(), Error> {
+        self.process.send_line(self.encode(envelope)).await?;
         Ok(())
     }
 }
 
-struct PendingRequest<'a>(&'a PendingMap, u64);
+struct PendingRequest<'a> {
+    map: &'a PendingMap,
+    id: u64,
+    retain_on_cancel: bool,
+}
 
 impl Drop for PendingRequest<'_> {
     fn drop(&mut self) {
-        if let Some(pending) = self.0.lock().unwrap().as_mut() {
-            pending.remove(&self.1);
+        if !self.retain_on_cancel
+            && let Some(pending) = self.map.lock().unwrap().as_mut()
+        {
+            pending.remove(&self.id);
         }
     }
 }
@@ -279,32 +327,39 @@ fn call(id: Option<u64>, method: &str, params: Option<Value>) -> Value {
 async fn read_messages(
     mut stdout: Stdout,
     pending: Arc<PendingMap>,
-    incoming: mpsc::UnboundedSender<Incoming>,
+    incoming: inbox::Sender,
     ordered: bool,
 ) {
     while let Some(Ok(line)) = stdout.recv().await {
-        let Ok(message) = serde_json::from_str::<Value>(&line) else {
+        let bytes = line.len();
+        let Ok(mut message) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
+        drop(line);
         if let Some(method) = message.get("method").and_then(Value::as_str) {
             let method = method.to_owned();
-            let params = message.get("params").cloned();
-            let event = match message.get("id").cloned() {
+            let params = message.get_mut("params").map(Value::take);
+            let event = match message.get_mut("id").map(Value::take) {
                 Some(id) => match serde_json::from_value(id) {
                     Ok(id) => Incoming::Request { id, method, params },
                     Err(_) => continue,
                 },
                 None => Incoming::Notification { method, params },
             };
-            let _ = incoming.send(event);
+            if !incoming.send(event, bytes).await && ordered {
+                break;
+            }
         } else if let Some(id) = message.get("id").and_then(Value::as_u64) {
             if ordered {
-                if incoming
-                    .send(Incoming::Response {
-                        id,
-                        envelope: message,
-                    })
-                    .is_err()
+                if !incoming
+                    .send(
+                        Incoming::Response {
+                            id,
+                            envelope: message,
+                        },
+                        bytes,
+                    )
+                    .await
                 {
                     break;
                 }
@@ -318,7 +373,7 @@ async fn read_messages(
     }
 }
 
-fn complete(pending: &PendingMap, id: u64, envelope: Value) {
+fn complete(pending: &PendingMap, id: u64, mut envelope: Value) {
     let sender = pending
         .lock()
         .unwrap()
@@ -326,9 +381,11 @@ fn complete(pending: &PendingMap, id: u64, envelope: Value) {
         .and_then(|map| map.remove(&id));
     if let Some(sender) = sender {
         let result = match (envelope.get("result"), envelope.get("error")) {
-            (Some(result), None) => Ok(result.clone()),
-            (None, Some(error)) => Err(serde_json::from_value::<RemoteError>(error.clone())
-                .map_or(Error::InvalidResponse, Error::Remote)),
+            (Some(_), None) => Ok(envelope["result"].take()),
+            (None, Some(_)) => Err(
+                serde_json::from_value::<RemoteError>(envelope["error"].take())
+                    .map_or(Error::InvalidResponse, Error::Remote),
+            ),
             _ => Err(Error::InvalidResponse),
         };
         sender(result);

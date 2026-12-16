@@ -53,6 +53,25 @@ pub async fn exercise() {
     client.call("app.hello", hello()).await;
     observer.call("app.hello", hello()).await;
     let thread = json!({"threadId": THREAD_ID});
+    let opened = verify_rollback_errors(&mut client, &mut observer, &thread).await;
+
+    exercise_steering(&mut client, &mut observer, &thread).await;
+
+    let rolled_back = rollback_live_turn(&mut client, &thread, &opened).await;
+    verify_rollback_resync(&mut client, &mut observer, thread, &opened, &rolled_back).await;
+    drop((client, observer));
+    stop.send(()).unwrap();
+    serving.await.unwrap().unwrap();
+
+    check_stale_rollout(&temp, registry).await;
+    println!("Codex rollback WebSocket fixture passed");
+}
+
+async fn verify_rollback_errors(
+    client: &mut Client,
+    observer: &mut Client,
+    thread: &Value,
+) -> Value {
     let opened = observer.call("threads.open", thread.clone()).await;
     let items = opened["items"].as_array().unwrap();
     assert_eq!(items.len(), 4);
@@ -93,7 +112,10 @@ pub async fn exercise() {
             .unwrap()
             .contains("Codex thread/revert")
     );
+    opened
+}
 
+async fn exercise_steering(client: &mut Client, observer: &mut Client, thread: &Value) {
     let send = |text: &str, mode: &str| json!({"threadId": THREAD_ID, "mode": mode, "content": [{"type":"text","text":text}]});
     client
         .call("threads.send", send("Hold queue fixture turn", "queue"))
@@ -124,6 +146,10 @@ pub async fn exercise() {
     client
         .call("threads.send", send("Finish native queue turn", "steer"))
         .await;
+    wait_for_completion(client).await;
+}
+
+async fn wait_for_completion(client: &mut Client) {
     loop {
         let frame = match client.events.pop_front() {
             Some(frame) => frame,
@@ -133,22 +159,17 @@ pub async fn exercise() {
             break;
         }
     }
+}
 
+async fn rollback_live_turn(client: &mut Client, thread: &Value, opened: &Value) -> Value {
     client
         .call(
             "threads.send",
             json!({"threadId": THREAD_ID, "content": [{"type":"text","text":"Message 3"}]}),
         )
         .await;
-    loop {
-        let frame = match client.events.pop_front() {
-            Some(frame) => frame,
-            None => client.recv().await,
-        };
-        if frame["event"] == "thread.completed" {
-            break;
-        }
-    }
+    wait_for_completion(client).await;
+    let items = opened["items"].as_array().unwrap();
     let live = client.call("threads.open", thread.clone()).await;
     let live_user_id = live["items"]
         .as_array()
@@ -172,6 +193,17 @@ pub async fn exercise() {
         .await;
     assert!(rolled_back["seq"].as_u64().unwrap() > opened["seq"].as_u64().unwrap());
     assert_eq!(rolled_back["items"], json!(items[..2]));
+    rolled_back
+}
+
+async fn verify_rollback_resync(
+    client: &mut Client,
+    observer: &mut Client,
+    thread: Value,
+    opened: &Value,
+    rolled_back: &Value,
+) {
+    let items = opened["items"].as_array().unwrap();
     loop {
         let frame = match observer.events.pop_front() {
             Some(frame) => frame,
@@ -201,10 +233,9 @@ pub async fn exercise() {
         observer.call("threads.open", thread).await["items"],
         json!([])
     );
-    drop((client, observer));
-    stop.send(()).unwrap();
-    serving.await.unwrap().unwrap();
+}
 
+async fn check_stale_rollout(temp: &tempfile::TempDir, registry: impl Fn() -> Registry) {
     let native_home = temp.path().join("fake-codex");
     fs::create_dir_all(native_home.join("sessions")).unwrap();
     fs::write(
@@ -235,7 +266,6 @@ pub async fn exercise() {
             .items
             .is_empty()
     );
-    println!("Codex rollback WebSocket fixture passed");
 }
 
 pub async fn manager() {
@@ -267,6 +297,29 @@ pub async fn manager() {
         home,
         Registry::from_settings(&serde_json::from_value(config.clone()).unwrap()).unwrap(),
     );
+    let view = verify_initial_catalogue(&core, second, bad).await;
+    let restored = core
+        .switch_codex_cli("codex".into(), view.configured, Change::Rollback)
+        .await
+        .unwrap();
+    assert_eq!(
+        restored.current.unwrap().canonicalize().unwrap(),
+        first.canonicalize().unwrap()
+    );
+    assert_eq!(
+        core.home.settings().agents["codex"].env["CODEX_HOME"],
+        profile.to_string_lossy()
+    );
+    core.shutdown().await;
+    println!("CLI discovery, switch, failed candidate, manual model and rollback passed");
+}
+
+async fn verify_initial_catalogue(
+    core: &Arc<Core>,
+    second: std::path::PathBuf,
+    bad: std::path::PathBuf,
+) -> arco_core::service::codex_cli::Snapshot {
+    use arco_core::service::codex_cli::Change;
     let mut view = core.codex_cli_snapshot("codex".into()).await.unwrap();
     let lookup = |exe: &std::path::Path| {
         view.installed
@@ -318,20 +371,7 @@ pub async fn manager() {
             .iter()
             .any(|o| o.id == "model" && o.choices.iter().any(|m| m.value == "local/model"))
     );
-    let restored = core
-        .switch_codex_cli("codex".into(), view.configured, Change::Rollback)
-        .await
-        .unwrap();
-    assert_eq!(
-        restored.current.unwrap().canonicalize().unwrap(),
-        first.canonicalize().unwrap()
-    );
-    assert_eq!(
-        core.home.settings().agents["codex"].env["CODEX_HOME"],
-        profile.to_string_lossy()
-    );
-    core.shutdown().await;
-    println!("CLI discovery, switch, failed candidate, manual model and rollback passed");
+    view
 }
 
 pub fn fake() {
@@ -359,104 +399,150 @@ pub fn fake() {
             "thread/list" | "model/list" | "collaborationMode/list" | "permissionProfile/list" => {
                 json!({"data": []})
             }
-            "thread/turns/list" => {
-                assert_eq!(params["threadId"], NATIVE_ID);
-                let turns = (1..=remaining)
-                    .map(|index| json!({"id": format!("turn-{index}"), "status": "completed"}))
-                    .collect::<Vec<_>>();
-                json!({"data": turns})
-            }
-            "thread/items/list" => {
-                assert_eq!(params["threadId"], NATIVE_ID);
-                let turn_id = params["turnId"].as_str().unwrap();
-                let index: usize = turn_id.strip_prefix("turn-").unwrap().parse().unwrap();
-                assert!(index <= remaining);
-                json!({"data": [{"item": {"type":"userMessage", "id": format!("user-{index}"),
-                    "content": [{"type":"text", "text": format!("Message {index}")}]}}]})
-            }
-            "thread/resume" => {
-                assert_eq!(
-                    params,
-                    &json!({"threadId": NATIVE_ID, "excludeTurns": true,
-                    "initialTurnsPage": {"limit": 1, "itemsView": "notLoaded"}})
-                );
-                loaded = true;
-                json!({"thread": {"id": NATIVE_ID, "status": {"type": "idle"}}})
-            }
-            "turn/start" => {
-                assert!(loaded);
-                assert_eq!(params["threadId"], NATIVE_ID);
-                remaining += 1;
-                let turn = format!("turn-{remaining}");
-                fs::write(&saved, remaining.to_string()).unwrap();
-                send(
-                    json!({"method":"turn/started","params":{"threadId":NATIVE_ID,"turn":{"id":turn}}}),
-                );
-                send(
-                    json!({"method":"item/completed","params":{"threadId":NATIVE_ID,"turnId":turn,"item":{
-                        "type":"userMessage","id":format!("user-{remaining}"),"content":params["input"]
-                    }}}),
-                );
-                if params["input"][0]["text"] == "Hold queue fixture turn" {
-                    active = Some(turn.clone());
-                    json!({"turn":{"id":turn,"status":"inProgress"}})
-                } else {
-                    send(
-                        json!({"method":"turn/completed","params":{"threadId":NATIVE_ID,"turn":{"id":turn,"status":"completed"}}}),
-                    );
-                    json!({"turn":{"id":turn,"status":"completed"}})
-                }
-            }
+            "thread/turns/list" => turns(params, remaining),
+            "thread/items/list" => items(params, remaining),
+            "thread/resume" => resume_thread(params, &mut loaded),
+            "turn/start" => start_turn(
+                params,
+                loaded,
+                &mut remaining,
+                &mut active,
+                &saved,
+                &mut send,
+            ),
             "turn/steer" => {
-                let turn = active.clone().unwrap();
-                assert_eq!(params["expectedTurnId"], turn);
-                if params["input"][0]["text"] == "Reject queued steering" {
-                    send(
-                        json!({"id": message["id"], "error": {"code": -32602, "message": "Steer rejected"}}),
-                    );
+                let Some(reply) = steer_turn(&message, &mut active, &mut send) else {
                     continue;
-                }
-                send(
-                    json!({"method":"item/completed","params":{"threadId":NATIVE_ID,"turnId":turn,
-                    "item":{"type":"userMessage","id":"steered-in-fixture","content":params["input"]}}}),
-                );
-                send(
-                    json!({"method":"turn/completed","params":{"threadId":NATIVE_ID,"turn":{"id":turn,"status":"completed"}}}),
-                );
-                active = None;
-                json!({"turnId":turn})
+                };
+                reply
             }
             "thread/revert" => {
-                assert!(loaded);
-                let target = params["beforeTurnId"].as_str().unwrap();
-                assert_eq!(
-                    params,
-                    &json!({"threadId": NATIVE_ID, "beforeTurnId": target})
-                );
-                remaining = match target {
-                    "turn-2" => 1,
-                    "turn-1" => 0,
-                    "missing-turn" => {
-                        send(
-                            json!({"id": message["id"], "error": {"code": -32602, "message": "Unknown turn"}}),
-                        );
-                        continue;
-                    }
-                    _ => panic!("Unexpected rollback target {target}"),
+                let Some(reply) = revert_turn(&message, loaded, &mut remaining, &saved, &mut send)
+                else {
+                    continue;
                 };
-                fs::write(&saved, remaining.to_string()).unwrap();
-                send(json!({"method": "thread/reverted", "params": {"threadId": NATIVE_ID}}));
-                json!({"thread": {"id": NATIVE_ID, "turns": []}, "turnsBackwardsCursor": null,
-                    "itemsBackwardsCursor": null})
+                reply
             }
-            "thread/unsubscribe" => {
-                assert_eq!(params, &json!({"threadId": NATIVE_ID}));
-                assert!(loaded);
-                loaded = false;
-                json!({"status": "unsubscribed"})
-            }
+            "thread/unsubscribe" => unsubscribe(params, &mut loaded),
             method => panic!("Unexpected Codex method {method}"),
         };
         send(json!({"id": message["id"], "result": response}));
     }
+}
+
+fn resume_thread(params: &Value, loaded: &mut bool) -> Value {
+    assert_eq!(
+        params,
+        &json!({"threadId": NATIVE_ID, "excludeTurns": true,
+                    "initialTurnsPage": {"limit": 1, "itemsView": "notLoaded"}})
+    );
+    *loaded = true;
+    json!({"thread": {"id": NATIVE_ID, "status": {"type": "idle"}}})
+}
+
+fn unsubscribe(params: &Value, loaded: &mut bool) -> Value {
+    assert_eq!(params, &json!({"threadId": NATIVE_ID}));
+    assert!(*loaded);
+    *loaded = false;
+    json!({"status": "unsubscribed"})
+}
+
+fn turns(params: &Value, remaining: usize) -> Value {
+    assert_eq!(params["threadId"], NATIVE_ID);
+    let turns = (1..=remaining)
+        .map(|index| json!({"id": format!("turn-{index}"), "status": "completed"}))
+        .collect::<Vec<_>>();
+    json!({"data": turns})
+}
+fn items(params: &Value, remaining: usize) -> Value {
+    assert_eq!(params["threadId"], NATIVE_ID);
+    let turn_id = params["turnId"].as_str().unwrap();
+    let index: usize = turn_id.strip_prefix("turn-").unwrap().parse().unwrap();
+    assert!(index <= remaining);
+    json!({"data": [{"item": {"type":"userMessage", "id": format!("user-{index}"),
+                    "content": [{"type":"text", "text": format!("Message {index}")}]}}]})
+}
+
+fn start_turn(
+    params: &Value,
+    loaded: bool,
+    remaining: &mut usize,
+    active: &mut Option<String>,
+    saved: &std::ffi::OsStr,
+    send: &mut impl FnMut(Value),
+) -> Value {
+    assert!(loaded);
+    assert_eq!(params["threadId"], NATIVE_ID);
+    *remaining += 1;
+    let turn = format!("turn-{remaining}");
+    fs::write(saved, remaining.to_string()).unwrap();
+    send(json!({"method":"turn/started","params":{"threadId":NATIVE_ID,"turn":{"id":turn}}}));
+    send(
+        json!({"method":"item/completed","params":{"threadId":NATIVE_ID,"turnId":turn,"item":{
+            "type":"userMessage","id":format!("user-{remaining}"),"content":params["input"]
+        }}}),
+    );
+    if params["input"][0]["text"] == "Hold queue fixture turn" {
+        *active = Some(turn.clone());
+        json!({"turn":{"id":turn,"status":"inProgress"}})
+    } else {
+        send(
+            json!({"method":"turn/completed","params":{"threadId":NATIVE_ID,"turn":{"id":turn,"status":"completed"}}}),
+        );
+        json!({"turn":{"id":turn,"status":"completed"}})
+    }
+}
+fn steer_turn(
+    message: &Value,
+    active: &mut Option<String>,
+    send: &mut impl FnMut(Value),
+) -> Option<Value> {
+    let params = &message["params"];
+    let turn = active.clone().unwrap();
+    assert_eq!(params["expectedTurnId"], turn);
+    if params["input"][0]["text"] == "Reject queued steering" {
+        send(json!({"id": message["id"], "error": {"code": -32602, "message": "Steer rejected"}}));
+        return None;
+    }
+    send(
+        json!({"method":"item/completed","params":{"threadId":NATIVE_ID,"turnId":turn,
+                    "item":{"type":"userMessage","id":"steered-in-fixture","content":params["input"]}}}),
+    );
+    send(
+        json!({"method":"turn/completed","params":{"threadId":NATIVE_ID,"turn":{"id":turn,"status":"completed"}}}),
+    );
+    *active = None;
+    Some(json!({"turnId":turn}))
+}
+fn revert_turn(
+    message: &Value,
+    loaded: bool,
+    remaining: &mut usize,
+    saved: &std::ffi::OsStr,
+    send: &mut impl FnMut(Value),
+) -> Option<Value> {
+    let params = &message["params"];
+    assert!(loaded);
+    let target = params["beforeTurnId"].as_str().unwrap();
+    assert_eq!(
+        params,
+        &json!({"threadId": NATIVE_ID, "beforeTurnId": target})
+    );
+    *remaining = match target {
+        "turn-2" => 1,
+        "turn-1" => 0,
+        "missing-turn" => {
+            send(
+                json!({"id": message["id"], "error": {"code": -32602, "message": "Unknown turn"}}),
+            );
+            return None;
+        }
+        _ => panic!("Unexpected rollback target {target}"),
+    };
+    fs::write(saved, remaining.to_string()).unwrap();
+    send(json!({"method": "thread/reverted", "params": {"threadId": NATIVE_ID}}));
+    Some(
+        json!({"thread": {"id": NATIVE_ID, "turns": []}, "turnsBackwardsCursor": null,
+                    "itemsBackwardsCursor": null}),
+    )
 }

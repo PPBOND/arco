@@ -21,7 +21,8 @@ function katexWoff2Only(): Plugin {
   };
 }
 
-export default defineConfig({
+export default defineConfig(({ mode }) => ({
+  publicDir: mode === "relay" ? ".relay-static" : "public",
   plugins: [katexWoff2Only(), react(), tailwindcss()],
   resolve: {
     alias: { "~": fileURLToPath(new URL("./src", import.meta.url)) },
@@ -36,7 +37,8 @@ export default defineConfig({
   },
   preview: { host: "127.0.0.1" },
   build: {
+    rolldownOptions: mode === "relay" ? { input: { relay: "relay.html" } } : undefined,
     target: "es2022",
     chunkSizeWarningLimit: 900,
   },
-});
+}));

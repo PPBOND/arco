@@ -239,32 +239,7 @@ impl Routing {
         };
         let id = message.get("id").map(Value::to_string);
         if let Some(method) = message["method"].as_str() {
-            let route = match method {
-                "initialize" | "initialized" if sent => {
-                    self.prefix.push(entry.clone());
-                    Some(Route::Handshake)
-                }
-                "thread/start" | "session/new" if sent => Some(Route::Create(entry.clone())),
-                "thread/read" | "thread/turns/list" | "thread/items/list" => None,
-                _ => session_id(&message["params"]).and_then(|session| {
-                    if self.push(session, entry) {
-                        return Some(Route::Session(session.to_owned()));
-                    }
-                    if !sent
-                        && self
-                            .sent
-                            .values()
-                            .any(|route| matches!(route, Route::Create(_)))
-                        && entry_size(entry) <= 16 * 1024
-                    {
-                        if self.early.len() == 64 {
-                            self.early.pop_front();
-                        }
-                        self.early.push_back((session.to_owned(), entry.clone()));
-                    }
-                    None
-                }),
-            };
+            let route = self.route_request(sent, method, &message["params"], entry);
             if let (Some(id), Some(route)) = (id, route) {
                 let pending = if sent {
                     &mut self.sent
@@ -287,35 +262,85 @@ impl Routing {
                     self.push(&session, entry);
                 }
                 Some(Route::Create(request)) => {
-                    if let Some(session) = session_id(&message["result"]) {
-                        if self.unclaimed.len() >= 8 {
-                            self.unclaimed.clear();
-                        }
-                        let log = Arc::new(WireLog {
-                            prefix: self.prefix.clone(),
-                            ..WireLog::new(max_bytes)
-                        });
-                        log.push(request);
-                        self.early.retain(|(id, entry)| {
-                            if id != session {
-                                return true;
-                            }
-                            log.push(entry.clone());
-                            false
-                        });
-                        log.push(entry.clone());
-                        self.unclaimed.insert(session.to_owned(), log);
-                    }
-                    if !self
-                        .sent
-                        .values()
-                        .any(|route| matches!(route, Route::Create(_)))
-                    {
-                        self.early.clear();
-                    }
+                    self.attach_created_log(request, &message["result"], entry, max_bytes);
                 }
                 None => {}
             }
+        }
+    }
+
+    fn route_request(
+        &mut self,
+        sent: bool,
+        method: &str,
+        params: &Value,
+        entry: &RawEntry,
+    ) -> Option<Route> {
+        match method {
+            "initialize" | "initialized" if sent => {
+                self.prefix.push(entry.clone());
+                Some(Route::Handshake)
+            }
+            "thread/start" | "session/new" if sent => Some(Route::Create(entry.clone())),
+            // An ephemeral fork names the parent in its request and returns private child
+            // metadata. Neither belongs in the parent's raw transcript.
+            "thread/fork" if sent && params["ephemeral"] == true => None,
+            "thread/read" | "thread/turns/list" | "thread/items/list" => None,
+            _ => session_id(params).and_then(|session| {
+                if self.push(session, entry) {
+                    return Some(Route::Session(session.to_owned()));
+                }
+                if !sent
+                    && self
+                        .sent
+                        .values()
+                        .any(|route| matches!(route, Route::Create(_)))
+                    && entry_size(entry) <= 16 * 1024
+                {
+                    if self.early.len() == 64 {
+                        self.early.pop_front();
+                    }
+                    self.early.push_back((session.to_owned(), entry.clone()));
+                }
+                None
+            }),
+        }
+    }
+
+    fn attach_created_log(
+        &mut self,
+        request: RawEntry,
+        result: &Value,
+        entry: &RawEntry,
+        max_bytes: usize,
+    ) {
+        if let Some(session) = session_id(result) {
+            if self.unclaimed.len() >= 8 {
+                self.unclaimed.clear();
+            }
+            let log = Arc::new(WireLog {
+                prefix: self.prefix.clone(),
+                ..WireLog::new(max_bytes)
+            });
+            log.push(request);
+            // Each buffered entry is visited once. Move matching payloads into the log.
+            for _ in 0..self.early.len() {
+                let (owner, early) = self.early.pop_front().unwrap();
+                if owner == session {
+                    log.push(early);
+                } else {
+                    self.early.push_back((owner, early));
+                }
+            }
+            log.push(entry.clone());
+            self.unclaimed.insert(session.to_owned(), log);
+        }
+        if !self
+            .sent
+            .values()
+            .any(|route| matches!(route, Route::Create(_)))
+        {
+            self.early.clear();
         }
     }
 

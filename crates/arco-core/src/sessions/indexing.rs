@@ -1,0 +1,200 @@
+use super::{
+    Arc, INDEX_TEXT_IDLE, ItemKind, Result, Thread, ThreadEvent, ThreadSummary, Timeline,
+    Transcript,
+};
+
+impl Thread {
+    pub(crate) fn flush_index(&self, force: bool) -> Result<crate::storage::Changes> {
+        // This lock belongs to blocking writers. Session event and UI paths never acquire it.
+        let Some(core) = self.core.upgrade() else {
+            return Ok(Default::default());
+        };
+        let mut cache = self.index_writer.lock().unwrap();
+        let (summary, revision, body, summary_changed, options) = {
+            let state = self.state.lock().unwrap();
+            if core.thread_purged(&state.summary.id) {
+                return Ok(Default::default());
+            }
+            if !state.index_pending.any() {
+                return Ok(Default::default());
+            }
+            let ready = state.index_pending.body_ready(force, INDEX_TEXT_IDLE);
+            let body = if ready {
+                Some(cache.snapshot(
+                    state.index_source,
+                    state.paged_history,
+                    state.summary.updated_at,
+                    &state.items,
+                    &state.native_children,
+                    &state.index_pending,
+                ))
+            } else {
+                None
+            };
+            let options = state
+                .index_pending
+                .options
+                .is_some()
+                .then(|| state.options.clone());
+            (
+                state.summary.clone(),
+                state.index_pending.revision,
+                body,
+                state.index_pending.summary.is_some(),
+                options,
+            )
+        };
+        Self::store_options(options, &core, &summary)?;
+        let wrote_body = body.is_some();
+        let title = core.overlay(summary.clone()).title;
+        let changes = if let Some(body) = body {
+            core.store
+                .index_live(&summary, &body.project(&summary)?, &title)?
+        } else {
+            if summary_changed {
+                core.store.attached(&summary, &title)?;
+            }
+            Default::default()
+        };
+        self.commit_revision(revision, wrote_body, core, cache);
+        Ok(changes)
+    }
+
+    fn store_options(
+        options: Option<Vec<arco_proto::ConfigOption>>,
+        core: &Arc<crate::service::Core>,
+        summary: &arco_proto::ThreadSummary,
+    ) -> Result<()> {
+        if let Some(options) = options {
+            core.store.set_thread_options(
+                &summary.id,
+                core.detected_options_version(&summary.agent_id),
+                &options,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn commit_revision(
+        &self,
+        revision: u64,
+        wrote_body: bool,
+        core: Arc<crate::service::Core>,
+        mut cache: std::sync::MutexGuard<'_, crate::live_index::Cache>,
+    ) {
+        let mut state = self.state.lock().unwrap();
+        state.index_pending.committed(revision, wrote_body);
+        if state.index_pending.any() {
+            core.index_requested.notify_one();
+        }
+        drop(state);
+        if wrote_body {
+            cache.committed();
+        }
+    }
+
+    pub(crate) fn index_readiness(&self) -> (bool, bool) {
+        let state = self.state.lock().unwrap();
+        (
+            state.index_pending.summary.is_some()
+                || state.index_pending.options.is_some()
+                || state.index_pending.body_ready(false, INDEX_TEXT_IDLE),
+            state.index_pending.has_tail(),
+        )
+    }
+
+    pub(crate) fn refresh_history(&self, mut summary: ThreadSummary, transcript: Transcript) {
+        let core = self.core();
+        let Ok(children) = core.store.children(&summary.id) else {
+            return;
+        };
+        let mut state = self.state.lock().unwrap();
+        if state.session.is_some()
+            || state.index_pending.has_body()
+            || state.history_reload_needed
+            || state.store_behind(&transcript)
+        {
+            return;
+        }
+        state.set_children(children);
+        if summary.created_at.is_none() {
+            summary.created_at = state.summary.created_at;
+        }
+        let old = state.summary.clone();
+        let usage_before = state.usage.clone();
+        state.status = summary.status;
+        summary.unseen_failure_id.clone_from(&old.unseen_failure_id);
+        state.summary = summary;
+        if std::mem::take(&mut state.paged_history) || (transcript.store_ids && state.session_items)
+        {
+            state.rebuild(transcript);
+            let thread = core.overlay(state.summary.clone());
+            state.emit(&core, ThreadEvent::Summary { thread });
+            return;
+        }
+        // Native indexing has replaced the stored rows. Reconcile IDs from the full
+        // timeline on the next live write, including aliases reused by merge_history.
+        state.index_source += 1;
+        for event in state.merge_history(transcript.items) {
+            state.emit(&core, event);
+        }
+        state.merge_history_usage(transcript.usage);
+        if state.usage != usage_before {
+            let usage = state.usage.clone();
+            state.emit(&core, ThreadEvent::Usage { usage });
+        }
+        state.update_status();
+        if state.summary != old {
+            let thread = core.overlay(state.summary.clone());
+            state.emit(&core, ThreadEvent::Summary { thread });
+        }
+    }
+
+    pub(crate) fn refresh_links(&self, summary: &ThreadSummary) {
+        let core = self.core();
+        let Ok(children) = core.store.children(&summary.id) else {
+            return;
+        };
+        let mut state = self.state.lock().unwrap();
+        let summary_changed = state.summary.parent != summary.parent
+            || state.summary.child_count != summary.child_count
+            || state.summary.internal != summary.internal
+            || state.summary.archived != summary.archived;
+        state.summary.archived = summary.archived;
+        state.summary.parent.clone_from(&summary.parent);
+        state.summary.child_count = summary.child_count;
+        state.summary.internal = summary.internal;
+        if summary_changed {
+            let thread = core.overlay(state.summary.clone());
+            state.emit(&core, ThreadEvent::Summary { thread });
+        }
+        let previous = std::mem::take(&mut state.children);
+        state.set_children(children);
+        if previous == state.children {
+            return;
+        }
+        let Timeline {
+            items, children, ..
+        } = &mut *state;
+        let updated: Vec<_> = Arc::make_mut(items)
+            .iter_mut()
+            .filter_map(|item| {
+                let ItemKind::ToolCall(call) = &mut item.kind else {
+                    return None;
+                };
+                let current = children
+                    .get(&call.call_id)
+                    .map(Vec::as_slice)
+                    .unwrap_or_default();
+                if current == call.child_thread_ids {
+                    return None;
+                }
+                call.child_thread_ids = current.to_vec();
+                Some(item.clone())
+            })
+            .collect();
+        for item in updated {
+            state.emit(&core, ThreadEvent::ItemUpdated { item });
+        }
+    }
+}

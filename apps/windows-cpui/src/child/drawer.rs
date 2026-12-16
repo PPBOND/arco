@@ -1,0 +1,382 @@
+use super::*;
+
+fn summary_for<'a>(
+    product: &crate::application::Product,
+    catalog: &'a [arco_proto::ThreadSummary],
+    id: &str,
+) -> Option<&'a arco_proto::ThreadSummary> {
+    product
+        .catalogue
+        .ids
+        .get(id)
+        .and_then(|&index| catalog.get(index))
+}
+
+#[derive(Default)]
+struct DrawerAction {
+    close: bool,
+    back: bool,
+    full: bool,
+    retry: bool,
+    older: bool,
+    navigate: Option<String>,
+    editor: Option<String>,
+    link: Option<String>,
+    toggle: Option<u64>,
+    requests: Vec<(String, u64, u64)>,
+    responses: Vec<(String, arco_proto::RequestResolution)>,
+}
+
+#[path = "drawer/timeline.rs"]
+mod child_timeline;
+
+impl Conversation {
+    pub(crate) fn child_ui(&mut self, ui: &mut Ui<'_>) {
+        let mut action = DrawerAction::default();
+        if let Some(parent) = &self.child.list {
+            self.child.directory.refresh(
+                parent,
+                (self.product.catalogue.clock, self.generation),
+                self.child.directory_started,
+                &self.product.catalogue.changes,
+                &self.catalog,
+                &self.timeline,
+            );
+        }
+        ui.column().fill().gap(0).children(|ui| {
+            self.drawer_header(ui, &mut action);
+            ui.separator();
+            if !self.child.error.is_empty() {
+                ui.text(&self.child.error).w_fill().selectable();
+                action.retry = ui
+                    .button(assets::t("common.retry"))
+                    .ghost()
+                    .disabled(!self.product.connected)
+                    .clicked();
+            }
+            if self.child.list.is_some() {
+                self.child_directory(ui, &mut action);
+            } else {
+                self.child_history_view(ui, &mut action);
+            }
+        });
+        self.apply_drawer_action(ui, action);
+    }
+
+    fn drawer_header(&self, ui: &mut Ui<'_>, action: &mut DrawerAction) {
+        let id = &self.child.id;
+        let summary = summary_for(&self.product, &self.catalog, id);
+        // Web: the child list header is `ps-4`; a single session's is `ps-2` with the back
+        // button or an 8px spacer before the agent icon.
+        ui.row()
+            .w_fill()
+            .h(48)
+            .pl(if self.child.list.is_some() { 16 } else { 8 })
+            .pr(crate::chrome::CAPTION_WIDTH)
+            .gap(8)
+            .items_center()
+            .drag_window()
+            .children(|ui| {
+                if self.child.from_parent.is_some() {
+                    action.back = assets::button(ui, "arrow-left", assets::t("drawer.backToList"));
+                } else if self.child.list.is_none() {
+                    ui.row().w(8).children(|_| {});
+                }
+                let agent = summary
+                    .map(|t| t.agent_id.as_str())
+                    .unwrap_or_else(|| id.split(':').next().unwrap_or("codex"));
+                let image = assets::icon_color_at(
+                    ui,
+                    if self.child.list.is_some() {
+                        "corner-down-right"
+                    } else {
+                        agent
+                    },
+                    self.child.list.is_none(),
+                    ui.theme().muted_foreground,
+                    16.,
+                );
+                ui.image(&image).size(16, 16);
+                let title = self.drawer_title(summary);
+                ui.text(title)
+                    .w_fill()
+                    .truncate()
+                    .font_medium()
+                    .text_size(14.);
+                if summary.is_some_and(|t| t.status == ThreadStatus::Running) {
+                    ui.spinner().size(14.);
+                }
+                if self.child.list.is_none() {
+                    action.full = Self::open_full_button(ui);
+                }
+                action.close = assets::button(ui, "x", assets::t("common.close"));
+            });
+    }
+    fn drawer_title(&self, summary: Option<&arco_proto::ThreadSummary>) -> String {
+        self.child
+            .list
+            .as_ref()
+            .map(|parent| {
+                assets::t("drawer.children").replace(
+                    "{n}",
+                    &self
+                        .child
+                        .directory
+                        .children
+                        .len()
+                        .max(
+                            self.product
+                                .catalogue
+                                .ids
+                                .get(parent)
+                                .and_then(|&at| self.catalog.get(at))
+                                .map_or(0, |parent| parent.child_count as usize),
+                        )
+                        .to_string(),
+                )
+            })
+            .unwrap_or_else(|| {
+                summary
+                    .map(|t| crate::single_line(&t.title))
+                    .unwrap_or_else(|| assets::t("drawer.child").into())
+            })
+    }
+    fn open_full_button(ui: &mut Ui<'_>) -> bool {
+        let icon =
+            assets::icon_color_at(ui, "external-link", false, ui.theme().muted_foreground, 14.);
+        // Web `size="xs" variant="ghost-muted"`: 24px, muted, `bg-accent` hover.
+        let mut theme = ui.theme();
+        theme.control_height_sm = 24.;
+        theme.font_size_sm = 12.;
+        theme.radius = theme.radius_sm;
+        theme.spacing = 5.6;
+        theme.foreground = theme.muted_foreground;
+        theme.muted = assets::color(&assets::current_palette()["accent"]);
+        ui.with_theme(theme, |ui| {
+            ui.button(assets::t("drawer.openFull"))
+                .icon(&icon)
+                .icon_size(14.)
+                .small()
+                .ghost()
+                .clicked()
+        })
+    }
+    fn child_directory(&self, ui: &mut Ui<'_>, action: &mut DrawerAction) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis()
+            .min(i64::MAX as u128) as i64;
+        ui.request_repaint_after(std::time::Duration::from_secs(30));
+        let directory = &self.child.directory;
+        let loading = self.child.loading;
+        let more = self.child.cursor.is_some();
+        let count = directory.children.len();
+        ui.list(count + 1)
+            .estimated_row_height(40)
+            .fill()
+            .row_key(|at| {
+                directory
+                    .children
+                    .get(at)
+                    .map(String::as_str)
+                    .unwrap_or("footer")
+            })
+            .show(|ui, at| {
+                ui.column().w_fill().px(8).children(|ui| {
+                    if at == count {
+                        if loading {
+                            ui.spinner();
+                        } else if more {
+                            action.older = ui
+                                .button(assets::t("sidebar.loadOlder"))
+                                .ghost()
+                                .disabled(!self.product.connected)
+                                .clicked();
+                        } else if count == 0 {
+                            // Web: `px-2 py-6 text-center text-sm` muted.
+                            ui.row().w_fill().px(8).py(24).children(|ui| {
+                                ui.text(assets::t("drawer.noChildren"))
+                                    .muted()
+                                    .text_align(cpui::Align::Center)
+                                    .w_fill();
+                            });
+                        }
+                        return;
+                    }
+                    self.directory_entry(ui, at, now, action);
+                });
+            });
+    }
+    fn directory_entry(&self, ui: &mut Ui<'_>, at: usize, now: i64, action: &mut DrawerAction) {
+        let directory = &self.child.directory;
+        let child = &self.catalog[self.product.catalogue.ids[&directory.children[at]]];
+        let call = directory
+            .calls
+            .get(&child.id)
+            .and_then(|(ordinal, id)| self.timeline.tools.get(id).map(|tool| (*ordinal, tool)));
+        let running = call.is_some_and(|(ordinal, tool)| {
+            work_log::is_running(
+                tool.call.status,
+                ordinal,
+                work_log::cutoff(self.product.thread.as_ref(), self.timeline.last_end),
+            )
+        });
+        if ui
+            .action_row(&child.title, None, |ui, response| {
+                let theme = ui.theme();
+                ui.row()
+                    .w_fill()
+                    .h(40)
+                    .px(8)
+                    .gap(10)
+                    .items_center()
+                    .rounded(6)
+                    .bg(if response.hovered() {
+                        assets::color(&assets::current_palette()["accent"]).alpha(0.6)
+                    } else {
+                        theme.background
+                    })
+                    .children(|ui| {
+                        Self::child_label(ui, child);
+                        outcome_icon(
+                            ui,
+                            Some(child.status),
+                            call.map(|(_, tool)| &tool.call),
+                            running,
+                        );
+                        ui.text(relative_time(child.updated_at, now, &self.product.prefs))
+                            .w(32.)
+                            .text_size(12.)
+                            .tabular_nums(true)
+                            .muted();
+                    });
+            })
+            .clicked()
+        {
+            action.navigate = Some(child.id.clone());
+        }
+    }
+    fn child_label(ui: &mut Ui<'_>, child: &arco_proto::ThreadSummary) {
+        let theme = ui.theme();
+        let image =
+            assets::icon_color_at(ui, &child.agent_id, true, ui.theme().muted_foreground, 16.);
+        ui.image(&image).size(16, 16);
+        ui.text(&child.title).text_size(14.).w_fill().truncate();
+        if let Some(link) = &child.parent
+            && link.call_id.is_none()
+        {
+            ui.text(assets::t(match link.confidence {
+                arco_proto::LinkConfidence::Exact => "drawer.link.exact",
+                arco_proto::LinkConfidence::Prompt => "drawer.link.prompt",
+                arco_proto::LinkConfidence::Heuristic => "drawer.link.heuristic",
+            }))
+            .text_size(11.)
+            .text_color(theme.muted_foreground.alpha(0.8));
+        }
+    }
+    fn apply_drawer_action(&mut self, ui: &mut Ui<'_>, action: DrawerAction) {
+        let DrawerAction {
+            close,
+            full,
+            back,
+            navigate,
+            retry,
+            toggle,
+            older,
+            requests,
+            responses,
+            link,
+            editor,
+        } = action;
+        if close {
+            self.close_child();
+            return;
+        }
+        if full {
+            let id = self.child.id.clone();
+            self.close_child();
+            self.open(id);
+            return;
+        }
+        if back && let Some(parent) = self.child.from_parent.clone() {
+            self.open_children(parent);
+            return;
+        }
+        if let Some(next) = navigate {
+            let parent = self.child.list.clone();
+            self.open_child(next, parent);
+            return;
+        }
+        if retry {
+            self.reload_child();
+            return;
+        }
+        if let Some(ordinal) = toggle {
+            self.child.timeline.projection.toggle(ordinal);
+            ui.request_repaint_after(std::time::Duration::ZERO);
+        }
+        if let Some((ordinal, part)) = self.child.timeline.user_folds.code.take() {
+            self.child.timeline.toggle_code(ordinal, part);
+            ui.request_repaint_after(std::time::Duration::ZERO);
+        }
+        if older {
+            self.child_earlier();
+        }
+        self.dispatch_child_requests(requests, responses);
+        if link.is_some() || editor.is_some() {
+            self.open_child_target(ui, link, editor);
+        }
+    }
+    fn dispatch_child_requests(
+        &mut self,
+        requests: Vec<(String, u64, u64)>,
+        responses: Vec<(String, arco_proto::RequestResolution)>,
+    ) {
+        for (id, ordinal, revision) in requests {
+            self.rpc(
+                "threads.items",
+                json!({"threadId":self.child.id,"before":ordinal+1,"limit":1}),
+                Pending::Child {
+                    epoch: self.child.epoch,
+                    read: Read::Tool {
+                        id,
+                        ordinal,
+                        revision,
+                    },
+                },
+            );
+        }
+        for (request_id, resolution) in responses {
+            self.child
+                .clear_error(ErrorKind::Response(request_id.clone()));
+            self.child.responding.insert(request_id.clone());
+            self.rpc(
+                "threads.respond",
+                json!({"threadId":self.child.id,"requestId":request_id,"resolution":resolution}),
+                Pending::Child {
+                    epoch: self.child.epoch,
+                    read: Read::Respond { id: request_id },
+                },
+            );
+        }
+    }
+    fn open_child_target(&mut self, ui: &mut Ui<'_>, link: Option<String>, editor: Option<String>) {
+        let id = &self.child.id;
+        let summary = summary_for(&self.product, &self.catalog, id);
+        let cwd = summary
+            .and_then(|thread| thread.cwd.clone())
+            .unwrap_or_default();
+        if let Some(link) = link
+            && !self.web_link(ui, &link)
+        {
+            self.open_link_at(&link, cwd.clone());
+        }
+        if let Some(path) = editor {
+            self.action(
+                "workspace.openExternal",
+                json!({"cwd":cwd,"target":"editor","path":path}),
+            );
+        }
+    }
+}

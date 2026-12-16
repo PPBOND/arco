@@ -29,38 +29,8 @@ impl App for Paging {
 #[test]
 fn sidebar_paging_groups_the_project_and_keeps_global_history_separate() {
     for (width, lang, dark) in [(256., "zh", false), (220., "zh", true), (256., "en", false)] {
-        let mut app = crate::render_tests::conversation_fixture();
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as i64;
+        let app = sidebar_fixture(lang, dark);
         let path = "C:/fixture/workspace";
-        app.product.prefs = json!({"language":lang,"themeId":"default","theme":if dark{"dark"}else{"light"},"projectExpanded":{(path):true}});
-        app.product.connected = true;
-        app.catalog_pending = false;
-        app.product.catalog_cursor = Some("earlier".into());
-        app.product.projects=serde_json::from_value(json!([{"path":path,"name":"workspace","exists":true,"pinned":false,"hidden":false,"added":true,"threadCount":513,"rootThreadCount":513,"lastActivityAt":now,"lastRootActivityAt":now}])).unwrap();
-        let template = app.product.thread.clone().unwrap();
-        app.upsert(
-            (0..499)
-                .map(|i| {
-                    let mut thread = template.clone();
-                    thread.updated_at = now - i;
-                    if i > 0 {
-                        thread.id = format!("codex:row{i}");
-                    }
-                    thread.title = match i {
-                        0 => "Benchmark text".into(),
-                        1 => "Benchmark small".into(),
-                        2 => "Benchmark heavy".into(),
-                        3 => "Benchmark stream".into(),
-                        _ => format!("Benchmark catalog {i}"),
-                    };
-                    thread.child_count = 0;
-                    thread
-                })
-                .collect(),
-        );
         let fonts = assets::fonts(&app.product.prefs);
         let mut d = Driver {
             r: Offscreen::with_fonts(width, 530., 1.25, &fonts).unwrap(),
@@ -91,6 +61,7 @@ fn sidebar_paging_groups_the_project_and_keeps_global_history_separate() {
             d.app
                 .0
                 .product
+                .catalogue
                 .pages
                 .get(&crate::catalogue::Scope::Project(path.into()))
                 .is_some_and(|p| p.pending)
@@ -101,8 +72,44 @@ fn sidebar_paging_groups_the_project_and_keeps_global_history_separate() {
         assert!(d.app.0.catalog_pending);
         d.click(Role::Button, &show);
         d.frame();
-        assert!(d.app.0.product.expanded.contains(path));
+        assert!(d.app.0.product.sidebar.expanded.contains(path));
     }
+}
+
+fn sidebar_fixture(lang: &str, dark: bool) -> Conversation {
+    let mut app = crate::render_tests::conversation_fixture();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let path = "C:/fixture/workspace";
+    app.product.prefs = json!({"language":lang,"themeId":"default","theme":if dark{"dark"}else{"light"},"projectExpanded":{(path):true}});
+    app.product.connected = true;
+    app.catalog_pending = false;
+    app.product.catalogue.cursor = Some("earlier".into());
+    app.product.catalogue.projects=serde_json::from_value(json!([{"path":path,"name":"workspace","exists":true,"pinned":false,"hidden":false,"added":true,"threadCount":513,"rootThreadCount":513,"lastActivityAt":now,"lastRootActivityAt":now}])).unwrap();
+    let template = app.product.thread.clone().unwrap();
+    app.upsert(
+        (0..499)
+            .map(|i| {
+                let mut thread = template.clone();
+                thread.updated_at = now - i;
+                if i > 0 {
+                    thread.id = format!("codex:row{i}");
+                }
+                thread.title = match i {
+                    0 => "Benchmark text".into(),
+                    1 => "Benchmark small".into(),
+                    2 => "Benchmark heavy".into(),
+                    3 => "Benchmark stream".into(),
+                    _ => format!("Benchmark catalog {i}"),
+                };
+                thread.child_count = 0;
+                thread
+            })
+            .collect(),
+    );
+    app
 }
 
 fn agent(id: &str, name: &str, kind: &str, installed: bool) -> arco_proto::AgentInfo {
@@ -216,25 +223,14 @@ fn filter_chips_write_the_filters_and_clearing_restores_the_defaults() {
     let (backend, mut commands) = crate::backend::Backend::recording();
     app.backend = Some(backend);
     let mut d = driver(app, 1152., 900.);
-    save(&d, "sidebar-filters-open");
-
-    // Installed agents and agents with sessions lead; the others wait behind one chip.
-    for label in ["Codex", "Claude Code", "scratch"] {
-        assert_eq!(
-            node(&d, Role::Button, label).toggled(),
-            Some(Toggled::False)
-        );
-    }
-    assert!(find(&d, Role::Button, "Kiro").is_none());
-    let more = t("sidebar.showMore").replace("{n}", "2");
-    press(&mut d, Role::Button, &more);
+    clear_filters(&mut d);
     assert!(find(&d, Role::Button, "Kiro").is_some());
     assert!(find(&d, Role::Button, "Gemini").is_some());
     assert!(find(&d, Role::Button, t("sidebar.showLess")).is_some());
     assert!(node(&d, Role::Button, t("sidebar.clearFilters")).is_disabled());
 
     while commands.try_recv().is_ok() {}
-    d.app.app.product.catalog_again = false;
+    d.app.app.product.catalogue.again = false;
     press(&mut d, Role::Button, "Codex");
     let filters = &d.app.app.product.prefs["filters"];
     assert_eq!(filters["agentIds"], json!(["codex"]));
@@ -247,7 +243,7 @@ fn filter_chips_write_the_filters_and_clearing_restores_the_defaults() {
         listed |= matches!(command, Command::Catalog(_));
     }
     assert!(
-        listed || d.app.app.product.catalog_again,
+        listed || d.app.app.product.catalogue.again,
         "a changed filter lists the catalogue again"
     );
 
@@ -272,6 +268,18 @@ fn filter_chips_write_the_filters_and_clearing_restores_the_defaults() {
         Some(Toggled::False)
     );
     assert!(node(&d, Role::Button, t("sidebar.clearFilters")).is_disabled());
+}
+
+fn clear_filters(d: &mut crate::test_driver::Driver<crate::sidebar::filter_tests::Page>) {
+    save(d, "sidebar-filters-open");
+
+    // Installed agents and agents with sessions lead; the others wait behind one chip.
+    for label in ["Codex", "Claude Code", "scratch"] {
+        assert_eq!(node(d, Role::Button, label).toggled(), Some(Toggled::False));
+    }
+    assert!(find(d, Role::Button, "Kiro").is_none());
+    let more = t("sidebar.showMore").replace("{n}", "2");
+    press(d, Role::Button, &more);
 }
 
 #[test]

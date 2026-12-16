@@ -1,0 +1,168 @@
+use super::*;
+
+#[test]
+fn restart_resolves_the_active_member_once_and_does_not_steal_navigation() {
+    use crate::application::Pending;
+    let mut app = Conversation::default();
+    app.product.host.visible = true;
+    app.product.connected = true;
+    app.product.ready = true;
+    app.restoring_thread = true;
+    app.product
+        .pending
+        .insert(13, Pending::RestoreLast("codex:saved".into()));
+    app.receive_reply(13, serde_json::json!("claude:active"));
+    assert_eq!(app.selected, "claude:active");
+    assert!(app.restoring_thread);
+    app.open("codex:manual".into());
+    app.product
+        .pending
+        .insert(14, Pending::RestoreLast("codex:saved".into()));
+    app.receive_reply(14, serde_json::json!("claude:stale"));
+    assert_eq!(app.selected, "codex:manual");
+}
+
+#[test]
+fn restart_keeps_the_latest_open_even_if_new_is_clicked_before_the_next_frame() {
+    let home = Fixture::new();
+    {
+        let (mut app, _) = startup(&home.0);
+        app.open("codex:resume".into());
+        opened(&mut app, "codex:resume");
+        app.new_thread(None);
+        app.poll_drafts(cpui::Waker::new(|| {}));
+    }
+    let (mut app, _) = startup(&home.0);
+    app.restore_last_thread();
+    assert_eq!(app.selected, "codex:resume");
+}
+
+#[test]
+fn restart_opens_the_last_main_thread_once_even_outside_the_first_page() {
+    use crate::backend::Command as Request;
+    let home = Fixture::new();
+    let id = "codex-0123456789abcdef:项目:session";
+    {
+        let (mut app, _requests) = startup(&home.0);
+        app.restore_last_thread();
+        assert!(app.selected.is_empty());
+        app.open("claude:first".into());
+        opened(&mut app, "claude:first");
+        app.open(id.into());
+        opened(&mut app, id);
+        app.child.id = "codex:inspector".into();
+        app.product.settings_page = Some("general".into());
+        app.poll_drafts(cpui::Waker::new(|| {}));
+    }
+    assert_eq!(read_last_thread(&home.0).as_deref(), Some(id));
+    assert!(load(&home.0).unwrap().drafts.is_empty());
+    let (mut app, mut requests) = startup(&home.0);
+    app.product.host.visible = false;
+    app.restore_last_thread();
+    app.product.host.visible = true;
+    app.product.ready = false;
+    app.restore_last_thread();
+    assert!(app.selected.is_empty());
+    app.product.ready = true;
+    app.restore_last_thread();
+    app.restore_last_thread();
+    let mut opened_ids = Vec::new();
+    while let Ok(command) = requests.try_recv() {
+        match command {
+            Request::Open(_, target) => opened_ids.push(target),
+            Request::Subscriptions(_) => (),
+            _ => panic!("restoring a selection should only subscribe and open"),
+        }
+    }
+    assert_eq!(opened_ids, [id]);
+    opened(&mut app, id);
+    assert!(app.snapshot_ready);
+    assert_eq!(app.product.thread.as_ref().unwrap().id, id);
+    assert!(app.product.catalogue.ids.contains_key(id));
+    assert!(!app.restoring_thread);
+    app.new_thread(None);
+    app.poll_drafts(cpui::Waker::new(|| {}));
+    drop(app);
+    assert_eq!(read_last_thread(&home.0).as_deref(), Some(id));
+}
+
+#[test]
+fn restart_yields_to_explicit_navigation_and_ignores_stale_failures() {
+    use crate::backend::Update;
+    let home = Fixture::new();
+    save_last_thread(&home.0, "claude:old").unwrap();
+    let (mut app, _requests) = startup(&home.0);
+    app.open("codex:notification".into());
+    app.restore_last_thread();
+    assert_eq!(app.selected, "codex:notification");
+    drop(app);
+    let (mut app, _requests) = startup(&home.0);
+    app.restore_last_thread();
+    let previous = app.generation;
+    app.open("codex:user".into());
+    app.update_model(Update::ThreadFailed(
+        previous,
+        "not_found".into(),
+        "gone".into(),
+    ));
+    app.restore_last_thread();
+    assert_eq!(app.selected, "codex:user");
+    assert!(app.opening);
+    assert!(app.status.is_empty());
+}
+
+#[test]
+fn restart_clears_a_deleted_selection_but_keeps_transient_failures() {
+    use crate::backend::Update;
+    let home = Fixture::new();
+    let id = "antigravity:past";
+    save_last_thread(&home.0, id).unwrap();
+    {
+        let (mut app, _requests) = startup(&home.0);
+        app.restore_last_thread();
+        app.update_model(Update::ThreadFailed(
+            app.generation,
+            "busy".into(),
+            "Retry later".into(),
+        ));
+        app.poll_drafts(cpui::Waker::new(|| {}));
+        assert_eq!(app.open_error.as_deref(), Some("Retry later"));
+    }
+    let (mut app, _requests) = startup(&home.0);
+    app.restore_last_thread();
+    assert_eq!(app.selected, id);
+    app.update_model(Update::ThreadFailed(
+        app.generation,
+        "not_found".into(),
+        "gone".into(),
+    ));
+    app.poll_drafts(cpui::Waker::new(|| {}));
+    assert!(app.selected.is_empty() && !app.product.new_thread_open);
+    assert!(app.status.is_empty() && app.open_error.is_none());
+    drop(app);
+    let (mut next, _requests) = startup(&home.0);
+    next.restore_last_thread();
+    assert!(next.selected.is_empty());
+}
+
+#[test]
+fn invalid_last_thread_does_not_block_real_drafts() {
+    let home = Fixture::new();
+    save(
+        &home.0,
+        "codex:valid",
+        &Saved {
+            text: "unsent".into(),
+            ..Default::default()
+        },
+        1,
+    )
+    .unwrap();
+    for bad in ["", "not-an-id", ":missing-agent", "a:", "bad:\nline"] {
+        fs::write(home.0.join(LAST_THREAD), bad).unwrap();
+        let state = load(&home.0).unwrap();
+        assert!(state.last_thread.is_empty());
+        assert_eq!(state.drafts["codex:valid"].text, "unsent");
+        assert!(state.blocked.is_empty());
+    }
+}

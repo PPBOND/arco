@@ -7,7 +7,8 @@ mod tests;
 
 impl Conversation {
     pub(crate) fn sync_subscriptions(&self) {
-        let mut ids: Vec<String> = self.recent.ids().map(str::to_owned).collect();
+        let mut ids = Vec::with_capacity(self.recent.ids().size_hint().0 + 2);
+        ids.extend(self.recent.ids().map(str::to_owned));
         for id in [&self.selected, &self.child.id] {
             if !id.is_empty() && !ids.contains(id) {
                 ids.push(id.clone());
@@ -32,7 +33,7 @@ impl Conversation {
         {
             return;
         }
-        let state = hot_sessions::State {
+        let mut state = hot_sessions::State {
             timeline: std::mem::take(&mut self.timeline),
             thread: self.product.thread.take(),
             options: std::mem::take(&mut self.product.options),
@@ -43,10 +44,15 @@ impl Conversation {
             snapshot_seq: self.snapshot_seq,
             history_before: self.history_before,
             has_more: self.has_more,
-            tool_loads: std::mem::take(&mut self.product.tool_loads),
-            tool_disclosures: std::mem::take(&mut self.product.tool_disclosures),
+            tool_loads: std::mem::take(&mut self.product.tools.loads),
+            tool_disclosures: std::mem::take(&mut self.product.tools.disclosures),
             dirty: None,
+            tail_anchor: None,
         };
+        let anchor = self.bookmarks.get(&self.selected).copied();
+        if self.recent.compact(&mut state, anchor).is_none() {
+            return;
+        }
         self.recent
             .put(self.selected.clone(), state, Instant::now());
     }
@@ -57,8 +63,8 @@ impl Conversation {
         self.product.commands.clear();
         self.product.queue.clear();
         self.product.usage = Default::default();
-        self.product.tool_loads.clear();
-        self.product.tool_disclosures.clear();
+        self.product.tools.loads.clear();
+        self.product.tools.disclosures.clear();
         self.seq = 0;
         self.snapshot_seq = 0;
         self.history_before = None;
@@ -75,8 +81,8 @@ impl Conversation {
         self.product.commands = state.commands;
         self.product.queue = state.queue;
         self.product.usage = state.usage;
-        self.product.tool_loads = state.tool_loads;
-        self.product.tool_disclosures = state.tool_disclosures;
+        self.product.tools.loads = state.tool_loads;
+        self.product.tools.disclosures = state.tool_disclosures;
         self.seq = state.seq;
         self.snapshot_seq = state.snapshot_seq;
         self.history_before = state.history_before;

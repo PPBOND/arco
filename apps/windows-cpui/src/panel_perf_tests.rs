@@ -304,10 +304,10 @@ fn app() -> Conversation {
     });
     app.product.settings = serde_json::to_value(arco_proto::rpc::Settings::default()).unwrap();
     app.product.ready = true;
-    app.product.visible = true;
+    app.product.host.visible = true;
     app.product.agents = agents();
     app.product.agent = "codex".into();
-    app.product.projects = vec![arco_proto::Project {
+    app.product.catalogue.projects = vec![arco_proto::Project {
         path: "C:/fixture/workspace".into(),
         name: "workspace".into(),
         exists: true,
@@ -319,49 +319,14 @@ fn app() -> Conversation {
         last_activity_at: Some(1_767_225_600_000),
         last_root_activity_at: Some(1_767_225_600_000),
     }];
-    let threads: Vec<_> = (0..512).map(summary).collect();
-    let first = threads[0].clone();
-    app.upsert(threads);
-    app.product.catalog_loaded = true;
-    app.selected = first.id.clone();
-    app.product.thread = Some(first);
-    let option = |id: &str, category, choices: &[&str]| ConfigOption {
-        id: id.into(),
-        name: id.into(),
-        description: None,
-        category,
-        current_value: choices[0].into(),
-        choices: choices
-            .iter()
-            .map(|value| ConfigChoice {
-                value: (*value).into(),
-                name: (*value).into(),
-                description: Some(format!("{value} description")),
-                group: None,
-                danger: false,
-            })
-            .collect(),
-    };
-    app.product.options = vec![
-        option(
-            "model",
-            ConfigCategory::Model,
-            &["gpt-5.5", "gpt-5.5-mini", "gpt-5.4", "gpt-5.3-codex", "o4"],
-        ),
-        option(
-            "reasoning",
-            ConfigCategory::ThoughtLevel,
-            &["medium", "low", "high", "xhigh"],
-        ),
-        option(
-            "sandbox",
-            ConfigCategory::Mode,
-            &["workspace-write", "read-only", "danger-full-access"],
-        ),
-    ];
+    populate_catalogue(&mut app);
     let png = include_bytes!("../../desktop/src-tauri/icons/128x128.png");
     use base64::Engine;
     let encoded = base64::engine::general_purpose::STANDARD.encode(png);
+    populate_timeline(app, encoded)
+}
+
+fn populate_timeline(mut app: Conversation, encoded: String) -> Conversation {
     app.timeline.set(Item {
         id: "user".into(),
         ordinal: 0,
@@ -398,6 +363,49 @@ fn app() -> Conversation {
     app
 }
 
+fn populate_catalogue(app: &mut Conversation) {
+    let threads: Vec<_> = (0..512).map(summary).collect();
+    let first = threads[0].clone();
+    app.upsert(threads);
+    app.product.catalogue.loaded = true;
+    app.selected = first.id.clone();
+    app.product.thread = Some(first);
+    let option = |id: &str, category, choices: &[&str]| ConfigOption {
+        id: id.into(),
+        name: id.into(),
+        description: None,
+        category,
+        current_value: choices[0].into(),
+        choices: choices
+            .iter()
+            .map(|value| ConfigChoice {
+                value: (*value).into(),
+                name: (*value).into(),
+                description: Some(format!("{value} description")),
+                group: None,
+                danger: false,
+            })
+            .collect(),
+    };
+    app.product.options = vec![
+        option(
+            "model",
+            ConfigCategory::Model,
+            &["gpt-5.5", "gpt-5.5-mini", "gpt-5.4", "gpt-5.3-codex", "o4"],
+        ),
+        option(
+            "reasoning",
+            ConfigCategory::ThoughtLevel,
+            &["medium", "low", "high", "xhigh"],
+        ),
+        option(
+            "sandbox",
+            ConfigCategory::Mode,
+            &["workspace-write", "read-only", "danger-full-access"],
+        ),
+    ];
+}
+
 fn image_hook() -> Hook {
     Box::new(|app, ui| {
         use base64::Engine;
@@ -410,187 +418,6 @@ fn image_hook() -> Hook {
         app.viewer
             .open(ui, std::rc::Rc::new(std::cell::RefCell::new(picture)));
     })
-}
-
-fn surfaces() -> Vec<Surface> {
-    let mut list = vec![
-        Surface {
-            name: "sidebar-collapse",
-            setup: vec![],
-            open: vec![Act::Shortcut('b')],
-            close: vec![Act::Shortcut('b')],
-        },
-        Surface {
-            name: "search",
-            setup: vec![],
-            open: vec![Act::Shortcut('k')],
-            close: vec![Act::Key(Key::Escape)],
-        },
-        Surface {
-            name: "filters",
-            setup: vec![],
-            open: vec![Act::Click(Role::Button, || {
-                vec![assets::t("sidebar.filter").into()]
-            })],
-            close: vec![Act::Key(Key::Escape)],
-        },
-        Surface {
-            name: "workspace-files",
-            setup: vec![],
-            open: vec![Act::State(|app| app.show_workspace("files"))],
-            close: vec![Act::State(|app| app.workspace.open = false)],
-        },
-        Surface {
-            name: "workspace-git",
-            setup: vec![],
-            open: vec![Act::State(|app| app.show_workspace("git"))],
-            close: vec![Act::State(|app| app.workspace.open = false)],
-        },
-        Surface {
-            name: "child-drawer",
-            setup: vec![],
-            open: vec![Act::State(|app| {
-                let parent = app.selected.clone();
-                app.open_child("codex:child-fixture".into(), Some(parent));
-            })],
-            close: vec![Act::State(|app| app.close_child())],
-        },
-        Surface {
-            name: "raw-log",
-            setup: vec![],
-            open: vec![Act::State(|app| app.product.raw_open = true)],
-            close: vec![Act::Key(Key::Escape)],
-        },
-        Surface {
-            name: "image-viewer",
-            setup: vec![],
-            open: vec![Act::Hook(image_hook)],
-            close: vec![Act::Key(Key::Escape)],
-        },
-        Surface {
-            name: "confirm-quit",
-            setup: vec![],
-            open: vec![Act::State(|app| {
-                app.product.confirm = Some((
-                    "quit",
-                    json!({}),
-                    "仍有会话或后台任务运行，确认退出？".into(),
-                ))
-            })],
-            close: vec![Act::Key(Key::Escape)],
-        },
-        Surface {
-            name: "ssh-panel",
-            setup: vec![],
-            open: vec![Act::State(|app| app.ssh.open = true)],
-            close: vec![Act::State(|app| app.ssh.open = false)],
-        },
-        Surface {
-            name: "usage-panel",
-            setup: vec![],
-            open: vec![
-                Act::Click(Role::Button, || vec!["用量".into(), "Usage".into()]),
-                Act::State(|app| {
-                    app.product.conversation_usage = Some((
-                        app.selected.clone(),
-                        json!({
-                            "active":app.selected,"exposure":34260,"limit":60000,
-                            "measured":{"input":28920,"output":5340},
-                            "models":{"codex / example":{"input":28920,"output":5340}},
-                            "policies":[{"agent":"codex","model":"example","spent":34260,
-                                         "warning":30000,"limit":90000}]
-                        }),
-                    ));
-                }),
-            ],
-            close: vec![Act::Key(Key::Escape)],
-        },
-        Surface {
-            name: "model-picker",
-            setup: vec![],
-            open: vec![Act::Click(Role::Button, || {
-                vec![
-                    "gpt-5.5 Medium".into(),
-                    "gpt-5.5".into(),
-                    "gpt-5.5 · medium".into(),
-                    "gpt-5.5 medium".into(),
-                ]
-            })],
-            close: vec![Act::Key(Key::Escape)],
-        },
-        Surface {
-            name: "mode-picker",
-            setup: vec![],
-            open: vec![Act::Click(Role::Button, || {
-                vec!["workspace-write".into(), "sandbox".into()]
-            })],
-            close: vec![Act::Key(Key::Escape)],
-        },
-        Surface {
-            name: "agent-picker",
-            setup: vec![Act::State(|app| app.new_thread(None))],
-            open: vec![Act::Click(Role::Button, || vec!["Codex".into()])],
-            close: vec![Act::Key(Key::Escape)],
-        },
-        Surface {
-            name: "command-completion",
-            setup: vec![Act::State(|app| app.product.focus_composer = true)],
-            open: vec![Act::Text("/")],
-            close: vec![Act::Key(Key::Escape), Act::Key(Key::Backspace)],
-        },
-        Surface {
-            name: "mention-completion",
-            setup: vec![Act::State(|app| app.product.focus_composer = true)],
-            open: vec![Act::Text("@")],
-            close: vec![Act::Key(Key::Escape), Act::Key(Key::Backspace)],
-        },
-        Surface {
-            name: "theme-editor",
-            setup: vec![Act::State(|app| {
-                app.product.settings_page = Some("appearance".into())
-            })],
-            open: vec![Act::Hook(|| {
-                Box::new(|app, ui| app.edit_theme_named(ui, "ocean", false))
-            })],
-            close: vec![Act::Key(Key::Escape)],
-        },
-    ];
-    for page in [
-        "general",
-        "threads",
-        "appearance",
-        "notifications",
-        "agents",
-        "voice",
-        "remote",
-        "about",
-    ] {
-        let open: fn(&mut Conversation) = match page {
-            "general" => |app| app.product.settings_page = Some("general".into()),
-            "threads" => |app| app.product.settings_page = Some("threads".into()),
-            "appearance" => |app| app.product.settings_page = Some("appearance".into()),
-            "notifications" => |app| app.product.settings_page = Some("notifications".into()),
-            "agents" => |app| app.product.settings_page = Some("agents".into()),
-            "voice" => |app| app.product.settings_page = Some("voice".into()),
-            "remote" => |app| app.product.settings_page = Some("remote".into()),
-            _ => |app| app.product.settings_page = Some("about".into()),
-        };
-        list.push(Surface {
-            name: Box::leak(format!("settings-{page}").into_boxed_str()),
-            setup: vec![],
-            open: vec![Act::State(open)],
-            close: vec![Act::State(|app| app.product.settings_page = None)],
-        });
-    }
-    list
-}
-
-fn median(mut values: Vec<f64>) -> f64 {
-    if values.is_empty() {
-        return -1.;
-    }
-    values.sort_by(f64::total_cmp);
-    values[values.len() / 2]
 }
 
 #[derive(Default)]
@@ -649,121 +476,8 @@ fn isolate_profile() {
     }
 }
 
-#[test]
-#[ignore]
-fn perf_open_close_each_surface() {
-    isolate_profile();
-    let only = std::env::var("ARCO_PERF_ONLY").ok();
-    let rounds: usize = std::env::var("ARCO_PERF_ROUNDS")
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(7);
-    // Process-wide caches (icons, product assets, fonts) warm here once for every build alike.
-    let mut warm = Bench::new(app());
-    let started = Instant::now();
-    let (frames, cost) = warm.settle();
-    println!(
-        "{}",
-        json!({"kind":"panel","surface":"initial-window","frames":frames,"frameMs":cost.frame,"buildMs":cost.build,"wallMs":ms(started.elapsed())})
-    );
-    warm.save("initial-window");
-    for surface in surfaces() {
-        if only
-            .as_deref()
-            .is_some_and(|only| !surface.name.contains(only))
-        {
-            continue;
-        }
-        let mut samples = Samples::default();
-        let mut cold_first = Vec::new();
-        let mut cold_build = Vec::new();
-        let mut cold_total = Vec::new();
-        let mut error = None;
-        // Cold: a fresh window per open.
-        for round in 0..rounds {
-            let mut bench = match prepared(&surface) {
-                Ok(bench) => bench,
-                Err(message) => {
-                    error = Some(message);
-                    break;
-                }
-            };
-            match cycle(&mut bench, &surface.open) {
-                Ok((first, total, _)) => {
-                    cold_first.push(first.frame);
-                    cold_build.push(first.build);
-                    cold_total.push(total.frame);
-                }
-                Err(message) => {
-                    error = Some(message);
-                    break;
-                }
-            }
-            if round == 0 {
-                bench.save(&format!("{}-cold-open", surface.name));
-            }
-        }
-        // Warm: one window opened and closed repeatedly.
-        let mut snapshots = true;
-        if error.is_none() {
-            match prepared(&surface) {
-                Ok(mut bench) => {
-                    for _ in 0..rounds {
-                        match cycle(&mut bench, &surface.open) {
-                            Ok((first, total, frames)) => {
-                                samples.open_first.push(first.frame);
-                                samples.open_first_build.push(first.build);
-                                samples.open_total.push(total.frame);
-                                samples.open_frames.push(frames as f64);
-                            }
-                            Err(message) => {
-                                error = Some(message);
-                                break;
-                            }
-                        }
-                        if snapshots {
-                            // Frames come faster than real time here, and a frame moves a
-                            // transition at most 1/15 s: let a fade-in finish so the picture
-                            // shows the panel at rest.
-                            for _ in 0..4 {
-                                std::thread::sleep(Duration::from_millis(70));
-                                bench.frame();
-                            }
-                            bench.save(&format!("{}-open", surface.name));
-                        }
-                        match cycle(&mut bench, &surface.close) {
-                            Ok((first, total, _)) => {
-                                samples.close_first.push(first.frame);
-                                samples.close_total.push(total.frame);
-                            }
-                            Err(message) => {
-                                error = Some(message);
-                                break;
-                            }
-                        }
-                        if snapshots {
-                            bench.save(&format!("{}-closed", surface.name));
-                            snapshots = false;
-                        }
-                    }
-                }
-                Err(message) => error = Some(message),
-            }
-        }
-        println!(
-            "{}",
-            json!({
-                "kind": "panel", "surface": surface.name, "rounds": rounds,
-                "coldFirstMs": median(cold_first), "coldFirstBuildMs": median(cold_build),
-                "coldTotalMs": median(cold_total),
-                "warmFirstMs": median(samples.open_first),
-                "warmFirstBuildMs": median(samples.open_first_build),
-                "warmTotalMs": median(samples.open_total),
-                "openFrames": median(samples.open_frames),
-                "closeFirstMs": median(samples.close_first),
-                "closeTotalMs": median(samples.close_total),
-                "error": error,
-            })
-        );
-    }
-}
+#[path = "panel_perf_tests/surfaces.rs"]
+mod surfaces;
+use surfaces::*;
+#[path = "panel_perf_tests/benchmarks.rs"]
+mod benchmarks;

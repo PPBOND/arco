@@ -60,21 +60,7 @@ pub struct CoreHandle {
 /// `ARCO_DESKTOP_URL` points the window at an already running core instead (development).
 pub async fn start() -> anyhow::Result<CoreHandle> {
     if let Ok(url) = std::env::var("ARCO_DESKTOP_URL") {
-        let parsed = Url::parse(&url).context("ARCO_DESKTOP_URL is not a valid URL")?;
-        if !matches!(parsed.scheme(), "http" | "https") {
-            anyhow::bail!("ARCO_DESKTOP_URL must be an http(s) URL, got {url:?}");
-        }
-        return Ok(CoreHandle {
-            url,
-            embedded_core: Weak::new(),
-            #[cfg(windows)]
-            desktop_connector: None,
-            theme_rx: None,
-            badge_rx: None,
-            language_rx: None,
-            notify_rx: None,
-            shutdown: None,
-        });
+        return external_core(url);
     }
     let started = Instant::now();
     let home = Home::discover().map_err(|error| anyhow!("{error:?}"))?;
@@ -108,6 +94,39 @@ pub async fn start() -> anyhow::Result<CoreHandle> {
         startup_phase("connector", started);
         Some(connector)
     };
+    let shutdown = serve_embedded(server);
+    Ok(CoreHandle {
+        url,
+        embedded_core,
+        #[cfg(windows)]
+        desktop_connector,
+        theme_rx: Some(theme_rx),
+        badge_rx: Some(badge_rx),
+        language_rx: Some(language_rx),
+        notify_rx: Some(notify_rx),
+        shutdown: Some(shutdown),
+    })
+}
+
+fn external_core(url: String) -> anyhow::Result<CoreHandle> {
+    let parsed = Url::parse(&url).context("ARCO_DESKTOP_URL is not a valid URL")?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        anyhow::bail!("ARCO_DESKTOP_URL must be an http(s) URL, got {url:?}");
+    }
+    Ok(CoreHandle {
+        url,
+        embedded_core: Weak::new(),
+        #[cfg(windows)]
+        desktop_connector: None,
+        theme_rx: None,
+        badge_rx: None,
+        language_rx: None,
+        notify_rx: None,
+        shutdown: None,
+    })
+}
+
+fn serve_embedded(server: Server) -> ShutdownHandle {
     let (trigger, stop_rx) = oneshot::channel::<()>();
     let (done_tx, done) = watch::channel(false);
     spawn(async move {
@@ -121,20 +140,10 @@ pub async fn start() -> anyhow::Result<CoreHandle> {
         }
         let _ = done_tx.send(true);
     });
-    Ok(CoreHandle {
-        url,
-        embedded_core,
-        #[cfg(windows)]
-        desktop_connector,
-        theme_rx: Some(theme_rx),
-        badge_rx: Some(badge_rx),
-        language_rx: Some(language_rx),
-        notify_rx: Some(notify_rx),
-        shutdown: Some(ShutdownHandle {
-            trigger: Some(trigger),
-            done,
-        }),
-    })
+    ShutdownHandle {
+        trigger: Some(trigger),
+        done,
+    }
 }
 
 #[cfg(test)]

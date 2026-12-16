@@ -1,0 +1,7 @@
+[bindings.kotlin]
+package_name = "app.arco.mobile"
+cdylib_name = "arco_mobile"
+
+[bindings.swift]
+module_name = "ArcoMobile"
+ffi_module_name = "ArcoMobileFFI"

@@ -2,6 +2,99 @@
 
 The shipping [arco-desktop entry](../desktop/src-tauri/src/lib.rs) calls [`arco_windows_cpui::run`](src/lib.rs). CPUI draws the window on the CPU. The [backend](src/backend.rs) talks to the embedded Rust core through an authenticated in-process connector. Paired browsers use the separate [web client](../web). Node.js is a development dependency for preparing assets and replaying test data.
 
+## Images in conversations
+
+For an agent that accepts images, focus the composer and press Ctrl+V or choose
+**+ → Paste image**. Clipboard pixels take priority over accompanying text.
+Windows Explorer image files use the same attachment path as the file picker.
+The existing draft and its selection survive an image paste.
+
+Click a thumbnail to preview it. Right-click an attached or displayed image to
+copy it, or press Ctrl+C with the viewer open. Copy uses the original pixel
+dimensions regardless of zoom. For animations, copy exports one frame as PNG.
+Remove a draft image with its adjacent ×. Thumbnails use the shared background
+decoder and cache up to 32 previews, each at most 144 pixels on its longest side.
+
+## MCP settings
+
+**Marketplace** offers local templates and explicit searches of the public MCP
+Registry. Search sends only the submitted term and pagination parameters. Review
+the publisher namespace, version, endpoint or executable before confirming.
+Simple npm and PyPI entries use versioned npx and uvx commands, so the runtime
+may download and execute a package when the agent starts. Other formats require
+manual setup. No server is launched by browsing. **Installed** keeps the
+selected agent's managed entries separate from native settings.
+
+If DevSessionArchive is already installed, **Hindsight · VM** reuses its local
+stdio connector and SSH tunnel. The standalone Hindsight template instead
+expects a running local HTTP service. Neither template deploys a backend.
+
+Open **Settings → MCP** and select Codex, a configured Codex profile or Claude Code.
+Add a trusted executable with a JSON array of arguments, a Streamable HTTP URL
+(HTTPS or HTTP on loopback), or paste a single `mcpServers` JSON entry and review
+the preview. Each agent has its own list. Toggle, edit and remove affect only
+Arco-managed entries. Names from the agent's user configuration are read-only.
+Use a distinct name if an agent already has a server with the same name.
+
+The desktop saves these launch settings through the normal local settings path.
+Codex receives per-server configuration overrides and Claude Code receives
+`--mcp-config`. Changes apply to new agent processes. Finish active work before
+changing launch settings. External agent files stay untouched. Saving a server
+list refreshes only its agent. A rejected save retains the editor, and after
+a lost reply Arco checks the saved list before accepting another edit. A
+shared-history session from another Codex home does not inherit the primary
+home’s managed servers. On Windows, Claude needs a native executable for JSON
+MCP arguments. Batch launchers are rejected before committing the change.
+
+Only enter environment variable names for credentials. JSON import accepts
+matching references such as `"env":{"KEY":"${KEY}"}` and
+`"headers":{"Authorization":"Bearer ${TOKEN}"}`. Commands and arguments are
+visible in launch settings. Never put secrets there.
+
+**Test connection** starts the configured command or connects to the URL from
+the desktop environment, even for a disabled entry. It negotiates MCP and lists
+tools without calling them. This does not verify a tool's backend or the
+environment of a separate agent process. The manager runs no periodic probes.
+For the VM connector the local tunnel check is shown separately. Reaching the
+local port does not prove that the remote memory service can answer a query.
+An enabled server can consume resources when its agent runs.
+
+## Built-in browser
+
+Open the side panel from the top-right corner of the conversation and choose Web, Files, Git, or Side question when the session supports it. The same button brings back the chooser while a tool is open. Escape returns to the previous view. The sidebar globe and Ctrl+Shift+L still toggle the browser directly. Drag the divider to resize it, or double-click to reset. Folding the pane retains tabs and revokes AI control. Closing the final tab releases the browser runtime. Choose a browser when first opening a site from chat. General settings offer the system browser, the built-in browser and Ask every time. A remembered choice applies to the registrable domain, including subdomains. Localhost and loopback addresses default to Arco. Right-click any web link to choose either browser once, copy the link or forget a saved choice. Ctrl-click switches the destination for one visit. Shift-click selects Arco. Agent authentication stays in the system browser.
+
+Arco stores up to 500 known sites and 500 explicit choices in desktop preferences. Clearing these records leaves cookies and browser data intact. A blank tab uses only CPUI. The first navigation checks the system WebView2 runtime and creates a Wry child view. If the runtime is unavailable, the user can open Microsoft's download page. The installer does not redistribute Chromium.
+
+The browser has its own profile under `ARCO_HOME/browser` (default `~/.arco/browser`). Tabs share website data. Closing the last tab or hiding Arco in the tray drops the controllers and browser context. The profile remains on disk. Pages have no Arco IPC bridge. Browser pop-ups, downloads and permission requests are disabled. Use the external browser button for sites needing those features.
+
+### Comment on a webpage
+
+Right-click selected page text outside an editable field or an image and choose **Add comment**. The card appears just below the selection in the same window and flips above it near the bottom. Staged comments appear as removable chips inside the message box. Press Enter to add it to the draft, Shift+Enter for a new line or Escape to dismiss. Hover a comment chip above the message box to preview the source, click it to edit or use × to remove it. The comment joins the active draft alongside code comments. It is sent only when you send the message. Page and image references omit query strings and fragments. Text quotes keep up to 8,192 characters.
+
+For agents that accept images, Arco offers an optional, separately removable attachment for a cached PNG, JPEG, GIF or WebP up to 6 MiB. If the image is unavailable, the dialog shows that only the source and comment will be included. This action requires no AI browser pairing.
+
+### Optional AI control over MCP
+
+The Windows executable doubles as a local MCP stdio server. Add it explicitly to a trusted MCP client. Substitute the actual path to the installed executable or the extracted portable executable.
+
+```json
+{
+  "mcpServers": {
+    "arco-browser": {
+      "command": "C:/Path/To/Arco/arco-desktop.exe",
+      "args": ["--browser-mcp"]
+    }
+  }
+}
+```
+
+1. Visit an HTTP or HTTPS page in Arco, select the sparkle icon (**Connect AI assistant**), and give the displayed pairing code to your chosen client.
+2. Ask it to call `browser_connect` with the code. The code is a single-session credential. Keep it out of logs and public messages. The first response reports that approval is pending. Verify the current page and code, then click **Allow scripts**. No page content is returned before approval.
+3. Use `browser_snapshot` to obtain visible text and numbered controls in the viewport. The client can call `browser_click` with an index, `browser_fill` with an index and text, or `browser_scroll` with signed pixels. Request a new snapshot after scrolling or when controls change. Replaced controls are rejected. These helpers operate on the main document.
+4. Use `browser_evaluate` with a `code` string for arbitrary page JavaScript. For example, `{"code":"await Promise.resolve(document.title)"}` returns the title in `value`. A function body can use `return`. Results must be JSON-serializable. Requests and replies each have a 64 KiB transport limit. The evaluation timeout is eight seconds. The client receives no general DevTools endpoint.
+
+Only approve a trusted client on a page you intend to share. An approved client can see personal content and perform actions in the signed-in session, including submitting forms. Keep sensitive pages out of scope and treat page content as untrusted. There is no per-click confirmation. The status pill below the page shows recent activity and the current owner. Choose **Take over** to pause new agent calls while keeping the connection open. **Hand back** restores access and requires a fresh snapshot for numbered controls. Requests refused during takeover are never replayed. The × button revokes access. Revocation and timeouts cannot undo actions or cancel timers, requests or scripts already started in the page. Switching tabs, navigating away, closing the browser, client disconnection and a ten-minute timeout also terminate the local named pipe. The listener exists only while pairing or controlling a tab. Arco never edits agent configuration.
+
 ## Build from source
 
 Run the following commands from the repository root on the build host. Use Git, Node.js 24, pnpm 10, Rust 1.100 or newer and the Windows GNU x64 toolchain. Prepare the browser bundle before Cargo embeds it for remote access.
@@ -15,6 +108,8 @@ cargo build --locked --release --target x86_64-pc-windows-gnu -p arco-desktop
 
 The default product output is `target/x86_64-pc-windows-gnu/release/arco-desktop.exe`. Use this executable for startup, window, tray, SSH and installer checks. See [desktop packaging](../../docs/desktop.md#build).
 
+MSVC links the WebView2 loader statically. For Windows GNU, place the x64 `WebView2Loader.dll` from the locked `webview2-com-sys` crate beside both the program and the native test executable. Cargo stages it in the dependency build output under `out/x64`. The packaging script also accepts `-WebView2Loader` with the path to this DLL. It checks its SHA-256 and includes it in the installer and portable ZIP when the executable imports it. Distribute the ZIP for GNU portable use.
+
 ### Package on Windows
 
 Install NSIS 3 and run PowerShell 7 from the repository root. The executable must include Arco's product name and version. For a cross-build, copy the compiled executable to the packaging host first.
@@ -25,9 +120,17 @@ Install NSIS 3 and run PowerShell 7 from the repository root. The executable mus
 
 The script writes the standalone executable, per-user installer and SHA-256 checksums to `target/windows-bundle`. Pass `-OutputDirectory` to choose another directory. An optional `-CertificateThumbprint` enables Windows SDK Authenticode signing of the application, uninstaller and installer. The native resource build uses `windres` or the Windows SDK resource compiler.
 
+For an upgrade smoke test, use two Arco builds and a disposable directory.
+The harness uses a unique instance name and data directory. It exercises
+the installer hooks without writing the user's uninstall or shortcut entries.
+
+```powershell
+./apps/windows-cpui/installer/tests/upgrade.ps1 -OldExecutable $old -NewExecutable $new -TestRoot $temp -MakeNsis $compiler
+```
+
 ### SDK and product assets
 
-[prepare-sdk.mjs](prepare-sdk.mjs) pins [CPUI v0.3.0](https://github.com/DEEIX-AI/cpui/releases/tag/v0.3.0) at commit `6987c46fff839ce23111bcb3754d167e0b4d6978`. It applies the [upstream performance fixes](../../third_party/cpui/upstream-0.3.patch), [Arco integration](../../third_party/cpui/arco-0.3.patch) and [caret painting](../../third_party/cpui/caret-0.3.patch) in order. The expected tree under `.orchestra/cpui-sdk` is `c4553d616bd8330bcefd899ddf03a72be4f7dae1`. The SDK includes the CPUI 0.3 test harness for integration tests. The app tests retain their [direct frame driver](src/test_driver.rs) for precise input control.
+[prepare-sdk.mjs](prepare-sdk.mjs) pins [CPUI v0.3.0](https://github.com/DEEIX-AI/cpui/releases/tag/v0.3.0) at commit `6987c46fff839ce23111bcb3754d167e0b4d6978`. It applies the [upstream performance fixes](../../third_party/cpui/upstream-0.3.patch), [Arco integration](../../third_party/cpui/arco-0.3.patch), [caret painting](../../third_party/cpui/caret-0.3.patch), [initial sticky list measurements](../../third_party/cpui/sticky-list-0.3.patch), [link menus](../../third_party/cpui/link-menu-0.3.patch), [inline web references](../../third_party/cpui/reference-0.3.patch) [image paste](../../third_party/cpui/image-paste-0.3.patch) and [formatting](../../third_party/cpui/format-0.3.patch) in order. The expected tree under `.orchestra/cpui-sdk` is `f56803a0d1944517d689fca58d9e8431f717e2eb`. The SDK includes the CPUI 0.3 test harness for integration tests. The app tests retain their [direct frame driver](src/test_driver.rs) for precise input control.
 
 A clean, recognized 0.1.4 SDK is moved to a sibling directory ending in `-previous` only after the replacement is verified. Keep this backup for rollback. On a mismatch, preserve the entire modified SDK before preparing a fresh one. To build an older release use a separate checkout with its own preparation script. The [notices](../../third_party/cpui/README.md) describe the patches and licenses.
 
@@ -52,6 +155,89 @@ Use the test executable path printed by Cargo. On Windows, set `$testExe` to the
 ```
 
 Check the number of tests that actually ran. For tests that export frames, set `ARCO_SNAPSHOT_DIR` to a fresh output directory. Inspect the images at the tested size. The [recorded native checks](../../docs/evidence/windows-cpui/native-050/README.md) apply only to their stated revision and fixtures.
+
+## Remote project folders on Windows
+
+Choose **Add project → Remote folder**, select a trusted SSH alias, browse or
+enter a POSIX path, then choose **Open folder**. The picker uses Windows OpenSSH
+in batch mode with strict host verification and a Rust SFTP v3 reader.
+Configure key authentication and verify the fingerprint first. The picker
+reuses the connection, skips links and limits each listing to 50,000 entries
+or 10,000 subdirectories.
+
+A separate window connects to a Linux x86-64 helper over SSH standard streams.
+No drive mapping, filesystem driver or port forwarding is required. The remote
+account needs gzip, sha256sum, standard shell utilities, compatible libraries
+and its own configured agents. Files, Git and agent tools run on the host.
+The starting directory does not restrict access. The window can see other
+projects and history available to the account. Use a dedicated account for
+isolation. Closing the SSH window or losing connectivity may stop running
+tasks. Reopen from the local window and verify receipts before resending.
+
+For an existing repository, the helper uses gitoxide for status, diffs, history,
+blame, branches and listing worktrees. Creating a worktree still requires Git
+on the host. Agent commands such as `git commit` or `git push` also require a
+remote Git executable. Regular directories can be opened without a repository.
+
+The first open caches a digest-verified executable under ~/.cache/arco/ssh.
+Each directory gets separate state under ~/.arco-ssh. The helper exits with
+the SSH connection. Local drafts are separated by host and directory under
+%LOCALAPPDATA%/Arco/ssh-drafts.
+
+### Building with the Linux helper
+
+On a Linux x86-64 cross-build host, run these commands from the project root.
+
+~~~sh
+export ARCO_SSH_PAYLOAD="$(sh apps/windows-cpui/build-ssh-helper.sh)"
+cargo build --release --locked --target x86_64-pc-windows-gnu -p arco-desktop
+~~~
+
+For native Windows builds, transfer arco-remote.gz and arco-remote.sha256
+together and set ARCO_SSH_PAYLOAD to the archive path. Use the same source
+revision for both builds. Builds without the payload support local projects only.
+
+## Side chat
+
+Use **Side question** in the conversation menu, **Ctrl+Shift+B**, or type
+`/btw` followed by a question in the main composer. An empty `/btw` opens the
+panel. The side composer can send while the main task is running. Quote adds a
+completed answer to the main draft for review. Clear deletes the local side
+transcript. Close or switching conversations releases the native side chat and
+retains up to 12 exchanges for each of eight recent conversations until Arco
+exits. A reopened panel labels the earlier transcript for reference. The next
+side chat starts with fresh native context.
+
+The divider starts at approximately 60/40 on wide windows. On narrow windows,
+the side chat sits below the main chat. It shows only side questions and their
+answers. Codex reads current progress on each explicit question or uses a fixed
+snapshot. A fixed selection before the first question takes effect when that
+question is sent. Switching back to live continues from the last synchronized
+main progress. If the temporary context is lost, choose **Start new side chat**
+before sending again. Claude Code's native side request uses live context.
+The side chat inherits the main model, reasoning effort and speed. When Codex
+advertises choices for that model, the two controls in the side composer can
+override effort and Standard or Fast independently. Other agents inherit the
+main settings. Fast may use additional quota. Each
+selection applies to the next side turn, including retries. Choose **Follow
+main chat** to reset one control. A new or cleared panel resets both.
+The Files or Git view pauses underneath it and refreshes once its watcher resumes.
+
+Run the CPUI tests with the native test executable. The light and dark examples
+save `btw-wide-light.png` and `btw-narrow-dark.png` under `ARCO_SNAPSHOT_DIR`.
+Compare the timing case across identical builds and settings with tracing off.
+
+```powershell
+& $testExe side_questions::tests --test-threads=1
+& $testExe side_chat_frame_performance --ignored --nocapture --test-threads=1
+```
+
+The fake Codex app-server fixture covers the first running turn, follow-ups,
+parent isolation and cancellation without sending a provider prompt.
+
+```sh
+cargo test --locked -p arco-core --features codex --test websocket -- --codex-side-chat-fixture
+```
 
 ## Run the replay fixture
 

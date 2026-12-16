@@ -1,0 +1,242 @@
+use super::{ComposerFrame, ContentBlock, Conversation, Key, Ui, assets};
+impl Conversation {
+    pub(super) fn show_attachments(&mut self, ui: &mut Ui<'_>, frame: &mut ComposerFrame) {
+        if frame.attachments.is_empty() {
+            return;
+        }
+        ui.row()
+            .w_fill()
+            .px(12)
+            .pt(12)
+            .gap(8)
+            .flex_wrap()
+            .children(|ui| {
+                let mut images = 0;
+                for (i, attachment) in frame.attachments.iter().enumerate() {
+                    ui.key(("attachment", i), |ui| {
+                        ui.row().gap(2).items_center().children(|ui| {
+                            if let ContentBlock::Image {
+                                mime_type,
+                                data,
+                                uri,
+                            } = attachment
+                            {
+                                let bytes =
+                                    data.as_deref().filter(|v| !v.is_empty()).or_else(|| {
+                                        let (prefix, data) = uri.as_deref()?.split_once(',')?;
+                                        (prefix.strip_prefix("data:")?.strip_suffix(";base64")?
+                                            == mime_type)
+                                            .then_some(data)
+                                    });
+                                let bitmap = self.product.composer.attachments.thumbnails.get(
+                                    ui,
+                                    &frame.selected,
+                                    images,
+                                    mime_type,
+                                    bytes.unwrap_or_default(),
+                                );
+                                images += 1;
+                                let (open, copy) =
+                                    image_chip(ui, bitmap.as_ref(), images, bytes.is_some());
+                                if open || copy {
+                                    if let Some(data) = bytes {
+                                        let picture = crate::document::Picture::Encoded {
+                                            mime: mime_type.clone(),
+                                            data: data.to_owned(),
+                                        };
+                                        if copy {
+                                            self.viewer.copy_attachment(ui, picture)
+                                        } else {
+                                            frame.preview = Some(picture)
+                                        }
+                                    } else {
+                                        self.report(assets::t("native.imageUnavailable").to_owned())
+                                    }
+                                }
+                            } else {
+                                attachment_label(ui, attachment);
+                            }
+                            if assets::button(ui, "x", assets::t("composer.removeAttachment")) {
+                                frame.remove_attachment = Some(i);
+                            }
+                        })
+                    });
+                }
+            });
+    }
+
+    pub(super) fn draft_editor(
+        &mut self,
+        ui: &mut Ui<'_>,
+        frame: &mut ComposerFrame,
+        max_rows: u32,
+    ) -> (bool, bool) {
+        let placeholder = self.draft_placeholder(&frame.selected);
+        ui.column()
+            .w_fill()
+            .px(16)
+            .pt(15)
+            .pb(3)
+            .min_h(if frame.switching { 50 } else { 76 })
+            .children(|ui| {
+                self.route_panel(ui, &mut frame.draft, &mut frame.draft_changed);
+                let (enter, alternate) = self.editor_enter(ui, &frame.draft);
+                let mut pasted = None;
+                let response = ui
+                    .text_input(&mut frame.draft)
+                    .image_paste(&mut pasted)
+                    .multiline(1)
+                    .max_rows(max_rows)
+                    .unframed()
+                    .w_fill()
+                    .placeholder(&placeholder)
+                    .aria_label(assets::t("native.messageLabel"))
+                    .response();
+                if self.product.composer.request_focus {
+                    ui.focus(&response);
+                    self.product.composer.request_focus = false;
+                }
+                self.product.composer.focused = response.focused();
+                frame.draft_changed |= response.changed();
+                if let Some(image) = pasted {
+                    self.paste_attachment(&image, frame);
+                } else if response.pasted() && !response.changed() {
+                    #[cfg(windows)]
+                    self.paste_image_files(ui);
+                }
+                #[cfg(windows)]
+                self.voice_insert(ui, &response, &frame.draft);
+                let text = frame.draft.trim_start();
+                let has_text = !text.is_empty();
+                let side_command = has_text && crate::side_questions::command_tail(text).is_some();
+                frame.send = enter && (frame.can_send || side_command);
+                if frame.send && alternate && self.can_steer() {
+                    frame.send_mode = Some(
+                        if self.default_send_mode() == "queue" {
+                            "steer"
+                        } else {
+                            "queue"
+                        }
+                        .to_owned(),
+                    );
+                }
+                self.completion_ui(ui, &response, &frame.draft);
+                frame.composer_input = Some(response);
+                (has_text, side_command)
+            })
+    }
+    pub(super) fn paste_attachment(
+        &mut self,
+        image: &cpui::ClipboardImage,
+        frame: &mut ComposerFrame,
+    ) {
+        if self.attach_pasted(image, &mut frame.attachments) {
+            frame.image_added = true;
+            frame.draft_changed = true;
+            self.product.composer.request_focus = true;
+        }
+    }
+
+    #[cfg(windows)]
+    pub(super) fn paste_image_files(&mut self, ui: &Ui<'_>) -> bool {
+        let paths = ui
+            .clipboard_files()
+            .into_iter()
+            .filter(|p| {
+                p.extension()
+                    .and_then(|v| v.to_str())
+                    .is_some_and(super::super::queue::image_extension)
+            })
+            .collect::<Vec<_>>();
+        if paths.is_empty() {
+            return false;
+        }
+        if !self
+            .attachment_agent()
+            .is_some_and(|agent| agent.capabilities.image_input)
+        {
+            self.report(self.no_images());
+            return true;
+        }
+        self.attach_paths(paths);
+        true
+    }
+    fn editor_enter(&mut self, ui: &mut Ui<'_>, draft: &str) -> (bool, bool) {
+        // Sending an exact /btw opens the side pane even if its
+        // completion is still highlighted. Prefixes keep normal completion.
+        let enter_pressed = ui.input().keys.contains(&Key::Enter)
+            && !ui.input().shift
+            && ui.input().preedit.is_empty()
+            && self.composer_owns_keys(ui);
+        let side_enter = enter_pressed
+            && crate::side_questions::command_tail(draft.trim_start()).is_some()
+            && ui.take_key(Key::Enter);
+        self.completion_keys(ui);
+        let alternate = ui.input().command;
+        let enter = side_enter || (enter_pressed && ui.take_key(Key::Enter));
+        (enter, alternate)
+    }
+}
+fn attachment_label(ui: &mut Ui<'_>, attachment: &ContentBlock) {
+    let label = match attachment {
+        ContentBlock::File { name, path } => name
+            .as_deref()
+            .unwrap_or_else(|| path.rsplit(['/', '\\']).next().unwrap_or(path)),
+        ContentBlock::Text { text } => text,
+        ContentBlock::Image { .. } => "",
+    };
+    let font = cpui::Font::ui(ui.theme().font_size_sm);
+    let width = (ui.font_system().measure(font, label).ceil() + 1.).min(200.);
+    ui.text(label).text_sm().w(width).truncate();
+}
+
+fn image_chip(
+    ui: &mut Ui<'_>,
+    bitmap: Option<&cpui::Bitmap>,
+    images: usize,
+    available: bool,
+) -> (bool, bool) {
+    let label = format!("{} {images}", assets::t("item.image"));
+    let border = ui.theme().border;
+    let target = ui
+        .column()
+        .size(74, 60)
+        .center()
+        .rounded(10)
+        .border(1, border)
+        .overflow_hidden()
+        .children(|ui| {
+            if let Some(bitmap) = bitmap {
+                let (w, h) = bitmap.size();
+                let scale = (70. / w as f32).min(56. / h as f32);
+                ui.image(bitmap)
+                    .size((w as f32 * scale).max(1.), (h as f32 * scale).max(1.))
+                    .button(&label)
+                    .tooltip(assets::t("native.previewImage"))
+                    .response()
+            } else {
+                let icon = assets::icon(ui, "image", false);
+                ui.button(&label).icon(&icon).ghost().small().response()
+            }
+        });
+    let mut open = target.clicked();
+    let mut copy = false;
+    ui.context_menu(&target).children(|ui| {
+        open |= assets::context_action(
+            ui,
+            "image",
+            assets::t("native.previewImage"),
+            available,
+            false,
+        );
+        copy = assets::context_action(
+            ui,
+            "copy",
+            crate::image_viewer::copy_label(),
+            available,
+            false,
+        );
+    });
+
+    (open, copy)
+}

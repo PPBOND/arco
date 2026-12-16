@@ -1300,6 +1300,7 @@ export const settings: Settings = {
 };
 
 export const remote: RemoteStatus = {
+  relayOnline: false,
   enabled: true,
   port: 47600,
   externalUrl: null,

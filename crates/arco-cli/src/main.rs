@@ -5,6 +5,7 @@ use arco_proto::rpc::{AuthenticateParams, SearchParams, ThreadsListParams};
 use clap::{Parser, Subcommand};
 
 mod probe;
+mod relay;
 
 #[derive(Parser)]
 #[command(version, about)]
@@ -16,6 +17,9 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     Serve {
+        /// Manage relay access over the owning terminal. Never log invitations.
+        #[arg(long, conflicts_with = "remote_url")]
+        relay_console: bool,
         #[arg(long)]
         port: Option<u16>,
         #[arg(long)]
@@ -78,6 +82,7 @@ async fn run(cli: Cli) -> Result<()> {
     let started = startup_phase("core", started);
     let result = match cli.command {
         Command::Serve {
+            relay_console,
             port,
             open,
             remote_url,
@@ -88,31 +93,24 @@ async fn run(cli: Cli) -> Result<()> {
                 server.enable_remote_proxy(&origin)?;
             }
             let url = server.local_url();
-            println!("{url}");
+            let console = if relay_console {
+                Some(relay::start(server.desktop_connector()?)?)
+            } else {
+                println!("{url}");
+                None
+            };
             if open && let Err(error) = open::that_detached(&url) {
                 eprintln!("Could not open browser: {error}");
             }
             server.serve(shutdown()).await?;
+            if let Some(console) = console {
+                console.abort();
+                let _ = console.await;
+            }
             return Ok(());
         }
         Command::Agents => {
-            println!("{:<16} {:<12} {:<12} PATH", "AGENT", "STATUS", "VERSION");
-            for agent in core.agents(false).await {
-                println!(
-                    "{:<16} {:<12} {:<12} {}",
-                    agent.id,
-                    if agent.installed {
-                        "installed"
-                    } else {
-                        "unavailable"
-                    },
-                    agent.version.as_deref().unwrap_or("-"),
-                    agent.path.as_deref().unwrap_or("-")
-                );
-                if let Some(error) = agent.error {
-                    println!("  {error}");
-                }
-            }
+            print_agents(&core).await;
             Ok(())
         }
         Command::Probe(args) => probe::run(&core, args).await,
@@ -130,6 +128,26 @@ async fn run(cli: Cli) -> Result<()> {
     };
     core.shutdown().await;
     result
+}
+
+async fn print_agents(core: &Core) {
+    println!("{:<16} {:<12} {:<12} PATH", "AGENT", "STATUS", "VERSION");
+    for agent in core.agents(false).await {
+        println!(
+            "{:<16} {:<12} {:<12} {}",
+            agent.id,
+            if agent.installed {
+                "installed"
+            } else {
+                "unavailable"
+            },
+            agent.version.as_deref().unwrap_or("-"),
+            agent.path.as_deref().unwrap_or("-")
+        );
+        if let Some(error) = agent.error {
+            println!("  {error}");
+        }
+    }
 }
 
 async fn show_thread(

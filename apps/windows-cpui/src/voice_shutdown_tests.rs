@@ -1,5 +1,6 @@
 use super::*;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
+use std::sync::mpsc;
 use std::thread::JoinHandle;
 
 #[derive(Clone, Default)]
@@ -62,16 +63,13 @@ fn blocked_capture() -> (Box<dyn Capture>, mpsc::Sender<()>, Observed) {
 }
 
 fn attach(app: &mut Conversation, recorder: Box<dyn Capture>) {
-    let (_, segments) = mpsc::sync_channel(4);
     app.voice.epoch += 1;
     app.voice.session = Some(Session {
         epoch: app.voice.epoch,
         operation: 0,
         target: app.voice_target(),
         recorder: Some(recorder),
-        state: Arc::default(),
-        level: Arc::default(),
-        segments,
+        audio: capture::channel().1,
         stopping: false,
         stage: None,
         insert: Some("cancelled voice text".into()),

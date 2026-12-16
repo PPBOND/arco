@@ -101,9 +101,9 @@ pub fn remember(
 ) -> Value {
     let mut all = prefs["agentOptions"].clone();
     object(&mut all);
-    if !option.choices.iter().any(|choice| choice.value == value) {
+    let Some(selected) = option.choices.iter().find(|choice| choice.value == value) else {
         return all;
-    }
+    };
     let memory = object(&mut all).entry(agent).or_insert_with(|| json!({}));
     object(memory);
     let is_default = option.category != ConfigCategory::Mode && Some(value) == default;
@@ -111,7 +111,7 @@ pub fn remember(
     if option.category == ConfigCategory::Model {
         set(memory, "model", next);
     }
-    let project = project_key(cwd);
+
     if option.category == ConfigCategory::ThoughtLevel && !active_model.is_empty() {
         let models = object(memory).entry("byModel").or_insert_with(|| json!({}));
         let options = object(models)
@@ -121,11 +121,8 @@ pub fn remember(
         if options.as_object().is_some_and(Map::is_empty) {
             object(models).remove(active_model);
         }
-    } else if option
-        .choices
-        .iter()
-        .any(|choice| choice.value == value && choice.danger)
-    {
+    } else if selected.danger {
+        let project = project_key(cwd);
         let generic = object(memory).entry("options").or_insert_with(|| json!({}));
         set(generic, &option.id, None);
         if prefs["bypassMemoryScope"] == "global" {
@@ -144,21 +141,26 @@ pub fn remember(
             }
         }
     } else {
-        let danger = object(memory).entry("danger").or_insert_with(|| json!({}));
-        set(danger, &option.id, None);
-        if let Some(project) = project
-            && let Some(projects) = memory.get_mut("dangerByProject")
-            && let Some(options) = projects.get_mut(&project)
-        {
-            set(options, &option.id, None);
-            if options.as_object().is_some_and(Map::is_empty) {
-                object(projects).remove(&project);
-            }
-        }
+        clear_danger(memory, cwd, &option.id);
         let generic = object(memory).entry("options").or_insert_with(|| json!({}));
         set(generic, &option.id, next);
     }
     all
+}
+
+fn clear_danger(memory: &mut Value, cwd: &str, id: &str) {
+    let project = project_key(cwd);
+    let danger = object(memory).entry("danger").or_insert_with(|| json!({}));
+    set(danger, id, None);
+    if let Some(project) = project
+        && let Some(projects) = memory.get_mut("dangerByProject")
+        && let Some(options) = projects.get_mut(&project)
+    {
+        set(options, id, None);
+        if options.as_object().is_some_and(Map::is_empty) {
+            object(projects).remove(&project);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -301,78 +303,18 @@ impl Draft {
         let mut accepted_model = false;
         match self.stage {
             Stage::Defaults | Stage::Failed => {
-                self.defaults = options
-                    .iter()
-                    .map(|option| (option.id.clone(), option.current_value.clone()))
-                    .collect();
-                self.selected.extend(saved(prefs, agent, cwd, options));
-                if options.iter().any(|option| {
-                    option.category == ConfigCategory::Model
-                        && self
-                            .selected
-                            .get(&option.id)
-                            .is_some_and(|value| value != &option.current_value)
-                }) {
-                    self.stage = Stage::Model;
-                    accepted = Accepted::LoadModel;
-                } else {
-                    self.stage = Stage::Ready;
-                }
+                accepted = self.load_defaults(prefs, agent, cwd, options);
             }
             Stage::Model => {
-                let rejected = needs_session
-                    || options
-                        .iter()
-                        .find(|option| option.category == ConfigCategory::Model)
-                        .is_none_or(|option| {
-                            self.selected.get(&option.id) != Some(&option.current_value)
-                        });
-                if rejected {
-                    self.failed(options);
-                    accepted = Accepted::ModelUnavailable;
-                } else {
+                if self.confirm_model(prefs, agent, cwd, options, needs_session) {
                     accepted_model = true;
-                    let confirmed = options
-                        .iter()
-                        .find(|option| option.category == ConfigCategory::Model)
-                        .map(|option| option.current_value.as_str());
-                    let remembered = saved_for_model(prefs, agent, cwd, options, confirmed);
-                    for option in options
-                        .iter()
-                        .filter(|option| option.category != ConfigCategory::Model)
-                    {
-                        self.defaults
-                            .insert(option.id.clone(), option.current_value.clone());
-                        if option.category == ConfigCategory::ThoughtLevel {
-                            self.selected.remove(&option.id);
-                            if let Some(value) = remembered.get(&option.id) {
-                                self.selected.insert(option.id.clone(), value.clone());
-                            }
-                        }
-                    }
-                }
-                if !rejected {
-                    self.stage = Stage::Ready;
+                } else {
+                    accepted = Accepted::ModelUnavailable;
                 }
             }
             Stage::Ready | Stage::Unavailable | Stage::DefaultAccepted => {}
         }
-        {
-            let by_id: HashMap<_, _> = options
-                .iter()
-                .map(|option| (option.id.as_str(), option))
-                .collect();
-            self.selected.retain(|id, value| {
-                by_id.get(id.as_str()).is_some_and(|option| {
-                    option.choices.iter().any(|choice| &choice.value == value)
-                })
-            });
-        }
-        for option in options.iter_mut() {
-            if let Some(value) = self.selected.get(&option.id) {
-                option.current_value = value.clone();
-            }
-        }
+        self.apply_selected(options);
         if !self.loading_model()
             && !matches!(self.stage, Stage::DefaultAccepted)
             && !accepted_model
@@ -399,6 +341,92 @@ impl Draft {
             }
         }
         accepted
+    }
+
+    fn load_defaults(
+        &mut self,
+        prefs: &Value,
+        agent: &str,
+        cwd: &str,
+        options: &[ConfigOption],
+    ) -> Accepted {
+        self.defaults = options
+            .iter()
+            .map(|option| (option.id.clone(), option.current_value.clone()))
+            .collect();
+        self.selected.extend(saved(prefs, agent, cwd, options));
+        if options.iter().any(|option| {
+            option.category == ConfigCategory::Model
+                && self
+                    .selected
+                    .get(&option.id)
+                    .is_some_and(|value| value != &option.current_value)
+        }) {
+            self.stage = Stage::Model;
+            Accepted::LoadModel
+        } else {
+            self.stage = Stage::Ready;
+            Accepted::Ready
+        }
+    }
+
+    fn confirm_model(
+        &mut self,
+        prefs: &Value,
+        agent: &str,
+        cwd: &str,
+        options: &mut [ConfigOption],
+        needs_session: bool,
+    ) -> bool {
+        let model = options
+            .iter()
+            .find(|option| option.category == ConfigCategory::Model);
+        if needs_session
+            || model
+                .is_none_or(|option| self.selected.get(&option.id) != Some(&option.current_value))
+        {
+            self.failed(options);
+            return false;
+        }
+        let confirmed = model.map(|option| option.current_value.as_str());
+        let remembered = saved_for_model(prefs, agent, cwd, options, confirmed);
+        for option in options
+            .iter()
+            .filter(|option| option.category != ConfigCategory::Model)
+        {
+            self.defaults
+                .insert(option.id.clone(), option.current_value.clone());
+            if option.category == ConfigCategory::ThoughtLevel {
+                self.selected.remove(&option.id);
+                if let Some(value) = remembered.get(&option.id) {
+                    self.selected.insert(option.id.clone(), value.clone());
+                }
+            }
+        }
+        self.stage = Stage::Ready;
+        true
+    }
+
+    fn apply_selected(&mut self, options: &mut [ConfigOption]) {
+        if self.selected.is_empty() {
+            return;
+        }
+        {
+            let by_id: HashMap<_, _> = options
+                .iter()
+                .map(|option| (option.id.as_str(), option))
+                .collect();
+            self.selected.retain(|id, value| {
+                by_id.get(id.as_str()).is_some_and(|option| {
+                    option.choices.iter().any(|choice| &choice.value == value)
+                })
+            });
+        }
+        for option in options.iter_mut() {
+            if let Some(value) = self.selected.get(&option.id) {
+                option.current_value.clone_from(value);
+            }
+        }
     }
     pub fn change(&mut self, option: &ConfigOption, value: &str, options: &[ConfigOption]) {
         if !option.choices.iter().any(|choice| choice.value == value) {
@@ -430,283 +458,6 @@ impl Draft {
     }
 }
 
+#[path = "options/tests.rs"]
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use arco_proto::ConfigChoice;
-    fn option(id: &str, category: ConfigCategory, current: &str, choices: &[&str]) -> ConfigOption {
-        ConfigOption {
-            id: id.into(),
-            name: id.into(),
-            description: None,
-            category,
-            current_value: current.into(),
-            choices: choices
-                .iter()
-                .map(|value| ConfigChoice {
-                    value: (*value).into(),
-                    name: (*value).into(),
-                    description: None,
-                    group: None,
-                    danger: *value == "bypass",
-                })
-                .collect(),
-        }
-    }
-    #[test]
-    fn bypass_memory_stays_in_its_original_project_and_safe_choice_clears_it() {
-        let mode = option("mode", ConfigCategory::Mode, "safe", &["safe", "bypass"]);
-        let mut prefs = json!({});
-        prefs["agentOptions"] = remember(
-            &prefs,
-            "agent",
-            r"C:\Work\",
-            &mode,
-            "bypass",
-            Some("safe"),
-            "",
-        );
-        assert_eq!(
-            saved(&prefs, "agent", r"\\?\c:\work", std::slice::from_ref(&mode))["mode"],
-            "bypass"
-        );
-        assert!(saved(&prefs, "agent", r"C:\Other", std::slice::from_ref(&mode)).is_empty());
-        prefs["agentOptions"] =
-            remember(&prefs, "agent", r"C:\Work", &mode, "safe", Some("safe"), "");
-        assert!(saved(&prefs, "agent", r"C:\Work", &[mode]).is_empty());
-    }
-    #[test]
-    fn initial_option_failure_is_retryable_and_requires_explicit_native_defaults() {
-        let mut options = vec![option(
-            "mode",
-            ConfigCategory::Mode,
-            "bypass",
-            &["safe", "bypass"],
-        )];
-        let mut draft = Draft::default();
-        draft.begin("agent", "C:/missing", None, false);
-        draft.selected.insert("mode".into(), "bypass".into());
-        draft.failed_with(&mut options, "Directory does not exist".into());
-        assert_eq!(draft.failure(), Some("Directory does not exist"));
-        assert!(!draft.unavailable());
-        assert!(!draft.fetching());
-        assert!(draft.loading());
-        assert!(draft.submitted(&options).is_empty());
-        draft.use_default();
-        assert!(!draft.loading());
-        assert!(draft.failure().is_none());
-        assert!(draft.submitted(&options).is_empty());
-        assert!(draft.selected.is_empty());
-    }
-    #[test]
-    fn retry_clears_a_load_failure_but_still_confirms_a_remembered_model() {
-        let mut draft = Draft::default();
-        draft.begin("agent", "", None, false);
-        draft.failed_with(&mut [], "Request timed out".into());
-        draft.prepare();
-        assert!(draft.fetching());
-        assert!(draft.failure().is_none());
-        let prefs = json!({"agentOptions":{"agent":{"model":"b"}}});
-        let mut options = vec![option("model", ConfigCategory::Model, "a", &["a", "b"])];
-        assert!(matches!(
-            draft.accept(&prefs, "agent", "", &mut options, false),
-            Accepted::LoadModel
-        ));
-        assert!(draft.loading_model());
-        assert!(draft.loading());
-        assert!(draft.submitted(&options).is_empty());
-        options[0].current_value = "b".into();
-        assert!(matches!(
-            draft.accept(&prefs, "agent", "", &mut options, false),
-            Accepted::Ready
-        ));
-        assert!(!draft.loading());
-        assert_eq!(draft.submitted(&options)["model"], "b");
-    }
-    #[test]
-    fn a_model_change_restores_only_that_models_valid_thinking_choice() {
-        let prefs =
-            json!({"agentOptions":{"agent":{"model":"b","byModel":{"b":{"thought":"high"}}}}});
-        let mut options = vec![
-            option("model", ConfigCategory::Model, "a", &["a", "b"]),
-            option("thought", ConfigCategory::ThoughtLevel, "low", &["low"]),
-        ];
-        let mut draft = Draft::default();
-        draft.begin("agent", r"C:\Work", None, false);
-        assert!(matches!(
-            draft.accept(&prefs, "agent", r"C:\Work", &mut options, false),
-            Accepted::LoadModel
-        ));
-        assert_eq!(
-            draft.model_request(&options),
-            BTreeMap::from([("model".into(), "b".into())])
-        );
-        options[0].current_value = "b".into();
-        options[1] = option(
-            "thought",
-            ConfigCategory::ThoughtLevel,
-            "medium",
-            &["medium", "high"],
-        );
-        assert!(matches!(
-            draft.accept(&prefs, "agent", r"C:\Work", &mut options, false),
-            Accepted::Ready
-        ));
-        assert_eq!(
-            draft.submitted(&options),
-            BTreeMap::from([
-                ("model".into(), "b".into()),
-                ("thought".into(), "high".into())
-            ])
-        );
-    }
-
-    #[test]
-    fn a_confirmed_models_speed_default_does_not_swallow_an_explicit_standard_choice() {
-        let mut options = vec![
-            option("model", ConfigCategory::Model, "a", &["a", "b"]),
-            option(
-                "serviceTier",
-                ConfigCategory::Other,
-                "default",
-                &["default", "priority"],
-            ),
-        ];
-        let mut draft = Draft::default();
-        draft.begin("agent", "", None, false);
-        draft.accept(&json!({}), "agent", "", &mut options, false);
-        draft.change(&options[0], "b", &options);
-        options[0].current_value = "b".into();
-        options[1].current_value = "priority".into();
-        draft.accept(&json!({}), "agent", "", &mut options, false);
-        assert_eq!(draft.default_value("serviceTier"), Some("priority"));
-        assert!(!draft.submitted(&options).contains_key("serviceTier"));
-        draft.change(&options[1], "default", &options);
-        options[1].current_value = "default".into();
-        assert_eq!(draft.submitted(&options)["serviceTier"], "default");
-        assert_eq!(options.len(), 2);
-    }
-    #[test]
-    fn an_untouched_or_rejected_model_never_adds_native_overrides() {
-        let mut options = vec![option("model", ConfigCategory::Model, "a", &["a", "b"])];
-        let mut draft = Draft::default();
-        draft.begin("agent", "", None, false);
-        draft.accept(&json!({}), "agent", "", &mut options, false);
-        assert!(draft.submitted(&options).is_empty());
-        draft.change(&options[0], "b", &options);
-        assert!(matches!(
-            draft.accept(&json!({}), "agent", "", &mut options, false),
-            Accepted::ModelUnavailable
-        ));
-        assert!(draft.submitted(&options).is_empty());
-    }
-    #[test]
-    fn a_missing_saved_model_requires_an_explicit_native_default_choice() {
-        let mut options = vec![option("model", ConfigCategory::Model, "a", &["a"])];
-        let prefs = json!({"agentOptions":{"agent":{"model":"gone"}}});
-        let mut draft = Draft::default();
-        draft.begin("agent", "", None, false);
-        assert!(matches!(
-            draft.accept(&prefs, "agent", "", &mut options, false),
-            Accepted::ModelUnavailable
-        ));
-        assert!(draft.loading());
-        draft.use_default();
-        assert!(!draft.loading());
-        assert!(draft.submitted(&options).is_empty());
-    }
-    #[test]
-    fn unconfirmed_remembered_models_stay_blocked_until_the_default_is_accepted() {
-        let prefs = json!({"agentOptions":{"agent":{"model":"b"}}});
-        for response in 0..3 {
-            let mut options = vec![option("model", ConfigCategory::Model, "a", &["a", "b"])];
-            let mut draft = Draft::default();
-            draft.begin("agent", "", None, false);
-            assert!(matches!(
-                draft.accept(&prefs, "agent", "", &mut options, false),
-                Accepted::LoadModel
-            ));
-            match response {
-                0 => draft.failed(&mut options),
-                1 => {
-                    options.clear();
-                    assert!(matches!(
-                        draft.accept(&prefs, "agent", "", &mut options, false),
-                        Accepted::ModelUnavailable
-                    ));
-                }
-                _ => {
-                    options[0].current_value = "b".into();
-                    assert!(matches!(
-                        draft.accept(&prefs, "agent", "", &mut options, true),
-                        Accepted::ModelUnavailable
-                    ));
-                }
-            }
-            assert!(draft.unavailable());
-            assert!(draft.loading());
-            draft.use_default();
-            assert!(draft.submitted(&options).is_empty());
-        }
-    }
-    #[test]
-    fn an_unprepared_explicit_model_never_silently_falls_back() {
-        let mut options = vec![option("model", ConfigCategory::Model, "a", &["a", "b"])];
-        let mut draft = Draft::default();
-        draft.begin("agent", "", None, false);
-        draft.accept(&json!({}), "agent", "", &mut options, false);
-        draft.change(&options[0], "b", &options);
-        options[0].current_value = "b".into();
-        assert!(matches!(
-            draft.accept(&json!({}), "agent", "", &mut options, true),
-            Accepted::ModelUnavailable
-        ));
-        assert!(draft.loading());
-        assert!(draft.unavailable());
-        assert!(draft.submitted(&options).is_empty());
-    }
-    #[test]
-    fn a_confirmed_model_uses_its_own_thinking_memory() {
-        let prefs = json!({"agentOptions":{"agent":{"model":"b","byModel":{"b":{"thought":"high"},"c":{"thought":"low"}}}}});
-        let mut options = vec![
-            option("model", ConfigCategory::Model, "b", &["b", "c"]),
-            option(
-                "thought",
-                ConfigCategory::ThoughtLevel,
-                "medium",
-                &["medium", "high", "low"],
-            ),
-        ];
-        let mut draft = Draft::default();
-        draft.begin("agent", "", None, false);
-        draft.accept(&prefs, "agent", "", &mut options, false);
-        draft.change(&options[0], "c", &options);
-        options[0].current_value = "c".into();
-        options[1].current_value = "medium".into();
-        draft.accept(&prefs, "agent", "", &mut options, false);
-        assert_eq!(draft.selected["thought"], "low");
-    }
-    #[test]
-    fn changing_memory_scope_or_agent_version_discards_old_overrides() {
-        let mode = option("mode", ConfigCategory::Mode, "safe", &["safe", "bypass"]);
-        let mut prefs = json!({"bypassMemoryScope":"global","agentOptions":{"agent":{"danger":{"mode":"bypass"}}}});
-        let mut draft = Draft::default();
-        let mut options = vec![mode.clone()];
-        draft.begin("agent", r"C:\Work", Some("1"), true);
-        draft.accept(&prefs, "agent", r"C:\Work", &mut options, false);
-        assert_eq!(draft.selected["mode"], "bypass");
-        prefs["bypassMemoryScope"] = json!("project");
-        assert!(draft.begin("agent", r"C:\Work", Some("1"), false));
-        options = vec![mode.clone()];
-        draft.accept(&prefs, "agent", r"C:\Work", &mut options, false);
-        assert!(draft.submitted(&options).is_empty());
-        prefs["bypassMemoryScope"] = json!("global");
-        draft.begin("agent", r"C:\Work", Some("1"), true);
-        options = vec![mode];
-        draft.accept(&prefs, "agent", r"C:\Work", &mut options, false);
-        assert_eq!(draft.selected["mode"], "bypass");
-        assert!(draft.begin("agent", r"C:\Work", Some("2"), true));
-        assert!(draft.selected.is_empty());
-        assert!(draft.loading());
-    }
-}
+mod tests;

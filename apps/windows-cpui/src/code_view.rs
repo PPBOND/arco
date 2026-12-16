@@ -415,6 +415,31 @@ mod tests {
     fn source_syntax_keeps_multiline_comments_and_copy_uses_original_utf8_offsets() {
         let mut code = CodeView::default();
         code.source("/* comment\ncontinues */\nlet value = 42;\n", "rust");
+        verify_source_tokens(&mut code);
+        code.source.finish();
+        if crate::workspace::spare_cores() {
+            let row = code.source.rows[1].as_deref().unwrap();
+            assert!(row.iter().any(|run| run.role == Some(1)));
+        }
+        let widths = widest(["ab", "abcd", "中文", "abc\tx", "abc"].into_iter());
+        assert_eq!(widths, ["中文", "abc\tx", "abcd"]);
+        let range = cpui::SelectionRange {
+            start: cpui::SelectionPoint {
+                order: [0, 0, 0],
+                byte: 3,
+            },
+            end: cpui::SelectionPoint {
+                order: [2, 0, 0],
+                byte: 6,
+            },
+        };
+        assert_eq!(
+            copy(["中文 alpha", "", "尾行 rest"], range),
+            "文 alpha\n\n尾行"
+        );
+    }
+
+    fn verify_source_tokens(code: &mut crate::code_view::CodeView) {
         assert!(
             code.source.rows[1]
                 .as_ref()
@@ -466,26 +491,5 @@ mod tests {
                 .all(|run| run.role != Some(1))
         );
         code.source(&commented.join("\n"), "rust");
-        code.source.finish();
-        if crate::workspace::spare_cores() {
-            let row = code.source.rows[1].as_deref().unwrap();
-            assert!(row.iter().any(|run| run.role == Some(1)));
-        }
-        let widths = widest(["ab", "abcd", "中文", "abc\tx", "abc"].into_iter());
-        assert_eq!(widths, ["中文", "abc\tx", "abcd"]);
-        let range = cpui::SelectionRange {
-            start: cpui::SelectionPoint {
-                order: [0, 0, 0],
-                byte: 3,
-            },
-            end: cpui::SelectionPoint {
-                order: [2, 0, 0],
-                byte: 6,
-            },
-        };
-        assert_eq!(
-            copy(["中文 alpha", "", "尾行 rest"], range),
-            "文 alpha\n\n尾行"
-        );
     }
 }

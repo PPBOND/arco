@@ -1,0 +1,273 @@
+use super::{
+    ContentBlock, Conversation, Key, Pending, ThreadStatus, Ui, assets, composer_style, json,
+    pick_attachment_files, picked_attachment_files,
+};
+
+mod editor;
+mod toolbar;
+
+/// Own the draft and any user actions for one draw. Restore the body and
+/// attachments before dispatching a send, even when focus changed mid-frame.
+#[derive(Default)]
+struct ComposerFrame {
+    selected: String,
+    draft: String,
+    attachments: Vec<ContentBlock>,
+    composer_input: Option<cpui::Response>,
+    draft_changed: bool,
+    image_added: bool,
+    remove_attachment: Option<usize>,
+    remove_review: Option<String>,
+    preview: Option<crate::document::Picture>,
+    send: bool,
+    send_mode: Option<String>,
+    stop: bool,
+    creating: bool,
+    can_send: bool,
+    switching: bool,
+    can_cancel: bool,
+}
+
+mod layout;
+impl Conversation {
+    pub(crate) fn composer(&mut self, ui: &mut Ui<'_>, inset: f32) {
+        if self.read_only_thread().is_some() {
+            self.read_only_footer(ui, inset);
+            return;
+        }
+        let owner = (
+            self.generation,
+            self.selected.as_str(),
+            self.product.agent.as_str(),
+            self.product.cwd.as_str(),
+        );
+        let height =
+            (self.conversation_height(ui) - 48. - if self.product.finder.open { 36. } else { 0. })
+                .max(32.);
+        // Finish hashing before the closure borrows the conversation mutably.
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut key = DefaultHasher::new();
+        owner.hash(&mut key);
+        ui.key(("composer", key.finish()), |ui| {
+            ui.scroll()
+                .w_fill()
+                .max_h(height)
+                .stick_to_end()
+                .children(|ui| self.composer_inner(ui, inset, height));
+        });
+    }
+    fn composer_inner(&mut self, ui: &mut Ui<'_>, inset: f32, height: f32) {
+        let selected = self.selected.clone();
+        // The first message of a conversation waiting for its new worktree is sent as it was
+        // when the user sent it, so the card stays as it is until then.
+        let creating = selected.is_empty() && self.product.worktrees.draft.creating;
+        self.composer_notices(ui, inset, &selected, creating);
+        // File picks and continuation controls read or edit the stored draft above.
+        let draft = self.drafts.remove(&selected).unwrap_or_default();
+        let can_send = self.composer_enabled();
+        let attachments = self.product.composer.attachments.take_for_view(&selected);
+        let destination = self.product.continuity.routes.get(&selected);
+        let switching = destination.is_some();
+        let can_cancel = switching
+            && !self.product.pending_sends.contains(&selected)
+            && !self
+                .product
+                .pending
+                .values()
+                .any(|p| matches!(p,Pending::RoutePreview(id,_) if id==&selected));
+        let mut frame = ComposerFrame {
+            selected,
+            draft,
+            attachments,
+            creating,
+            can_send,
+            switching,
+            can_cancel,
+            ..Default::default()
+        };
+        let rows = layout::max_rows(ui, height, !frame.attachments.is_empty());
+        self.composer_tray(ui, inset, rows, &mut frame);
+        self.commit_composer(ui, frame);
+    }
+
+    fn composer_tray(&mut self, ui: &mut Ui<'_>, inset: f32, rows: u32, frame: &mut ComposerFrame) {
+        let theme = ui.theme();
+        #[cfg(windows)]
+        let bottom = if self.ssh.footer == crate::ssh::Footer::Below {
+            4
+        } else {
+            8
+        };
+        #[cfg(not(windows))]
+        let bottom = 8;
+        // An opaque tray avoids blending or repainting a shadow on each keystroke.
+        // Release both side insets when the compact Plan switch needs the last two pixels.
+        let tray_width = ui.available_width() - 2. * inset;
+        let compact_usage =
+            tray_width < 540. * theme.text_scale && self.product.usage.output_speed.is_some();
+        let tray_padding = if tray_width < 360. { 0 } else { 1 };
+        let tray = theme
+            .background
+            .mix(theme.foreground, if theme.is_dark() { 0.05 } else { 0.035 });
+        let edge = if ui.files_hovering() && !frame.creating {
+            theme.accent
+        } else {
+            theme.border_strong
+        };
+        ui.column()
+            .w_fill()
+            .mx(inset)
+            .mt(if self.product.queue.is_empty() { 12 } else { 6 })
+            .mb(bottom)
+            .bg(tray)
+            .py(1)
+            .px(tray_padding)
+            .rounded(18)
+            .gap(0)
+            .children(|ui| {
+                let (_, card) = ui
+                    .column()
+                    .w_fill()
+                    .disabled(frame.creating)
+                    .border(1, edge)
+                    .rounded(16)
+                    .bg(theme.surface)
+                    .gap(0)
+                    .children_with_response(|ui| {
+                        self.composer_card(ui, frame, rows);
+                    });
+                // Child controls handle their own hits. The card receives only the empty
+                // space around the editor, including padding below a single line.
+                if card.clicked()
+                    && !frame.creating
+                    && let Some(input) = frame.composer_input
+                {
+                    ui.focus(&input);
+                    self.product.composer.focused = true;
+                }
+                self.tray_footer(ui, frame.selected.is_empty(), compact_usage);
+            });
+    }
+
+    fn tray_footer(&mut self, ui: &mut Ui<'_>, new_thread: bool, compact_usage: bool) {
+        // Keep the project icon aligned with Add and center full-size controls vertically.
+        ui.row()
+            .w_fill()
+            .min_h(layout::FOOTER_MIN_HEIGHT)
+            .px(8)
+            .gap(if compact_usage { 4 } else { 12 })
+            .items_center()
+            .children(|ui| {
+                self.place_controls(ui, new_thread);
+                self.usage_footer(ui);
+                if !new_thread {
+                    self.usage_button(ui, compact_usage);
+                }
+            });
+    }
+    fn composer_card(&mut self, ui: &mut Ui<'_>, frame: &mut ComposerFrame, rows: u32) {
+        let has_replies = self
+            .product
+            .composer
+            .replies
+            .get(&frame.selected)
+            .is_some_and(|replies| !replies.is_empty());
+        if has_replies {
+            ui.column()
+                .w_fill()
+                .px(12)
+                .pt(12)
+                .children(|ui| self.composer_replies(ui, &frame.selected));
+        }
+        let (has_reviews, removed) = self.review_notes(ui, &frame.selected);
+        frame.remove_review = removed;
+        self.show_attachments(ui, frame);
+        let (has_text, side_command) = self.draft_editor(ui, frame, rows);
+        let has_content = has_text || !frame.attachments.is_empty() || has_reviews || has_replies;
+        self.composer_toolbar(ui, frame, has_content, side_command);
+    }
+
+    fn commit_composer(&mut self, ui: &mut Ui<'_>, frame: ComposerFrame) {
+        let ComposerFrame {
+            selected,
+            draft,
+            mut attachments,
+            mut draft_changed,
+            remove_review,
+            image_added,
+            remove_attachment,
+            preview,
+            send,
+            send_mode,
+            stop,
+            creating,
+            switching,
+            ..
+        } = frame;
+        draft_changed |= remove_review.is_some() || remove_attachment.is_some();
+        if let Some(id) = remove_review
+            && let Some(notes) = self.product.composer.reviews.get_mut(&selected)
+        {
+            notes.retain(|note| note.id() != id);
+        }
+        if let Some(index) = remove_attachment {
+            attachments.remove(index);
+        }
+        if let Some(picture) = preview {
+            self.viewer
+                .open(ui, std::rc::Rc::new(std::cell::RefCell::new(picture)));
+        }
+        self.product.composer.attachments.restore_view(
+            &selected,
+            attachments,
+            image_added || remove_attachment.is_some(),
+        );
+        if draft_changed
+            && !send
+            && !creating
+            && !draft.trim().is_empty()
+            && !draft.trim_start().starts_with(['/', '@'])
+            && !self.product.completions.completing()
+            && !switching
+            && selected == self.selected
+        {
+            self.warm_typed_draft();
+        }
+        if !draft_changed && !send && !stop && self.product.continuity.routes.is_empty() {
+            self.drafts.insert(selected, draft);
+            return;
+        }
+        self.drafts.insert(selected.clone(), draft);
+        if draft_changed {
+            self.mark_draft(&selected);
+        }
+        self.composer_actions(&selected, send, send_mode, stop);
+    }
+
+    fn composer_actions(
+        &mut self,
+        selected: &str,
+        send: bool,
+        send_mode: Option<String>,
+        stop: bool,
+    ) {
+        // Dispatch only after the draft and attachments have returned to their owner.
+        if selected == self.selected
+            && (send
+                || self
+                    .product
+                    .continuity
+                    .routes
+                    .get(selected)
+                    .is_some_and(|route| route.approved))
+        {
+            self.send_draft_mode(send_mode);
+        }
+        if let Some(route) = self.product.continuity.routes.get_mut(selected) {
+            route.approved = false;
+        }
+        if stop {
+            self.action("threads.interrupt", json!({"threadId":self.selected}));
+        }
+    }
+}

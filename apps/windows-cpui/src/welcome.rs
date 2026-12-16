@@ -106,39 +106,7 @@ fn tile(
     ui.column().w_fill().children(|ui| {
         ui.action_row(label, None, |ui, r| {
             let over = r.hovered() || r.focused();
-            let surface = t.background.mix(
-                tint,
-                if over {
-                    0.085
-                } else if t.is_dark() {
-                    0.043
-                } else {
-                    0.021
-                },
-            );
-            let border = if over {
-                tint.alpha(0.54)
-            } else {
-                t.foreground.alpha(0.12)
-            };
-            let leading = |ui: &mut Ui<'_>| {
-                ui.column()
-                    .size(32, 32)
-                    .rounded(10)
-                    .center()
-                    .bg(tint.alpha(if t.is_dark() { 0.16 } else { 0.10 }))
-                    .children(|ui| {
-                        let image = assets::icon_color_at(ui, icon, false, tint, 18.);
-                        ui.image(&image).size(18, 18);
-                    });
-            };
-            let caption = |ui: &mut Ui<'_>| {
-                ui.text(label)
-                    .w_fill()
-                    .font_medium()
-                    .text_size(14.)
-                    .truncate();
-            };
+            let (surface, border) = tile_colors(t, tint, over);
             if compact {
                 ui.row()
                     .w_fill()
@@ -150,8 +118,8 @@ fn tile(
                     .bg(surface)
                     .border(1, border)
                     .children(|ui| {
-                        leading(ui);
-                        caption(ui);
+                        tile_icon(ui, icon, tint, t.is_dark());
+                        tile_text(ui, label);
                         if search {
                             ui.kbd(cpui::Shortcut::command('k'));
                         }
@@ -168,22 +136,62 @@ fn tile(
                     .border(1, border)
                     .children(|ui| {
                         ui.row().w_fill().items_center().children(|ui| {
-                            leading(ui);
+                            tile_icon(ui, icon, tint, t.is_dark());
                             ui.spacer();
-                            if search {
-                                ui.kbd(cpui::Shortcut::command('k'));
-                            } else if over {
-                                let mark =
-                                    assets::icon_color_at(ui, "arrow-right", false, tint, 15.);
-                                ui.image(&mark).size(15, 15);
-                            }
+                            tile_hint(ui, search, over, tint);
                         });
-                        caption(ui);
+                        tile_text(ui, label);
                     });
             }
         })
         .clicked()
     })
+}
+
+fn tile_colors(t: cpui::Theme, tint: Color, over: bool) -> (Color, Color) {
+    let surface = t.background.mix(
+        tint,
+        if over {
+            0.085
+        } else if t.is_dark() {
+            0.043
+        } else {
+            0.021
+        },
+    );
+    let border = if over {
+        tint.alpha(0.54)
+    } else {
+        t.foreground.alpha(0.12)
+    };
+    (surface, border)
+}
+
+fn tile_hint(ui: &mut Ui<'_>, search: bool, over: bool, tint: Color) {
+    if search {
+        ui.kbd(cpui::Shortcut::command('k'));
+    } else if over {
+        let mark = assets::icon_color_at(ui, "arrow-right", false, tint, 15.);
+        ui.image(&mark).size(15, 15);
+    }
+}
+fn tile_icon(ui: &mut Ui<'_>, icon: &str, tint: Color, dark: bool) {
+    ui.column()
+        .size(32, 32)
+        .rounded(10)
+        .center()
+        .bg(tint.alpha(if dark { 0.16 } else { 0.10 }))
+        .children(|ui| {
+            let image = assets::icon_color_at(ui, icon, false, tint, 18.);
+            ui.image(&image).size(18, 18);
+        });
+}
+fn tile_text(ui: &mut Ui<'_>, label: &str) {
+    ui.text(label)
+        .w_fill()
+        .font_medium()
+        .text_size(14.)
+        .truncate();
 }
 
 impl Conversation {
@@ -216,9 +224,58 @@ impl Conversation {
     }
 
     pub(crate) fn welcome(&mut self, ui: &mut Ui<'_>) {
+        let recent = self.recent_threads();
+        let lang = assets::language(&self.product.prefs);
+        let (title, heading, _) = words(lang, !recent.is_empty());
+        let width = (ui.available_width() - 48.).clamp(160., 540.);
+        let compact = width < 432.;
+        let height = ui.window_size().1;
+        let short = height < 560.;
+        let mut actions = (false, false, false);
+        let mut chosen = None;
+        ui.column().fill().center().px(12).children(|ui| {
+            ui.column()
+                .w(width)
+                .gap(if short { 14 } else { 24 })
+                .children(|ui| {
+                    ui.column().w_fill().gap(2).items_center().children(|ui| {
+                        masthead(ui, short || width < 360.);
+                        ui.text(title)
+                            .font_semibold()
+                            .text_size(if short { 21. } else { 26. });
+                    });
+                    actions = Self::welcome_tiles(ui, compact);
+                    if !self.status.is_empty() {
+                        ui.text(&self.status)
+                            .w_fill()
+                            .text_sm()
+                            .muted()
+                            .selectable();
+                    }
+                    if !recent.is_empty() && height >= 430. {
+                        chosen = self.recent_list(ui, &recent, short, compact, heading);
+                    }
+                });
+        });
+        let (create, project, search) = actions;
+        if create {
+            self.new_thread(None);
+        } else if project {
+            #[cfg(windows)]
+            self.choose_project(ui, "sidebar-add-project");
+            #[cfg(not(windows))]
+            ui.show_file_dialog("sidebar-add-project", cpui::FileDialog::open_folder());
+        } else if search {
+            ui.open_dialog("search");
+        } else if let Some(id) = chosen {
+            self.open(id);
+        }
+    }
+
+    fn recent_threads(&self) -> Vec<&arco_proto::ThreadSummary> {
         // Reuse filtered, visible rows. Keep one entry per logical conversation.
         let mut recent = Vec::with_capacity(4);
-        for row in self.product.sidebar.iter().take(128) {
+        for row in self.product.sidebar.rows.iter().take(128) {
             let Row::Thread(t, 0, ..) = row else { continue };
             if t.archived
                 || t.internal
@@ -235,154 +292,138 @@ impl Conversation {
                 recent.truncate(3);
             }
         }
-        let lang = assets::language(&self.product.prefs);
-        let (title, heading, _) = words(lang, !recent.is_empty());
-        let width = (ui.available_width() - 48.).clamp(160., 540.);
-        let compact = width < 432.;
-        let height = ui.window_size().1;
-        let short = height < 560.;
+        recent
+    }
+
+    fn welcome_tiles(ui: &mut Ui<'_>, compact: bool) -> (bool, bool, bool) {
         let mut create = false;
         let mut project = false;
         let mut search = false;
+        let actions = |ui: &mut Ui<'_>| {
+            create = tile(
+                ui,
+                assets::t("sidebar.newThread"),
+                "square-pen",
+                Color::hex(0x3266dc),
+                compact,
+                false,
+            );
+            project = tile(
+                ui,
+                assets::t("sidebar.addProject"),
+                "folder-plus",
+                Color::hex(0x0c9181),
+                compact,
+                false,
+            );
+            search = tile(
+                ui,
+                assets::t("sidebar.search"),
+                "search",
+                Color::hex(0x8054d4),
+                compact,
+                true,
+            );
+        };
+        if compact {
+            ui.column().w_fill().gap(8).children(actions);
+        } else {
+            ui.row().w_fill().gap(12).children(actions);
+        }
+        (create, project, search)
+    }
+
+    fn recent_list(
+        &self,
+        ui: &mut Ui<'_>,
+        recent: &[&arco_proto::ThreadSummary],
+        short: bool,
+        compact: bool,
+        heading: &str,
+    ) -> Option<String> {
         let mut chosen = None;
         let t = ui.theme();
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as i64;
-        ui.column().fill().center().px(12).children(|ui| {
-            ui.column()
-                .w(width)
-                .gap(if short { 14 } else { 24 })
-                .children(|ui| {
-                    ui.column().w_fill().gap(2).items_center().children(|ui| {
-                        masthead(ui, short || width < 360.);
-                        ui.text(title)
-                            .font_semibold()
-                            .text_size(if short { 21. } else { 26. });
-                    });
-                    let actions = |ui: &mut Ui<'_>| {
-                        create = tile(
-                            ui,
-                            assets::t("sidebar.newThread"),
-                            "square-pen",
-                            Color::hex(0x3266dc),
-                            compact,
-                            false,
-                        );
-                        project = tile(
-                            ui,
-                            assets::t("sidebar.addProject"),
-                            "folder-plus",
-                            Color::hex(0x0c9181),
-                            compact,
-                            false,
-                        );
-                        search = tile(
-                            ui,
-                            assets::t("sidebar.search"),
-                            "search",
-                            Color::hex(0x8054d4),
-                            compact,
-                            true,
-                        );
-                    };
-                    if compact {
-                        ui.column().w_fill().gap(8).children(actions);
-                    } else {
-                        ui.row().w_fill().gap(12).children(actions);
-                    }
-                    if !self.status.is_empty() {
-                        ui.text(&self.status)
-                            .w_fill()
-                            .text_sm()
-                            .muted()
-                            .selectable();
-                    }
-                    if !recent.is_empty() && height >= 430. {
-                        let limit = if short { 2 } else { 3 };
-                        ui.column().w_fill().gap(2).children(|ui| {
-                            ui.row()
-                                .w_fill()
-                                .px(9)
-                                .h(28)
-                                .gap(7)
-                                .items_center()
-                                .children(|ui| {
-                                    let clock = assets::icon_color_at(
-                                        ui,
-                                        "history",
-                                        false,
-                                        t.muted_foreground,
-                                        14.,
-                                    );
-                                    ui.image(&clock).size(14, 14);
-                                    ui.text(heading).text_size(12.).font_medium().muted();
-                                });
-                            for thread in recent.iter().take(limit) {
-                                let title = single_line(&thread.title);
-                                let meta = self.search_meta(thread, now);
-                                let r = ui.key(&thread.id, |ui| {
-                                    ui.action_row(&title, None, |ui, r| {
-                                        let over = r.hovered() || r.focused();
-                                        ui.row()
-                                            .h(48)
-                                            .w_fill()
-                                            .px(10)
-                                            .gap(11)
-                                            .items_center()
-                                            .rounded(11)
-                                            .bg(t.foreground.alpha(if over { 0.055 } else { 0. }))
-                                            .children(|ui| {
-                                                let mark = assets::icon_color_at(
-                                                    ui,
-                                                    &thread.agent_id,
-                                                    true,
-                                                    t.foreground,
-                                                    18.,
-                                                );
-                                                ui.image(&mark).size(18, 18);
-                                                ui.text(&title).w_fill().text_size(14.).truncate();
-                                                if !compact && !meta.is_empty() {
-                                                    ui.row().max_w(162).children(|ui| {
-                                                        ui.text(&meta)
-                                                            .text_size(12.)
-                                                            .muted()
-                                                            .truncate();
-                                                    });
-                                                }
-                                                let arrow = assets::icon_color_at(
-                                                    ui,
-                                                    "chevron-right",
-                                                    false,
-                                                    if over {
-                                                        t.accent
-                                                    } else {
-                                                        t.muted_foreground.alpha(0.65)
-                                                    },
-                                                    13.,
-                                                );
-                                                ui.image(&arrow).size(13, 13);
-                                            });
-                                    })
-                                });
-                                if r.clicked() {
-                                    chosen =
-                                        Some(self.product.logical.active(&thread.id).to_owned());
-                                }
-                            }
-                        });
-                    }
-                });
+        let now = (!compact).then(|| {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as i64
         });
-        if create {
-            self.new_thread(None);
-        } else if project {
-            ui.show_file_dialog("sidebar-add-project", cpui::FileDialog::open_folder());
-        } else if search {
-            ui.open_dialog("search");
-        } else if let Some(id) = chosen {
-            self.open(id);
-        }
+        let limit = if short { 2 } else { 3 };
+        ui.column().w_fill().gap(2).children(|ui| {
+            ui.row()
+                .w_fill()
+                .px(9)
+                .h(28)
+                .gap(7)
+                .items_center()
+                .children(|ui| {
+                    let clock =
+                        assets::icon_color_at(ui, "history", false, t.muted_foreground, 14.);
+                    ui.image(&clock).size(14, 14);
+                    ui.text(heading).text_size(12.).font_medium().muted();
+                });
+            for thread in recent.iter().take(limit) {
+                let r = self.recent_thread(ui, thread, now);
+                if r.clicked() {
+                    chosen = Some(
+                        self.product
+                            .continuity
+                            .logical
+                            .active(&thread.id)
+                            .to_owned(),
+                    );
+                }
+            }
+        });
+        chosen
+    }
+    fn recent_thread(
+        &self,
+        ui: &mut Ui<'_>,
+        thread: &arco_proto::ThreadSummary,
+        now: Option<i64>,
+    ) -> cpui::Response {
+        let t = ui.theme();
+        let title = single_line(&thread.title);
+        let meta = now
+            .map(|now| self.search_meta(thread, now))
+            .unwrap_or_default();
+        ui.key(&thread.id, |ui| {
+            ui.action_row(&title, None, |ui, r| {
+                let over = r.hovered() || r.focused();
+                ui.row()
+                    .h(48)
+                    .w_fill()
+                    .px(10)
+                    .gap(11)
+                    .items_center()
+                    .rounded(11)
+                    .bg(t.foreground.alpha(if over { 0.055 } else { 0. }))
+                    .children(|ui| {
+                        let mark =
+                            assets::icon_color_at(ui, &thread.agent_id, true, t.foreground, 18.);
+                        ui.image(&mark).size(18, 18);
+                        ui.text(&title).w_fill().text_size(14.).truncate();
+                        if !meta.is_empty() {
+                            ui.row().max_w(162).children(|ui| {
+                                ui.text(&meta).text_size(12.).muted().truncate();
+                            });
+                        }
+                        let arrow = assets::icon_color_at(
+                            ui,
+                            "chevron-right",
+                            false,
+                            if over {
+                                t.accent
+                            } else {
+                                t.muted_foreground.alpha(0.65)
+                            },
+                            13.,
+                        );
+                        ui.image(&arrow).size(13, 13);
+                    });
+            })
+        })
     }
 }

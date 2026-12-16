@@ -81,6 +81,10 @@ impl Blame {
                     Some(range.clone());
             }
         }
+        self.trim_blocks(result.commits)
+    }
+
+    fn trim_blocks(&mut self, commits: Vec<GitCommitSummary>) {
         while self.blocks.len() > KEEP {
             let low = *self.blocks.first_key_value().unwrap().0;
             let high = *self.blocks.last_key_value().unwrap().0;
@@ -92,8 +96,7 @@ impl Blame {
                 });
         }
         self.commits.extend(
-            result
-                .commits
+            commits
                 .into_iter()
                 .map(|commit| (commit.id.clone(), commit)),
         );

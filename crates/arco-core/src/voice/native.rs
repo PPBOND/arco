@@ -342,31 +342,8 @@ impl Drop for NativeEngine {
         }
     }
 }
-
-pub(super) fn find_c_api_lib(runtime: &super::Runtime) -> Option<PathBuf> {
-    let target = format!(
-        "{}sherpa-onnx-c-api{}",
-        std::env::consts::DLL_PREFIX,
-        std::env::consts::DLL_SUFFIX
-    );
-    for dir in &runtime.lib_dirs {
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_file()
-                && path
-                    .file_name()
-                    .is_some_and(|name| name.eq_ignore_ascii_case(&target))
-            {
-                return Some(path);
-            }
-        }
-    }
-    None
-}
-
+#[path = "native/config.rs"]
+mod config;
 impl NativeEngine {
     pub(super) fn load(
         lib_path: &Path,
@@ -377,18 +354,7 @@ impl NativeEngine {
         threads: i32,
     ) -> Result<Self> {
         let lib = load_library(lib_path)?;
-        if let Ok(get_version) = symbol::<GetVersionStrFn>(&lib, b"SherpaOnnxGetVersionStr\0") {
-            let ptr = unsafe { get_version() };
-            if !ptr.is_null() {
-                let version = unsafe { CStr::from_ptr(ptr) }.to_string_lossy();
-                if !version.starts_with("2.0.") {
-                    return Err(AgentError::new(
-                        ErrorCode::AgentUnavailable,
-                        format!("Unsupported sherpa-onnx C API version {version}, expected 2.0.x"),
-                    ));
-                }
-            }
-        }
+        Self::check_version(&lib)?;
         let c_strs = CStringArena::default();
 
         let create_recognizer =
@@ -406,113 +372,15 @@ impl NativeEngine {
         let read_wave = symbol::<ReadWaveFn>(&lib, b"SherpaOnnxReadWaveFromBinaryData\0")?;
         let free_wave = symbol::<FreeWaveFn>(&lib, b"SherpaOnnxFreeWave\0")?;
 
-        let mut config: OfflineRecognizerConfig = unsafe { std::mem::zeroed() };
-        config.feat_config.sample_rate = 16_000;
-        config.feat_config.feature_dim = 80;
-        config.model_config.num_threads = threads;
-        config.model_config.provider = c_strs.str("cpu")?;
-        config.decoding_method = c_strs.str("greedy_search")?;
-        config.hotwords_score = 1.5;
-        config.max_active_paths = 4;
+        let (config, is_sensevoice) =
+            c_strs.recognizer_config(files, language, hotwords, threads)?;
 
-        let is_sensevoice = match files {
-            ModelFiles::SenseVoice { model, tokens } => {
-                config.model_config.tokens = c_strs.path(tokens)?;
-                config.model_config.sense_voice.model = c_strs.path(model)?;
-                config.model_config.sense_voice.language =
-                    c_strs.str(language.unwrap_or("auto"))?;
-                config.model_config.sense_voice.use_itn = 1;
-                true
-            }
-            ModelFiles::Qwen3Asr {
-                frontend,
-                encoder,
-                decoder,
-                tokenizer,
-            } => {
-                config.model_config.qwen3_asr.conv_frontend = c_strs.path(frontend)?;
-                config.model_config.qwen3_asr.encoder = c_strs.path(encoder)?;
-                config.model_config.qwen3_asr.decoder = c_strs.path(decoder)?;
-                config.model_config.qwen3_asr.tokenizer = c_strs.path(tokenizer)?;
-                config.model_config.qwen3_asr.max_total_len = 1024;
-                config.model_config.qwen3_asr.max_new_tokens = 512;
-                config.model_config.qwen3_asr.temperature = 1e-6;
-                config.model_config.qwen3_asr.top_p = 0.8;
-                config.model_config.qwen3_asr.seed = 42;
-                if !hotwords.is_empty() {
-                    config.model_config.qwen3_asr.hotwords = c_strs.str(hotwords)?;
-                }
-                false
-            }
-            ModelFiles::FunAsrNano {
-                encoder_adaptor,
-                llm,
-                embedding,
-                tokenizer,
-            } => {
-                config.model_config.funasr_nano.encoder_adaptor = c_strs.path(encoder_adaptor)?;
-                config.model_config.funasr_nano.llm = c_strs.path(llm)?;
-                config.model_config.funasr_nano.embedding = c_strs.path(embedding)?;
-                config.model_config.funasr_nano.tokenizer = c_strs.path(tokenizer)?;
-                config.model_config.funasr_nano.max_new_tokens = 512;
-                config.model_config.funasr_nano.temperature = 1e-6;
-                config.model_config.funasr_nano.top_p = 0.8;
-                config.model_config.funasr_nano.seed = 42;
-                config.model_config.funasr_nano.itn = 1;
-                if let Some(language) = language {
-                    config.model_config.funasr_nano.language = c_strs.str(language)?;
-                }
-                if !hotwords.is_empty() {
-                    config.model_config.funasr_nano.hotwords = c_strs.str(hotwords)?;
-                }
-                false
-            }
-        };
+        let recognizer = Self::create_recognizer(create_recognizer, &config)?;
 
-        let recognizer = unsafe { create_recognizer(&config) };
-        if recognizer.is_null() {
-            return Err(AgentError::new(
-                ErrorCode::AgentUnavailable,
-                "Failed to initialize sherpa-onnx offline recognizer",
-            ));
-        }
-
-        let (punct, destroy_punct, add_punct, free_text) = if is_sensevoice {
-            if let Some(punct_path) = punct_model {
-                let create_punct =
-                    symbol::<CreatePunctFn>(&lib, b"SherpaOnnxCreateOfflinePunctuation\0").ok();
-                let destroy_punct =
-                    symbol::<DestroyPunctFn>(&lib, b"SherpaOnnxDestroyOfflinePunctuation\0").ok();
-                let add_punct =
-                    symbol::<AddPunctFn>(&lib, b"SherpaOfflinePunctuationAddPunct\0").ok();
-                let free_text =
-                    symbol::<FreeTextFn>(&lib, b"SherpaOfflinePunctuationFreeText\0").ok();
-                if let (Some(create), Some(destroy), Some(add), Some(free)) =
-                    (create_punct, destroy_punct, add_punct, free_text)
-                {
-                    let mut pcfg: OfflinePunctuationConfig = unsafe { std::mem::zeroed() };
-                    pcfg.model.ct_transformer = c_strs.path(punct_path)?;
-                    pcfg.model.num_threads = 1;
-                    pcfg.model.provider = c_strs.str("cpu")?;
-                    let handle = unsafe { create(&pcfg) };
-                    if handle.is_null() {
-                        (null(), None, None, None)
-                    } else {
-                        (handle, Some(destroy), Some(add), Some(free))
-                    }
-                } else {
-                    (null(), None, None, None)
-                }
-            } else {
-                (null(), None, None, None)
-            }
-        } else {
-            (null(), None, None, None)
-        };
-
-        Ok(Self {
+        // Give the handle an owner before fallible punctuation setup.
+        let mut engine = Self {
             recognizer,
-            punct,
+            punct: null(),
             create_stream,
             destroy_stream,
             accept_waveform,
@@ -522,12 +390,30 @@ impl NativeEngine {
             read_wave,
             free_wave,
             destroy_recognizer,
-            destroy_punct,
-            add_punct,
-            free_text,
+            destroy_punct: None,
+            add_punct: None,
+            free_text: None,
             is_sensevoice,
             _lib: lib,
-        })
+        };
+        if is_sensevoice && let Some(path) = punct_model {
+            engine.init_punctuation(&c_strs, path)?;
+        }
+        Ok(engine)
+    }
+
+    fn create_recognizer(
+        create_recognizer: CreateRecognizerFn,
+        config: &OfflineRecognizerConfig,
+    ) -> Result<*const OpaqueRecognizer> {
+        let recognizer = unsafe { create_recognizer(config) };
+        if recognizer.is_null() {
+            return Err(AgentError::new(
+                ErrorCode::AgentUnavailable,
+                "Failed to initialize sherpa-onnx offline recognizer",
+            ));
+        }
+        Ok(recognizer)
     }
 
     pub(super) fn transcribe(&self, wav_bytes: &[u8]) -> Result<String> {
@@ -573,6 +459,10 @@ impl NativeEngine {
             out
         };
 
+        self.clean_transcript(text)
+    }
+
+    fn clean_transcript(&self, text: String) -> Result<String> {
         if !self.is_sensevoice {
             return Ok(text);
         }
@@ -604,61 +494,7 @@ impl NativeEngine {
 #[derive(Default)]
 struct CStringArena(std::cell::RefCell<Vec<CString>>);
 
-impl CStringArena {
-    fn str(&self, value: &str) -> Result<*const c_char> {
-        let cstr = CString::new(value).map_err(|error| {
-            AgentError::new(
-                ErrorCode::BadRequest,
-                format!("Voice parameter contains invalid NUL byte: {error}"),
-            )
-        })?;
-        let ptr = cstr.as_ptr();
-        self.0.borrow_mut().push(cstr);
-        Ok(ptr)
-    }
-
-    fn path(&self, path: &Path) -> Result<*const c_char> {
-        let value = path.to_str().ok_or_else(|| {
-            AgentError::new(
-                ErrorCode::Internal,
-                format!("Non-UTF-8 path in voice model: {}", path.display()),
-            )
-        })?;
-        self.str(value)
-    }
-}
-
-fn load_library(path: &Path) -> Result<Library> {
-    #[cfg(windows)]
-    let loaded = unsafe {
-        const LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR: u32 = 0x0000_0100;
-        const LOAD_LIBRARY_SEARCH_DEFAULT_DIRS: u32 = 0x0000_1000;
-        libloading::os::windows::Library::load_with_flags(
-            path,
-            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
-        )
-        .map(Library::from)
-    };
-    #[cfg(not(windows))]
-    let loaded = unsafe { Library::new(path) };
-    loaded.map_err(|error| {
-        AgentError::new(
-            ErrorCode::AgentUnavailable,
-            format!(
-                "Could not load voice shared library {}: {error}",
-                path.display()
-            ),
-        )
-    })
-}
-
-fn symbol<T: Copy>(lib: &Library, name: &[u8]) -> Result<T> {
-    let resolved = unsafe { lib.get::<T>(name) }.map_err(|error| {
-        let label = String::from_utf8_lossy(name);
-        AgentError::new(
-            ErrorCode::AgentUnavailable,
-            format!("Missing symbol {label} in voice library: {error}"),
-        )
-    })?;
-    Ok(*resolved)
-}
+#[path = "native/library.rs"]
+mod library;
+pub(super) use library::find_c_api_lib;
+use library::*;

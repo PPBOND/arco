@@ -1,0 +1,422 @@
+use super::*;
+
+pub(super) fn supersede_open(
+    pending: &mut HashMap<String, PendingOpen>,
+    active: &mut HashSet<tokio::task::Id>,
+    cancelled: &mut HashSet<tokio::task::Id>,
+    thread_id: &str,
+) -> Option<DesktopFrame> {
+    let pending = pending.remove(thread_id)?;
+    let read = pending.read?;
+    let task = read.id();
+    read.abort();
+    active.remove(&task);
+    cancelled.insert(task);
+    Some(DesktopFrame::busy(
+        pending.request_id,
+        "The history read was superseded",
+    ))
+}
+
+/// Keep history pages typed through dispatch. The native connection consumes
+/// them directly and the web socket serializes the envelope and page together.
+pub(super) async fn dispatch_reply(
+    state: &HttpState,
+    client: &auth::Client,
+    connection: &mut rpc::Connection,
+    request: RpcRequest,
+) -> DesktopReply {
+    let id = request.id;
+    let history =
+        connection.hello && matches!(request.method.as_str(), "threads.open" | "threads.items");
+    if !history {
+        return DesktopReply::Json(JsonReply(
+            rpc::dispatch(state, client, connection, request).await,
+        ));
+    }
+    if client.remote() && rpc::restricted(&state.core, &request.params) {
+        return DesktopReply::Json(JsonReply(rpc::Response::new(
+            id,
+            Err(crate::not_found("Unknown thread")),
+        )));
+    }
+    if request.method == "threads.open" && matches!(client, auth::Client::Relay(_)) {
+        let budget = state.auth.relay.memory.device(client.device_key());
+        return relay::encoding::scoped(budget, async {
+            let result = rpc::relay_open(&state.core, connection, request.params).await;
+            DesktopReply::Json(JsonReply(rpc::Response::new(id, result)))
+        })
+        .await;
+    }
+    let reply = if request.method == "threads.open" {
+        rpc::open_thread(&state.core, connection, request.params)
+            .await
+            .map(|snapshot| DesktopReply::Opened(id, Box::new(snapshot)))
+    } else {
+        rpc::thread_items(&state.core, request.params)
+            .await
+            .map(|page| DesktopReply::Items(id, page))
+    };
+    reply.unwrap_or_else(|error| DesktopReply::Json(JsonReply(rpc::Response::new(id, Err(error)))))
+}
+
+pub(super) async fn websocket(mut socket: Socket, state: Arc<HttpState>, host: RequestHost) {
+    let mut connection = rpc::Connection::default();
+    let mut stopping = state.stopping.clone();
+    if *stopping.borrow() {
+        return;
+    }
+    let client = tokio::select! {
+        _ = stopping.changed() => return,
+        result = tokio::time::timeout(Duration::from_secs(4), handshake(&mut socket, &state, host, &mut connection)) => {
+            let Ok(Some(client)) = result else { return };
+            client
+        }
+    };
+    authenticated(socket, state, connection, client).await;
+}
+
+pub(super) async fn authenticated(
+    mut socket: Socket,
+    state: Arc<HttpState>,
+    connection: rpc::Connection,
+    client: auth::Client,
+) {
+    let mut stopping = state.stopping.clone();
+    let mut connection = connection;
+    let mut events = state.core.events.subscribe();
+    let transport = if client.remote() { "remote" } else { "local" };
+    let presence = state.core.presence_join();
+    connection.presence = Some(presence.id());
+    let mut session = SocketSession::new(&state, &client, connection);
+    let invalidated = client.invalidated(&state, state.auth.changes());
+    tokio::pin!(invalidated);
+    if *stopping.borrow() {
+        return;
+    }
+    loop {
+        tokio::select! {
+            _ = &mut invalidated => break,
+            _ = stopping.changed() => break,
+            incoming = socket.recv() => {
+                if !session.receive(incoming, transport).await {
+                    break;
+                }
+            },
+            Some(result) = session.requests.join_next_with_id(), if !session.requests.is_empty() => {
+                session.complete(result);
+            },
+            event = events.recv() => {
+                if !session.event(event) {
+                    break;
+                }
+            },
+        }
+        if session.revoked {
+            session.close_revoked(&mut socket).await;
+            break;
+        }
+        for frame in session.outgoing.drain(..) {
+            tokio::select! {
+              _ = &mut invalidated => return,
+              _ = stopping.changed() => return,
+              sent = send_frame(&mut socket, frame, &state, transport) => if !sent { return; },
+            }
+        }
+    }
+}
+
+type CompletedRequest = (u64, DesktopFrame, rpc::Connection, Option<String>);
+struct SocketSession<'a> {
+    state: &'a Arc<HttpState>,
+    client: &'a auth::Client,
+    connection: rpc::Connection,
+    requests: tokio::task::JoinSet<CompletedRequest>,
+    active_requests: HashSet<tokio::task::Id>,
+    cancelled_reads: HashSet<tokio::task::Id>,
+    pending_opens: HashMap<String, PendingOpen>,
+    interactive_search: InteractiveSearch,
+    outgoing: Vec<DesktopFrame>,
+    revoked: bool,
+}
+
+async fn send_frame(
+    socket: &mut Socket,
+    frame: DesktopFrame,
+    state: &HttpState,
+    transport: &str,
+) -> bool {
+    let seconds = if matches!(socket, Socket::Relay(_)) {
+        120
+    } else {
+        10
+    };
+    let sent = tokio::time::timeout(Duration::from_secs(seconds), socket.send(frame)).await;
+    let failure = match sent {
+        Ok(Ok(())) => return true,
+        Ok(Err(_)) => "send failed",
+        Err(_) => "send timed out",
+    };
+    state
+        .core
+        .home
+        .log(&format!("{transport} WebSocket {failure}"));
+    false
+}
+
+impl<'a> SocketSession<'a> {
+    fn new(
+        state: &'a Arc<HttpState>,
+        client: &'a auth::Client,
+        connection: rpc::Connection,
+    ) -> Self {
+        Self {
+            state,
+            client,
+            connection,
+            active_requests: HashSet::new(),
+            cancelled_reads: HashSet::new(),
+            requests: tokio::task::JoinSet::new(),
+            pending_opens: HashMap::new(),
+            interactive_search: InteractiveSearch::default(),
+            outgoing: Vec::new(),
+            revoked: false,
+        }
+    }
+    async fn receive(
+        &mut self,
+        incoming: Option<std::result::Result<Message, String>>,
+        transport: &str,
+    ) -> bool {
+        let message = match incoming {
+            Some(Ok(message)) => message,
+            Some(Err(_)) => {
+                self.state
+                    .core
+                    .home
+                    .log(&format!("{transport} WebSocket receive failed"));
+                return false;
+            }
+            None => return false,
+        };
+        match message {
+            Message::Text(text) => {
+                let Ok(request) = serde_json::from_str::<RpcRequest>(&text) else {
+                    return false;
+                };
+                if !self.client.valid(self.state) {
+                    return false;
+                }
+                self.request(request).await;
+            }
+            Message::Close(frame) => {
+                if frame.is_some_and(|frame| frame.code == HEARTBEAT_TIMEOUT_CLOSE_CODE) {
+                    self.state
+                        .core
+                        .home
+                        .log(&format!("{transport} WebSocket client heartbeat timed out"));
+                }
+                return false;
+            }
+            _ => {}
+        }
+        true
+    }
+
+    fn supersede(&mut self, id: &str) {
+        self.outgoing.extend(supersede_open(
+            &mut self.pending_opens,
+            &mut self.active_requests,
+            &mut self.cancelled_reads,
+            id,
+        ));
+    }
+
+    async fn request(&mut self, request: RpcRequest) {
+        const MAX_REQUESTS: usize = 32;
+        let method = request.method.as_str();
+        let self_revoke = method == "remote.revokeDevice"
+            && request.params["deviceId"] == self.client.device_key();
+        let thread_id = request.params["threadId"].as_str();
+        if matches!(method, "threads.open" | "threads.close")
+            && let Some(id) = thread_id
+        {
+            self.supersede(id);
+        }
+        if self_revoke
+            || matches!(
+                method,
+                "threads.close" | "threads.closeSideChat" | "prefs.set" | "app.presence"
+            )
+        {
+            let response =
+                rpc::dispatch(self.state, self.client, &mut self.connection, request).await;
+            self.revoked = self_revoke && response.error.is_none();
+            self.outgoing.push(DesktopFrame::reply(response));
+        } else if self.active_requests.len() >= MAX_REQUESTS {
+            self.outgoing.push(DesktopFrame::busy(
+                request.id,
+                "Too many concurrent requests",
+            ));
+        } else {
+            if method == "threads.rollback"
+                && let Some(id) = thread_id
+            {
+                self.supersede(id);
+            }
+            let opened = if matches!(method, "threads.open" | "threads.rollback") {
+                thread_id.map(str::to_owned)
+            } else {
+                None
+            };
+            self.spawn(request, opened);
+        }
+    }
+
+    fn spawn(&mut self, mut request: RpcRequest, opened: Option<String>) {
+        let permit = if matches!(self.client, auth::Client::Relay(_)) {
+            let Ok(permit) = self.state.auth.relay.work.clone().try_acquire_owned() else {
+                self.outgoing
+                    .push(DesktopFrame::busy(request.id, "Relay is busy"));
+                return;
+            };
+            Some(permit)
+        } else {
+            None
+        };
+        let read_only = request.method == "threads.open";
+        let request_id = request.id;
+        let subscription = opened.clone();
+        let state = self.state.clone();
+        let client = self.client.clone();
+        let search_cancel = (request.method == "search.threads"
+            && request.params["interactive"] == true)
+            .then(|| self.interactive_search.replace());
+        let side_chat = (request.method == "threads.sideChat").then(|| {
+            self.connection
+                .prepare_side_chat(&client, std::mem::take(&mut request.params))
+        });
+        let task = self.requests.spawn(async move {
+            let _permit = permit;
+            if !client.valid(&state) {
+                return (
+                    request.id,
+                    DesktopFrame::busy(request.id, "Disconnected"),
+                    rpc::Connection::default(),
+                    None,
+                );
+            }
+            let mut request_connection = rpc::Connection::default();
+            request_connection.hello = true;
+            request_connection.search_cancel = search_cancel;
+            let reply = if let Some(question) = side_chat {
+                DesktopReply::Json(JsonReply(
+                    rpc::answer_side_chat(&state.core, request.id, question).await,
+                ))
+            } else {
+                dispatch_reply(&state, &client, &mut request_connection, request).await
+            };
+            (
+                reply.id(),
+                DesktopFrame::Reply(reply),
+                request_connection,
+                opened,
+            )
+        });
+        self.active_requests.insert(task.id());
+        if let Some(id) = subscription {
+            self.pending_opens.insert(
+                id,
+                PendingOpen {
+                    request_id,
+                    read: read_only.then_some(task),
+                },
+            );
+        }
+    }
+
+    fn complete(
+        &mut self,
+        result: std::result::Result<(tokio::task::Id, CompletedRequest), tokio::task::JoinError>,
+    ) {
+        let (task_id, (response_id, message, request_connection, opened)) = match result {
+            Ok(result) => result,
+            Err(error) => {
+                self.active_requests.remove(&error.id());
+                self.cancelled_reads.remove(&error.id());
+                return;
+            }
+        };
+        self.active_requests.remove(&task_id);
+        if self.cancelled_reads.remove(&task_id) {
+            return;
+        }
+        self.outgoing.push(message);
+        if opened.is_none_or(|id| {
+            if !self
+                .pending_opens
+                .get(&id)
+                .is_some_and(|pending| pending.request_id == response_id)
+            {
+                return false;
+            }
+            self.pending_opens.remove(&id);
+            true
+        }) {
+            self.merge(request_connection);
+        }
+    }
+
+    fn merge(&mut self, completed: rpc::Connection) {
+        match self.connection.merge(completed) {
+            Some(events) => {
+                for event in events {
+                    if (!self.client.remote() || rpc::paired_event(&self.state.core, &event))
+                        && self.connection.accepts(&event)
+                    {
+                        self.outgoing.push(DesktopFrame::Event(event));
+                    }
+                }
+            }
+            None => self.outgoing.push(DesktopFrame::resync()),
+        }
+    }
+
+    fn event(
+        &mut self,
+        event: std::result::Result<Arc<ServerEvent>, broadcast::error::RecvError>,
+    ) -> bool {
+        if !self.client.valid(self.state) {
+            return false;
+        }
+        let frame = match event {
+            Ok(event) if self.client.remote() && !rpc::paired_event(&self.state.core, &event) => {
+                return true;
+            }
+            Ok(event) if !self.connection.accepts(&event) => return true,
+            Ok(event) if matches!(&*event, ServerEvent::RemoteUpdated { .. }) => {
+                DesktopFrame::Event(Arc::new(ServerEvent::RemoteUpdated {
+                    status: auth::status(self.state, Some(self.client)),
+                }))
+            }
+            Ok(event) => DesktopFrame::Event(event),
+            Err(broadcast::error::RecvError::Lagged(_)) if self.connection.hello => {
+                DesktopFrame::resync()
+            }
+            Err(broadcast::error::RecvError::Lagged(_)) => return true,
+            Err(broadcast::error::RecvError::Closed) => return false,
+        };
+        self.outgoing.push(frame);
+        true
+    }
+
+    async fn close_revoked(&mut self, socket: &mut Socket) {
+        let _ = tokio::time::timeout(Duration::from_secs(5), async {
+            for message in self.outgoing.drain(..) {
+                socket.send(message).await?;
+            }
+            socket.close().await
+        })
+        .await;
+    }
+}

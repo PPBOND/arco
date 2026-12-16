@@ -76,60 +76,10 @@ fn reads_real_stores() {
     let mut total_items = 0usize;
     for name in ["antigravity", "antigravity-cli"] {
         let store = Store::open(gemini.join(name));
-        let t = Instant::now();
-        let list = store.list().expect("list");
-        let list_ms = t.elapsed().as_millis();
-        let mut sources: BTreeMap<String, usize> = BTreeMap::new();
-        for r in &list {
-            *sources
-                .entry(format!(
-                    "{:?} / {}",
-                    r.source,
-                    r.origin.as_deref().unwrap_or("-")
-                ))
-                .or_default() += 1;
-        }
-        println!(
-            "{name}: {} conversations listed in {list_ms} ms; with cwd {}, with parent {}, sources {sources:?}",
-            list.len(),
-            list.iter().filter(|r| r.cwd.is_some()).count(),
-            list.iter().filter(|r| r.parent_native_id.is_some()).count(),
-        );
-
-        let mut sized: Vec<(u64, String)> = list
-            .iter()
-            .map(|r| {
-                let path = store
-                    .root()
-                    .join("conversations")
-                    .join(format!("{}.db", r.native_id));
-                (
-                    fs::metadata(&path).map_or(0, |m| m.len()),
-                    r.native_id.clone(),
-                )
-            })
-            .collect();
-        sized.sort();
+        let sized = list_by_size(&store, name);
         let t_all = Instant::now();
         for (size, id) in sized.iter().rev() {
-            let path = store.root().join("conversations").join(format!("{id}.db"));
-            let conn = open_readonly(&path).expect("open");
-            let mut stmt = conn
-                .prepare("SELECT step_type, count(*) FROM steps GROUP BY step_type")
-                .unwrap();
-            let rows = stmt
-                .query_map([], |r| {
-                    Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)? as usize))
-                })
-                .unwrap();
-            let mut steps = 0;
-            for row in rows {
-                let (k, n) = row.unwrap();
-                *step_types.entry(k).or_default() += n;
-                steps += n;
-            }
-            drop(stmt);
-            drop(conn);
+            let steps = count_steps(&store, id, &mut step_types);
 
             let t = Instant::now();
             let items = store.read(id).expect("read").items;
@@ -143,39 +93,7 @@ fn reads_real_stores() {
             }
             assert!(steps == 0 || !items.is_empty());
             for item in &items {
-                *items_by_kind.entry(kind_label(&item.kind)).or_default() += 1;
-                if let ItemKind::ToolCall(t) = &item.kind {
-                    assert!(!t.title.is_empty());
-                    *items_by_kind
-                        .entry(format!("~status {:?}", t.status))
-                        .or_default() += 1;
-                    for c in &t.content {
-                        let label = match c {
-                            ToolContent::Text { text } if text.ends_with("not shown]") => {
-                                "~content image omitted"
-                            }
-                            ToolContent::Text { .. } => "~content text",
-                            ToolContent::Diff {
-                                unified: Some(_), ..
-                            } => "~content diff unified",
-                            ToolContent::Diff { .. } => "~content diff old/new",
-                            ToolContent::Terminal {
-                                exit_code: Some(_), ..
-                            } => "~content terminal with exit code",
-                            ToolContent::Terminal { .. } => "~content terminal",
-                            ToolContent::Image { .. } => "~content image",
-                        };
-                        *items_by_kind.entry(label.into()).or_default() += 1;
-                    }
-                    if t.content.is_empty() {
-                        *items_by_kind.entry("~content none".into()).or_default() += 1;
-                    }
-                    if t.kind == ToolKind::Agent && t.name.as_deref() == Some("invoke_subagent") {
-                        *items_by_kind
-                            .entry("invoke_subagent with child id".into())
-                            .or_default() += usize::from(!t.child_thread_ids.is_empty());
-                    }
-                }
+                count_item(&item.kind, &mut items_by_kind);
             }
             total_steps += steps;
             total_items += items.len();
@@ -192,7 +110,15 @@ fn reads_real_stores() {
         println!("  {n:>6} {k}");
     }
 
-    let after = snapshot(&gemini);
+    compare_store_snapshot(&gemini, before, started);
+}
+
+fn compare_store_snapshot(
+    gemini: &Path,
+    before: BTreeMap<PathBuf, (u64, u128)>,
+    started: std::time::SystemTime,
+) {
+    let after = snapshot(gemini);
     let mut changed = Vec::new();
     for (path, meta) in &after {
         match before.get(path) {
@@ -214,5 +140,101 @@ fn reads_real_stores() {
     );
     for c in &changed {
         println!("  {c}");
+    }
+}
+
+fn list_by_size(store: &Store, name: &str) -> Vec<(u64, String)> {
+    let t = Instant::now();
+    let list = store.list().expect("list");
+    let list_ms = t.elapsed().as_millis();
+    let mut sources: BTreeMap<String, usize> = BTreeMap::new();
+    for r in &list {
+        *sources
+            .entry(format!(
+                "{:?} / {}",
+                r.source,
+                r.origin.as_deref().unwrap_or("-")
+            ))
+            .or_default() += 1;
+    }
+    println!(
+        "{name}: {} conversations listed in {list_ms} ms; with cwd {}, with parent {}, sources {sources:?}",
+        list.len(),
+        list.iter().filter(|r| r.cwd.is_some()).count(),
+        list.iter().filter(|r| r.parent_native_id.is_some()).count(),
+    );
+
+    let mut sized: Vec<(u64, String)> = list
+        .iter()
+        .map(|r| {
+            let path = store
+                .root()
+                .join("conversations")
+                .join(format!("{}.db", r.native_id));
+            (
+                fs::metadata(&path).map_or(0, |m| m.len()),
+                r.native_id.clone(),
+            )
+        })
+        .collect();
+    sized.sort();
+    sized
+}
+
+fn count_steps(store: &Store, id: &str, step_types: &mut BTreeMap<i64, usize>) -> usize {
+    let path = store.root().join("conversations").join(format!("{id}.db"));
+    let conn = open_readonly(&path).expect("open");
+    let mut stmt = conn
+        .prepare("SELECT step_type, count(*) FROM steps GROUP BY step_type")
+        .unwrap();
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)? as usize))
+        })
+        .unwrap();
+    let mut steps = 0;
+    for row in rows {
+        let (k, n) = row.unwrap();
+        *step_types.entry(k).or_default() += n;
+        steps += n;
+    }
+    drop(stmt);
+    drop(conn);
+    steps
+}
+
+fn count_item(kind: &ItemKind, items_by_kind: &mut BTreeMap<String, usize>) {
+    *items_by_kind.entry(kind_label(kind)).or_default() += 1;
+    if let ItemKind::ToolCall(t) = kind {
+        assert!(!t.title.is_empty());
+        *items_by_kind
+            .entry(format!("~status {:?}", t.status))
+            .or_default() += 1;
+        for c in &t.content {
+            let label = match c {
+                ToolContent::Text { text } if text.ends_with("not shown]") => {
+                    "~content image omitted"
+                }
+                ToolContent::Text { .. } => "~content text",
+                ToolContent::Diff {
+                    unified: Some(_), ..
+                } => "~content diff unified",
+                ToolContent::Diff { .. } => "~content diff old/new",
+                ToolContent::Terminal {
+                    exit_code: Some(_), ..
+                } => "~content terminal with exit code",
+                ToolContent::Terminal { .. } => "~content terminal",
+                ToolContent::Image { .. } => "~content image",
+            };
+            *items_by_kind.entry(label.into()).or_default() += 1;
+        }
+        if t.content.is_empty() {
+            *items_by_kind.entry("~content none".into()).or_default() += 1;
+        }
+        if t.kind == ToolKind::Agent && t.name.as_deref() == Some("invoke_subagent") {
+            *items_by_kind
+                .entry("invoke_subagent with child id".into())
+                .or_default() += usize::from(!t.child_thread_ids.is_empty());
+        }
     }
 }

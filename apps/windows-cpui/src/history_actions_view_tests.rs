@@ -137,141 +137,179 @@ fn message_actions_keep_shipping_targets_and_reveal_on_whole_body_hover_or_tab_w
         for _ in 0..5 {
             d.frame();
         }
-        let copy_label = assets::t("common.copy");
-        let copy_id = d.id(Role::Button, copy_label);
-        let copy = d.node(Role::Button, copy_label).bounds().unwrap();
-        let answer_copy = d
-            .node(Role::Button, assets::t("item.copyAnswer"))
+        let scale = dpi * zoom;
+        let copy = d
+            .node(Role::Button, assets::t("common.copy"))
             .bounds()
             .unwrap();
         let header = d.node(Role::Button, "Header neighbor").bounds().unwrap();
         let footer = d.node(Role::Button, "Footer neighbor").bounds().unwrap();
-        for (label, size) in [
-            (copy_label, 20.),
-            (assets::t("history.rewindFiles"), 20.),
-            (assets::t("history.rollback"), 20.),
-            (assets::t("item.copyAnswer"), 24.),
-            (assets::t("item.forkFromHere"), 24.),
-        ] {
-            let r = d.node(Role::Button, label).bounds().unwrap();
-            assert!(
-                (r.width() - size).abs() < 0.1 && (r.height() - size).abs() < 0.1,
-                "{label}: {r:?}"
-            );
-            // The answer's actions start at the text's left edge, 20 in; the user's end 24 in.
-            assert!(r.x0 >= 20. && r.x1 <= f64::from(width / zoom) - 24. + 0.1);
-        }
-        assert!(
-            (header.height() - 28.).abs() < 0.1 && (footer.height() - 28.).abs() < 0.1,
-            "Only message actions get the smaller target"
-        );
-        assert!(copy.y1 <= answer_copy.y0 && answer_copy.y1 <= footer.y0);
-        let hidden = region(&d, copy, dpi * zoom);
+        assert_action_layout(&d, width / zoom, copy, header, footer);
+        let hidden = region(&d, copy, scale);
         let background = *d.r.snapshot().pixels.last().unwrap();
-        assert!(
-            hidden.iter().all(|pixel| *pixel == background),
-            "User actions should be visually hidden while still accessible and tabbable"
-        );
-        let user = d
-            .nodes()
-            .into_iter()
-            .find(|(_, n)| n.role() == Role::Label && n.value() == Some(MESSAGE))
-            .unwrap()
-            .1
-            .bounds()
-            .unwrap();
-        assert!(
-            user.y1 < copy.y0,
-            "The test must hover the bubble, not its action icons"
-        );
-        d.ctx.input.pointer = Some((
-            ((user.x0 + user.x1) * 0.5) as f32,
-            ((user.y0 + user.y1) * 0.5) as f32,
-        ));
-        d.frame();
-        let early = region(&d, copy, dpi * zoom);
-        settle(&mut d);
-        let revealed = region(&d, copy, dpi * zoom);
-        assert_ne!(
-            hidden, revealed,
-            "Hovering message text reveals the complete action strip"
-        );
-        assert_ne!(
-            early, revealed,
-            "The strip fades in over 120 ms rather than snapping on"
-        );
-        assert_eq!(copy, d.node(Role::Button, copy_label).bounds().unwrap());
-        assert_eq!(
-            footer,
-            d.node(Role::Button, "Footer neighbor").bounds().unwrap()
-        );
-        // The icon is 12px within the 20px target; no pointer is over this target.
-        let scale = dpi * zoom;
-        let image = d.r.snapshot();
-        let left = (copy.x0 as f32 * scale).floor() as usize;
-        let top = (copy.y0 as f32 * scale).floor() as usize;
-        let right = (copy.x1 as f32 * scale).ceil() as usize;
-        let bottom = (copy.y1 as f32 * scale).ceil() as usize;
-        let mut painted = 0;
-        for y in top..bottom {
-            for x in left..right {
-                if image.pixels[y * image.width as usize + x] != background {
-                    painted += 1;
-                    assert!(
-                        (x as f32) >= copy.x0 as f32 * scale + 3. * scale - 1.
-                            && (x as f32) <= copy.x1 as f32 * scale - 3. * scale + 1.
-                    );
-                    assert!(
-                        (y as f32) >= copy.y0 as f32 * scale + 3. * scale - 1.
-                            && (y as f32) <= copy.y1 as f32 * scale - 3. * scale + 1.
-                    );
-                }
-            }
-        }
-        assert!(
-            painted > 0,
-            "The visible action must paint its real SVG icon"
-        );
-        d.ctx.input.pointer = Some((-20., -20.));
-        settle(&mut d);
-        assert_eq!(hidden, region(&d, copy, scale));
-        for _ in 0..12 {
-            if d.ctx.accessibility().focus == copy_id {
-                break;
-            }
-            d.key(Key::Tab);
-        }
-        assert_eq!(
-            d.ctx.accessibility().focus,
-            copy_id,
-            "Tab must reach the initially transparent action"
-        );
-        assert_ne!(
-            hidden,
-            region(&d, copy, scale),
-            "Keyboard focus reveals the strip"
-        );
-        assert_eq!(copy, d.node(Role::Button, copy_label).bounds().unwrap());
-        assert_eq!(
-            header,
-            d.node(Role::Button, "Header neighbor").bounds().unwrap()
-        );
-        assert_eq!(
-            footer,
-            d.node(Role::Button, "Footer neighbor").bounds().unwrap()
-        );
-        d.ctx.input.keys.push(Key::Enter);
-        let copied = d.frame().clipboard.or_else(|| d.frame().clipboard);
-        assert_eq!(copied.as_deref(), Some(MESSAGE));
-        d.click(Role::Button, "Footer neighbor");
-        for _ in 0..3 {
-            d.frame();
-        }
-        assert_eq!(
-            hidden,
-            region(&d, copy, scale),
-            "Leaving the message and focus hides actions without removing their layout"
-        );
-        assert_eq!(copy, d.node(Role::Button, copy_label).bounds().unwrap());
+        check_body_hover(&mut d, copy, footer, scale, &hidden, background);
+        assert_icon_pixels(&d, copy, scale, background);
+        check_keyboard(&mut d, copy, header, footer, scale, &hidden);
     }
+}
+
+fn assert_action_layout(
+    d: &Driver<Page>,
+    width: f32,
+    copy: cpui::accesskit::Rect,
+    header: cpui::accesskit::Rect,
+    footer: cpui::accesskit::Rect,
+) {
+    let copy_label = assets::t("common.copy");
+    let answer_copy = d
+        .node(Role::Button, assets::t("item.copyAnswer"))
+        .bounds()
+        .unwrap();
+    for (label, size) in [
+        (copy_label, 20.),
+        (assets::t("history.rewindFiles"), 20.),
+        (assets::t("history.rollback"), 20.),
+        (assets::t("item.copyAnswer"), 24.),
+        (assets::t("item.forkFromHere"), 24.),
+    ] {
+        let r = d.node(Role::Button, label).bounds().unwrap();
+        assert!(
+            (r.width() - size).abs() < 0.1 && (r.height() - size).abs() < 0.1,
+            "{label}: {r:?}"
+        );
+        // The answer's actions start at the text's left edge, 20 in; the user's end 24 in.
+        assert!(r.x0 >= 20. && r.x1 <= f64::from(width) - 24. + 0.1);
+    }
+    assert!(
+        (header.height() - 28.).abs() < 0.1 && (footer.height() - 28.).abs() < 0.1,
+        "Only message actions get the smaller target"
+    );
+    assert!(copy.y1 <= answer_copy.y0 && answer_copy.y1 <= footer.y0);
+}
+fn check_body_hover(
+    d: &mut Driver<Page>,
+    copy: cpui::accesskit::Rect,
+    footer: cpui::accesskit::Rect,
+    scale: f32,
+    hidden: &[u32],
+    background: u32,
+) {
+    let copy_label = assets::t("common.copy");
+    assert!(
+        hidden.iter().all(|pixel| *pixel == background),
+        "User actions should be visually hidden while still accessible and tabbable"
+    );
+    let user = d
+        .nodes()
+        .into_iter()
+        .find(|(_, n)| n.role() == Role::Label && n.value() == Some(MESSAGE))
+        .unwrap()
+        .1
+        .bounds()
+        .unwrap();
+    assert!(
+        user.y1 < copy.y0,
+        "The test must hover the bubble, not its action icons"
+    );
+    d.ctx.input.pointer = Some((
+        ((user.x0 + user.x1) * 0.5) as f32,
+        ((user.y0 + user.y1) * 0.5) as f32,
+    ));
+    d.frame();
+    let early = region(d, copy, scale);
+    settle(d);
+    let revealed = region(d, copy, scale);
+    assert_ne!(
+        hidden, revealed,
+        "Hovering message text reveals the complete action strip"
+    );
+    assert_ne!(
+        early, revealed,
+        "The strip fades in over 120 ms rather than snapping on"
+    );
+    assert_eq!(copy, d.node(Role::Button, copy_label).bounds().unwrap());
+    assert_eq!(
+        footer,
+        d.node(Role::Button, "Footer neighbor").bounds().unwrap()
+    );
+}
+fn assert_icon_pixels(d: &Driver<Page>, copy: cpui::accesskit::Rect, scale: f32, background: u32) {
+    // The icon is 12px within the 20px target; no pointer is over this target.
+    let image = d.r.snapshot();
+    let left = (copy.x0 as f32 * scale).floor() as usize;
+    let top = (copy.y0 as f32 * scale).floor() as usize;
+    let right = (copy.x1 as f32 * scale).ceil() as usize;
+    let bottom = (copy.y1 as f32 * scale).ceil() as usize;
+    let mut painted = 0;
+    for y in top..bottom {
+        for x in left..right {
+            if image.pixels[y * image.width as usize + x] != background {
+                painted += 1;
+                assert!(
+                    (x as f32) >= copy.x0 as f32 * scale + 3. * scale - 1.
+                        && (x as f32) <= copy.x1 as f32 * scale - 3. * scale + 1.
+                );
+                assert!(
+                    (y as f32) >= copy.y0 as f32 * scale + 3. * scale - 1.
+                        && (y as f32) <= copy.y1 as f32 * scale - 3. * scale + 1.
+                );
+            }
+        }
+    }
+    assert!(
+        painted > 0,
+        "The visible action must paint its real SVG icon"
+    );
+}
+fn check_keyboard(
+    d: &mut Driver<Page>,
+    copy: cpui::accesskit::Rect,
+    header: cpui::accesskit::Rect,
+    footer: cpui::accesskit::Rect,
+    scale: f32,
+    hidden: &[u32],
+) {
+    let copy_label = assets::t("common.copy");
+    let copy_id = d.id(Role::Button, copy_label);
+    d.ctx.input.pointer = Some((-20., -20.));
+    settle(d);
+    assert_eq!(hidden, region(d, copy, scale));
+    for _ in 0..12 {
+        if d.ctx.accessibility().focus == copy_id {
+            break;
+        }
+        d.key(Key::Tab);
+    }
+    assert_eq!(
+        d.ctx.accessibility().focus,
+        copy_id,
+        "Tab must reach the initially transparent action"
+    );
+    assert_ne!(
+        hidden,
+        region(d, copy, scale),
+        "Keyboard focus reveals the strip"
+    );
+    assert_eq!(copy, d.node(Role::Button, copy_label).bounds().unwrap());
+    assert_eq!(
+        header,
+        d.node(Role::Button, "Header neighbor").bounds().unwrap()
+    );
+    assert_eq!(
+        footer,
+        d.node(Role::Button, "Footer neighbor").bounds().unwrap()
+    );
+    d.ctx.input.keys.push(Key::Enter);
+    let copied = d.frame().clipboard.or_else(|| d.frame().clipboard);
+    assert_eq!(copied.as_deref(), Some(MESSAGE));
+    d.click(Role::Button, "Footer neighbor");
+    for _ in 0..3 {
+        d.frame();
+    }
+    assert_eq!(
+        hidden,
+        region(d, copy, scale),
+        "Leaving the message and focus hides actions without removing their layout"
+    );
+    assert_eq!(copy, d.node(Role::Button, copy_label).bounds().unwrap());
 }

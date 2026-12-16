@@ -1,0 +1,587 @@
+use super::*;
+
+pub(super) async fn test_adapter() {
+    if !env::args().any(|arg| arg == "managed-steer") {
+        test_turn_recovery("recovery").await;
+        test_turn_recovery("race").await;
+        test_warm_and_parallel_catalog().await;
+        test_info_rate_limits().await;
+    }
+    let agent = CodexAgent::new(Some(env::current_exe().unwrap()));
+    authenticate(&agent).await;
+    check_catalog(&agent).await;
+    let cwd = PathBuf::from("scratch");
+    let (first, mut events) = start_first(&agent, &cwd).await;
+    let (sink, mut other_events) = mpsc::unbounded_channel();
+    let second = agent
+        .start(
+            StartRequest {
+                cwd: cwd.clone(),
+                options: BTreeMap::new(),
+                content: vec![text("other")],
+            },
+            sink,
+        )
+        .await
+        .unwrap();
+    check_event_order(first.as_ref(), second.as_ref(), &mut other_events).await;
+    check_start_options(&agent, cwd).await;
+    approve_command(first.as_ref(), &mut events).await;
+    check_command_output(&mut events).await;
+    change_options(first.as_ref()).await;
+    interrupt_steering(first.as_ref(), &mut events).await;
+    verify_saved_thread(&agent).await;
+    loop {
+        if let SessionEvent::Closed { error } = recv(&mut other_events).await {
+            assert!(error.is_some());
+            break;
+        }
+    }
+    assert!(agent.info().await.error.is_none());
+    agent.shutdown().await;
+    println!("Codex app-server fixture passed");
+}
+
+async fn authenticate(agent: &CodexAgent) {
+    let info = agent.info().await;
+    assert_eq!(info.version.as_deref(), Some("0.169.0"));
+    assert_eq!(info.auth.state, AuthState::Ok);
+    assert_eq!(info.auth.account.as_deref(), Some("ChatGPT Pro"));
+    assert_eq!(info.auth.provider.as_deref(), Some("magpie"));
+    assert_eq!(info.auth.endpoint.as_deref(), Some("http://127.0.0.1:3425"));
+    assert_eq!(info.auth.methods[0].id, "chatgpt");
+    let auth = agent.authenticate("chatgptDeviceCode").await.unwrap();
+    assert_eq!(auth.code.as_deref(), Some("fake-code"));
+    assert_eq!(auth.url.as_deref(), Some("https://example.test/device"));
+}
+
+async fn check_catalog(agent: &CodexAgent) {
+    let options = agent.options(None, &BTreeMap::new()).await.unwrap().options;
+    let choices = BTreeMap::from([("model".into(), "alternative".into())]);
+    let preview = agent.options(None, &choices).await.unwrap();
+    let effort = preview
+        .options
+        .iter()
+        .find(|option| option.id == "effort")
+        .unwrap();
+    assert_eq!(effort.choices[0].value, "high");
+    let speed = preview
+        .options
+        .iter()
+        .find(|option| option.id == "serviceTier")
+        .unwrap();
+    assert_eq!(speed.current_value, "default");
+    assert_eq!(
+        speed
+            .choices
+            .iter()
+            .map(|choice| (choice.value.as_str(), choice.name.as_str()))
+            .collect::<Vec<_>>(),
+        [("default", "Standard"), ("priority", "Fast")]
+    );
+    assert_eq!(speed.choices[1].description.as_deref(), Some("2x speed"));
+    assert!(
+        options
+            .iter()
+            .any(|option| option.id == "model" && option.choices.len() == 2)
+    );
+    assert!(
+        options.iter().all(|option| option.id != "serviceTier"),
+        "a model without service tiers offers no speed choice"
+    );
+    assert!(options.iter().any(|option| option.id == "permissions"
+        && option.current_value == ":read-only"
+        && option.choices.len() == 2
+        && option.choices[0].name == "Read only"));
+    assert!(options.iter().any(|option| {
+        option.id == "approvalPolicy"
+            && option.current_value == "on-request"
+            && option
+                .choices
+                .iter()
+                .any(|choice| choice.value == "never" && choice.danger)
+    }));
+    assert!(
+        options
+            .iter()
+            .any(|option| option.id == "mode" && option.current_value == "default")
+    );
+}
+
+async fn start_first(
+    agent: &CodexAgent,
+    cwd: &std::path::Path,
+) -> (
+    Arc<dyn arco_agent_api::Session>,
+    mpsc::UnboundedReceiver<SessionEvent>,
+) {
+    let (sink, events) = mpsc::unbounded_channel();
+    let first = agent
+        .start(
+            StartRequest {
+                cwd: cwd.to_owned(),
+                options: BTreeMap::new(),
+                content: vec![
+                    text(" user text\r\n第二行  "),
+                    ContentBlock::Image {
+                        mime_type: "image/png".into(),
+                        data: None,
+                        uri: Some("https://example.invalid/test.png".into()),
+                    },
+                    ContentBlock::Image {
+                        mime_type: "image/png".into(),
+                        data: Some("AA==".into()),
+                        uri: None,
+                    },
+                ],
+            },
+            sink,
+        )
+        .await
+        .unwrap();
+    (first, events)
+}
+
+async fn check_event_order(
+    first: &dyn arco_agent_api::Session,
+    second: &dyn arco_agent_api::Session,
+    other_events: &mut mpsc::UnboundedReceiver<SessionEvent>,
+) {
+    let mut order = Vec::new();
+    loop {
+        match recv(other_events).await {
+            SessionEvent::Item(item) if matches!(item.kind, ItemKind::TurnEnd { .. }) => {
+                order.push("complete");
+                if order.iter().filter(|entry| **entry == "complete").count() == 2 {
+                    break;
+                }
+            }
+            SessionEvent::Status(ThreadStatus::Running) => order.push("running"),
+            _ => {}
+        }
+    }
+    assert_eq!(order, ["complete", "running", "complete"]);
+    assert!(!Arc::ptr_eq(&first.wire_log(), &second.wire_log()));
+    let raw = first.wire_log().snapshot();
+    assert_eq!(raw[0].direction, arco_proto::RawDirection::Spawn);
+    for method in ["initialize", "thread/start", "turn/start"] {
+        assert!(
+            raw.iter()
+                .any(|entry| entry.text.contains(&format!("\"method\":\"{method}\"")))
+        );
+    }
+    assert!(
+        raw.iter()
+            .all(|entry| !entry.text.contains("thread-2") && !entry.text.contains("model/list"))
+    );
+    assert!(first.wire_log().snapshot().iter().all(|entry| {
+        !entry.text.contains("fake-code") && !entry.text.contains("https://example.test/device")
+    }));
+}
+
+async fn check_start_options(agent: &CodexAgent, cwd: PathBuf) {
+    let (sink, _) = mpsc::unbounded_channel();
+    let third = agent
+        .start(
+            StartRequest {
+                cwd,
+                options: [
+                    ("model".into(), "alternative".into()),
+                    ("permissions".into(), ":danger-full-access".into()),
+                    ("approvalPolicy".into(), "never".into()),
+                    ("effort".into(), "high".into()),
+                    ("serviceTier".into(), "priority".into()),
+                ]
+                .into(),
+                content: vec![text("third")],
+            },
+            sink,
+        )
+        .await
+        .unwrap();
+    third.detach().await;
+    let (sink, _) = mpsc::unbounded_channel();
+    let req = StartRequest {
+        cwd: PathBuf::from("scratch"),
+        options: [
+            ("model".into(), "alternative".into()),
+            ("permissions".into(), ":danger-full-access".into()),
+            ("approvalPolicy".into(), "never".into()),
+            ("effort".into(), "high".into()),
+            ("serviceTier".into(), "priority".into()),
+        ]
+        .into(),
+        content: vec![text("must never reach turn/start")],
+    };
+    let refused = arco_agent_api::SINGLE_SUBMISSION
+        .scope((), agent.start(req, sink))
+        .await;
+    assert!(matches!(refused,Err(e) if e.code==arco_proto::rpc::ErrorCode::BadRequest));
+    println!("Conflicting Codex start model rejected");
+}
+
+async fn approve_command(
+    first: &dyn arco_agent_api::Session,
+    events: &mut mpsc::UnboundedReceiver<SessionEvent>,
+) {
+    let mut deltas = Vec::new();
+    let request = loop {
+        match recv(events).await {
+            SessionEvent::TextDelta { delta, .. } => deltas.push(delta),
+            SessionEvent::Item(item) => {
+                if let ItemKind::AgentMessage {
+                    text,
+                    streaming: true,
+                } = &item.kind
+                {
+                    assert!(!text.is_empty());
+                    deltas.push(text.clone());
+                }
+                if let ItemKind::Request(request) = item.kind {
+                    break request;
+                }
+            }
+            _ => {}
+        }
+    };
+    assert_eq!(deltas, ["stream", "summary", "\n\nreasoning"]);
+    assert_eq!(request.detail.as_deref(), Some("echo approved"));
+    assert!(
+        matches!(request.body, RequestBody::Permission { options } if options.len() == 2 && options[0].id == "accept")
+    );
+    assert!(
+        first
+            .respond(
+                &request.request_id,
+                RequestResolution::Selected {
+                    option_id: "acceptForSession".into()
+                }
+            )
+            .await
+            .is_err()
+    );
+    first
+        .respond(
+            &request.request_id,
+            RequestResolution::Selected {
+                option_id: "accept".into(),
+            },
+        )
+        .await
+        .unwrap();
+}
+
+async fn check_command_output(events: &mut mpsc::UnboundedReceiver<SessionEvent>) {
+    let mut running_output = false;
+    let mut output_delta = false;
+    loop {
+        match recv(events).await {
+            SessionEvent::TextDelta { item_id, delta } if item_id == "command" => {
+                assert_eq!(delta, "\n");
+                output_delta = true;
+            }
+            SessionEvent::Item(item) => {
+                if let ItemKind::ToolCall(tool) = item.kind {
+                    if tool.kind != ToolKind::Execute {
+                        continue;
+                    }
+                    if tool.status == ToolStatus::Completed {
+                        assert!(
+                            matches!(&tool.content[0], ToolContent::Terminal { output, .. } if output == "approved\n")
+                        );
+                        break;
+                    }
+                    running_output |= matches!(&tool.content[0], ToolContent::Terminal { output, .. } if output == "approved");
+                }
+            }
+            _ => {}
+        }
+    }
+    assert!(running_output && output_delta);
+}
+
+async fn change_options(first: &dyn arco_agent_api::Session) {
+    let options = first.set_option("approvalPolicy", "never").await.unwrap();
+    assert!(
+        options
+            .iter()
+            .any(|option| option.id == "approvalPolicy" && option.current_value == "never")
+    );
+    assert!(
+        options
+            .iter()
+            .any(|option| option.id == "permissions" && option.current_value == ":read-only")
+    );
+    assert!(first.set_option("serviceTier", "priority").await.is_err());
+    let options = first.set_option("model", "alternative").await.unwrap();
+    assert!(
+        options
+            .iter()
+            .any(|option| option.id == "effort" && option.current_value == "high")
+    );
+    let options = first.set_option("serviceTier", "priority").await.unwrap();
+    assert!(
+        options
+            .iter()
+            .any(|option| option.id == "serviceTier" && option.current_value == "priority")
+    );
+    let options = first.set_option("mode", "plan").await.unwrap();
+    assert!(
+        options
+            .iter()
+            .any(|option| option.id == "mode" && option.current_value == "plan")
+    );
+    assert!(
+        options
+            .iter()
+            .any(|option| option.id == "effort" && option.current_value == "high")
+    );
+}
+
+async fn interrupt_steering(
+    first: &dyn arco_agent_api::Session,
+    events: &mut mpsc::UnboundedReceiver<SessionEvent>,
+) {
+    let blocked = arco_agent_api::SINGLE_SUBMISSION
+        .scope(
+            (),
+            first.send(vec![text("never merge this managed prompt")]),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(blocked.code, arco_proto::rpc::ErrorCode::Busy);
+    println!("Managed steering rejected before write");
+    first.send(vec![text("steer exactly")]).await.unwrap();
+    first.interrupt().await.unwrap();
+    let mut merged_usage = false;
+    loop {
+        match recv(events).await {
+            SessionEvent::Usage(usage) if usage.rate_limits.len() == 2 => {
+                assert_eq!(usage.last_turn.unwrap().input, Some(10));
+                assert_eq!(usage.rate_limits[0].used_percent, 7.0);
+                assert_eq!(usage.rate_limits[1].used_percent, 32.0);
+                merged_usage = true;
+            }
+            SessionEvent::Item(item) => {
+                if matches!(
+                    item.kind,
+                    ItemKind::TurnEnd {
+                        stop_reason: StopReason::Cancelled,
+                        ..
+                    }
+                ) {
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    assert!(merged_usage);
+}
+
+async fn verify_saved_thread(agent: &CodexAgent) {
+    let first_page = agent.list(None).await.unwrap();
+    assert_eq!(first_page.sessions.len(), 1);
+    assert_eq!(first_page.sessions[0].source, ThreadSource::Desktop);
+    assert_eq!(first_page.sessions[0].created_at, Some(10_000));
+    let second_page = agent.list(first_page.next_cursor).await.unwrap();
+    assert_eq!(
+        second_page.sessions[0].parent_native_id.as_deref(),
+        Some("saved")
+    );
+    let history = agent.read("saved", None).await.unwrap();
+    agent.delete_conversation("delete-fixture").await.unwrap();
+    assert_eq!(history.items[0].id, "history-user");
+    assert!(
+        matches!(&history.items[1].kind, ItemKind::ToolCall(tool) if tool.kind == ToolKind::Edit
+            && matches!(&tool.content[0], ToolContent::Diff { new_text: Some(text), unified: None, .. } if text == "added"))
+    );
+    assert!(
+        matches!(&history.items[2].kind, ItemKind::ToolCall(tool) if tool.child_thread_ids == ["codex:child"])
+    );
+    let (sink, mut forked_events) = mpsc::unbounded_channel();
+    let forked = agent
+        .fork("saved", None, Some("history-turn"), sink)
+        .await
+        .unwrap();
+    assert_eq!(forked.native_id(), "saved-fork");
+    let options = forked.current_options().unwrap();
+    assert!(
+        options
+            .iter()
+            .any(|option| option.id == "permissions" && option.current_value == ":read-only")
+    );
+    assert!(
+        options
+            .iter()
+            .any(|option| option.id == "approvalPolicy" && option.current_value == "never")
+    );
+    while recv(&mut forked_events).await != SessionEvent::Title("Forked".into()) {}
+    forked.detach().await;
+    let (sink, mut resumed_events) = mpsc::unbounded_channel();
+    let resumed = agent.attach("saved", None, sink).await.unwrap();
+    assert_eq!(resumed.native_id(), "saved");
+    while recv(&mut resumed_events).await != SessionEvent::Title("Renamed".into()) {}
+    resumed.detach().await;
+}
+
+pub(super) async fn test_turn_recovery(scenario: &str) {
+    let mut spec = SpawnSpec::new(env::current_exe().unwrap());
+    spec.args.push(scenario.into());
+    let agent = CodexAgent::from_spec(Some(spec));
+    let (sink, mut events) = mpsc::unbounded_channel();
+    let session = agent
+        .start(
+            StartRequest {
+                cwd: PathBuf::from("scratch"),
+                options: BTreeMap::new(),
+                content: vec![text("first")],
+            },
+            sink,
+        )
+        .await
+        .unwrap();
+    loop {
+        match recv(&mut events).await {
+            SessionEvent::Title(t) if t == "probe now" => break,
+            SessionEvent::Item(item) if matches!(item.kind, ItemKind::TurnEnd { .. }) => {
+                panic!("old end escaped")
+            }
+            SessionEvent::Status(ThreadStatus::Error) => {
+                panic!("unverified system error ended a turn")
+            }
+            _ => {}
+        }
+    }
+    verify_turn_recovery(session, agent, events, scenario).await
+}
+
+async fn verify_turn_recovery(
+    session: Arc<dyn arco_agent_api::Session>,
+    agent: arco_agent_codex::CodexAgent,
+    mut events: tokio::sync::mpsc::UnboundedReceiver<arco_agent_api::SessionEvent>,
+    scenario: &str,
+) {
+    assert!(!session.can_send_during_turn(&[], false));
+    assert!(session.send(vec![text("blocked")]).await.is_err());
+    agent.maintain().await;
+    agent.maintain().await;
+    let mut answer = false;
+    loop {
+        match recv(&mut events).await {
+            SessionEvent::Item(item) if item.id == "recovered" || item.id == "live" => {
+                assert_eq!(
+                    item.id,
+                    if scenario == "race" {
+                        "live"
+                    } else {
+                        "recovered"
+                    }
+                );
+                answer = true;
+            }
+            SessionEvent::TurnConfirmed { end_item_id } => {
+                assert_eq!(end_item_id, "running:end");
+                assert!(answer);
+                break;
+            }
+            _ => {}
+        }
+    }
+    session.send(vec![text("next")]).await.unwrap();
+    let mut failed = false;
+    let mut details = false;
+    loop {
+        match recv(&mut events).await {
+            SessionEvent::Item(item) => {
+                if let ItemKind::Notice { text, .. } = item.kind {
+                    details |= text == "native failure";
+                } else if matches!(item.kind, ItemKind::TurnEnd { .. }) {
+                    assert_eq!(item.turn_id.as_deref(), Some("next"));
+                }
+            }
+            SessionEvent::Status(ThreadStatus::Error) => failed = true,
+            SessionEvent::Status(ThreadStatus::Idle) if failed => panic!("error overwritten"),
+            SessionEvent::Closed { .. } => break,
+            _ => {}
+        }
+    }
+    assert!(failed && details);
+    assert!(session.send(vec![text("closed")]).await.is_err());
+    agent.shutdown().await;
+}
+
+pub(super) async fn test_warm_and_parallel_catalog() {
+    let mut spec = SpawnSpec::new(env::current_exe().unwrap());
+    spec.args.push("warm-parallel".into());
+    let agent = CodexAgent::from_spec(Some(spec));
+    assert!(agent.needs_runtime_warmup());
+    tokio::try_join!(agent.warm_runtime(), agent.warm_runtime()).unwrap();
+    assert!(!agent.needs_runtime_warmup());
+    let selected = BTreeMap::new();
+    // The fake server won't answer the first catalog request until it has all five.
+    let catalog = tokio::time::timeout(Duration::from_secs(5), agent.options(None, &selected))
+        .await
+        .expect("Codex catalog reads should overlap")
+        .unwrap();
+    assert!(
+        catalog
+            .options
+            .iter()
+            .any(|option| option.id == "model" && option.choices.len() == 2)
+    );
+    agent.warm_draft(None, None, &selected).await.unwrap();
+    agent.warm_draft(None, None, &selected).await.unwrap();
+    let next = agent.options(None, &selected).await.unwrap();
+    assert_eq!(next.options, catalog.options);
+    agent.shutdown().await;
+}
+
+pub(super) async fn test_info_rate_limits() {
+    for scenario in [
+        "rate-limits-error",
+        "rate-limits-empty",
+        "rate-limits-refresh",
+    ] {
+        let mut spec = SpawnSpec::new(env::current_exe().unwrap());
+        spec.args.push(scenario.into());
+        let agent = CodexAgent::from_spec(Some(spec));
+        let first = agent.info().await;
+        assert_eq!(
+            first.rate_limits,
+            [RateLimit {
+                label: "Main (5h)".into(),
+                used_percent: 7.0,
+                resets_at: Some(60_000),
+                detail: None,
+            }]
+        );
+        assert!(first.rate_limits_updated_at.is_some_and(|ts| ts > 0));
+
+        let refreshed = agent.info().await;
+        assert_eq!(refreshed.auth.state, AuthState::Ok);
+        assert_eq!(refreshed.error, None);
+        if scenario == "rate-limits-refresh" {
+            assert_eq!(
+                refreshed
+                    .rate_limits
+                    .iter()
+                    .map(|limit| limit.used_percent)
+                    .collect::<Vec<_>>(),
+                [0.0, 100.0]
+            );
+            assert!(refreshed.rate_limits_updated_at >= first.rate_limits_updated_at);
+        } else {
+            assert!(refreshed.rate_limits.is_empty());
+            assert_eq!(refreshed.rate_limits_updated_at, None);
+        }
+        agent.shutdown().await;
+    }
+}
+
+pub(super) async fn recv(events: &mut mpsc::UnboundedReceiver<SessionEvent>) -> SessionEvent {
+    tokio::time::timeout(Duration::from_secs(10), events.recv())
+        .await
+        .unwrap()
+        .unwrap()
+}

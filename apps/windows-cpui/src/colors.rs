@@ -118,14 +118,48 @@ pub fn tokens(theme: &Value, dark: bool) -> Option<Value> {
     }
     let bg = *colors.get("background")?;
     let fg = *colors.get("foreground")?;
+    let sidebar = sidebar_color(&colors, dark, bg, fg);
+    fill_surfaces(&mut colors, dark, bg, fg, sidebar);
+    fill_sidebar(&mut colors, dark, bg, fg, sidebar);
+    if let Some(overrides) = theme["overrides"][mode].as_object() {
+        for (name, color) in overrides {
+            if let Some(color) = color.as_str().and_then(css) {
+                colors.insert(name.clone(), color);
+            }
+        }
+    }
+    let default = crate::assets::product()["themes"]
+        .as_array()?
+        .iter()
+        .find(|t| t["id"] == "default")?;
+    let mut result = default[mode].as_object()?.clone();
+    for (name, color) in colors {
+        result.insert(name, value(color));
+    }
+    for alias in ["secondaryLabel", "iconMuted"] {
+        result.insert(alias.into(), result["mutedForeground"].clone());
+    }
+    result.insert("bgHex".into(), value(bg));
+    Some(Value::Object(result))
+}
+
+fn sidebar_color(colors: &HashMap<String, Color>, dark: bool, bg: Color, fg: Color) -> Color {
+    colors
+        .get("sidebar")
+        .copied()
+        .unwrap_or_else(|| mix(fg, if dark { 0.03 } else { 0.025 }, bg))
+}
+fn fill_surfaces(
+    colors: &mut HashMap<String, Color>,
+    dark: bool,
+    bg: Color,
+    fg: Color,
+    sidebar: Color,
+) {
     let primary = colors
         .get("primary")
         .copied()
         .unwrap_or(Color::hex(if dark { 0x6b8cff } else { 0x2563eb }));
-    let sidebar = colors
-        .get("sidebar")
-        .copied()
-        .unwrap_or_else(|| mix(fg, if dark { 0.03 } else { 0.025 }, bg));
     let card = colors.get("card").copied().unwrap_or_else(|| {
         if dark {
             mix(fg, 0.04, bg)
@@ -139,7 +173,6 @@ pub fn tokens(theme: &Value, dark: bool) -> Option<Value> {
         Color::hex(0xffffff)
     };
     let muted = mix(fg, if dark { 0.64 } else { 0.62 }, bg);
-    let clear = Color::hex(0).alpha(0.);
     for (name, color) in [
         ("background", bg),
         ("foreground", fg),
@@ -167,6 +200,20 @@ pub fn tokens(theme: &Value, dark: bool) -> Option<Value> {
         ("messageActionForeground", on),
         ("messageActionHover", mix(primary, 0.9, bg)),
         ("codeBackground", mix(card, 0.7, bg)),
+    ] {
+        colors.entry(name.into()).or_insert(color);
+    }
+}
+fn fill_sidebar(
+    colors: &mut HashMap<String, Color>,
+    dark: bool,
+    bg: Color,
+    fg: Color,
+    sidebar: Color,
+) {
+    let muted = mix(fg, if dark { 0.64 } else { 0.62 }, bg);
+    let clear = Color::hex(0).alpha(0.);
+    for (name, color) in [
         ("sidebarForeground", fg),
         ("sidebarMutedForeground", muted),
         (
@@ -196,26 +243,6 @@ pub fn tokens(theme: &Value, dark: bool) -> Option<Value> {
     ] {
         colors.entry(name.into()).or_insert(color);
     }
-    if let Some(overrides) = theme["overrides"][mode].as_object() {
-        for (name, color) in overrides {
-            if let Some(color) = color.as_str().and_then(css) {
-                colors.insert(name.clone(), color);
-            }
-        }
-    }
-    let default = crate::assets::product()["themes"]
-        .as_array()?
-        .iter()
-        .find(|t| t["id"] == "default")?;
-    let mut result = default[mode].as_object()?.clone();
-    for (name, color) in colors {
-        result.insert(name, value(color));
-    }
-    for alias in ["secondaryLabel", "iconMuted"] {
-        result.insert(alias.into(), result["mutedForeground"].clone());
-    }
-    result.insert("bgHex".into(), value(bg));
-    Some(Value::Object(result))
 }
 fn read(source: &Value, t3: bool) -> Result<Map<String, Value>, String> {
     let mut result = Map::new();
@@ -338,6 +365,10 @@ pub fn import(raw: &str) -> Result<Value, String> {
             result["overrides"][mode] = overrides;
         }
     }
+    import_appearance(t3, data, result)
+}
+
+fn import_appearance(t3: bool, data: Value, mut result: Value) -> Result<Value, String> {
     if t3
         && data["appearance"].is_null()
         && data["variants"].is_null()

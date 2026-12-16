@@ -1,0 +1,249 @@
+use super::*;
+use crate::application::SuggestionsRequest;
+#[cfg(windows)]
+#[test]
+fn cross_tool_preview_requires_both_consents_and_preserves_the_body() {
+    use cpui::{App, accesskit::Role};
+    struct Page(Conversation);
+    impl App for Page {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            self.0.render(ui);
+        }
+    }
+    let mut app = crate::render_tests::conversation_fixture();
+    app.product.prefs["language"] = json!("en");
+    let (backend, _commands) = crate::backend::Backend::recording();
+    app.backend = Some(backend);
+    app.product.connected = true;
+    let id = app.selected.clone();
+    let body = "  Continue here.  ";
+    let handoff = request_preview(&mut app, id, body);
+    let mut driver = crate::test_driver::Driver::with_size(Page(app), 1152., 840.);
+    for _ in 0..4 {
+        driver.frame();
+    }
+    verify_preview(&driver);
+    driver.frame();
+    assert!(driver.node(Role::Button, "Approve and send").is_disabled());
+    driver.click(Role::CheckBox, "Approve target permissions");
+    assert!(driver.node(Role::Button, "Approve and send").is_disabled());
+    driver.click(Role::CheckBox, "Allow context transfer");
+    driver.frame();
+    assert!(driver.node(Role::Button, "Approve and send").is_disabled());
+    driver.click(Role::CheckBox, "Include · ACP · Work");
+    driver.click(Role::CheckBox, "Allow context transfer");
+    driver.frame();
+    assert!(!driver.node(Role::Button, "Approve and send").is_disabled());
+    driver.click(Role::Button, "Approve and send");
+    verify_submission(&driver.app.0, body, &handoff);
+}
+
+#[cfg(windows)]
+fn request_preview(app: &mut Conversation, id: String, body: &str) -> String {
+    use crate::application::Pending;
+    let target = arco_proto::conversation::Target {
+        agent_id: "claude".into(),
+        account: Some("Fixture".into()),
+        option_id: "model".into(),
+        model: "example".into(),
+        label: "Example".into(),
+        version: "fixture".into(),
+    };
+    app.drafts.insert(id.clone(), body.into());
+    app.product
+        .continuity
+        .routes
+        .insert(id.clone(), Selection::new(target, 0, "@example".into()));
+    app.send_draft();
+    let preview = app.product.next;
+    assert!(matches!(
+        app.product.pending.get(&preview),
+        Some(Pending::RoutePreview(..))
+    ));
+    let handoff = format!(
+        "{}{}\n\n",
+        arco_proto::conversation::HANDOFF_HEADER,
+        json!(["Codex", "User", "Reviewed context"])
+    );
+    assert_eq!(
+        arco_proto::conversation::split_handoff(&handoff).unwrap().1,
+        ""
+    );
+    app.receive_reply(
+            preview,
+            json!({
+                "source":"Codex", "destination":"Claude", "digest":"fixture",
+                "text":handoff, "tokens":24, "available":6000, "spent":128,
+                "warning":true, "warningAt":12, "windowRemaining":114000, "workReserve":50000, "truncated":false, "resume":true,
+                "requiresAccess":true, "enrolls":true, "access":["Target permissions unknown","Earlier source · ACP · Work"],
+                "omissions":[], "sections":[{"source":"Codex","kind":"User","text":"Reviewed context","ordinal":1,"evidence":"fixture"}]
+            }),
+        );
+    handoff
+}
+#[cfg(windows)]
+fn verify_preview<A: cpui::App>(driver: &crate::test_driver::Driver<A>) {
+    crate::render_tests::save(&driver.r, "takeover-preview");
+    for expected in [
+        "Managed mode stays on",
+        "24 handoff tokens",
+        "114,000 free",
+        "50,000 reserved",
+        "warning threshold",
+    ] {
+        assert!(
+            driver.nodes().iter().any(|(_, n)| n
+                .label()
+                .or(n.value())
+                .is_some_and(|v| v.contains(expected))),
+            "missing {expected}"
+        );
+    }
+    assert!(!driver.nodes().iter().any(|(_, node)| matches!(
+        node.label(),
+        Some("Handoff settings" | "Warn at tokens" | "Pause at tokens")
+    )));
+}
+#[cfg(windows)]
+fn verify_submission(app: &Conversation, body: &str, handoff: &str) {
+    use crate::application::Pending;
+    let sent = app
+        .product
+        .pending
+        .values()
+        .find_map(|p| match p {
+            Pending::Sent {
+                method: "conversations.submit",
+                params,
+                ..
+            } => Some(params),
+            _ => None,
+        })
+        .expect("one reviewed submission");
+    assert_eq!(sent["content"], json!([{"type":"text","text":body}]));
+    assert_eq!(sent["handoff"], handoff);
+    for key in ["allowance", "budget", "warning", "modelBudget"] {
+        assert!(sent.get(key).is_none());
+    }
+    assert_eq!(sent["allowAccessChange"], true);
+    assert_eq!(sent["allowTransfer"], true);
+    assert_eq!(
+        sent["approvedSources"],
+        json!(["Earlier source · ACP · Work"])
+    );
+}
+#[test]
+#[ignore = "repeated keyboard and layout checks for an unchanged long draft"]
+fn perf_mention_context() {
+    use std::hint::black_box;
+    let prefix = "正文 `src/lib.rs` and more text ".repeat(1024);
+    for cached in [false, true, true, false] {
+        let mut state = MentionContext::default();
+        assert!(state.outside_code(&prefix));
+        let start = Instant::now();
+        let mut outside = 0;
+        for _ in 0..256 {
+            let input = black_box(prefix.as_str());
+            let allowed = if cached {
+                state.outside_code(input)
+            } else {
+                input.matches('`').count().is_multiple_of(2)
+            };
+            outside += usize::from(black_box(allowed));
+        }
+        let ns = start.elapsed().as_nanos();
+        assert_eq!(outside, 256);
+        println!(
+            "MENTION cached={cached} bytes={} checks=256 ns={ns}",
+            prefix.len()
+        );
+    }
+}
+
+#[test]
+fn mention_context_rechecks_same_length_edits_and_bounds_retained_text() {
+    let mut context = MentionContext::default();
+    let mut draft = "a".repeat(8192);
+    assert!(context.outside_code(&draft));
+    assert!(context.outside_code(&draft));
+    draft.replace_range(0..1, "`");
+    assert!(!context.outside_code(&draft));
+    draft.replace_range(1..2, "`");
+    assert!(context.outside_code(&draft));
+    assert!(!context.outside_code(&format!("`{}", "字".repeat(65536))));
+    assert_eq!(context.prefix, draft);
+    assert!(matches(r"SRC\文档\Name.RS", "src/文/n.rs"));
+    assert!(matches(r"src\Path\A.RS", "p/a.rs"));
+}
+
+#[test]
+fn triggers_use_utf8_byte_carets_and_match_the_original_command_boundaries() {
+    let input = "中文 @src/文件.rs rest";
+    let caret = input.find(" rest").unwrap();
+    let found = trigger(input, caret).unwrap();
+    assert!(!found.command);
+    assert_eq!(&input[found.start..found.end], "@src/文件.rs");
+    assert!(trigger("mail@host", 9).is_none());
+    assert!(trigger("x /help", 7).is_none());
+    assert!(trigger("/help args", 10).is_none());
+    assert!(trigger("@@", 2).is_none());
+    let command = trigger("/rev", 4).unwrap();
+    assert!(command.command);
+    assert_eq!(command.query, "rev");
+    assert!(trigger("中文", 1).is_none());
+}
+#[test]
+fn model_query_removes_only_explicit_utf8_span() {
+    let mut text = "  目标 @同名\r\n正文  ".to_owned();
+    let caret = text.find('\r').unwrap();
+    let t = trigger(&text, caret).unwrap();
+    text.replace_range(t.start..t.end, "");
+    assert_eq!(text, "  目标 \r\n正文  ");
+    for input in ["address@example", "@@same", r"\@same"] {
+        assert!(trigger(input, input.len()).is_none());
+    }
+}
+
+#[test]
+fn failed_model_catalogue_releases_literal_mentions() {
+    let mut app = Conversation::default();
+    app.product.completions.epoch = 4;
+    app.product.completions.epoch_models = Some(4);
+    app.product.pending.insert(
+        12,
+        crate::application::Pending::Suggestions(SuggestionsRequest::Models(4)),
+    );
+    app.reject_reply(12, "internal".into(), "offline".into());
+    assert_eq!(app.product.completions.models, Some(Vec::new()));
+}
+#[test]
+fn stale_model_catalogue_cannot_change_new_owner() {
+    let mut app = Conversation::default();
+    app.product.completions.epoch = 12;
+    app.product.pending.insert(
+        7,
+        crate::application::Pending::Suggestions(SuggestionsRequest::Models(11)),
+    );
+    app.receive_reply(7, json!([]));
+    assert!(app.product.completions.models.is_none());
+}
+
+#[test]
+fn old_file_queries_and_new_conversation_targets_reject_late_receipts() {
+    let mut app = Conversation::default();
+    app.generation = 7;
+    app.product.agent = "a".into();
+    app.product.cwd = "C:/work".into();
+    app.product.completions.owner = Some(app.completion_owner());
+    app.product.completions.epoch = 2;
+    app.product.completions.request = 4;
+    app.completion_reply(2, 3, true, Ok(json!({"paths":["old.rs"]})));
+    assert!(app.product.completions.files.is_empty());
+    app.completion_reply(2, 4, true, Ok(json!({"paths":["current.rs"]})));
+    assert_eq!(app.product.completions.files, ["current.rs"]);
+    app.product.cwd = "C:/other".into();
+    app.completion_reply(2, 4, true, Ok(json!({"paths":["wrong.rs"]})));
+    assert_eq!(app.product.completions.files, ["current.rs"]);
+    assert!(matches("src/文件.rs", "s文件"));
+    assert!(!matches("src/old.rs", "new"));
+}

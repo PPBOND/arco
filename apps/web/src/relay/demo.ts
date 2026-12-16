@@ -1,0 +1,147 @@
+import type { Client } from "./client";
+import { t } from "./ui";
+
+// Loaded only by Vite's development server. Never touches the network or the card vault.
+export let demoInstance: Client;
+export function demoClient(mode: string): Client {
+  const project = { name: "Arco", path: "projects/arco", exists: true };
+  const threads = [
+    {
+      id: "first",
+      title: t("为搜索添加快捷键", "Search keyboard shortcuts"),
+      agentId: "codex",
+      status: "awaiting_input",
+    },
+    {
+      id: "second",
+      title: t("整理项目导航", "Organize project navigation"),
+      agentId: "codex",
+      status: "idle",
+    },
+    {
+      id: "third",
+      title: t("排查消息同步延迟", "Investigate slow sync"),
+      agentId: "codex",
+      status: "running",
+    },
+  ];
+  const actions = [
+    {
+      actionId: "example",
+      requestId: "approval",
+      uncertain: false,
+      request: {
+        title: t("允许更新搜索快捷键？", "Allow updating the search shortcut?"),
+        detail: "src/commands/search.ts",
+        body: {
+          type: "permission",
+          options: [
+            { id: "no", label: "Deny", kind: "reject_once" },
+            { id: "yes", label: "Allow once", kind: "allow_once" },
+          ],
+        },
+      },
+    },
+  ];
+  const messages: unknown[] = [
+    {
+      id: "a",
+      type: "user_message",
+      content: [
+        {
+          type: "text",
+          text: t("能不能按一下快捷键就打开项目搜索？", "Can I open project search with one shortcut?"),
+        },
+      ],
+    },
+    {
+      id: "b",
+      type: "agent_message",
+      text: t(
+        "可以。搜索面板已经支持键盘操作，只需要给它绑定一个快捷键。",
+        "Yes. The search panel already supports keyboard navigation. All it needs is a shortcut.",
+      ),
+    },
+    { id: "c", type: "tool_call", title: t("查看了 2 个文件", "Read 2 files") },
+    {
+      id: "d",
+      type: "agent_message",
+      text: t(
+        "我会沿用现有的快捷键设置。按 Ctrl + K 打开搜索，按 Esc 回到刚才的会话。在 Mac 上用 ⌘ + K。",
+        "I’ll keep the existing keyboard conventions. Press Ctrl + K to search and Esc to return to this conversation. On Mac, use ⌘ + K.",
+      ),
+    },
+  ];
+  const cards = [{ id: "demo", name: "Studio Mac", origin: "https://relay.example.org" }];
+  const client = {
+    notify: (_: string, _v: unknown) => {},
+    epoch: 0,
+    device: "demo",
+    connected: false,
+    card: () => "demo",
+    journal: () => new Map(),
+    start() {
+      this.notify("ready", null);
+      this.notify("hosts", cards);
+      if (mode === "chat") this.switch("open");
+    },
+    rename(_: string, name: string) {
+      cards[0]!.name = name;
+      this.notify("hosts", [...cards]);
+    },
+    switch(type: string) {
+      this.epoch++;
+      if (type === "open") {
+        this.connected = true;
+        this.notify("online", "Studio Mac");
+      }
+      if (type === "forget") {
+        cards.length = 0;
+        this.notify("hosts", []);
+      }
+      if (type === "inspect") this.notify("failure", "Invalid or expired invitation");
+    },
+    async deliver(a: { params: { content: unknown } }) {
+      this.notify("event", {event:"projects.updated", data:{projects:[project]}});
+      messages.push({ id: crypto.randomUUID(), type: "user_message", content: a.params.content });
+      return "first";
+    },
+    async rpc(method: string, p: { threadId?: string }) {
+      switch (method) {
+        case "projects.list":
+          return {
+            projects: [
+              project,
+              { ...project, name: "Note Garden", path: "projects/notes" },
+              { ...project, name: "Sketchbook", path: "projects/sketch" },
+            ],
+          };
+        case "agents.list":
+          return { agents: [{ id: "codex", name: "Codex", installed: true, capabilities: {} }] };
+        case "threads.list":
+          return { threads };
+        case "threads.open":
+          return {
+            thread: threads.find((s) => s.id === p.threadId),
+            seq: 1,
+            items: p.threadId === "first" ? messages : [],
+            pendingActions: p.threadId === "first" ? actions : [],
+            incarnation: "demo",
+            queue: [],
+          };
+        case "threads.respond":
+          actions.length = 0;
+          threads[0]!.status = "idle";
+          return {};
+        case "workspace.readFile":
+          return { content: { kind: "text", text: "export const shortcut = 'Ctrl+K'" } };
+        case "workspace.gitDiff":
+          return { diff: "+ export const shortcut = 'Ctrl+K'" };
+        default:
+          return {};
+      }
+    },
+  };
+  demoInstance = client as unknown as Client;
+  return demoInstance;
+}

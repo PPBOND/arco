@@ -21,6 +21,7 @@ use serde_json::Value;
 mod events;
 mod history;
 mod session;
+mod usage;
 
 use session::{ClaudeSession, LaunchMode};
 
@@ -78,113 +79,6 @@ impl Default for ClaudeAgent {
             prepared: Mutex::default(),
             history: Arc::default(),
         }
-    }
-}
-
-impl ClaudeAgent {
-    pub fn new(executable: impl Into<PathBuf>, projects: impl Into<PathBuf>) -> Self {
-        Self::from_spec(Some(SpawnSpec::new(executable)), projects)
-    }
-
-    pub fn from_spec(spec: Option<SpawnSpec>, projects: impl Into<PathBuf>) -> Self {
-        Self {
-            spec,
-            projects: projects.into(),
-            sessions: Mutex::default(),
-            prepared: Mutex::default(),
-            history: Arc::default(),
-        }
-    }
-
-    fn spawn_spec(&self) -> Result<&SpawnSpec> {
-        self.spec.as_ref().ok_or_else(|| {
-            AgentError::new(
-                ErrorCode::AgentUnavailable,
-                "Claude Code executable not found",
-            )
-        })
-    }
-
-    async fn launch(
-        &self,
-        id: String,
-        cwd: Option<PathBuf>,
-        mode: LaunchMode,
-        choices: BTreeMap<String, String>,
-        sink: EventSink,
-    ) -> Result<Arc<ClaudeSession>> {
-        let session =
-            ClaudeSession::launch(self.spawn_spec()?.clone(), id, cwd, mode, choices, sink)?;
-        {
-            let mut sessions = self.sessions.lock().unwrap();
-            sessions.retain(|session| session.strong_count() > 0);
-            sessions.push(Arc::downgrade(&session));
-        }
-        if let Err(error) = session.initialize().await {
-            session.detach().await;
-            return Err(error);
-        }
-        Ok(session)
-    }
-
-    async fn resume(
-        &self,
-        native_id: &str,
-        cwd: Option<&Path>,
-        options: BTreeMap<String, String>,
-        sink: EventSink,
-    ) -> Result<Arc<ClaudeSession>> {
-        history::validate_id(native_id)?;
-        let root = self.projects.clone();
-        let id = native_id.to_owned();
-        let stored = disk(move || history::original_cwd(&root, &id)).await?;
-        let cwd = stored
-            .or_else(|| cwd.map(Path::to_path_buf))
-            .ok_or_else(|| {
-                AgentError::new(
-                    ErrorCode::NotResumable,
-                    "Claude session has no known working directory",
-                )
-            })?;
-        self.launch(
-            native_id.to_owned(),
-            Some(cwd),
-            LaunchMode::Resume,
-            options,
-            sink,
-        )
-        .await
-    }
-
-    async fn probe(
-        &self,
-        cwd: Option<&Path>,
-        selected: &BTreeMap<String, String>,
-    ) -> Result<(Value, AgentOptions)> {
-        let (sink, _events) = tokio::sync::mpsc::unbounded_channel();
-        let mut spec = self.spawn_spec()?.clone();
-        if !spec
-            .args
-            .iter()
-            .any(|arg| arg == "--no-session-persistence")
-        {
-            spec.args.push("--no-session-persistence".into());
-        }
-        let session = ClaudeSession::launch(
-            spec,
-            uuid()?,
-            cwd.map(Path::to_path_buf),
-            LaunchMode::New,
-            BTreeMap::new(),
-            sink,
-        )?;
-        if let Err(error) = session.initialize().await {
-            session.detach().await;
-            return Err(error);
-        }
-        let metadata = session.metadata(selected);
-        session.detach().await;
-        Ok(metadata)
     }
 }
 
@@ -261,18 +155,7 @@ impl Agent for ClaudeAgent {
         let account = reply.and_then(|reply| reply.get("account"));
         let error = probe.as_ref().err();
         let auth_required = error.is_some_and(|error| error.code == ErrorCode::AuthRequired);
-        let key = "ANTHROPIC_BASE_URL";
-        let base_url = self
-            .spec
-            .as_ref()
-            .and_then(|spec| {
-                spec.env.iter().find_map(|(name, value)| {
-                    (name == OsStr::new(key)
-                        || (cfg!(windows) && name.to_string_lossy().eq_ignore_ascii_case(key)))
-                    .then(|| value.clone())
-                })
-            })
-            .or_else(|| env::var_os(key));
+        let base_url = self.configured_endpoint();
         AgentInfo {
             id: self.id().into(),
             name: "Claude Code".into(),
@@ -550,81 +433,21 @@ impl Agent for ClaudeAgent {
     }
 }
 
-fn account_info(account: Option<&Value>, base_url: Option<&str>, auth_required: bool) -> AgentAuth {
-    let account = account.unwrap_or(&Value::Null);
-    let label = string(account, "subscriptionType").map(|label| {
-        match label.to_ascii_lowercase().as_str() {
-            "pro" => "Claude Pro",
-            "max" => "Claude Max",
-            "team" => "Claude Team",
-            "enterprise" => "Claude Enterprise",
-            "free" => "Claude Free",
-            _ => label,
-        }
-        .to_owned()
-    });
-    let endpoint = base_url.and_then(|url| gateway_origin(url, &["api.anthropic.com"]));
-    let provider = string(account, "apiProvider")
-        .filter(|provider| !provider.is_empty() && *provider != "firstParty")
-        .map(|provider| {
-            match provider {
-                "bedrock" => "Bedrock",
-                "vertex" => "Vertex AI",
-                "foundry" => "Foundry",
-                _ => provider,
-            }
-            .to_owned()
-        })
-        .or_else(|| endpoint.as_ref().map(|_| "custom".into()));
-    let state = if auth_required {
-        AuthState::Required
-    } else if label.is_some() || provider.is_some() {
-        AuthState::Ok
-    } else {
-        AuthState::Unknown
-    };
-    AgentAuth {
-        state,
-        methods: Vec::new(),
-        account: label,
-        provider,
-        endpoint,
-    }
-}
+impl ClaudeAgent {
+    fn configured_endpoint(&self) -> Option<std::ffi::OsString> {
+        let key = "ANTHROPIC_BASE_URL";
 
-#[test]
-fn subscription_provider_and_gateway_are_independent() {
-    use serde_json::json;
-    let account = json!({"subscriptionType": "pro", "apiProvider": "vertex"});
-    let gateway = "https://user:secret@gateway.example:8443/v1?secret=yes#token";
-    let auth = account_info(Some(&account), Some(gateway), false);
-    assert_eq!(auth.account.as_deref(), Some("Claude Pro"));
-    assert_eq!(auth.provider.as_deref(), Some("Vertex AI"));
-    assert_eq!(
-        auth.endpoint.as_deref(),
-        Some("https://gateway.example:8443")
-    );
-    assert_eq!(auth.state, AuthState::Ok);
-    let first_party = json!({"apiProvider": "firstParty"});
-    let auth = account_info(Some(&first_party), Some(gateway), false);
-    assert_eq!(auth.provider.as_deref(), Some("custom"));
-    assert_eq!(auth.state, AuthState::Ok);
-    let official = account_info(
-        Some(&first_party),
-        Some("https://api.anthropic.com/v1"),
-        false,
-    );
-    assert_eq!(official.provider, None);
-    assert_eq!(official.endpoint, None);
-    assert_eq!(
-        account_info(None, Some(gateway), true).state,
-        AuthState::Required
-    );
-}
-fn reply_version(reply: Option<&Value>) -> Option<String> {
-    reply
-        .and_then(|reply| string(reply, "claude_code_version"))
-        .map(str::to_owned)
+        self.spec
+            .as_ref()
+            .and_then(|spec| {
+                spec.env.iter().find_map(|(name, value)| {
+                    (name == OsStr::new(key)
+                        || (cfg!(windows) && name.to_string_lossy().eq_ignore_ascii_case(key)))
+                    .then(|| value.clone())
+                })
+            })
+            .or_else(|| env::var_os(key))
+    }
 }
 
 async fn disk<T: Send + 'static>(read: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
@@ -659,3 +482,7 @@ fn uuid() -> Result<String> {
     }
     Ok(id)
 }
+
+mod identity;
+mod preparation;
+use identity::*;

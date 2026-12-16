@@ -32,6 +32,14 @@ pub(crate) fn display_path(resolved: PathBuf) -> PathBuf {
 }
 
 pub(crate) fn directory(path: &Path) -> Result<PathBuf> {
+    #[cfg(windows)]
+    if let Some(raw) = path.to_str()
+        && matches!(crate::ssh_projects::project(raw), Some((_, false)))
+    {
+        return Err(bad_request(
+            "Remote project is disconnected. Open the SSH folder again.",
+        ));
+    }
     if !path.is_absolute() || !path.is_dir() {
         return Err(bad_request(format!(
             "Expected an existing absolute directory: {}",

@@ -46,6 +46,10 @@ fn find_in_dirs(command: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
 
 #[cfg(feature = "claude")]
 pub(super) fn claude() -> Option<PathBuf> {
+    #[cfg(windows)]
+    if let Some(exe) = on_path("claude.exe") {
+        return Some(exe);
+    }
     on_path("claude").or_else(claude_desktop)
 }
 

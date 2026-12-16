@@ -1,0 +1,374 @@
+use super::*;
+
+#[test]
+fn a_file_the_user_stays_on_is_blamed_ahead_once_and_blame_or_another_file_cancels_it() {
+    let mut app = trace_fixture();
+    if !spare_cores() {
+        assert!(app.workspace.blame_prefetch.is_none());
+        return;
+    }
+    let (backend, mut commands) = crate::backend::Backend::recording();
+    app.backend = Some(backend);
+    let opened = std::time::Instant::now();
+    assert!(app.prefetch_blame_at(opened).is_some());
+    assert!(commands.try_recv().is_err());
+    let due = opened + BLAME_PREFETCH_DELAY;
+    assert_eq!(app.prefetch_blame_at(due), None);
+    let crate::backend::Command::Rpc(_, "workspace.gitBlame", params) =
+        commands.try_recv().unwrap()
+    else {
+        panic!("Expected the blame prefetch RPC");
+    };
+    assert_eq!(
+        params,
+        json!({"cwd":"C:/repo/sub","path":"sub/file.rs","startLine":1,"endLine":400,"prefetch":true})
+    );
+    assert_eq!(app.prefetch_blame_at(due), None);
+    assert!(commands.try_recv().is_err());
+    for leave in ["blame", "file"] {
+        let mut app = trace_fixture();
+        let (backend, mut commands) = crate::backend::Backend::recording();
+        app.backend = Some(backend);
+        if leave == "blame" {
+            app.workspace.detail = Detail::File { blame: true };
+        } else {
+            app.workspace.detail_revision += 1;
+        }
+        assert_eq!(app.prefetch_blame_at(due + BLAME_PREFETCH_DELAY), None);
+        assert!(commands.try_recv().is_err());
+        assert!(app.workspace.blame_prefetch.is_none());
+    }
+}
+
+#[test]
+fn trace_line_uses_repository_paths_rename_offsets_and_original_file_navigation() {
+    let mut app = trace_fixture();
+    let (backend, mut commands) = crate::backend::Backend::recording();
+    app.backend = Some(backend);
+    app.trace_source_line(2);
+    let request = app.product.next;
+    let crate::backend::Command::Rpc(_, "workspace.gitBlame", params) =
+        commands.try_recv().unwrap()
+    else {
+        panic!("Expected a line blame RPC");
+    };
+    assert_eq!(
+        params,
+        json!({"cwd":"C:/repo/sub","path":"sub/file.rs","startLine":2,"endLine":2})
+    );
+    app.receive_reply(request, trace_result());
+    assert_eq!(app.workspace.path, "old/name.rs");
+    assert_eq!(
+        app.workspace.detail,
+        Detail::CommitDiff("abcdef0123456789abcdef0123456789abcdef01".into())
+    );
+    assert_eq!(app.workspace.note_jump, Some(("new".into(), 101)));
+    let crate::backend::Command::Rpc(_, "workspace.gitCommitDiff", params) =
+        commands.try_recv().unwrap()
+    else {
+        panic!("Expected the traced commit file diff RPC");
+    };
+    assert_eq!(params["cwd"], "C:/repo/sub");
+    assert_eq!(params["path"], "old/name.rs");
+    assert_eq!(params["id"], "abcdef0123456789abcdef0123456789abcdef01");
+    app.back_detail();
+    app.back_detail();
+    assert_eq!(app.workspace.detail, Detail::File { blame: false });
+    assert_eq!(app.workspace.path, "file.rs");
+}
+
+#[test]
+fn trace_line_rejects_old_snapshots_other_files_uncommitted_lines_and_late_replies() {
+    for failure in ["snapshot", "path", "uncommitted"] {
+        let mut app = trace_fixture();
+        app.trace_source_line(2);
+        let request = app.product.next;
+        let mut result = trace_result();
+        match failure {
+            "snapshot" => result["fileSnapshot"] = json!("older"),
+            "path" => result["path"] = json!("other/file.rs"),
+            _ => result["ranges"][0]["commit"] = Value::Null,
+        }
+        app.receive_reply(request, result);
+        assert_eq!(app.workspace.detail, Detail::File { blame: false });
+        assert_eq!(app.product.next, request);
+        assert!(!app.workspace.error.is_empty());
+    }
+    let mut app = trace_fixture();
+    app.trace_source_line(2);
+    let request = app.product.next;
+    app.show_workspace_at("files", "D:/another-repo".into());
+    app.receive_reply(request, trace_result());
+    assert_eq!(app.workspace.cwd, "D:/another-repo");
+    assert_eq!(app.workspace.detail, Detail::Empty);
+    assert!(app.workspace.trace_line.is_none());
+    let mut app = trace_fixture();
+    app.trace_source_line(1);
+    let old = app.product.next;
+    app.trace_source_line(3);
+    let newest = app.product.next;
+    app.receive_reply(old, trace_result());
+    assert_eq!(app.workspace.detail, Detail::File { blame: false });
+    assert_eq!(app.workspace.trace_line, Some(3));
+    app.receive_reply(newest, trace_result());
+    assert_eq!(app.workspace.note_jump, Some(("new".into(), 102)));
+}
+
+#[cfg(windows)]
+#[test]
+fn source_row_context_menu_traces_its_line_without_enabling_blame() {
+    struct Page(Conversation);
+    impl cpui::App for Page {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            self.0.source_ui(ui);
+        }
+    }
+    for highlighted in [true, false] {
+        for target in ["body", "gutter"] {
+            let mut app = trace_fixture();
+            if !highlighted {
+                app.workspace.code.source.clear();
+            }
+            let (backend, mut commands) = crate::backend::Backend::recording();
+            app.backend = Some(backend);
+            let mut d = crate::test_driver::Driver::with_size(Page(app), 700., 600.);
+            let row = if target == "body" {
+                d.nodes()
+                    .into_iter()
+                    .find(|(_, node)| {
+                        node.label() == Some("second row") || node.value() == Some("second row")
+                    })
+                    .unwrap()
+                    .1
+            } else {
+                d.node(cpui::accesskit::Role::Button, "2")
+            }
+            .bounds()
+            .unwrap();
+            assert!(row.x1 > row.x0 && row.y1 > row.y0);
+            d.ctx.input.pointer =
+                Some(((row.x0 + row.x1) as f32 / 2., (row.y0 + row.y1) as f32 / 2.));
+            d.ctx.input.secondary = true;
+            d.frame();
+            d.ctx.input.secondary = false;
+            d.frame();
+            d.click(
+                cpui::accesskit::Role::MenuItem,
+                &assets::t("git.traceLine").replace("{line}", "2"),
+            );
+            let mut traced = None;
+            while let Ok(command) = commands.try_recv() {
+                if let crate::backend::Command::Rpc(_, "workspace.gitBlame", params) = command {
+                    traced = Some(params);
+                }
+            }
+            assert_eq!(
+                traced.unwrap(),
+                json!({"cwd":"C:/repo/sub","path":"sub/file.rs","startLine":2,"endLine":2})
+            );
+        }
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn traced_commit_file_opens_at_its_original_source_line() {
+    struct Page(Conversation);
+    impl cpui::App for Page {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            self.0.diff_ui(ui);
+        }
+    }
+    let mut app = trace_fixture();
+    app.trace_source_line(2);
+    app.receive_reply(app.product.next, trace_result());
+    app.receive_reply(app.product.next,json!({"path":"old/name.rs","oldPath":null,"binary":false,"truncated":false,"notes":[],
+            "rows":(1..=300).map(|line|json!({"kind":"added","oldLine":null,"newLine":line,"text":format!("traced line {line}")})).collect::<Vec<_>>()}));
+    let mut d = crate::test_driver::Driver::with_size(Page(app), 700., 600.);
+    d.frame();
+    assert!(d.app.0.workspace.note_jump.is_none());
+    assert!(
+        d.nodes()
+            .iter()
+            .any(|(_, node)| node.label() == Some("traced line 101")
+                || node.value() == Some("traced line 101"))
+    );
+}
+
+#[test]
+fn selecting_a_commit_reopens_hidden_details() {
+    let mut app = Conversation::default();
+    app.show_workspace_at("history", "C:/repo".into());
+    app.workspace.side_hidden = true;
+    app.open_commit("abc".into());
+    assert!(!app.workspace.side_hidden);
+    app.workspace.side_hidden = true;
+    app.workspace.find_epoch = app.workspace.detail_revision;
+    app.commit_found(json!({"id":"def"}));
+    assert!(!app.workspace.side_hidden);
+}
+
+#[test]
+fn changing_tabs_releases_a_stale_commit_lookup() {
+    let mut app = Conversation::default();
+    app.show_workspace_at("history", "C:/repo".into());
+    app.workspace.find_pending = true;
+    app.workspace.find_epoch = app.workspace.detail_revision;
+    app.workspace_fetch(
+        "workspace.gitCommit",
+        json!({"cwd":"C:/repo","id":"main"}),
+        "workspace:find-commit",
+    );
+    let old = app.product.next;
+    app.show_workspace_at("files", "C:/repo".into());
+    app.show_workspace_at("history", "C:/repo".into());
+    app.receive_reply(old, json!({"id":"old"}));
+    assert!(!app.workspace.find_pending);
+    assert_eq!(app.workspace.detail, Detail::Empty);
+}
+
+#[cfg(windows)]
+#[test]
+fn truncated_source_marks_the_limit_and_only_complete_lines_allow_notes() {
+    struct Page(Conversation);
+    impl cpui::App for Page {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            self.0.source_ui(ui);
+        }
+    }
+    let mut app = Conversation::default();
+    app.read_file("large.rs".into());
+    let mut preview = file(
+        "large.rs",
+        FilePreviewContent::Text {
+            text: "complete\npartial".into(),
+            language: Some("rust".into()),
+            truncated: true,
+        },
+    );
+    preview["review"] = json!({"snapshot":"prefix","lastLine":1,"notes":[]});
+    app.receive_reply(app.product.next, preview);
+    let d = crate::test_driver::Driver::new(Page(app));
+    let warning = d
+        .nodes()
+        .into_iter()
+        .find(|(_, node)| {
+            node.role() == cpui::accesskit::Role::Label
+                && node.value() == Some(assets::t("preview.truncated"))
+        })
+        .expect("The truncation notice must be exposed as text")
+        .1;
+    let bounds = warning
+        .bounds()
+        .expect("The truncation notice must be laid out");
+    assert!(
+        bounds.x1 > bounds.x0
+            && bounds.y1 > bounds.y0
+            && bounds.x0 >= 0.
+            && bounds.y0 >= 0.
+            && bounds.x1 <= 400.
+            && bounds.y1 <= 300.
+    );
+    assert!(
+        d.nodes()
+            .iter()
+            .any(|(_, node)| node.role() == cpui::accesskit::Role::Button
+                && node.label() == Some("1"))
+    );
+    assert!(
+        !d.nodes()
+            .iter()
+            .any(|(_, node)| node.role() == cpui::accesskit::Role::Button
+                && node.label() == Some("2"))
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn rendered_markdown_review_uses_the_whole_original_source_block() {
+    struct Page(Conversation);
+    impl cpui::App for Page {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            self.0.source_ui(ui);
+            self.0.review_composer(ui);
+        }
+    }
+    let mut app = Conversation::default();
+    app.read_file("doc.md".into());
+    let mut preview = file(
+        "doc.md",
+        FilePreviewContent::Text {
+            text: "# Title\n\nfirst\nsecond\n".into(),
+            language: Some("markdown".into()),
+            truncated: false,
+        },
+    );
+    preview["review"] = json!({"snapshot":"file","lastLine":4,"notes":[]});
+    app.receive_reply(app.product.next, preview);
+    let mut d = crate::test_driver::Driver::with_size(Page(app), 700., 600.);
+    d.click(
+        cpui::accesskit::Role::Button,
+        &format!("{} · 3–4", assets::t("review.add")),
+    );
+    assert_eq!(d.app.0.workspace.selection, Some(("source".into(), 3, 4)));
+    d.app.0.workspace.note = "unsent review".into();
+    d.key(cpui::Key::Escape);
+    d.frame();
+    assert!(d.app.0.workspace.selection.is_none());
+    assert_eq!(d.app.0.workspace.note, "unsent review");
+}
+
+#[test]
+fn file_history_and_blame_paths_are_relative_to_the_repository_not_thread_subdirectory() {
+    assert_eq!(
+        repo_file_path("C:\\repo", "C:\\repo\\src", "C:\\repo\\src\\中文.rs").as_deref(),
+        Some("src/中文.rs")
+    );
+    assert_eq!(
+        repo_file_path("C:\\repo", "C:\\repo\\src", "中文.rs").as_deref(),
+        Some("src/中文.rs")
+    );
+    assert!(repo_file_path("C:\\repo", "C:\\repo", "D:\\elsewhere.rs").is_none());
+    assert!(repo_file_path("C:\\repo", "C:\\repo", "C:\\repository\\other.rs").is_none());
+    let mut app = Conversation::default();
+    app.workspace.cwd = "C:\\repo\\src".into();
+    app.workspace.path = "中文.rs".into();
+    app.workspace.detail = Detail::File { blame: false };
+    app.workspace.file = json!({"resolvedPath":"C:\\repo\\src\\中文.rs"});
+    app.workspace.status = json!({"root":"C:\\repo"});
+    app.history(true);
+    assert_eq!(
+        app.workspace.log_params(0).path.as_deref(),
+        Some("src/中文.rs")
+    );
+}
+
+#[test]
+fn preview_file_history_follows_the_previewed_file_and_blame() {
+    let mut app = Conversation::default();
+    app.workspace.tab = "files".into();
+    app.workspace.path = "a.rs".into();
+    app.workspace.detail = Detail::File { blame: false };
+    app.toggle_file_history();
+    assert!(app.file_history_open());
+    assert_eq!(app.workspace.tab, "files");
+    assert_eq!(app.workspace.log_params(0).path.as_deref(), Some("a.rs"));
+    app.workspace.detail = Detail::Commit("c".into());
+    assert!(!app.file_history_open());
+    app.workspace.detail = Detail::File { blame: false };
+    assert!(app.file_history_open());
+    app.workspace.path = "b.rs".into();
+    assert!(!app.file_history_open());
+    app.toggle_file_history();
+    assert!(app.file_history_open());
+    app.toggle_file_history();
+    assert!(!app.file_history_open());
+    app.toggle_file_history();
+    app.toggle_blame();
+    assert!(!app.file_history_open());
+    app.toggle_file_history();
+    assert!(app.file_history_open());
+    assert_eq!(app.workspace.detail, Detail::File { blame: false });
+    app.workspace.detail = Detail::File { blame: true };
+    assert!(!app.file_history_open());
+}

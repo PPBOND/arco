@@ -202,6 +202,22 @@ fn a_large_image_fits_the_window_in_a_frame_as_tight_as_the_image() {
 }
 
 #[test]
+fn control_c_copies_original_pixels_at_any_zoom() {
+    let mut run = open(still(800, 600), (640., 480.), false);
+    run.context.input.shortcuts.push(Shortcut::command('c'));
+    run.context.input.keys.push(Key::Copy);
+    let output = run.context.frame(&mut run.target, &mut run.page);
+    let image = output
+        .clipboard_image
+        .expect("Ctrl+C should copy the image");
+    assert_eq!(image.size(), (800, 600));
+    assert_eq!(
+        &Bitmap::from_png(image.png()).unwrap().rgba()[..4],
+        &[160, 160, 160, 160]
+    );
+}
+
+#[test]
 fn small_images_are_never_blown_up_and_sit_centered() {
     for (picture, side) in [(encoded(), 128.), (still(16, 16), 16.)] {
         let mut run = open(picture, (1152., 720.), false);

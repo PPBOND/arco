@@ -15,9 +15,13 @@ acp = ["dep:arco-agent-acp", "dep:winreg", "dep:zstd"]
 antigravity-store = ["acp", "dep:arco-store-antigravity"]
 
 [dependencies]
+anyhow = "1"
+arco-relay-client = { path = "../arco-relay-client" }
+arco-relay-wire.workspace = true
+arco-relay-channel = { path = "../arco-relay-channel" }
 axum = { version = "0.8", features = ["ws"] }
 getrandom = "0.3"
-gix = { version = "0.90.0", default-features = false, features = ["blame", "max-performance", "sha1", "sha256"] }
+gix = { version = "0.90.0", default-features = false, features = ["blame", "max-performance", "sha1", "sha256", "status"] }
 humantime = "2"
 ignore = "0.4"
 mime_guess = "2"
@@ -51,6 +55,7 @@ flate2 = { version = "1.1.11", optional = true }
 toml_edit = { version = "0.25.20", default-features = false, features = ["parse"], optional = true }
 
 [dev-dependencies]
+arco-relay-client = { path = "../arco-relay-client", features = ["test-support"] }
 tokio = { version = "1", features = ["test-util"] }
 tokio-tungstenite = "0.29"
 
@@ -59,6 +64,7 @@ name = "websocket"
 harness = false
 
 [target."cfg(windows)".dependencies]
+stellar-agent-windows-identity = "=0.2.0-alpha.2"
 windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_LibraryLoader", "Win32_System_Threading"] }
 winreg = { version = "0.56", optional = true }
 

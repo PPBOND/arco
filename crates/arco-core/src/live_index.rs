@@ -6,6 +6,7 @@ use std::{
 use arco_proto::{ContentBlock, Item, ItemKind, ThreadSummary, ToolKind, ToolStatus};
 
 use crate::links::{Call, IndexedMessage, Projection, background_shell, shell_reference};
+use crate::transcript::{message_text, prompt_prefix};
 
 #[derive(Default)]
 pub(crate) struct Pending {
@@ -222,12 +223,6 @@ fn remove_position(positions: &mut Positions, key: &str, index: usize) {
     }
 }
 
-fn message(kind: &ItemKind) -> String {
-    crate::sessions::message_text(kind)
-        .map(|text| text.into_owned())
-        .unwrap_or_default()
-}
-
 // Only ordinals, IDs and timing dependencies survive a successful write. The timeline owns
 // the text and tool payloads. Failed transactions retain their invalidations until commit.
 #[derive(Default)]
@@ -262,14 +257,7 @@ impl Cache {
         reads: &mut Vec<(usize, String, arco_proto::ToolCall)>,
     ) {
         let item = &items[index];
-        let first = self.users.first().copied();
-        let user = matches!(&item.kind, ItemKind::UserMessage { content } if content.iter().any(|part| matches!(part, ContentBlock::Text { text } if !text.trim().is_empty())));
-        if user {
-            self.users.insert(index);
-        } else {
-            self.users.remove(&index);
-        }
-        self.prompt_changed |= first != self.users.first().copied() || first == Some(index);
+        self.observe_user(item, index);
 
         let stamp = item.ts.map(|ts| (item.turn_id.as_deref(), ts));
         if self
@@ -321,6 +309,17 @@ impl Cache {
         }
     }
 
+    fn observe_user(&mut self, item: &arco_proto::Item, index: usize) {
+        let first = self.users.first().copied();
+        let user = matches!(&item.kind, ItemKind::UserMessage { content } if content.iter().any(|part| matches!(part, ContentBlock::Text { text } if !text.trim().is_empty())));
+        if user {
+            self.users.insert(index);
+        } else {
+            self.users.remove(&index);
+        }
+        self.prompt_changed |= first != self.users.first().copied() || first == Some(index);
+    }
+
     pub fn snapshot(
         &mut self,
         source: u64,
@@ -342,11 +341,52 @@ impl Cache {
         } else {
             pending.items.keys().copied().collect()
         };
+        let reads = self.update_affected_calls(&positions, items, updated_at);
+        let tools = self.changed_tools(items, native_children);
+        let prompt = (self.seed || self.prompt_changed).then(|| {
+            self.users
+                .first()
+                .map(|&i| prompt_prefix(&message_text(&items[i].kind).unwrap_or_default()))
+        });
+        let messages = positions
+            .into_iter()
+            .filter_map(|i| {
+                let item = &items[i];
+                let text = message_text(&item.kind).unwrap_or_default();
+                // An empty patch also removes a body when the same ID changes kind.
+                (!self.seed || partial || !text.trim().is_empty()).then(|| IndexedMessage {
+                    item_id: item.id.clone(),
+                    text: text.into_owned(),
+                })
+            })
+            .collect();
+        Snapshot {
+            tools,
+            receipts: &mut self.receipts,
+            reads,
+            delta: Delta {
+                seed: self.seed,
+                replace: self.seed && !partial,
+                partial,
+                prompt,
+                messages,
+                call_ids: self.changed_calls.clone(),
+                calls: Vec::new(),
+            },
+        }
+    }
+
+    fn update_affected_calls(
+        &mut self,
+        positions: &[usize],
+        items: &[Item],
+        updated_at: i64,
+    ) -> Vec<(usize, String, arco_proto::ToolCall)> {
         let mut shells = HashSet::new();
         let mut timed = BTreeSet::new();
         let mut affected = BTreeSet::new();
         let mut reads = Vec::new();
-        for &index in &positions {
+        for &index in positions {
             self.observe(index, items, &mut shells, &mut timed, &mut reads);
             if self.tools.contains_key(&index) {
                 affected.insert(index);
@@ -383,13 +423,21 @@ impl Cache {
                     .extend(group.iter().map(|i| self.tools[i].call.clone()));
             }
         }
+        reads
+    }
+
+    fn changed_tools(
+        &self,
+        items: &[Item],
+        native_children: &HashMap<String, Vec<String>>,
+    ) -> Vec<ToolInput> {
         let mut selected = BTreeSet::new();
         for id in &self.changed_calls {
             if let Some(group) = self.by_call.get(id) {
                 selected.extend(group.iter().copied());
             }
         }
-        let tools = selected
+        selected
             .into_iter()
             .map(|i| {
                 let mut item = items[i].clone();
@@ -411,37 +459,6 @@ impl Cache {
                     .cloned();
                 (i, item, next, shell)
             })
-            .collect();
-        let prompt = (self.seed || self.prompt_changed).then(|| {
-            self.users
-                .first()
-                .map(|&i| message(&items[i].kind).chars().take(16_384).collect())
-        });
-        let messages = positions
-            .into_iter()
-            .filter_map(|i| {
-                let item = &items[i];
-                let text = message(&item.kind);
-                // An empty patch also removes a body when the same ID changes kind.
-                (!self.seed || partial || !text.trim().is_empty()).then(|| IndexedMessage {
-                    item_id: item.id.clone(),
-                    text,
-                })
-            })
-            .collect();
-        Snapshot {
-            tools,
-            receipts: &mut self.receipts,
-            reads,
-            delta: Delta {
-                seed: self.seed,
-                replace: self.seed && !partial,
-                partial,
-                prompt,
-                messages,
-                call_ids: self.changed_calls.clone(),
-                calls: Vec::new(),
-            },
-        }
+            .collect()
     }
 }

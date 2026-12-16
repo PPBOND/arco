@@ -123,7 +123,7 @@ export function isScratchOrTempPath(path: string) {
   if (base.startsWith("tmp.") || base.startsWith("scratch-") || base.startsWith("temp-")) return true;
   return (
     /(^|\/)\.orchestra(\/|$)/.test(p) ||
-    /(^|\/)\.(?:arco|verre|vetro)(\/(?!worktrees\/)|$)/.test(p) ||
+    /(^|\/)\.arco(\/(?!worktrees\/)|$)/.test(p) ||
     /(^|\/)temp(\/|$)/.test(p) ||
     /^(\/private)?\/tmp(\/|$)/.test(p) ||
     /^\/var\/folders\//.test(p)
@@ -134,7 +134,7 @@ const QUICK_CHAT_PATHS = [
   /(?:^|[\\/])Documents[\\/]Codex[\\/]\d{4}-\d{2}-\d{2}(?:[\\/]|$)/i,
   /(?:^|[\\/])\.codex[\\/]worktrees[\\/]/i,
   /(?:^|[\\/])Claude-Data[\\/].*[\\/]scratch-workspaces[\\/]/i,
-  /(?:^|[\\/])\.(?:arco|verre|vetro)[\\/]scratch(?:[\\/]|$)/i,
+  /(?:^|[\\/])\.arco[\\/]scratch(?:[\\/]|$)/i,
 ];
 
 /** Folders an agent's desktop app or Arco creates for a one-off quick chat, and the home folder

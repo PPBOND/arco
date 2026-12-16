@@ -1,0 +1,236 @@
+use super::*;
+
+impl Tool {
+    pub(crate) fn cache_bytes(&self, limit: usize) -> Option<usize> {
+        if self.view.is_some() {
+            return None;
+        }
+        let mut budget = crate::hot_sessions::Budget::new(limit);
+        budget.add(std::mem::size_of::<Self>())?;
+        crate::timeline::cache::tool_call(&mut budget, &self.call)?;
+        if let Some(clock) = &self.clock {
+            budget.string(clock)?;
+        }
+        if let Some(caption) = self.caption.get() {
+            budget.string(caption)?;
+        }
+        Some(budget.finish())
+    }
+
+    pub(crate) fn new(call: ToolCall) -> Self {
+        Self {
+            call,
+            revision: 0,
+            clock: None,
+            view: None,
+            summary: std::cell::OnceCell::new(),
+            caption: std::cell::OnceCell::new(),
+        }
+    }
+
+    pub(crate) fn with_summary(call: ToolCall, summary: (u64, u64)) -> Self {
+        Self {
+            summary: std::cell::OnceCell::from(summary),
+            ..Self::new(call)
+        }
+    }
+
+    pub fn summary(&self) -> (u64, u64) {
+        *self
+            .summary
+            .get_or_init(|| crate::tool_diff::counts(&self.call.content))
+    }
+
+    pub fn caption(&self) -> &str {
+        self.caption
+            .get_or_init(|| crate::tool_terminal::caption(&self.call))
+    }
+
+    pub(super) fn prepare(&mut self) {
+        static NEXT_VIEW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        self.view.get_or_insert_with(|| Views {
+            id: NEXT_VIEW.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            raw: None,
+            raw_pending: None,
+            content: HashMap::new(),
+            budget: PreparationBudget::default(),
+        });
+    }
+
+    pub(crate) fn append_output(&mut self, delta: &str) {
+        self.revision += 1;
+        let (before, _) = self.call.append_output(delta);
+        let Some(view) = &mut self.view else {
+            return;
+        };
+        let i = if matches!(
+            self.call.content.first(),
+            Some(ToolContent::Terminal { .. })
+        ) {
+            0
+        } else {
+            self.call.content.len() - 1
+        };
+        let Some(view) = view.content.get_mut(&i) else {
+            return;
+        };
+        match (view, &self.call.content[i]) {
+            (View::Text(lines), ToolContent::Text { text }) => lines.append(text, before),
+            (View::Terminal(terminal), ToolContent::Terminal { output, .. }) => {
+                terminal.append(output, before)
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn show(
+        &mut self,
+        ui: &mut Ui<'_>,
+        group: impl std::hash::Hash,
+        options: Options<'_>,
+    ) -> ShowResult {
+        self.show_content(ui, group, true, options)
+    }
+
+    pub(crate) fn show_content(
+        &mut self,
+        ui: &mut Ui<'_>,
+        group: impl std::hash::Hash,
+        raw: bool,
+        options: Options<'_>,
+    ) -> ShowResult {
+        self.prepare();
+        if raw {
+            self.show_raw(ui, &group);
+        }
+        let id = self.view.as_ref().unwrap().id;
+        let mut result = ShowResult::default();
+        let count = self.call.content.len();
+        let mut paint =
+            |ui: &mut Ui<'_>, i: usize| self.paint_part(ui, i, &group, options, &mut result);
+        if count <= INLINE_PARTS {
+            for i in 0..count {
+                paint(ui, i);
+            }
+        } else {
+            ui.list(count)
+                .h(420)
+                .estimated_row_height(112)
+                .row_key(|i| (id, i))
+                .show(|ui, i| {
+                    ui.column()
+                        .w(cpui::Sizing::Percent(1.))
+                        .pb(8)
+                        .children(|ui| paint(ui, i));
+                });
+        }
+        result
+    }
+
+    fn show_raw(&mut self, ui: &mut Ui<'_>, group: &impl std::hash::Hash) {
+        let view = self.view.as_mut().unwrap();
+        if view.raw.is_none() {
+            if view.raw_pending.is_none() && small_raw(&self.call) {
+                view.raw = Some((formatted(&self.call.input), formatted(&self.call.output)));
+            } else {
+                let pending = view.raw_pending.get_or_insert_with(|| {
+                    Preparation::new((self.call.input.clone(), self.call.output.clone()))
+                });
+                if let Some(text) = pending.poll(ui, format_raw) {
+                    view.raw = Some(text);
+                    view.raw_pending = None;
+                }
+            }
+        }
+        if let Some((input, output)) = &view.raw {
+            if let Some(input) = input {
+                ui.text(assets::t("item.input")).text_sm().muted();
+                ui.key("input", |ui| input.show(ui, (group, "input", view.id)));
+            }
+            if let Some(output) = output {
+                ui.text(assets::t("item.output")).text_sm().muted();
+                ui.key("output", |ui| output.show(ui, (group, "output", view.id)));
+            }
+        }
+    }
+    fn paint_part(
+        &mut self,
+        ui: &mut Ui<'_>,
+        i: usize,
+        group: &impl std::hash::Hash,
+        options: Options<'_>,
+        result: &mut ShowResult,
+    ) {
+        let view = self.view.as_mut().unwrap();
+        let id = view.id;
+        if !view.content.contains_key(&i) && !view.budget.admit(ui.elapsed()) {
+            ui.text(assets::t("common.loading")).text_sm().muted();
+            ui.request_repaint();
+            return;
+        }
+        let content = view.part(i, &mut self.call.content[i]);
+        if let View::Pending(pending) = content
+            && let Some(prepared) = pending.poll(ui, PreparedView::build)
+        {
+            *content = prepared.finish(&self.call.content[i]);
+        }
+        ui.key(i, |ui| {
+            Self::paint_view(
+                ui,
+                content,
+                &self.call.content[i],
+                (group, "content", i, id),
+                options,
+                result,
+            )
+        });
+    }
+    fn paint_view(
+        ui: &mut Ui<'_>,
+        content: &mut View,
+        part: &ToolContent,
+        key: impl std::hash::Hash,
+        options: Options<'_>,
+        result: &mut ShowResult,
+    ) {
+        match content {
+            View::Pending(_) => {
+                ui.text(assets::t("common.loading")).text_sm().muted();
+            }
+            View::Text(lines) => {
+                let text = match part {
+                    ToolContent::Text { text } | ToolContent::Terminal { output: text, .. } => text,
+                    _ => unreachable!(),
+                };
+                lines.show(ui, text, key);
+            }
+            View::Terminal(terminal) => {
+                if let ToolContent::Terminal {
+                    output, exit_code, ..
+                } = part
+                {
+                    terminal.show(
+                        ui,
+                        output,
+                        *exit_code,
+                        options.running,
+                        options.surface,
+                        key,
+                    );
+                }
+            }
+            View::Diff(diff) => {
+                if diff.show(ui, key, options)
+                    && let ToolContent::Diff { path, .. } = part
+                {
+                    result.open_file = Some(path.clone());
+                }
+            }
+            View::Image(image) => {
+                if crate::draw_picture(ui, image, false, 160., Some(224.)) {
+                    result.picture = Some(image.clone());
+                }
+            }
+        }
+    }
+}

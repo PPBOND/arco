@@ -1,0 +1,380 @@
+use super::*;
+
+impl Conversation {
+    pub(super) fn set_item(&mut self, item: arco_proto::Item) {
+        if matches!(&item.kind, arco_proto::ItemKind::Request(request) if request.resolution.is_some())
+        {
+            self.product
+                .composer
+                .question_drafts
+                .remove(&(self.selected.clone(), item.id.clone()));
+        }
+        self.timeline
+            .projection
+            .set_running(work_projection::running(self.product.thread.as_ref()));
+        self.timeline.set_live(item);
+    }
+
+    pub(super) fn event(&mut self, seq: u64, event: ThreadEvent) {
+        if self.history_event_buffering() {
+            self.buffer_history_event(seq, event);
+            return;
+        }
+        if seq <= self.seq {
+            return;
+        }
+        if seq != self.seq + 1 {
+            self.reopen();
+            return;
+        }
+        self.seq = seq;
+        self.product.tools.raw.dirty = true;
+        if self.pinned.is_none()
+            && matches!(
+                &event,
+                ThreadEvent::TextDelta { .. }
+                    | ThreadEvent::ItemAdded { .. }
+                    | ThreadEvent::ItemUpdated { .. }
+            )
+            && let Some(&bookmark) = self.bookmarks.get(&self.selected)
+        {
+            self.pinned = Some((bookmark, 2));
+        }
+        match event {
+            ThreadEvent::ItemAdded { item } => {
+                if self.snapshot_ready && !self.opening {
+                    self.arrivals.add(item.ordinal);
+                }
+                self.set_item(item)
+            }
+            ThreadEvent::ItemUpdated { item } => self.set_item(item),
+            ThreadEvent::TextDelta { item_id, delta } => self.timeline.delta(&item_id, &delta),
+            ThreadEvent::Summary { thread } => {
+                self.notice_transition(&thread);
+                self.upsert(vec![thread]);
+            }
+            ThreadEvent::Options { options } => {
+                *self.product.revisions.entry("options").or_default() += 1;
+                self.product.replace_options(options);
+            }
+            ThreadEvent::Commands { commands } => {
+                self.product.commands = commands;
+                self.invalidate_completions();
+            }
+            ThreadEvent::Usage { usage } => self.product.usage = usage,
+            ThreadEvent::Queue { messages } => self.product.queue = messages,
+        }
+    }
+
+    pub(super) fn server_event(&mut self, event: ServerEvent) {
+        match event {
+            ServerEvent::Thread {
+                thread_id,
+                seq,
+                event,
+            } => self.route_thread_event(&thread_id, seq, event),
+            ServerEvent::IndexProgress { done: true, .. } => self.refresh(),
+            ServerEvent::ThreadsRemoved { thread_ids } => self.remove_threads(thread_ids),
+            ServerEvent::ThreadsUpserted { threads } => self.apply_thread_updates(threads),
+            ServerEvent::ThreadCompleted { thread } => {
+                self.refresh_workspace_after_turn(thread.cwd.as_deref());
+                self.notice_completion(thread)
+            }
+            ServerEvent::AgentsUpdated { agents } => {
+                self.supersede_fetch("agents");
+                self.product.agents = agents;
+                self.finish_auth_if_ready();
+                self.product.sidebar.dirty = true;
+                self.restore_new_target();
+            }
+            ServerEvent::ProjectsUpdated { projects } => {
+                self.supersede_fetch("projects");
+                self.replace_projects(projects);
+            }
+            ServerEvent::AppNavigate { thread_id } => self.open(thread_id),
+            ServerEvent::UpdateProgress {
+                stage,
+                downloaded_bytes,
+                total_bytes,
+                done,
+                error,
+            } => {
+                self.product.updates.status["progress"] = serde_json::json!({"stage":stage,"downloadedBytes":downloaded_bytes,"totalBytes":total_bytes,"done":done,"error":error});
+            }
+            ServerEvent::AgentChanged { agent } => self.update_agent(agent),
+            #[cfg(windows)]
+            ServerEvent::VoiceProgress {
+                stage,
+                downloaded_bytes,
+                total_bytes,
+                done,
+                error,
+            } => {
+                self.voice.progress = serde_json::json!({"stage":stage,"downloadedBytes":downloaded_bytes,"totalBytes":total_bytes,"done":done,"error":error});
+                if done {
+                    self.refresh_voice();
+                }
+            }
+            ServerEvent::RemoteUpdated { status } => {
+                self.supersede_fetch("remote");
+                self.product.host.remote = serde_json::to_value(status).unwrap_or_default()
+            }
+            ServerEvent::AppResync {} => self.resync_application(),
+            _ => {}
+        }
+    }
+
+    fn apply_thread_updates(&mut self, threads: Vec<arco_proto::ThreadSummary>) {
+        for thread in &threads {
+            self.notice_transition(thread);
+        }
+        self.upsert(threads);
+    }
+
+    fn route_thread_event(&mut self, thread_id: &str, seq: u64, event: arco_proto::ThreadEvent) {
+        if thread_id == self.child.id {
+            self.child_event(seq, event);
+        } else if thread_id == self.selected {
+            self.event(seq, event);
+        } else if !self.recent.event(thread_id, seq, event).is_empty() {
+            self.sync_subscriptions();
+        }
+    }
+
+    fn update_agent(&mut self, agent: arco_proto::AgentInfo) {
+        if let Some(old) = self
+            .product
+            .agents
+            .iter_mut()
+            .find(|old| old.id == agent.id)
+        {
+            *old = agent;
+        } else {
+            self.product.agents.push(agent);
+        }
+        self.product.sidebar.dirty = true;
+        self.restore_new_target();
+        self.finish_auth_if_ready();
+    }
+
+    fn resync_application(&mut self) {
+        self.recent
+            .mark_all_dirty(hot_sessions::DirtyReason::Resync);
+        self.resync_global_state();
+        self.refresh();
+        if !self.selected.is_empty() {
+            self.reopen()
+        }
+        self.reload_child();
+    }
+
+    pub(super) fn update_model(&mut self, update: Update) {
+        match update {
+            Update::Connected(info) => {
+                self.connected(info);
+            }
+            Update::Disconnected(message) => {
+                self.disconnected(message);
+            }
+            Update::ThreadFailed(g, code, message) if g == self.generation => {
+                self.open_error(code, message);
+            }
+            Update::Core(core, runtime) => {
+                self.core = core;
+                self.core_runtime = Some(runtime);
+                self.draft_warmup = None;
+            }
+            Update::Badge(count) => self.product.host.badge = count,
+            Update::Language(language) => {
+                self.product.host.language = Some(assets::language(
+                    &serde_json::json!({"language":language.unwrap_or_else(||"system".into())}),
+                ))
+            }
+            Update::Notify(notification) => self.product.host.notifications.push(notification),
+            Update::More(threads, cursor, reset) => {
+                self.catalogue_page(cursor, reset, threads);
+            }
+            Update::Opened(g, open) if g == self.generation => {
+                self.opened(&open.snapshot);
+                self.install_open(g, *open);
+            }
+            Update::Earlier(g, page) if g == self.generation => {
+                self.begin_history_earlier(g, page);
+            }
+            Update::Deltas(run) => {
+                self.apply_deltas(run);
+            }
+            Update::Event(event) => self.server_event(std::sync::Arc::unwrap_or_clone(event)),
+            Update::Stopped(message) => {
+                self.backend_error(message);
+            }
+            Update::Failed(e) => {
+                self.status = e;
+                self.catalog_pending = false;
+            }
+            Update::Reply(id, value) => self.receive_reply(id, value),
+            Update::Rejected(id, code, message) => self.reject_reply(id, code, message),
+            Update::SideChatOpenDeferred(id) => self.side_open_deferred(id),
+            Update::SideChatRejected(id, code, message) => {
+                if let Some(crate::application::Pending::SideQuestion { chat, entry }) =
+                    self.product.pending.remove(&id)
+                {
+                    self.side_reply(chat, entry, Err((code, message)));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn apply_deltas(&mut self, mut run: crate::backend::Deltas) {
+        let last = run.last();
+        if run.thread == self.selected
+            && run.thread != self.child.id
+            && !self.history_event_buffering()
+        {
+            if last <= self.seq {
+                return;
+            }
+            if self.seq.saturating_add(1) < run.first {
+                self.reopen();
+                return;
+            }
+            let text = if self.seq >= run.first {
+                run.text
+                    .split_off(run.ends[(self.seq - run.first) as usize])
+            } else {
+                run.text
+            };
+            self.seq = last - 1;
+            self.event(
+                last,
+                ThreadEvent::TextDelta {
+                    item_id: run.item,
+                    delta: text,
+                },
+            );
+        } else {
+            // Pending snapshots and child subscriptions replay against their own sequence.
+            let mut begin = 0;
+            for (index, end) in run.ends.into_iter().enumerate() {
+                let seq = run.first + index as u64;
+                let event = ThreadEvent::TextDelta {
+                    item_id: run.item.clone(),
+                    delta: run.text[begin..end].to_owned(),
+                };
+                if run.thread == self.child.id {
+                    self.child_event(seq, event);
+                } else if run.thread == self.selected {
+                    self.event(seq, event);
+                } else if !self.recent.event(&run.thread, seq, event).is_empty() {
+                    self.sync_subscriptions();
+                }
+                begin = end;
+            }
+        }
+    }
+
+    fn connected(&mut self, info: arco_proto::rpc::AppInfo) {
+        self.recent.clear();
+        self.product.pref_store.reset_transport();
+        self.product.tools.raw.loading = false;
+        self.product.tools.raw.dirty = true;
+        self.product.notices.reset_transport();
+        self.product.connected = true;
+        self.product.host.app_info = Some(info);
+        self.status.clear();
+        self.catalog_pending = false;
+        self.product.ready = false;
+        self.product.new_options = Default::default();
+        self.initialize();
+        self.fetch(
+            "app.presence",
+            serde_json::json!({"visible":self.product.host.visible}),
+            "ignore",
+        );
+        if !self.selected.is_empty() {
+            self.reopen();
+        }
+        self.reload_child();
+    }
+
+    fn backend_error(&mut self, message: String) {
+        self.recent.clear();
+        self.snapshot_ready = false;
+        self.product.connected = false;
+        self.reset_mcp_transport();
+        self.side_link_lost();
+        self.fail_open(&message);
+        self.loading = false;
+        let pending: Vec<_> = self.product.pending.keys().copied().collect();
+        for id in pending {
+            self.reject_reply(id, "delivery_unknown".into(), message.clone());
+        }
+        self.product.pending_sends.clear();
+        self.update_model(Update::Failed(message));
+    }
+
+    fn opened(&mut self, open: &arco_proto::rpc::ThreadOpenResult) {
+        if self.selected == open.thread.id {
+            // Remember the successful reply, even during multi-frame layout.
+            self.remember_thread(true);
+        }
+        if self.restoring_thread {
+            startup_trace::process_mark("previous-conversation-opened");
+            self.restoring_thread = false;
+            // This conversation can be outside the first catalogue page.
+            if !self.product.catalogue.ids.contains_key(&open.thread.id) {
+                self.upsert(vec![open.thread.clone()]);
+            }
+        }
+    }
+
+    fn disconnected(&mut self, message: String) {
+        self.recent
+            .mark_all_dirty(hot_sessions::DirtyReason::Disconnected);
+        self.snapshot_ready = false;
+        self.product.pref_store.reset_transport();
+        self.product.connected = false;
+        self.reset_mcp_transport();
+        self.side_link_lost();
+        self.fail_open(&message);
+        #[cfg(windows)]
+        self.cancel_voice();
+        self.status = message;
+    }
+
+    fn open_error(&mut self, code: String, message: String) {
+        self.loading = false;
+        if self.restoring_thread && code == "not_found" {
+            // The saved conversation was removed while Arco was closed.
+            self.remove_threads(vec![self.selected.clone()]);
+        } else if code == "history_changed" {
+            self.reopen();
+        } else {
+            self.fail_open(&message);
+            self.status = message;
+        }
+    }
+
+    fn catalogue_page(
+        &mut self,
+        cursor: Option<String>,
+        reset: bool,
+        threads: Vec<arco_proto::ThreadSummary>,
+    ) {
+        self.catalog_pending = false;
+        // The global paging control can change even if every summary was prefetched.
+        self.product.sidebar.dirty |= self.product.catalogue.cursor.is_some() != cursor.is_some();
+        self.product.catalogue.cursor = cursor;
+        self.product.catalogue.loaded = true;
+        if reset {
+            self.reset_catalogue(threads, self.product.catalogue.started);
+            self.restore_unread();
+        } else {
+            self.upsert_page(threads, self.product.catalogue.started);
+        }
+        if self.product.catalogue.again {
+            self.refresh();
+        }
+    }
+}

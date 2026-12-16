@@ -1,0 +1,302 @@
+use super::*;
+
+use crate::document::Block;
+type SelectionGroup = (&'static str, u64);
+struct Preview<'a> {
+    blocks: &'a [Block],
+    group: SelectionGroup,
+    base: &'a str,
+    info: cpui::Color,
+    accent: cpui::Color,
+}
+struct Annotation {
+    range: Option<(u32, u32)>,
+    active: bool,
+    marked: bool,
+    head: Option<(u32, u32)>,
+    shown: bool,
+}
+impl Conversation {
+    pub(super) fn markdown_preview(&mut self, ui: &mut Ui<'_>) {
+        let blocks = std::mem::take(&mut self.workspace.markdown);
+        let count = blocks.len();
+        let group = ("workspace-markdown", self.workspace.detail_revision);
+        let base = self.workspace.markdown_base();
+        let mut clicked_link = None;
+        let palette = assets::current_palette();
+        let preview = Preview {
+            blocks: &blocks,
+            group,
+            base: &base,
+            info: assets::color(&palette["info"]),
+            accent: assets::color(&palette["accent"]),
+        };
+        let list = crate::code_view::preview_scrollbar(ui.list(blocks.len()))
+            .estimated_row_height(24)
+            .fill()
+            .show(|ui, i| {
+                self.markdown_row(ui, i, &preview, &mut clicked_link);
+            });
+        self.markdown_selection(ui, group, &blocks);
+        self.workspace.markdown = blocks;
+        if count > 0
+            && let Some(anchor) = self.workspace.markdown_anchor.take()
+            && let Some(row) = self.workspace.heading_row(&anchor)
+        {
+            ui.set_top_row(&list, row, 0.);
+        }
+        if let Some(link) = clicked_link
+            && !self.web_link(ui, &link)
+            && let Some(row) = self.follow_preview_link(&link, &base)
+        {
+            ui.set_top_row(&list, row, 0.);
+        }
+    }
+    fn annotation(&self, i: usize) -> Annotation {
+        let range = self
+            .workspace
+            .markdown_ranges
+            .get(i)
+            .copied()
+            .filter(|(start, end)| {
+                *start > 0
+                    && self.workspace.file["review"]["lastLine"]
+                        .as_u64()
+                        .is_some_and(|last| *end as u64 <= last)
+            });
+        let active = range.is_some_and(|(start, end)| {
+            self.workspace
+                .selection
+                .as_ref()
+                .is_some_and(|(side, a, b)| {
+                    side == "source" && start <= (*a).max(*b) && (*a).min(*b) <= end
+                })
+        });
+        let marked = range
+            .is_some_and(|(start, end)| self.workspace.note_marks.overlaps("source", start, end));
+        let head =
+            range.filter(|_| i == 0 || self.workspace.markdown_ranges.get(i - 1).copied() != range);
+        // Web shows the comment button while its block is hovered or has notes.
+        let shown = marked
+            || self.workspace.markdown_hover.is_some_and(|hovered| {
+                self.workspace.markdown_ranges.get(hovered).copied() == range
+            });
+        Annotation {
+            range,
+            active,
+            marked,
+            head,
+            shown,
+        }
+    }
+    fn markdown_row(
+        &mut self,
+        ui: &mut Ui<'_>,
+        i: usize,
+        preview: &Preview<'_>,
+        clicked_link: &mut Option<String>,
+    ) {
+        let Annotation {
+            range,
+            active,
+            marked,
+            head,
+            shown,
+        } = self.annotation(i);
+        let Preview {
+            blocks,
+            info,
+            accent,
+            ..
+        } = *preview;
+        let count = blocks.len();
+        let (top, bottom) = Self::block_spacing(blocks, i, count);
+        ui.column()
+            .w(cpui::Sizing::Percent(1.))
+            .px(20)
+            .pt(top)
+            .pb(bottom)
+            .children(|ui| {
+                let (_, block) = ui
+                    .column()
+                    .w_fill()
+                    .when(range.is_some(), |block| block.pl(10).pr(20))
+                    .rounded(4)
+                    .bg(info.alpha(if active { 0.15 } else { 0. }))
+                    .children_with_response(|ui| {
+                        self.paint_markdown(ui, i, preview, clicked_link);
+                        if active || marked {
+                            ui.column()
+                                .absolute()
+                                .left(0)
+                                .top(0)
+                                .bottom(0)
+                                .w(2)
+                                .bg(info.alpha(if active { 1. } else { 0.6 }))
+                                .children(|_| {});
+                        }
+                        if let Some((start, end)) = head {
+                            self.markdown_note_button(ui, start, end, shown, accent);
+                        }
+                    });
+                if active
+                    && let Some((start, end)) = range
+                    && self
+                        .workspace
+                        .selection
+                        .as_ref()
+                        .is_some_and(|(_, a, b)| (start..=end).contains(&(*a).max(*b)))
+                {
+                    self.workspace.note_anchor = Some(block);
+                }
+                let hovered = self.workspace.markdown_hover == Some(i);
+                if block.hovered() != hovered {
+                    self.workspace.markdown_hover = block.hovered().then_some(i);
+                    ui.request_repaint();
+                }
+            });
+    }
+    fn block_spacing(blocks: &[Block], i: usize, count: usize) -> (f32, f32) {
+        // Web's body is `px-5 py-4` with about 10 px between blocks. A code block's
+        // rows join into one framed card, so only its last row keeps the gap.
+        let gap = match blocks[i].content() {
+            crate::document::Block::CodeHeader(..)
+            | crate::document::Block::Highlighted(_)
+            | crate::document::Block::CodeFold(_) => 0.,
+            _ => 10.,
+        };
+        let top = if i == 0 { 16. } else { 0. };
+        let bottom = if i + 1 == count { 16. } else { gap };
+        (top, bottom)
+    }
+    fn paint_markdown(
+        &mut self,
+        ui: &mut Ui<'_>,
+        i: usize,
+        preview: &Preview<'_>,
+        clicked_link: &mut Option<String>,
+    ) {
+        let Preview {
+            blocks,
+            group,
+            base,
+            ..
+        } = *preview;
+        let action = ui.selection_block(group, [0, i as u64, 0], |ui| {
+            crate::paint_block(
+                ui,
+                &blocks[i],
+                &mut self.math,
+                &mut self.inline_images,
+                base,
+            )
+        });
+        if let Some(action) = action {
+            match action {
+                crate::PaintAction::Picture(picture) => {
+                    self.viewer.open(ui, picture);
+                }
+                crate::PaintAction::Link(link) => *clicked_link = Some(link),
+            }
+        }
+    }
+    fn markdown_note_button(
+        &mut self,
+        ui: &mut Ui<'_>,
+        start: u32,
+        end: u32,
+        shown: bool,
+        accent: cpui::Color,
+    ) {
+        let label = format!("{} · {}–{}", assets::t("review.add"), start, end);
+        let muted = ui.theme().muted_foreground;
+        let icon = assets::icon_color_at(ui, "message-square-text", false, muted, 14.);
+        let mut theme = ui.theme();
+        theme.control_height_sm = 24.;
+        theme.muted = accent;
+        let blocked = self.workspace.note_blocked || self.note_pending();
+        let clicked = ui
+            .row()
+            .absolute()
+            .top(0)
+            .right(0)
+            .opacity(if shown { 1. } else { 0. })
+            .focus_within(|style| style.opacity(1.))
+            .children(|ui| {
+                ui.with_theme(theme, |ui| {
+                    ui.button(&label)
+                        .icon(&icon)
+                        .icon_only()
+                        .icon_size(14.)
+                        .ghost()
+                        .small()
+                        .disabled(blocked)
+                        .tooltip(&label)
+                        .clicked()
+                })
+            });
+        if clicked {
+            self.workspace.selection = Some(("source".into(), start, end));
+        }
+    }
+    fn markdown_selection(&mut self, ui: &mut Ui<'_>, group: SelectionGroup, blocks: &[Block]) {
+        if let Some(range) = ui.take_selection_copy(group) {
+            let mut timeline = crate::timeline::Timeline::default();
+            timeline.rows = blocks
+                .iter()
+                .cloned()
+                .enumerate()
+                .map(|(part, block)| crate::timeline::Row {
+                    ordinal: 0,
+                    part,
+                    block,
+                })
+                .collect();
+            ui.copy_text(timeline.selection_text(range));
+        }
+        if ui.input().released
+            && !self.workspace.note_blocked
+            && !self.note_pending()
+            && let Some((selection, false)) = ui.document_selection(group)
+            && let Some((start, end)) = review::markdown_selection_range(
+                &self.workspace.markdown_ranges,
+                self.workspace.file["review"]["lastLine"]
+                    .as_u64()
+                    .unwrap_or(0) as u32,
+                selection,
+            )
+        {
+            self.workspace.selection = Some(("source".into(), start, end));
+        }
+    }
+    fn follow_preview_link(&mut self, link: &str, base: &str) -> Option<usize> {
+        if reqwest::Url::parse(link)
+            .is_ok_and(|url| matches!(url.scheme(), "http" | "https" | "mailto"))
+        {
+            self.open_link(link);
+        } else {
+            let (raw, anchor) = link.split_once('#').unwrap_or((link, ""));
+            let anchor = crate::inline_images::decode(anchor).filter(|anchor| !anchor.is_empty());
+            let path = match reqwest::Url::parse(raw) {
+                _ if raw.is_empty() => None,
+                Ok(url) if url.scheme() == "file" && url.host_str().is_none_or(str::is_empty) => {
+                    url.to_file_path()
+                        .ok()
+                        .map(|path| path.to_string_lossy().into_owned())
+                }
+                Ok(url) if url.scheme().len() != 1 => None,
+                _ => crate::inline_images::decode(raw)
+                    .map(|path| markdown_target(&self.workspace.cwd, base, &path)),
+            };
+            if let Some(path) = path {
+                self.read_file(path);
+                self.workspace.markdown_anchor = anchor;
+            } else if raw.is_empty()
+                && let Some(row) = anchor.and_then(|a| self.workspace.heading_row(&a))
+            {
+                return Some(row);
+            }
+        }
+        None
+    }
+}

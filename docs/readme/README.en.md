@@ -21,7 +21,7 @@
   <img src="../images/arco/atlas-light.png" width="100%" alt="A Codex conversation in Arco with project history, a Rust snippet and the model picker">
 </picture>
 
-**Native desktop**　The Windows UI and session core run together in Rust. CPUI draws the window directly, without a WebView.
+**Native desktop**　The Windows UI and session core run together in Rust. CPUI draws the main window. Click the globe in the sidebar or press `Ctrl+Shift+L` to open the browser. WebView2 starts on the first navigation. Choose the system or built-in browser on the first visit to a site and optionally remember it. Right-click to override or forget the choice. Shift-click selects Arco.
 
 **Fast scrolling**　Arco loads recent messages first and fetches older pages on demand. [Benchmarks](../../README.md#性能实测)
 

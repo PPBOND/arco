@@ -7,10 +7,7 @@ use tray_icon::{
     MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
     menu::{Menu, MenuEvent, MenuItem},
 };
-use windows::{
-    Win32::UI::WindowsAndMessaging::{FindWindowW, SW_RESTORE, SetForegroundWindow, ShowWindow},
-    core::w,
-};
+use windows::core::w;
 
 const TRAY_FALLBACK: std::time::Duration = std::time::Duration::from_secs(2);
 
@@ -21,16 +18,27 @@ pub enum Event {
     InstallUpdate(crate::native_updater::Installer),
     LaunchUpdate(crate::native_updater::Installer),
 }
-pub fn focused() -> bool {
-    unsafe {
-        let window = windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow();
-        let mut process = 0;
-        windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(
-            window,
-            Some(&mut process),
-        );
-        process == std::process::id()
+thread_local! {
+    static MAIN_HWND: std::cell::Cell<isize> = const {std::cell::Cell::new(0)};
+}
+pub fn track_main(ui: &cpui::Ui<'_>) {
+    use cpui::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    if ui.window() == Window::MAIN
+        && let Ok(handle) = ui.window_handle()
+        && let RawWindowHandle::Win32(window) = handle.as_raw()
+        && MAIN_HWND.replace(window.hwnd.get()) != window.hwnd.get()
+    {
+        crate::activation::disable_window_transitions(windows::Win32::Foundation::HWND(
+            window.hwnd.get() as _,
+        ));
     }
+}
+pub fn focused() -> bool {
+    let main = MAIN_HWND.get();
+    main != 0
+        && unsafe {
+            windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow().0 as isize == main
+        }
 }
 pub struct Shell {
     _tray: Option<TrayIcon>,
@@ -68,6 +76,36 @@ impl Shell {
         } else {
             None
         };
+        Self::register_events(tx, &waker, &show, &quit);
+        static FALLBACK: std::sync::Once = std::sync::Once::new();
+        FALLBACK.call_once(|| {
+            let wake = waker.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(TRAY_FALLBACK);
+                wake.wake();
+            });
+        });
+        Ok(Self {
+            _tray: None,
+            menu: Some(menu),
+            tray_deadline: std::time::Instant::now() + TRAY_FALLBACK,
+            listed: false,
+            show_item: show,
+            quit_item: quit,
+            language,
+            tag,
+            notifications: None,
+            _activation: activation,
+            events,
+            sender,
+            updater_core: Weak::new(),
+            waker,
+            hide: false,
+            close: false,
+        })
+    }
+
+    fn register_events(tx: mpsc::Sender<Event>, waker: &Waker, show: &MenuItem, quit: &MenuItem) {
         let wake = waker.clone();
         let menu_tx = tx.clone();
         let show_id = show.id().clone();
@@ -99,32 +137,6 @@ impl Shell {
                 wake.wake();
             }
         }));
-        static FALLBACK: std::sync::Once = std::sync::Once::new();
-        FALLBACK.call_once(|| {
-            let wake = waker.clone();
-            std::thread::spawn(move || {
-                std::thread::sleep(TRAY_FALLBACK);
-                wake.wake();
-            });
-        });
-        Ok(Self {
-            _tray: None,
-            menu: Some(menu),
-            tray_deadline: std::time::Instant::now() + TRAY_FALLBACK,
-            listed: false,
-            show_item: show,
-            quit_item: quit,
-            language,
-            tag,
-            notifications: None,
-            _activation: activation,
-            events,
-            sender,
-            updater_core: Weak::new(),
-            waker,
-            hide: false,
-            close: false,
-        })
     }
     /// Called from a frame that shows the conversation list: the icon is added on the next
     /// update, after that frame is on screen.
@@ -352,38 +364,16 @@ impl NativeNotifications {
                     }
                 };
                 for command in receiver {
-                    let NotificationCommand::Show(NotificationJob {
-                        params,
-                        current,
-                        _slot,
-                    }) = command
-                    else {
-                        match command {
-                            NotificationCommand::Remove(id) => service.remove(&id),
-                            NotificationCommand::Clicks => {
-                                for key in service.clicked() {
-                                    let _ = click_sender.send(key);
-                                    waker.wake();
-                                }
+                    match command {
+                        NotificationCommand::Show(job) => Self::deliver(&service, job),
+                        NotificationCommand::Remove(id) => service.remove(&id),
+                        NotificationCommand::Clicks => {
+                            for key in service.clicked() {
+                                let _ = click_sender.send(key);
+                                waker.wake();
                             }
-                            NotificationCommand::Stop => break,
-                            _ => unreachable!(),
                         }
-                        continue;
-                    };
-                    if !current.load(std::sync::atomic::Ordering::Acquire) {
-                        continue;
-                    }
-                    let key = params.thread_id.unwrap_or_else(|| "arco".into());
-                    let notification = cpui_notify::Notification::new(params.title)
-                        .body(params.body)
-                        .silent(true)
-                        .show_in_front(true);
-                    if let Err(error) = service.send(key.clone(), notification) {
-                        eprintln!("Could not show desktop notification: {error}");
-                    }
-                    if !current.load(std::sync::atomic::Ordering::Acquire) {
-                        service.remove(&key);
+                        NotificationCommand::Stop => break,
                     }
                 }
             })
@@ -396,6 +386,28 @@ impl NativeNotifications {
             tickets: NotificationTickets::default(),
         })
     }
+
+    fn deliver(service: &cpui_notify::Notifications, job: NotificationJob) {
+        let NotificationJob {
+            params,
+            current,
+            _slot,
+        } = job;
+        if !current.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        let key = params.thread_id.unwrap_or_else(|| "arco".into());
+        let notification = cpui_notify::Notification::new(params.title)
+            .body(params.body)
+            .silent(true)
+            .show_in_front(true);
+        if let Err(error) = service.send(key.clone(), notification) {
+            eprintln!("Could not show desktop notification: {error}");
+        }
+        if !current.load(std::sync::atomic::Ordering::Acquire) {
+            service.remove(&key);
+        }
+    }
 }
 impl Drop for NativeNotifications {
     fn drop(&mut self) {
@@ -403,82 +415,35 @@ impl Drop for NativeNotifications {
     }
 }
 
+#[path = "shell/tests.rs"]
 #[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn failed_notification_startup_releases_queued_jobs_and_reports_the_failure() {
-        use std::sync::{
-            Arc, Mutex,
-            atomic::{AtomicUsize, Ordering},
-        };
-        let (sender, receiver) = mpsc::channel();
-        let (_, clicked) = mpsc::channel();
-        let notifications = NativeNotifications {
-            sender,
-            clicked,
-            queued: Arc::new(AtomicUsize::new(0)),
-            failure: Arc::new(Mutex::new(None)),
-            tickets: NotificationTickets::default(),
-        };
-        let params =
-            || serde_json::from_value(serde_json::json!({"title":"Arco","body":"test"})).unwrap();
-        notifications.send(params()).unwrap();
-        assert_eq!(notifications.queued.load(Ordering::Acquire), 1);
-        drop(receiver);
-        assert_eq!(notifications.queued.load(Ordering::Acquire), 0);
-        assert!(notifications.send(params()).is_err());
-        assert_eq!(notifications.queued.load(Ordering::Acquire), 0);
-        *notifications.failure.lock().unwrap() = Some("Toast initialization failed".into());
-        assert_eq!(
-            notifications.send(params()).unwrap_err(),
-            "Toast initialization failed"
-        );
-        assert_eq!(notifications.queued.load(Ordering::Acquire), 0);
-    }
-    #[test]
-    fn a_cancelled_banner_cannot_outlive_a_blocked_delivery_queue() {
-        use std::sync::{Arc, Barrier, atomic::Ordering};
-        let tickets = NotificationTickets::default();
-        let queued = tickets.issue("thread");
-        let other = tickets.issue("other");
-        let barrier = Arc::new(Barrier::new(2));
-        let gate = barrier.clone();
-        let worker = std::thread::spawn(move || {
-            gate.wait();
-            queued.load(Ordering::Acquire)
-        });
-        tickets.cancel("thread");
-        let newer = tickets.issue("thread");
-        barrier.wait();
-        assert!(!worker.join().unwrap());
-        assert!(newer.load(Ordering::Acquire));
-        assert!(other.load(Ordering::Acquire));
-        let replacement = tickets.issue("thread");
-        assert!(!newer.load(Ordering::Acquire));
-        assert!(replacement.load(Ordering::Acquire));
-    }
-}
+mod tests;
 pub fn options() -> Options {
-    Options::new(crate::desktop_state::instance_title(
-        "Arco",
-        crate::desktop_state::side_by_side_tag().as_deref(),
-    ))
-    .size(1280, 820)
-    .min_size(900, 600)
-    .centered()
-    .decorations(false)
-    .app_id("io.github.eveningstudy.arco")
-    .icon(Bitmap::from_png(crate::assets::APP_MARK).expect("bundled icon"))
-    .font(cpui::FontSpec::Bytes(crate::assets::INTER_REGULAR))
-    .locale(crate::assets::locale(&serde_json::Value::Null))
+    let title = crate::remote_project::link::target().map_or_else(
+        || {
+            crate::desktop_state::instance_title(
+                "Arco",
+                crate::desktop_state::side_by_side_tag().as_deref(),
+            )
+        },
+        |target| format!("Arco · SSH · {} · {}", target.host, target.path),
+    );
+    Options::new(title)
+        .size(1280, 820)
+        .min_size(900, 600)
+        .centered()
+        .decorations(false)
+        .app_id("io.github.eveningstudy.arco")
+        .icon(Bitmap::from_png(crate::assets::APP_MARK).expect("bundled icon"))
+        .font(cpui::FontSpec::Bytes(crate::assets::INTER_REGULAR))
+        .locale(crate::assets::locale(&serde_json::Value::Null))
 }
 
-pub struct SingleInstance(*mut std::ffi::c_void, *mut std::ffi::c_void);
+pub struct SingleInstance(*mut std::ffi::c_void);
 impl SingleInstance {
     pub fn acquire() -> anyhow::Result<Option<Self>> {
         if crate::desktop_state::side_by_side_tag().is_some() {
-            return Ok(Some(Self(std::ptr::null_mut(), std::ptr::null_mut())));
+            return Ok(Some(Self(std::ptr::null_mut())));
         }
         let name: Vec<u16> = format!(
             "Local\\io.github.eveningstudy.arco.{}",
@@ -493,7 +458,7 @@ impl SingleInstance {
             if handle.is_null() {
                 anyhow::bail!("Could not acquire desktop instance: {error}");
             }
-            let mut instance = Self(handle, std::ptr::null_mut());
+            let instance = Self(handle);
             if error == 183 {
                 if crate::autostart::launched_at_login() {
                     return Ok(None);
@@ -502,35 +467,9 @@ impl SingleInstance {
                     if crate::activation::Activation::signal() {
                         return Ok(None);
                     }
-                    if let Ok(window) = FindWindowW(None, w!("Arco")) {
-                        let _ = ShowWindow(window, SW_RESTORE);
-                        let _ = SetForegroundWindow(window);
-                        return Ok(None);
-                    }
                     std::thread::sleep(std::time::Duration::from_millis(100));
                 }
                 anyhow::bail!("Another Arco instance is still starting");
-            }
-            instance.1 = CreateMutexW(
-                std::ptr::null(),
-                0,
-                crate::activation::LEGACY_MUTEX.as_ptr(),
-            );
-            let legacy_error = GetLastError();
-            if instance.1.is_null() {
-                anyhow::bail!("Could not acquire desktop compatibility instance: {legacy_error}");
-            }
-            if legacy_error == 183 {
-                if crate::autostart::launched_at_login() {
-                    return Ok(None);
-                }
-                for _ in 0..30 {
-                    if crate::activation::Activation::signal_legacy() {
-                        return Ok(None);
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(100));
-                }
-                anyhow::bail!("The existing Arco desktop instance is still starting");
             }
             Ok(Some(instance))
         }
@@ -538,11 +477,9 @@ impl SingleInstance {
 }
 impl Drop for SingleInstance {
     fn drop(&mut self) {
-        for handle in [self.0, self.1] {
-            if !handle.is_null() {
-                unsafe {
-                    CloseHandle(handle);
-                }
+        if !self.0.is_null() {
+            unsafe {
+                CloseHandle(self.0);
             }
         }
     }

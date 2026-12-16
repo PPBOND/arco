@@ -59,6 +59,9 @@ impl Math {
         color: Color,
         display: bool,
     ) -> Option<Raster> {
+        if src.len() > 4096 {
+            return None;
+        }
         let rgba =
             [color.r, color.g, color.b, color.a].map(|v| (v.clamp(0., 1.) * 255.).round() as u8);
         let dpi = (96. * scale).max(144.).round() as u32;
@@ -73,54 +76,7 @@ impl Math {
             entry.used = clock;
             return entry.raster.clone();
         }
-        let value = (|| {
-            if src.len() > 4096 || !size.is_finite() || !(8.0..=64.0).contains(&size) {
-                return None;
-            }
-            if self.font.is_none() {
-                self.font = latex_rust::MathFont::stix_two_math().ok();
-            }
-            let font = self.font.as_ref()?;
-            let options = latex_rust::PngOptions {
-                display,
-                color: latex_rust::Color::rgb(rgba[0], rgba[1], rgba[2]),
-                font_size_pt: latex_rust::Dim::from_i64((size * 750.).round() as i64)
-                    / latex_rust::Dim::from_i64(1000),
-                dpi: latex_rust::Dim::from_i64(i64::from(dpi)),
-                ..Default::default()
-            };
-            let ast = latex_rust::parse(src).ok()?;
-            let layout = latex_rust::layout_with_em_size_pt(
-                &ast,
-                font,
-                if display {
-                    latex_rust::MathStyle::Display
-                } else {
-                    latex_rust::MathStyle::Text
-                },
-                &options.font_size_pt,
-            )
-            .ok()?;
-            let factor = &options.font_size_pt * &options.dpi / latex_rust::Dim::from_i64(72);
-            let w = (&layout.width * &factor).ceil_to_u32().ok()?;
-            let h = ((&layout.height + &layout.depth) * &factor)
-                .ceil_to_u32()
-                .ok()?;
-            if u64::from(w) * u64::from(h) > 1024 * 1024 {
-                return None;
-            }
-            let baseline =
-                (&layout.height * &factor).ceil_to_u32().ok()? as f32 / (dpi as f32 / 96.);
-            let bitmap =
-                Bitmap::from_png(&latex_rust::render_png(&layout, font, &options).ok()?).ok()?;
-            let (w, h) = bitmap.size();
-            Some(Raster {
-                bitmap,
-                width: w as f32 / (dpi as f32 / 96.),
-                height: h as f32 / (dpi as f32 / 96.),
-                baseline,
-            })
-        })();
+        let value = self.rasterize(src, size, dpi, rgba, display);
         let bytes = value.as_ref().map_or(0, |r| {
             let (w, h) = r.bitmap.size();
             w as usize * h as usize * 4
@@ -139,6 +95,61 @@ impl Math {
         self.count += 1;
         self.bytes += bytes;
         value
+    }
+
+    fn rasterize(
+        &mut self,
+        src: &str,
+        size: f32,
+        dpi: u32,
+        rgba: [u8; 4],
+        display: bool,
+    ) -> Option<Raster> {
+        if !size.is_finite() || !(8.0..=64.0).contains(&size) {
+            return None;
+        }
+        if self.font.is_none() {
+            self.font = latex_rust::MathFont::stix_two_math().ok();
+        }
+        let font = self.font.as_ref()?;
+        let options = latex_rust::PngOptions {
+            display,
+            color: latex_rust::Color::rgb(rgba[0], rgba[1], rgba[2]),
+            font_size_pt: latex_rust::Dim::from_i64((size * 750.).round() as i64)
+                / latex_rust::Dim::from_i64(1000),
+            dpi: latex_rust::Dim::from_i64(i64::from(dpi)),
+            ..Default::default()
+        };
+        let ast = latex_rust::parse(src).ok()?;
+        let layout = latex_rust::layout_with_em_size_pt(
+            &ast,
+            font,
+            if display {
+                latex_rust::MathStyle::Display
+            } else {
+                latex_rust::MathStyle::Text
+            },
+            &options.font_size_pt,
+        )
+        .ok()?;
+        let factor = &options.font_size_pt * &options.dpi / latex_rust::Dim::from_i64(72);
+        let w = (&layout.width * &factor).ceil_to_u32().ok()?;
+        let h = ((&layout.height + &layout.depth) * &factor)
+            .ceil_to_u32()
+            .ok()?;
+        if u64::from(w) * u64::from(h) > 1024 * 1024 {
+            return None;
+        }
+        let baseline = (&layout.height * &factor).ceil_to_u32().ok()? as f32 / (dpi as f32 / 96.);
+        let bitmap =
+            Bitmap::from_png(&latex_rust::render_png(&layout, font, &options).ok()?).ok()?;
+        let (w, h) = bitmap.size();
+        Some(Raster {
+            bitmap,
+            width: w as f32 / (dpi as f32 / 96.),
+            height: h as f32 / (dpi as f32 / 96.),
+            baseline,
+        })
     }
 }
 #[cfg(test)]

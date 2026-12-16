@@ -52,6 +52,13 @@ A second launch normally focuses the existing window. Use `--new-instance`, `ARC
 
 Follow the [Windows build guide](../apps/windows-cpui/README.md#build-from-source) for the pinned CPUI SDK, embedded browser assets and x64 GNU product build. Run the [packaging script](../apps/windows-cpui/installer/package.ps1) with the compiled executable and stock NSIS 3. The [installer](../apps/windows-cpui/installer/Arco.nsi) includes CPUI and font licenses, preserves the per-user installation path and accepts `/P /UPDATE /R` from the native updater. Older builds without a graceful exit handler must be closed manually. Check both the standalone executable and the installed application.
 
+During an interactive upgrade, Setup asks to close the current user's Arco.
+Confirm active work in Arco itself. Setup waits for the process to exit and
+reserves its single-instance mutex until file replacement is complete.
+If the process stays open or the executable is locked, retry after quitting
+the remaining instance or cancel to keep the existing executable. Silent
+installs return a failure instead of forcing an exit.
+
 ### Other desktop platforms
 
 Prepare the browser assets with `pnpm --dir apps/web build` from the root. Run `pnpm dlx @tauri-apps/cli build` from `apps/desktop` to bundle for the host. The bundle configuration enables `webview-build`. Use `cargo build --locked --release -p arco-desktop --features webview-build` at the root for the executable alone.

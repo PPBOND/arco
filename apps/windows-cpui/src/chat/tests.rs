@@ -1,0 +1,386 @@
+use super::model_catalog::MoreRow;
+use super::*;
+
+#[test]
+fn resumable_session_keeps_a_model_trigger_during_option_discovery_and_retry() {
+    let mut app = Conversation::default();
+    app.selected = "antigravity:id".into();
+    app.product.thread = Some(
+        serde_json::from_value(serde_json::json!({
+            "id":app.selected,"nativeId":"id","agentId":"antigravity","title":"test",
+            "updatedAt":2,"source":"cli","status":"idle","live":false,
+            "resumable":true,"childCount":0,"archived":false
+        }))
+        .unwrap(),
+    );
+    let id = app.selected.clone();
+    app.load_options(false);
+    let chip = app.model_chip_text(&id).unwrap();
+    assert!(chip.loading && !chip.new);
+    assert_eq!(chip.agent, "antigravity");
+    app.receive_reply(
+        app.product.next,
+        serde_json::json!({"options":[],"commands":[],"needsSession":true}),
+    );
+    assert!(!app.model_chip_text(&id).unwrap().loading);
+    app.product.thread.as_mut().unwrap().resumable = false;
+    assert!(app.model_chip_text(&id).is_none());
+}
+#[test]
+fn a_queued_message_without_text_is_named_by_what_it_carries() {
+    let image = || ContentBlock::Image {
+        mime_type: "image/png".into(),
+        data: Some("AA==".into()),
+        uri: None,
+    };
+    let text = ContentBlock::Text {
+        text: "look".into(),
+    };
+    assert_eq!(attachment_summary(std::slice::from_ref(&text)), None);
+    assert_eq!(
+        attachment_summary(&[image()]).as_deref(),
+        Some(assets::t("item.image"))
+    );
+    let file = ContentBlock::File {
+        path: "C:/work/notes.md".into(),
+        name: None,
+    };
+    assert_eq!(
+        attachment_summary(&[text, image(), image(), file]),
+        Some(format!("{} ×2 · notes.md", assets::t("item.image")))
+    );
+}
+#[test]
+fn an_answer_on_its_way_holds_its_request_until_the_core_replies() {
+    let mut app = crate::render_tests::conversation_fixture();
+    let thread = app.selected.clone();
+    app.action(
+        "threads.respond",
+        json!({"threadId":thread,"requestId":"request","resolution":{"type":"cancelled"}}),
+    );
+    assert_eq!(app.responding(&thread), vec!["request".to_owned()]);
+    assert!(app.responding("other").is_empty());
+    let id = app.product.next;
+    app.reject_reply(id, "failed".into(), "The answer was lost.".into());
+    assert!(app.responding(&thread).is_empty());
+}
+#[test]
+fn composer_labels_drop_what_the_menu_and_tooltip_already_say() {
+    assert_eq!(chip_model("Opus 5.5 (default)"), "Opus 5.5");
+    assert_eq!(chip_model("Sonnet（1M）"), "Sonnet");
+    assert_eq!(chip_model("GPT-6.1-Sol"), "GPT-6.1-Sol");
+    assert_eq!(chip_model("(beta)"), "(beta)");
+    assert_eq!(capitalized("high"), "High");
+    assert_eq!(name_parts("Sonnet (1M context)"), ("Sonnet", "1M context"));
+    assert_eq!(name_parts("Sonnet（1M）"), ("Sonnet", "1M"));
+    assert_eq!(name_parts("GPT-6.1-Sol"), ("GPT-6.1-Sol", ""));
+    assert_eq!(
+        model_description("1M context", Some("For long tasks")),
+        "1M context · For long tasks"
+    );
+    assert_eq!(model_description("", None), "");
+}
+
+#[test]
+fn model_catalog_caches_queries_and_resets_on_equal_length_replacement() {
+    let mut option = arco_proto::ConfigOption {
+        id: "model".into(),
+        name: "Model".into(),
+        description: None,
+        category: arco_proto::ConfigCategory::Model,
+        current_value: "0".into(),
+        choices: (0..2000)
+            .map(|i| arco_proto::ConfigChoice {
+                name: format!("Test {i}"),
+                value: i.to_string(),
+                description: None,
+                group: Some(format!("Group {}", i / 500)),
+                danger: false,
+            })
+            .collect(),
+    };
+    let mut app = crate::Conversation::default();
+    app.product.replace_options(vec![option.clone()]);
+    let catalog = &mut app.product.model_catalog;
+    catalog.prepare(&option);
+    assert!(catalog.filter(&option, "tEsT 1999"));
+    assert!(!catalog.filter(&option, "tEsT 1999"));
+    assert!(matches!(
+        catalog.rows.as_slice(),
+        [MoreRow::Heading(_), MoreRow::Model(1999)]
+    ));
+    assert_eq!(catalog.neighbor(None, true), Some(1));
+    assert_eq!(catalog.neighbor(Some(1), false), Some(1));
+    option.choices[1999].name = "Renamed".into();
+    app.product.replace_options(vec![option.clone()]);
+    let catalog = &mut app.product.model_catalog;
+    catalog.prepare(&option);
+    catalog.filter(&option, "Test 1999");
+    assert_eq!(catalog.neighbor(None, true), None);
+    catalog.filter(&option, "renamed");
+    assert_eq!(catalog.neighbor(None, false), Some(1));
+}
+#[test]
+fn the_model_picker_lists_four_models_and_keeps_the_current_one_in_view() {
+    assert_eq!(split_models(5, Some(4)), (vec![0, 1, 2, 3, 4], vec![]));
+    assert_eq!(
+        split_models(8, Some(1)),
+        (vec![0, 1, 2, 3], vec![4, 5, 6, 7])
+    );
+    assert_eq!(
+        split_models(8, Some(6)),
+        (vec![0, 1, 2, 6], vec![3, 4, 5, 7])
+    );
+    assert_eq!(split_models(8, None), (vec![0, 1, 2, 3], vec![4, 5, 6, 7]));
+}
+
+#[test]
+fn model_meters_come_from_the_family_in_the_name() {
+    assert_eq!(model_rating("gpt-6.1-sol", "GPT-6.1-Sol"), Some([2, 5, 4]));
+    assert_eq!(
+        model_rating("gpt-6.1-mini", "GPT-6.1-Mini"),
+        Some([5, 3, 1])
+    );
+    assert_eq!(
+        model_rating("gemini-3-pro", "Gemini 3 Pro"),
+        Some([3, 5, 3])
+    );
+    assert_eq!(model_rating("gpt-6", "GPT-6"), Some([3, 4, 3]));
+    assert_eq!(model_rating("o3", "o3"), Some([2, 5, 4]));
+    // A 1M context window costs a step more, up to 5.
+    assert_eq!(
+        model_rating("gpt-6-codex", "GPT-6-Codex (1M context)"),
+        Some([3, 4, 4])
+    );
+    assert_eq!(model_rating("opus[1m]", "Opus (1M)"), Some([2, 5, 5]));
+    assert_eq!(model_rating("default", "Default"), None);
+    assert_eq!(model_rating("console", "Console"), None);
+}
+
+#[test]
+fn every_speed_joins_the_model_control_only_beside_a_model_or_effort() {
+    let option = |id: &str, category, choices: &[&str]| arco_proto::ConfigOption {
+        id: id.into(),
+        name: id.into(),
+        description: None,
+        category,
+        current_value: choices[0].into(),
+        choices: choices
+            .iter()
+            .map(|value| arco_proto::ConfigChoice {
+                value: (*value).into(),
+                name: (*value).into(),
+                description: None,
+                group: None,
+                danger: false,
+            })
+            .collect(),
+    };
+    use arco_proto::ConfigCategory::{Model, Other};
+    let speed = option("speed", Other, &["standard", "fast"]);
+    let options = [option("model", Model, &["a", "b"]), speed.clone()];
+    let chip = composer_style::chip(&options);
+    assert_eq!((chip.model, chip.settings.as_slice()), (Some(0), &[1][..]));
+    assert!(chip.contains(1));
+    assert_eq!(composer_style::switch_parts(&speed), Some((0, 1)));
+    assert!(
+        composer_style::chip(std::slice::from_ref(&speed))
+            .settings
+            .is_empty()
+    );
+    // Three tiers join it too, as segments rather than a switch.
+    let tiers = option("serviceTier", Other, &["default", "flex", "priority"]);
+    assert_eq!(composer_style::switch_parts(&tiers), None);
+    let options = [option("model", Model, &["a"]), tiers];
+    assert!(composer_style::chip(&options).contains(1));
+}
+#[cfg(windows)]
+#[test]
+fn new_conversation_focuses_the_rendered_composer_before_the_first_keystroke() {
+    use cpui::{App, accesskit::Role};
+    struct Page(Conversation);
+    impl App for Page {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            self.0.render(ui);
+        }
+    }
+    let mut app = crate::render_tests::conversation_fixture();
+    app.new_thread(None);
+    assert!(app.product.composer.request_focus);
+    let mut driver = crate::test_driver::Driver::with_size(Page(app), 1152., 720.);
+    for _ in 0..4 {
+        driver.frame();
+    }
+    assert_eq!(
+        driver.ctx.accessibility().focus,
+        driver.id(Role::MultilineTextInput, assets::t("native.messageLabel"))
+    );
+    driver.type_text("visible first draft");
+    assert_eq!(driver.app.0.drafts[""], "visible first draft");
+}
+#[cfg(windows)]
+#[test]
+fn picked_file_paths_survive_the_composer_frame_and_reach_the_send_request() {
+    use cpui::{App, accesskit::Role};
+    struct Page(Conversation);
+    impl App for Page {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            self.0.render(ui);
+        }
+    }
+    let mut app = crate::render_tests::conversation_fixture();
+    let (backend, mut commands) = crate::backend::Backend::recording();
+    app.backend = Some(backend);
+    app.product.connected = true;
+    let owner = app.selected.clone();
+    app.drafts
+        .insert(owner.clone(), "Keep the existing draft".into());
+    PICKED_ATTACHMENT_FILES.with_borrow_mut(|paths| {
+        *paths = Some(vec![
+            "C:/fixture/first.txt".into(),
+            "C:/fixture/second.txt".into(),
+        ])
+    });
+    let mut driver = crate::test_driver::Driver::with_size(Page(app), 1152., 720.);
+    driver.click(Role::Button, assets::t("composer.add"));
+    driver.click(Role::MenuItem, assets::t("composer.attach"));
+    driver.frame();
+    let visible = "Keep the existing draft @C:/fixture/first.txt @C:/fixture/second.txt ";
+    assert_eq!(driver.app.0.drafts[&owner], visible);
+    assert_eq!(
+        driver
+            .node(Role::MultilineTextInput, assets::t("native.messageLabel"))
+            .value(),
+        Some(visible)
+    );
+    driver.click(Role::Button, assets::t("composer.send"));
+    let mut sent = None;
+    while let Ok(command) = commands.try_recv() {
+        if let crate::backend::Command::Rpc(_, "threads.send", params) = command {
+            sent = Some(params);
+        }
+    }
+    let sent = sent.expect("The composer queues a send after the picker returns");
+    assert_eq!(sent["content"][0], json!({"type":"text","text":visible}));
+    let files: std::collections::BTreeSet<_> = sent["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|part| part["type"] == "file")
+        .filter_map(|part| part["path"].as_str())
+        .collect();
+    assert_eq!(
+        files,
+        std::collections::BTreeSet::from(["C:/fixture/first.txt", "C:/fixture/second.txt"])
+    );
+    assert!(PICKED_ATTACHMENT_FILES.with_borrow(Option::is_none));
+}
+#[cfg(windows)]
+#[test]
+fn original_composer_geometry_keeps_compact_controls_inside_narrow_cards() {
+    use cpui::{App, accesskit::Role};
+    struct Page(Conversation);
+    impl App for Page {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            self.0.render(ui);
+        }
+    }
+    for width in [900., 1152., 1536.] {
+        let app = crate::render_tests::conversation_fixture();
+        let mut driver = crate::test_driver::Driver::with_size(Page(app), width, 720.);
+        for _ in 0..4 {
+            driver.frame();
+        }
+        let input = driver
+            .node(Role::MultilineTextInput, assets::t("native.messageLabel"))
+            .bounds()
+            .unwrap();
+        let send = driver
+            .node(Role::Button, assets::t("composer.send"))
+            .bounds()
+            .unwrap();
+        assert!(
+            (send.width() - 32.).abs() < 1. && (send.height() - 32.).abs() < 1.,
+            "{width}: {send:?}"
+        );
+        assert!(
+            send.x0 >= input.x0 - 9. && send.x1 <= input.x1 + 9.,
+            "{width}: {input:?} {send:?}"
+        );
+        assert!(send.y1 <= 720. && send.y0 >= input.y0);
+        assert!(
+            !driver
+                .nodes()
+                .iter()
+                .any(|(_, node)| node.role() == Role::ComboBox),
+            "Composer options use compact menu triggers"
+        );
+    }
+}
+#[cfg(windows)]
+#[test]
+fn a_new_conversation_centers_its_composer_and_keeps_the_project_below() {
+    use cpui::{App, accesskit::Role};
+    struct Page(Conversation);
+    impl App for Page {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            self.0.render(ui);
+        }
+    }
+    let mut app = crate::render_tests::conversation_fixture();
+    app.selected.clear();
+    app.product.thread = None;
+    app.product.new_thread_open = true;
+    app.product.cwd.clear();
+    let mut driver = crate::test_driver::Driver::with_size(Page(app), 1152., 720.);
+    for _ in 0..4 {
+        driver.frame();
+    }
+    let input = driver
+        .node(Role::MultilineTextInput, assets::t("native.messageLabel"))
+        .bounds()
+        .unwrap();
+    let project = driver
+        .node(Role::Button, assets::t("composer.project"))
+        .bounds()
+        .unwrap();
+    assert!(input.y0 > 100. && input.y1 < 500., "{input:?}");
+    assert!(
+        project.y0 > input.y1 && project.y1 < 600.,
+        "{input:?} {project:?}"
+    );
+    assert_eq!(
+        driver
+            .nodes()
+            .iter()
+            .filter(|(_, node)| node.role() == Role::MultilineTextInput
+                && node.label() == Some(assets::t("native.messageLabel")))
+            .count(),
+        1
+    );
+}
+#[test]
+fn questions_merge_current_choices_and_free_text_and_require_every_answer() {
+    let questions = vec![Question {
+        id: "q".into(),
+        header: None,
+        text: "choose".into(),
+        choices: Vec::new(),
+        multi_select: true,
+        allow_free_text: true,
+    }];
+    let mut selected =
+        std::collections::BTreeMap::from([("q".into(), vec!["A".into(), "B".into()])]);
+    let mut free = std::collections::HashMap::from([("q".into(), "  extra  ".into())]);
+    assert_eq!(
+        question_answers(&questions, &selected, &free).unwrap()["q"],
+        ["A", "B", "extra"]
+    );
+    free.insert("q".into(), String::new());
+    assert_eq!(
+        question_answers(&questions, &selected, &free).unwrap()["q"],
+        ["A", "B"]
+    );
+    selected.clear();
+    assert!(question_answers(&questions, &selected, &free).is_none());
+}

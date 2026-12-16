@@ -111,21 +111,8 @@ impl Query {
         if self.length < 2 {
             return None;
         }
-        // Short initials such as NAS should find NetworkAdapterService, but
-        // must not pick up unrelated characters spread across a directory tree.
-        if self.length <= 3 && q.is_ascii() {
-            let original = e.path.rsplit('/').next().unwrap_or(&e.path);
-            let mut previous = None;
-            let mut initials = original.chars().filter_map(|ch| {
-                let boundary = previous.is_none_or(|p: char| {
-                    !p.is_alphanumeric() || (p.is_lowercase() && ch.is_uppercase())
-                });
-                previous = Some(ch);
-                (boundary && ch.is_ascii_alphanumeric()).then(|| ch.to_ascii_lowercase())
-            });
-            if q.chars().all(|ch| initials.next() == Some(ch)) {
-                return key(8, 0);
-            }
+        if self.length <= 3 && q.is_ascii() && Self::matches_initials(e, q) {
+            return key(8, 0);
         }
         if let Some(span) = subsequence(name, q)
             && (self.length >= 4 || span <= self.length * 2)
@@ -136,6 +123,21 @@ impl Query {
             return key(9, subsequence(path, q)?);
         }
         None
+    }
+
+    fn matches_initials(e: &Entry, q: &str) -> bool {
+        // Short initials such as NAS should find NetworkAdapterService, but
+        // must not pick up unrelated characters spread across a directory tree.
+        let original = e.path.rsplit('/').next().unwrap_or(&e.path);
+        let mut previous = None;
+        let mut initials = original.chars().filter_map(|ch| {
+            let boundary = previous.is_none_or(|p: char| {
+                !p.is_alphanumeric() || (p.is_lowercase() && ch.is_uppercase())
+            });
+            previous = Some(ch);
+            (boundary && ch.is_ascii_alphanumeric()).then(|| ch.to_ascii_lowercase())
+        });
+        q.chars().all(|ch| initials.next() == Some(ch))
     }
 }
 
@@ -243,17 +245,9 @@ impl Snapshot {
             {
                 offer(&mut best, limit, rank, &e.path, |s| s.to_owned());
             }
-            if keep {
-                size += e.path.capacity() + e.folded.capacity();
-                if size + (entries.len() + 1) * size_of::<Entry>() > CACHE_BYTES {
-                    // Continue the single pass for this result without keeping
-                    // an oversized or incomplete index for the next query.
-                    keep = false;
-                    entries = Vec::new();
-                    dirty.store(true, Ordering::Release);
-                } else {
-                    entries.push(e);
-                }
+            if keep && !Self::retain_entry(&mut entries, &mut size, e) {
+                keep = false;
+                dirty.store(true, Ordering::Release);
             }
         }
         entries.shrink_to_fit();
@@ -274,6 +268,18 @@ impl Snapshot {
             },
             result,
         )
+    }
+
+    fn retain_entry(entries: &mut Vec<Entry>, size: &mut usize, e: Entry) -> bool {
+        *size += e.path.capacity() + e.folded.capacity();
+        if *size + (entries.len() + 1) * size_of::<Entry>() > CACHE_BYTES {
+            // Continue the single pass for this result without keeping
+            // an over*sized or incomplete index for the next query.
+            *entries = Vec::new();
+            return false;
+        }
+        entries.push(e);
+        true
     }
 
     fn search(&self, params: &FsFindParams) -> FsFindResult {

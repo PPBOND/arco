@@ -1,0 +1,511 @@
+mod composer;
+mod toolbar;
+
+use super::*;
+use crate::{
+    backend::{Backend, Command, Update},
+    test_driver::Driver,
+};
+use arco_proto::{ContentBlock, ThreadStatus};
+use cpui::accesskit::{Node, Rect, Role};
+use tokio::sync::mpsc::UnboundedReceiver;
+
+struct Fixture(Conversation);
+
+impl cpui::App for Fixture {
+    fn ui(&mut self, ui: &mut Ui<'_>) {
+        self.0.render(ui);
+    }
+}
+
+fn fixture(language: &str, dark: bool) -> (Fixture, UnboundedReceiver<Command>) {
+    let mut app = crate::render_tests::conversation_fixture();
+    app.product.agents = serde_json::from_value(json!([{
+        "id":"codex","name":"Codex","kind":"codex","installed":true,
+        "auth":{"state":"ok","methods":[]},
+        "capabilities":{"imageInput":true,"midTurnInput":true,"resume":true,"listSessions":true}
+    }]))
+    .unwrap();
+    app.product.prefs["language"] = json!(language);
+    app.product.prefs["theme"] = json!(if dark { "dark" } else { "light" });
+    app.product.connected = true;
+    app.snapshot_ready = true;
+    let thread = app.product.thread.as_mut().unwrap();
+    thread.status = ThreadStatus::Running;
+    thread.live = true;
+    let (backend, receiver) = Backend::recording();
+    app.backend = Some(backend);
+    (Fixture(app), receiver)
+}
+
+fn rpcs(receiver: &mut UnboundedReceiver<Command>) -> Vec<(u64, &'static str, Value)> {
+    let mut result = Vec::new();
+    while let Ok(command) = receiver.try_recv() {
+        if let Command::Rpc(id, method, params) = command {
+            result.push((id, method, params));
+        }
+    }
+    result
+}
+
+fn question(receiver: &mut UnboundedReceiver<Command>) -> (u64, Value) {
+    let requests = rpcs(receiver);
+    assert!(!requests.iter().any(|(_, method, _)| matches!(
+        *method,
+        "threads.send"
+            | "threads.start"
+            | "threads.interrupt"
+            | "threads.fork"
+            | "threads.sideQuestion"
+            | "threads.respond"
+            | "conversations.submit"
+    )));
+    let mut asks = requests
+        .into_iter()
+        .filter(|(_, method, _)| *method == "threads.sideChat");
+    let (id, _, params) = asks.next().expect("one side question");
+    assert!(asks.next().is_none());
+    (id, params)
+}
+
+fn visible_text(driver: &Driver<Fixture>, text: &str) -> Node {
+    driver
+        .nodes()
+        .into_iter()
+        .find_map(|(_, node)| {
+            (matches!(node.role(), Role::Label | Role::Heading)
+                && [node.label(), node.value()]
+                    .into_iter()
+                    .flatten()
+                    .any(|value| value.contains(text)))
+            .then_some(node)
+        })
+        .unwrap_or_else(|| panic!("missing rendered text {text:?}"))
+}
+
+fn in_view(node: &Node, width: f32, height: f32) -> Rect {
+    let bounds = node.bounds().expect("laid out control or text");
+    assert!(
+        bounds.x0 >= 0.
+            && bounds.y0 >= 0.
+            && bounds.x1 <= f64::from(width) + 1.
+            && bounds.y1 <= f64::from(height) + 1.
+            && bounds.x1 > bounds.x0
+            && bounds.y1 > bounds.y0,
+        "{node:?} is outside the window",
+    );
+    bounds
+}
+
+#[test]
+fn sol_effort_and_speed_stay_in_the_side_panel() {
+    for (width, dark) in [(1280., false), (770., true)] {
+        let (mut app, mut wire) = fixture("zh", dark);
+        let labels = words(&app.0.product.prefs);
+        install_side_options(&mut app);
+        let before = app.0.product.options.clone();
+        app.0.open_side_chat();
+        let mut d = Driver::with_size(app, width, 820.);
+        let clock = std::cell::Cell::new(std::time::Instant::now());
+        let settle = |d: &mut Driver<Fixture>| {
+            for _ in 0..6 {
+                clock.set(clock.get() + std::time::Duration::from_millis(60));
+                d.ctx.input.time = Some(clock.get());
+                d.frame();
+            }
+        };
+        settle(&mut d);
+        rpcs(&mut wire);
+        let pick = |d: &mut Driver<Fixture>, label: &str, value: &str| {
+            pick_option(d, label, value, width, dark, labels, &settle);
+        };
+        pick(&mut d, labels.effort, "Max");
+        pick(&mut d, labels.speed, "Fast");
+        crate::render_tests::save(
+            &d.r,
+            if dark {
+                "options-narrow"
+            } else {
+                "options-wide"
+            },
+        );
+        assert!(rpcs(&mut wire).is_empty());
+        assert!(d.app.0.ask_side("First", None));
+        let (id, first) = question(&mut wire);
+        assert_eq!(
+            first["inference"],
+            json!({"effort":"max","serviceTier":"priority"})
+        );
+        d.app.0.receive_reply(id, json!({"answer":"One"}));
+        settle(&mut d);
+        pick(&mut d, labels.effort, labels.inherit);
+        assert!(d.app.0.ask_side("Second", None));
+        let (id, second) = question(&mut wire);
+        assert_eq!(second["chatId"], first["chatId"]);
+        assert_eq!(second["inference"], json!({"serviceTier":"priority"}));
+        d.app.0.receive_reply(id, json!({"answer":"Two"}));
+        settle(&mut d);
+        pick(&mut d, labels.speed, labels.inherit);
+        assert!(d.app.0.ask_side("Third", None));
+        let (id, third) = question(&mut wire);
+        assert_eq!(third["chatId"], first["chatId"]);
+        assert!(third.get("inference").is_none());
+        d.app.0.receive_reply(id, json!({"answer":"Three"}));
+        assert_eq!(d.app.0.product.options, before);
+        settle(&mut d);
+        check_reset(&mut d, &mut wire, labels, pick);
+    }
+}
+
+fn install_side_options(app: &mut Fixture) {
+    let choices = |ids: &[&str]| {
+        ids.iter()
+            .map(|id| json!({"name":id,"value":id}))
+            .collect::<Vec<_>>()
+    };
+    app.0.product.options=serde_json::from_value(json!([
+                {"id":"model","category":"model","name":"Model","currentValue":"gpt-6.2-sol","choices":choices(&["gpt-6.2-sol"])},
+                {"id":"effort","category":"thought_level","name":"Effort","currentValue":"high","choices":choices(&["low","medium","high","xhigh","max","ultra"])},
+                {"id":"serviceTier","category":"other","name":"Speed","currentValue":"default","choices":choices(&["default","priority","ultrafast"])}
+            ])).unwrap();
+    app.0.product.thread.as_mut().unwrap().model = Some("gpt-6.2-sol".into());
+}
+
+fn pick_option(
+    d: &mut Driver<Fixture>,
+    label: &str,
+    value: &str,
+    width: f32,
+    dark: bool,
+    labels: &Words,
+    settle: &impl Fn(&mut Driver<Fixture>),
+) {
+    d.click(Role::Button, label);
+    settle(d);
+    assert!(
+        !d.nodes()
+            .iter()
+            .any(|(_, n)| n.label() == Some("Ultrafast"))
+    );
+    if value == "Max" {
+        crate::render_tests::save(&d.r, if dark { "effort-narrow" } else { "effort-wide" });
+    }
+    if value == "Fast" {
+        crate::render_tests::save(&d.r, if dark { "speed-narrow" } else { "speed-wide" });
+    }
+    let row = d.node(Role::ListBoxOption, value);
+    in_view(&row, width, 820.);
+    if value == labels.inherit {
+        let kind = if label == labels.speed {
+            "speed"
+        } else {
+            "effort"
+        };
+        let size = if dark { "narrow" } else { "wide" };
+        crate::render_tests::save(&d.r, &format!("{kind}-selected-{size}"));
+    }
+    d.click_node(&row);
+    settle(d);
+}
+
+fn check_reset(
+    d: &mut Driver<Fixture>,
+    wire: &mut UnboundedReceiver<Command>,
+    labels: &Words,
+    pick: impl Fn(&mut Driver<Fixture>, &str, &str),
+) {
+    pick(d, labels.effort, "Low");
+    pick(d, labels.speed, "Standard");
+    assert!(d.app.0.ask_side("Fourth", None));
+    let (id, fourth) = question(wire);
+    assert_eq!(
+        fourth["inference"],
+        json!({"effort":"low","serviceTier":"default"})
+    );
+    d.app.0.receive_reply(id, json!({"answer":"Four"}));
+    d.app.0.close_side_chat();
+    d.app.0.open_side_chat();
+    assert!(
+        d.app
+            .0
+            .product
+            .side_questions
+            .panel
+            .as_ref()
+            .unwrap()
+            .inference
+            .inherits()
+    );
+}
+
+#[test]
+fn btw_keeps_a_draft_that_carries_a_file_attachment() {
+    let (Fixture(mut app), mut wire) = fixture("en", false);
+    let thread = app.selected.clone();
+    let file = ContentBlock::File {
+        path: "C:/fixture/workspace/notes.md".into(),
+        name: Some("notes.md".into()),
+    };
+    app.drafts
+        .insert(thread.clone(), "/btw what is this?".into());
+    app.product
+        .composer
+        .attachments
+        .insert(thread.clone(), vec![file.clone()]);
+    app.send_draft();
+    assert_eq!(
+        app.product.composer.attachments.get(&thread),
+        Some(&vec![file])
+    );
+    assert_eq!(app.drafts[&thread], "/btw what is this?");
+    assert!(rpcs(&mut wire).is_empty());
+    assert!(!app.side_open());
+}
+
+#[test]
+fn btw_is_reserved_when_unsupported_and_stays_out_of_the_main_queue() {
+    let (Fixture(mut app), mut wire) = fixture("en", false);
+    let owner = app.selected.clone();
+    app.product.agents.clear();
+    app.drafts.insert(owner.clone(), "/btw question".into());
+    app.send_draft();
+    assert_eq!(app.drafts[&owner], "/btw question");
+    assert!(app.side_open());
+    assert!(rpcs(&mut wire).is_empty());
+    assert_eq!(command("/btw-something"), None);
+    assert_eq!(command(" /btw\t  question "), Some("question"));
+}
+
+#[test]
+fn side_chat_cancels_on_clear_switch_and_disconnect_and_ignores_old_replies() {
+    let (Fixture(mut app), mut wire) = fixture("en", false);
+    let parent = app.selected.clone();
+    app.drafts
+        .insert(parent.clone(), "/btw first question".into());
+    app.send_draft();
+    let (first, params) = question(&mut wire);
+    assert_eq!(params["threadId"], parent);
+    assert_eq!(params["question"], "first question");
+    assert!(!app.drafts.contains_key(&parent));
+
+    app.clear_side_chat();
+    assert!(rpcs(&mut wire).iter().any(|(_, method, close)| {
+        *method == "threads.closeSideChat" && close["chatId"] == params["chatId"]
+    }));
+    ignore_late_answer(&mut app, first);
+    let (second, next) = question(&mut wire);
+    assert_ne!(params["chatId"], next["chatId"]);
+    app.update_model(Update::Disconnected("fixture offline".into()));
+    app.receive_reply(second, json!({"answer":"stale result"}));
+    let panel = app.product.side_questions.panel.as_ref().unwrap();
+    assert!(
+        matches!(&panel.entries[0].state, Answer::Error(message) if message.contains("Reconnect"))
+    );
+    assert!(!panel.requested);
+    assert!(panel.ended && panel.entries[0].archived);
+    app.product.connected = true;
+    assert!(!app.ask_side("retry after reconnect", Some(second)));
+    assert!(rpcs(&mut wire).is_empty());
+    app.restart_side_chat();
+    assert!(app.ask_side("a new explicit question", None));
+    let (_, retry) = question(&mut wire);
+    assert_ne!(retry["chatId"], next["chatId"]);
+    assert_eq!(retry["requireExisting"], false);
+    app.open("codex:another".into());
+    assert!(!app.side_open());
+    assert!(rpcs(&mut wire).iter().any(|(_, method, close)| {
+        *method == "threads.closeSideChat" && close["chatId"] == retry["chatId"]
+    }));
+    app.open_side_chat();
+    assert!(
+        app.product
+            .side_questions
+            .panel
+            .as_ref()
+            .unwrap()
+            .entries
+            .is_empty()
+    );
+}
+
+fn ignore_late_answer(app: &mut Conversation, first: u64) {
+    let status = app.status.clone();
+    app.update_model(Update::SideChatRejected(
+        first,
+        "busy".into(),
+        "late close error".into(),
+    ));
+    app.receive_reply(first, json!({"answer":"late answer"}));
+    assert_eq!(app.status, status);
+    assert!(
+        app.product
+            .side_questions
+            .panel
+            .as_ref()
+            .unwrap()
+            .entries
+            .is_empty()
+    );
+
+    assert!(app.ask_side("second question", None));
+}
+
+#[test]
+fn side_chat_renders_light_and_dark_and_quotes_to_the_main_draft() {
+    for (width, dark, language) in [(1440., false, "en"), (770., true, "zh")] {
+        let (mut app, mut wire) = fixture(language, dark);
+        let parent = app.0.selected.clone();
+        app.0.drafts.insert(parent.clone(), "Main draft".into());
+        app.0.open_side_chat();
+        assert!(rpcs(&mut wire).is_empty());
+        let mut driver = Driver::with_size(app, width, 900.);
+        for _ in 0..3 {
+            driver.frame();
+        }
+        let label = assets::t("side.placeholder");
+        driver.click(Role::MultilineTextInput, label);
+        driver.type_text("Side question");
+        driver.click(Role::Button, assets::t("side.ask"));
+        let (id, ask) = question(&mut wire);
+        assert_eq!(ask["question"], "Side question");
+        assert_eq!(ask["follow"], true);
+        driver.app.0.receive_reply(
+            id,
+            json!({
+                "answer":"## Side result\n\n**Scoped answer**\n\n```rust\nlet side = 1;\n```",
+            }),
+        );
+        for _ in 0..4 {
+            driver.frame();
+        }
+        crate::render_tests::save(
+            &driver.r,
+            if dark {
+                "btw-narrow-dark"
+            } else {
+                "btw-wide-light"
+            },
+        );
+        assert_side_layout(&driver, width, label, dark);
+        driver.click(Role::Button, assets::t("selection.quote"));
+        assert!(driver.app.0.drafts[&parent].starts_with("Main draft\n\n> ## Side result"));
+        driver.frame();
+        assert!(
+            driver
+                .node(Role::MultilineTextInput, assets::t("native.messageLabel"))
+                .value()
+                .is_some_and(|text| text.contains("> ## Side result"))
+        );
+        assert!(
+            !rpcs(&mut wire)
+                .iter()
+                .any(|(_, method, _)| *method == "threads.send")
+        );
+        assert_eq!(
+            driver.app.0.product.thread.as_ref().unwrap().status,
+            ThreadStatus::Running
+        );
+    }
+}
+
+fn assert_side_layout(driver: &Driver<Fixture>, width: f32, label: &str, dark: bool) {
+    let main = in_view(
+        &driver.node(Role::MultilineTextInput, assets::t("native.messageLabel")),
+        width,
+        900.,
+    );
+    let side = in_view(&driver.node(Role::MultilineTextInput, label), width, 900.);
+    let clear = in_view(
+        &driver.node(Role::Button, assets::t("side.clear")),
+        width,
+        900.,
+    );
+    let ask = in_view(
+        &driver.node(Role::Button, assets::t("side.ask")),
+        width,
+        900.,
+    );
+    let quote = in_view(
+        &driver.node(Role::Button, assets::t("selection.quote")),
+        width,
+        900.,
+    );
+    let heading = in_view(&visible_text(driver, "Side result"), width, 900.);
+    let body = in_view(&visible_text(driver, "Scoped answer"), width, 900.);
+    assert!(clear.y1 < heading.y0 && heading.y1 <= body.y0);
+    assert!(body.y1 < quote.y0 && quote.y1 <= side.y0);
+    assert!(side.y1 <= ask.y0);
+    if dark {
+        assert!(main.y1 <= clear.y0);
+    } else {
+        assert!(main.x1 <= side.x0 && main.x1 < quote.x0);
+    }
+}
+
+#[test]
+fn side_chat_resizes_and_keeps_only_text_after_close() {
+    let (mut app, mut wire) = fixture("en", false);
+    app.0.workspace.open = true;
+    app.0.workspace.tab = "changes".into();
+    app.0.open_side_chat();
+    app.0.ask_side("Side question", None);
+    let (id, _) = question(&mut wire);
+    app.0.receive_reply(id, json!({"answer":"Kept answer"}));
+    let mut driver = Driver::with_size(app, 1440., 900.);
+    let labels = words(&driver.app.0.product.prefs);
+    drag_divider(&mut driver, labels.resize);
+    driver.click(Role::Button, labels.live);
+    driver.frame();
+    assert!(
+        !driver
+            .app
+            .0
+            .product
+            .side_questions
+            .panel
+            .as_ref()
+            .unwrap()
+            .following
+    );
+    driver.frame();
+    crate::render_tests::save(&driver.r, "btw-fixed-side-chat");
+    in_view(&visible_text(&driver, "Kept answer"), 1440., 900.);
+    driver.app.0.close_side_chat();
+    assert!(driver.app.0.workspace.open);
+    assert_eq!(driver.app.0.workspace.tab, "changes");
+    let entries = &driver.app.0.product.side_questions.recent[0].entries;
+    assert!(entries[0].blocks.is_none());
+    assert!(matches!(&entries[0].state, Answer::Text(text) if text == "Kept answer"));
+    driver.app.0.open_side_chat();
+    let panel = driver.app.0.product.side_questions.panel.as_ref().unwrap();
+    assert_eq!(panel.entries.len(), 1);
+    assert!(!panel.requested);
+    driver.frame();
+    in_view(&visible_text(&driver, labels.archive), 1440., 900.);
+    in_view(&visible_text(&driver, "Kept answer"), 1440., 900.);
+}
+
+fn drag_divider(driver: &mut Driver<Fixture>, label: &str) {
+    let bar = driver.node(Role::Splitter, label);
+    let (x, y) = crate::test_driver::center(&bar);
+    let original = split_width(1184., None);
+    assert!((x - 256. - original).abs() < 10.);
+    driver.ctx.input.pointer = Some((x, y));
+    driver.ctx.input.pressed = true;
+    driver.ctx.input.down = true;
+    driver.frame();
+    driver.ctx.input.pointer = Some((x - 100., y));
+    driver.frame();
+    driver.ctx.input.released = true;
+    driver.ctx.input.down = false;
+    driver.frame();
+    assert!(
+        driver
+            .app
+            .0
+            .product
+            .side_questions
+            .share
+            .is_some_and(|share| share < 0.56)
+    );
+}

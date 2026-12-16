@@ -6,7 +6,6 @@ SetCompressor /SOLID lzma
 !include "LogicLib.nsh"
 !include "x64.nsh"
 !include "Win\COM.nsh"
-!include "hooks.nsh"
 
 !define MAINBINARYNAME "arco-desktop"
 !define APPKEY "Software\github\Arco"
@@ -40,11 +39,13 @@ Var TempExe
 !insertmacro MUI_PAGE_INSTFILES
 !define MUI_PAGE_CUSTOMFUNCTION_PRE SkipPassive
 !define MUI_FINISHPAGE_RUN "$INSTDIR\arco-desktop.exe"
+!define MUI_FINISHPAGE_RUN_FUNCTION LaunchArco
 !insertmacro MUI_PAGE_FINISH
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "English"
 !insertmacro MUI_LANGUAGE "SimpChinese"
+!include /CHARSET=UTF8 "hooks.nsh"
 
 !macro ReadFlag FLAG VAR
   ClearErrors
@@ -112,18 +113,18 @@ Function ArcoShortcut
 FunctionEnd
 
 Section "Arco"
-  !insertmacro BeforeInstall
+  Call ArcoQuit
   SetOutPath "$INSTDIR"
   AllowSkipFiles off
   ; Stage on the destination volume. A locked executable leaves the installed copy intact.
+!ifdef WEBVIEW2_LOADER
+  GetTempFileName $TempExe "$INSTDIR"
+  File "/oname=$TempExe" "${WEBVIEW2_LOADER}"
+  Call ReplaceLoader
+!endif
   GetTempFileName $TempExe "$INSTDIR"
   File "/oname=$TempExe" "${PROGRAM}"
-  System::Call 'kernel32::MoveFileExW(w "$TempExe", w "$INSTDIR\arco-desktop.exe", i 1) i .r0'
-  ${If} $0 = 0
-    Delete "$TempExe"
-    MessageBox MB_OK|MB_ICONSTOP "Close Arco and retry installation." /SD IDOK
-    Abort "Could not replace Arco."
-  ${EndIf}
+  Call ReplaceArco
 
   SetOutPath "$INSTDIR\licenses\cpui"
   File "..\..\..\third_party\cpui\LICENSE"
@@ -157,15 +158,15 @@ Section "Arco"
   ${EndIf}
   ; Explorer can retain the previous executable icon across in-place updates.
   System::Call 'shell32::SHChangeNotify(i 0x2000, i 0x1005, w "$INSTDIR\arco-desktop.exe", p 0)'
-  !insertmacro AfterInstall
   ${If} $Passive = 1
     SetAutoClose true
   ${EndIf}
+  !insertmacro ArcoRelease
 SectionEnd
 
 Function .onInstSuccess
   ${If} $Restart = 1
-    Exec '"$INSTDIR\arco-desktop.exe"'
+    Call LaunchArco
   ${EndIf}
 FunctionEnd
 
@@ -180,11 +181,13 @@ Function un.onInit
 FunctionEnd
 
 Section "Uninstall"
-  !insertmacro BeforeUninstall
+  Call un.ArcoQuit
   ClearErrors
   Delete "$INSTDIR\arco-desktop.exe"
   IfErrors 0 +2
     Abort "Arco is still in use."
+; Also remove a GNU loader left by an earlier installation.
+  Delete "$INSTDIR\WebView2Loader.dll"
   Delete "$INSTDIR\licenses\cpui\LICENSE"
   Delete "$INSTDIR\licenses\cpui\NOTICE"
   Delete "$INSTDIR\licenses\cpui\README.md"
@@ -208,4 +211,5 @@ Section "Uninstall"
   ${EndIf}
   Delete "$INSTDIR\uninstall.exe"
   RMDir "$INSTDIR"
+  !insertmacro ArcoRelease
 SectionEnd

@@ -41,21 +41,7 @@ impl Interaction {
         let (kind, call_id, title, detail, body) = if method == PERMISSION {
             let tool = &params["toolCall"];
             let context = &params["_meta"]["kiro"]["consent"];
-            let consent = if kiro && context.is_object() {
-                workspace_consent(context)
-            } else {
-                None
-            };
-            let options = array(&params["options"])
-                .filter_map(permission)
-                .filter_map(|mut option| {
-                    if kiro && context.is_object() && persistent(option.kind) {
-                        consent.as_ref()?;
-                        option.label = format!("{} in this workspace", option.label);
-                    }
-                    Some(option)
-                })
-                .collect();
+            let (consent, options) = Self::permission_choices(kiro, context, params)?;
             let detail = (kiro && context.is_object())
                 .then(|| consent_resource(context))
                 .flatten()
@@ -101,6 +87,29 @@ impl Interaction {
                 resolution: None,
             },
         ))
+    }
+
+    fn permission_choices(
+        kiro: bool,
+        context: &Value,
+        params: &Value,
+    ) -> std::result::Result<(Option<Value>, Vec<arco_proto::PermissionOption>), RemoteError> {
+        let consent = if kiro && context.is_object() {
+            workspace_consent(context)
+        } else {
+            None
+        };
+        let options = array(&params["options"])
+            .filter_map(permission)
+            .filter_map(|mut option| {
+                if kiro && context.is_object() && persistent(option.kind) {
+                    consent.as_ref()?;
+                    option.label = format!("{} in this workspace", option.label);
+                }
+                Some(option)
+            })
+            .collect();
+        Ok((consent, options))
     }
 
     pub fn cancel(&self) -> Value {
@@ -223,6 +232,36 @@ fn parse_field(
     } else {
         property
     };
+    let (choices, values) = field_choices(variants, kind);
+    let header = string(property, "title");
+    let text = string(property, "description")
+        .or_else(|| header.clone())
+        .unwrap_or_else(|| id.to_owned());
+    Ok((
+        Field {
+            choices: values,
+            kind,
+            multiple,
+            required,
+        },
+        Question {
+            id: id.to_owned(),
+            header,
+            text,
+            allow_free_text: choices.is_empty(),
+            choices,
+            multi_select: multiple,
+        },
+    ))
+}
+
+fn field_choices(
+    variants: &Value,
+    kind: &str,
+) -> (
+    Vec<arco_proto::QuestionChoice>,
+    std::collections::BTreeMap<String, String>,
+) {
     let mut choices = Vec::new();
     let mut values = BTreeMap::new();
     let mut add = |label: &str, value: &str| {
@@ -254,26 +293,7 @@ fn parse_field(
         add("true", "true");
         add("false", "false");
     }
-    let header = string(property, "title");
-    let text = string(property, "description")
-        .or_else(|| header.clone())
-        .unwrap_or_else(|| id.to_owned());
-    Ok((
-        Field {
-            choices: values,
-            kind,
-            multiple,
-            required,
-        },
-        Question {
-            id: id.to_owned(),
-            header,
-            text,
-            allow_free_text: choices.is_empty(),
-            choices,
-            multi_select: multiple,
-        },
-    ))
+    (choices, values)
 }
 
 impl Field {

@@ -21,8 +21,47 @@ pub async fn exercise() {
     let project = temp.path().join("project");
     let projects = temp.path().join("projects");
     let store = projects.join("encoded-project");
-    fs::create_dir(&project).unwrap();
-    fs::create_dir_all(&store).unwrap();
+    seed_claude_history(&project, &store);
+    let home = temp.path().join(".arco");
+    let (mut client, stop, serving) = start_core(&home, temp.path(), &projects).await;
+    let thread = json!({"threadId": THREAD_ID});
+    verify_stored_usage(&mut client, &thread).await;
+
+    let preview = exercise_rewind(&mut client, &thread).await;
+
+    exercise_options(&mut client, &thread).await;
+
+    exercise_busy_turn(&mut client, &thread, preview).await;
+
+    let state: Value =
+        serde_json::from_slice(&fs::read(temp.path().join(".arco/state.json")).unwrap()).unwrap();
+    assert_eq!(
+        state["threads"][THREAD_ID]["options"],
+        json!({"effort":"low","model":"sonnet","mode":"bypassPermissions"})
+    );
+    client.call("threads.detach", thread.clone()).await;
+    let (fork_native_id, fork_thread_id) = exercise_fork(&mut client).await;
+    drop(client);
+    stop.send(()).unwrap();
+    serving.await.unwrap().unwrap();
+
+    seed_fork(&store, &project, &fork_native_id);
+    let reindexed_home = temp.path().join(".arco-reindexed");
+    fs::create_dir(&reindexed_home).unwrap();
+    fs::copy(home.join("state.json"), reindexed_home.join("state.json")).unwrap();
+    let (mut client, stop, serving) = start_core(&reindexed_home, temp.path(), &projects).await;
+    verify_reindexed_fork(&mut client, &fork_thread_id).await;
+
+    exercise_side_question_and_rollback(&mut client, &thread, &store).await;
+    drop(client);
+    stop.send(()).unwrap();
+    serving.await.unwrap().unwrap();
+    println!("Claude rewind, rollback, side question and fork WebSocket fixture passed");
+}
+
+fn seed_claude_history(project: &Path, store: &Path) {
+    fs::create_dir(project).unwrap();
+    fs::create_dir_all(store).unwrap();
     fs::write(
         store.join(format!("{NATIVE_ID}.jsonl")),
         format!(
@@ -43,9 +82,9 @@ pub async fn exercise() {
         ),
     )
     .unwrap();
-    let home = temp.path().join(".arco");
-    let (mut client, stop, serving) = start_core(&home, temp.path(), &projects).await;
-    let thread = json!({"threadId": THREAD_ID});
+}
+
+async fn verify_stored_usage(client: &mut Client, thread: &Value) {
     let opened = client.call("threads.open", thread.clone()).await;
     assert_eq!(opened["thread"]["source"], "desktop");
     assert_eq!(opened["thread"]["resumable"], true);
@@ -61,7 +100,9 @@ pub async fn exercise() {
             "rateLimits":[]
         })
     );
+}
 
+async fn exercise_rewind(client: &mut Client, thread: &Value) -> Value {
     let checkpoint = json!({"threadId": THREAD_ID, "userMessageId": CHECKPOINT});
     let mut preview = checkpoint.clone();
     preview["dryRun"] = json!(true);
@@ -107,41 +148,32 @@ pub async fn exercise() {
         1
     );
     client.call("threads.detach", thread.clone()).await;
+    preview
+}
 
-    let options = set_option(&mut client, "effort", "low").await;
+async fn exercise_options(client: &mut Client, thread: &Value) {
+    let options = set_option(client, "effort", "low").await;
     assert_eq!(current(&options, "effort"), "low");
     assert_eq!(current(&options, "mode"), "default");
-    assert_spawn(&mut client, "low", None, None).await;
+    assert_spawn(client, "low", None, None).await;
 
-    let options = set_option(&mut client, "mode", "bypassPermissions").await;
+    let options = set_option(client, "mode", "bypassPermissions").await;
     assert_eq!(current(&options, "mode"), "bypassPermissions");
-    assert_spawn(&mut client, "low", None, None).await;
-    set_option(&mut client, "model", "sonnet").await;
+    assert_spawn(client, "low", None, None).await;
+    set_option(client, "model", "sonnet").await;
     client.call("threads.detach", thread.clone()).await;
 
-    let options = set_option(&mut client, "effort", "high").await;
+    let options = set_option(client, "effort", "high").await;
     assert_eq!(current(&options, "effort"), "high");
     assert_eq!(current(&options, "model"), "sonnet");
     assert_eq!(current(&options, "mode"), "bypassPermissions");
-    assert_spawn(
-        &mut client,
-        "high",
-        Some("sonnet"),
-        Some("bypassPermissions"),
-    )
-    .await;
+    assert_spawn(client, "high", Some("sonnet"), Some("bypassPermissions")).await;
 
-    let options = set_option(&mut client, "effort", "low").await;
+    let options = set_option(client, "effort", "low").await;
     assert_eq!(current(&options, "effort"), "low");
     assert_eq!(current(&options, "model"), "sonnet");
     assert_eq!(current(&options, "mode"), "bypassPermissions");
-    assert_spawn(
-        &mut client,
-        "low",
-        Some("sonnet"),
-        Some("bypassPermissions"),
-    )
-    .await;
+    assert_spawn(client, "low", Some("sonnet"), Some("bypassPermissions")).await;
     let reopened = client.call("threads.open", thread.clone()).await;
     assert_eq!(reopened["thread"]["live"], true);
     assert_eq!(current(&reopened, "effort"), "low");
@@ -149,7 +181,9 @@ pub async fn exercise() {
         reopened["items"][0]["content"][0]["text"],
         "Stored Claude turn"
     );
+}
 
+async fn exercise_busy_turn(client: &mut Client, thread: &Value, preview: Value) {
     client.call("threads.detach", thread.clone()).await;
     client.events.clear();
     client
@@ -169,13 +203,7 @@ pub async fn exercise() {
         response["error"]["message"],
         "Wait for the current turn to finish before changing effort"
     );
-    assert_spawn(
-        &mut client,
-        "low",
-        Some("sonnet"),
-        Some("bypassPermissions"),
-    )
-    .await;
+    assert_spawn(client, "low", Some("sonnet"), Some("bypassPermissions")).await;
     let active = client.call("threads.open", thread.clone()).await;
     assert_eq!(active["thread"]["status"], "running");
     assert_eq!(
@@ -191,14 +219,9 @@ pub async fn exercise() {
     client
         .until_event(THREAD_ID, |event| event["thread"]["status"] == "idle")
         .await;
+}
 
-    let state: Value =
-        serde_json::from_slice(&fs::read(temp.path().join(".arco/state.json")).unwrap()).unwrap();
-    assert_eq!(
-        state["threads"][THREAD_ID]["options"],
-        json!({"effort":"low","model":"sonnet","mode":"bypassPermissions"})
-    );
-    client.call("threads.detach", thread.clone()).await;
+async fn exercise_fork(client: &mut Client) -> (String, String) {
     let fork = client
         .call(
             "threads.fork",
@@ -219,10 +242,10 @@ pub async fn exercise() {
     client
         .call("threads.detach", json!({"threadId": fork_thread_id}))
         .await;
-    drop(client);
-    stop.send(()).unwrap();
-    serving.await.unwrap().unwrap();
+    (fork_native_id.to_owned(), fork_thread_id.to_owned())
+}
 
+fn seed_fork(store: &Path, project: &Path, fork_native_id: &str) {
     fs::write(
         store.join(format!("{fork_native_id}.jsonl")),
         format!(
@@ -235,10 +258,9 @@ pub async fn exercise() {
         ),
     )
     .unwrap();
-    let reindexed_home = temp.path().join(".arco-reindexed");
-    fs::create_dir(&reindexed_home).unwrap();
-    fs::copy(home.join("state.json"), reindexed_home.join("state.json")).unwrap();
-    let (mut client, stop, serving) = start_core(&reindexed_home, temp.path(), &projects).await;
+}
+
+async fn verify_reindexed_fork(client: &mut Client, fork_thread_id: &str) {
     let list = client.call("threads.list", json!({})).await;
     let indexed = list["threads"]
         .as_array()
@@ -256,7 +278,9 @@ pub async fn exercise() {
         reopened["items"][0]["content"][0]["text"],
         "Stored Claude fork"
     );
+}
 
+async fn exercise_side_question_and_rollback(client: &mut Client, thread: &Value, store: &Path) {
     let side = json!({"threadId": THREAD_ID, "question": "What now?"});
     let answered = client.call("threads.sideQuestion", side.clone()).await;
     assert_eq!(answered, json!({"answer": "Side answer"}));
@@ -289,10 +313,6 @@ pub async fn exercise() {
     let stored = fs::read_to_string(store.join(format!("{NATIVE_ID}.jsonl"))).unwrap();
     assert!(stored.contains("Stored Claude turn"));
     assert_eq!(stored.lines().count(), 3);
-    drop(client);
-    stop.send(()).unwrap();
-    serving.await.unwrap().unwrap();
-    println!("Claude rewind, rollback, side question and fork WebSocket fixture passed");
 }
 
 async fn start_core(
@@ -399,48 +419,16 @@ pub fn fake() {
         let request = &row["request"];
         let id = &row["request_id"];
         let response = match request["subtype"].as_str().unwrap() {
-            "initialize" => json!({
-                "current_permission_mode":mode,
-                "claude_code_version":"legacy-fixture",
-                "models":[
-                    {"value":"default","supportedEffortLevels":["low","high"],"defaultEffortLevel":"low"},
-                    {"value":"sonnet","supportedEffortLevels":["low","high"],"defaultEffortLevel":"low"},
-                ]
-            }),
+            "initialize" => initialize(mode),
             "set_permission_mode" => {
                 assert!(args.contains(&"--allow-dangerously-skip-permissions"));
                 assert_eq!(request["mode"], "bypassPermissions");
                 json!({"mode":request["mode"]})
             }
             "set_model" => json!({"model":request["model"]}),
-            "rewind_files" => {
-                assert!(!active);
-                assert_eq!(request["user_message_id"], CHECKPOINT);
-                match request["dry_run"].as_bool().unwrap() {
-                    true => {
-                        json!({"canRewind": true, "filesChanged": ["tracked.rs"], "insertions": 2})
-                    }
-                    false => {
-                        json!({"canRewind": true, "skippedLinks": 1})
-                    }
-                }
-            }
-            "side_question" => {
-                assert_eq!(
-                    request,
-                    &json!({"subtype":"side_question","question":"What now?"})
-                );
-                json!({"response": "Side answer", "synthetic": false})
-            }
-            "rewind_conversation" if request["target_message_uuid"] == CHECKPOINT => {
-                assert_eq!(request["last_seen_user_message_uuid"], CHECKPOINT);
-                marker = Some(json!({"type":"last-prompt","leafUuid":null,"explicit":true,
-                    "rewound":true,"cutUuid":CHECKPOINT}));
-                json!({"rewound": true, "prefillText": "Stored Claude turn"})
-            }
-            "rewind_conversation" => {
-                json!({"rewound": false, "error": "target not found", "reason": "target_not_found"})
-            }
+            "rewind_files" => rewind_files(request, active),
+            "side_question" => side_question(request),
+            "rewind_conversation" => rewind_conversation(request, &mut marker),
             "apply_flag_settings" => {
                 assert!(!active);
                 emit(json!({"type":"control_response","response":{
@@ -464,14 +452,61 @@ pub fn fake() {
         }
     }
     if let Some(marker) = marker {
-        std::thread::sleep(std::time::Duration::from_millis(500));
-        let log = env::current_dir()
-            .unwrap()
-            .join("../projects/encoded-project")
-            .join(format!("{NATIVE_ID}.jsonl"));
-        let mut file = fs::OpenOptions::new().append(true).open(log).unwrap();
-        writeln!(file, "{marker}").unwrap();
+        write_marker(marker);
     }
+}
+
+fn side_question(request: &Value) -> Value {
+    assert_eq!(
+        request,
+        &json!({"subtype":"side_question","question":"What now?"})
+    );
+    json!({"response": "Side answer", "synthetic": false})
+}
+
+fn initialize(mode: &str) -> Value {
+    json!({
+        "current_permission_mode":mode,
+        "claude_code_version":"legacy-fixture",
+        "models":[
+            {"value":"default","supportedEffortLevels":["low","high"],"defaultEffortLevel":"low"},
+            {"value":"sonnet","supportedEffortLevels":["low","high"],"defaultEffortLevel":"low"},
+        ]
+    })
+}
+
+fn rewind_files(request: &Value, active: bool) -> Value {
+    assert!(!active);
+    assert_eq!(request["user_message_id"], CHECKPOINT);
+    match request["dry_run"].as_bool().unwrap() {
+        true => {
+            json!({"canRewind": true, "filesChanged": ["tracked.rs"], "insertions": 2})
+        }
+        false => {
+            json!({"canRewind": true, "skippedLinks": 1})
+        }
+    }
+}
+
+fn rewind_conversation(request: &Value, marker: &mut Option<Value>) -> Value {
+    if request["target_message_uuid"] == CHECKPOINT {
+        assert_eq!(request["last_seen_user_message_uuid"], CHECKPOINT);
+        *marker = Some(json!({"type":"last-prompt","leafUuid":null,"explicit":true,
+                    "rewound":true,"cutUuid":CHECKPOINT}));
+        json!({"rewound": true, "prefillText": "Stored Claude turn"})
+    } else {
+        json!({"rewound": false, "error": "target not found", "reason": "target_not_found"})
+    }
+}
+
+fn write_marker(marker: Value) {
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    let log = env::current_dir()
+        .unwrap()
+        .join("../projects/encoded-project")
+        .join(format!("{NATIVE_ID}.jsonl"));
+    let mut file = fs::OpenOptions::new().append(true).open(log).unwrap();
+    writeln!(file, "{marker}").unwrap();
 }
 
 fn emit(value: Value) {

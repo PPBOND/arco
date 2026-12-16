@@ -1,0 +1,377 @@
+use super::*;
+
+impl App {
+    pub(super) async fn start(mut spawn: SpawnSpec) -> Result<Arc<Self>> {
+        // This per-agent override belongs to Arco. Do not pass it to the CLI.
+        let manual_models = spawn
+            .env
+            .remove(std::ffi::OsStr::new("ARCO_CODEX_MODELS"))
+            .and_then(|v| v.into_string().ok())
+            .unwrap_or_default()
+            .split(',')
+            .map(str::trim)
+            .filter(|s| valid_model_id(s))
+            .take(32)
+            .map(str::to_owned)
+            .collect();
+        spawn.args.insert(0, "app-server".into());
+        let log = WireLog::default().multiplexed().with_filter(|text| {
+            if !text.contains("\"userCode\"") && !text.contains("\"authUrl\"") {
+                return true;
+            }
+            let login_response = serde_json::from_str::<Value>(text)
+                .ok()
+                .is_some_and(|message| {
+                    let result = &message["result"];
+                    result.get("authUrl").is_some() || result.get("userCode").is_some()
+                });
+            !login_response
+        });
+        let (process, stdout) = Process::start(spawn, Arc::new(log))
+            .await
+            .map_err(|error| unavailable(format!("Could not start Codex: {error}")))?;
+        let (peer, incoming) = Peer::new_ordered(process, stdout, Version::Bare);
+        static NEXT_RUNTIME: AtomicU64 = AtomicU64::new(1);
+        let app = Arc::new(Self {
+            runtime_id: NEXT_RUNTIME.fetch_add(1, Ordering::Relaxed),
+            peer,
+            manual_models,
+            prepared_models: AsyncMutex::default(),
+            version: OnceLock::new(),
+            state: Mutex::default(),
+            side_requests: Arc::new(tokio::sync::Semaphore::new(16)),
+        });
+        tokio::spawn(Self::dispatch(Arc::downgrade(&app), incoming));
+        Self::initialize_app(app).await
+    }
+
+    async fn initialize_app(app: Arc<App>) -> Result<Arc<Self>> {
+        let result = app.call("initialize", json!({
+            "clientInfo": {"name": "arco", "title": "Arco", "version": env!("CARGO_PKG_VERSION")},
+            "capabilities": {"experimentalApi": true},
+        })).await;
+        let result = match result {
+            Ok(result) => result,
+            Err(mut error) => {
+                error.message.push_str(&app.peer.exit_detail().await);
+                return Err(error);
+            }
+        };
+        if let Err(error) = app.peer.notify("initialized", None).await {
+            let mut error = transport_error(error);
+            error.message.push_str(&app.peer.exit_detail().await);
+            return Err(error);
+        }
+        let version = result["userAgent"]
+            .as_str()
+            .and_then(|agent| agent.split_whitespace().next()?.split_once('/'))
+            .map(|(_, version)| version.to_owned());
+        if let Some(version) = version {
+            let _ = app.version.set(version);
+        }
+        Ok(app)
+    }
+
+    pub(super) async fn call(&self, method: &str, params: Value) -> Result<Value> {
+        call(&self.peer, method, params).await
+    }
+
+    pub(super) async fn resume(&self, thread_id: &str, restore_archived: bool) -> Result<Value> {
+        let resume = || {
+            self.call(
+                "thread/resume",
+                json!({
+                    "threadId": thread_id,
+                    "excludeTurns": true,
+                    "initialTurnsPage": {"limit": 1, "itemsView": "notLoaded"}
+                }),
+            )
+        };
+        match resume().await {
+            Err(error)
+                if restore_archived
+                    && error
+                        .message
+                        .strip_prefix("JSON-RPC error -32600: session ")
+                        .and_then(|message| message.split_once(" is archived."))
+                        .is_some_and(|(id, _)| id == thread_id) =>
+            {
+                self.call("thread/unarchive", json!({"threadId": thread_id}))
+                    .await
+                    .map_err(|restore_error| AgentError::new(error.code, restore_error.message))?;
+                resume().await
+            }
+            result => result,
+        }
+    }
+
+    pub(super) async fn call_ordered(
+        &self,
+        method: &str,
+        params: Value,
+        receive: impl FnOnce(&std::result::Result<Value, jsonrpc::Error>) + Send + 'static,
+    ) -> Result<Value> {
+        let unconfirmed = || {
+            AgentError::new(
+                ErrorCode::DeliveryUnknown,
+                format!(
+                    "Codex did not confirm {method}. Check the thread history before sending again."
+                ),
+            )
+        };
+        tokio::time::timeout(
+            TIMEOUT,
+            self.peer.request_with(method, Some(params), receive),
+        )
+        .await
+        .map_err(|_| unconfirmed())?
+        .map_err(|error| match error {
+            jsonrpc::Error::Unconfirmed => unconfirmed(),
+            error => transport_error(error),
+        })
+    }
+
+    pub(super) fn live(&self, id: &str) -> Option<Arc<Live>> {
+        self.state
+            .lock()
+            .unwrap()
+            .threads
+            .get(id)
+            .and_then(Weak::upgrade)
+    }
+
+    pub(super) async fn transcript(&self, thread_id: &str) -> Result<Transcript> {
+        let turns = catalog::pages(self, "thread/turns/list", json!({
+            "threadId": thread_id, "itemsView": "notLoaded", "sortDirection": "asc", "limit": 64,
+        })).await?;
+        let mut transcript = Transcript::default();
+        for turn in turns {
+            let Some(turn_id) = turn["id"].as_str() else {
+                continue;
+            };
+            let entries = catalog::pages(
+                self,
+                "thread/items/list",
+                json!({
+                    "threadId": thread_id, "turnId": turn_id, "sortDirection": "asc", "limit": 100,
+                }),
+            )
+            .await?;
+            for entry in entries {
+                if let Some(mut item) = mapping::item(&entry["item"], Some(turn_id), false) {
+                    item.ts = entry["startedAtMs"]
+                        .as_i64()
+                        .or_else(|| entry["completedAtMs"].as_i64())
+                        .or(item.ts);
+                    transcript.items.push(item);
+                }
+            }
+            if let Some(end) = mapping::turn_end(&turn, None) {
+                transcript.items.push(end);
+            }
+        }
+        Ok(transcript)
+    }
+
+    pub(super) async fn requirements(&self) -> Value {
+        self.call("configRequirements/read", json!({}))
+            .await
+            .map(|mut response| response["requirements"].take())
+            .unwrap_or_default()
+    }
+
+    pub(super) async fn refresh_limits(&self) -> Option<(Vec<RateLimit>, i64)> {
+        let revision = self.state.lock().unwrap().limits_revision;
+        let mut response = self.call("account/rateLimits/read", json!({})).await.ok()?;
+        let response = response.as_object_mut()?;
+        let buckets = match response.remove("rateLimitsByLimitId") {
+            Some(Value::Object(buckets)) if !buckets.is_empty() => buckets.into_iter().collect(),
+            _ => {
+                let bucket = response.remove("rateLimits")?;
+                [(mapping::limit_id(&bucket), bucket)].into()
+            }
+        };
+        let limits = mapping::rate_limits(&buckets);
+        let mut state = self.state.lock().unwrap();
+        if limits.is_empty() || state.closed || state.limits_revision != revision {
+            return None;
+        }
+        let observed_at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as i64;
+        state.limits = buckets;
+        Self::publish_limits(&state, &limits);
+        Some((limits, observed_at))
+    }
+
+    pub(super) fn publish_limits(state: &AppState, limits: &[RateLimit]) {
+        for live in state.threads.values().filter_map(Weak::upgrade) {
+            live.limits(limits);
+        }
+    }
+
+    pub(super) fn close(&self, error: Option<String>) {
+        let mut state = self.state.lock().unwrap();
+        state.closed = true;
+        for live in state.threads.drain().filter_map(|(_, live)| live.upgrade()) {
+            live.close(error.clone());
+        }
+        let sides = std::mem::take(&mut state.side_threads);
+        drop(state);
+        for side in sides.values().filter_map(Weak::upgrade) {
+            side.closed(error.clone());
+        }
+    }
+
+    pub(super) async fn dispatch(app: Weak<Self>, mut incoming: jsonrpc::IncomingMessages) {
+        while let Some(message) = incoming.recv().await {
+            let Some(app) = app.upgrade() else { return };
+            match message {
+                Incoming::Response { id, envelope } => app.peer.complete(id, envelope),
+                Incoming::Notification { method, .. } if method == "thread/reverted" => {}
+                Incoming::Notification { method, params } => {
+                    if let Some(flow) = app.notification(method, params.unwrap_or_default()) {
+                        // No session or registry lock is held across this wait.
+                        flow.wait_for_room().await;
+                    }
+                }
+                Incoming::Request { id, method, params } => {
+                    let params = params.unwrap_or_default();
+                    if Self::dispatch_request(&app, params, id, method).await {
+                        continue;
+                    }
+                }
+            }
+        }
+        Self::close_sessions(app).await
+    }
+
+    fn notification(
+        self: &Arc<Self>,
+        method: String,
+        params: Value,
+    ) -> Option<Arc<arco_agent_api::EventFlow>> {
+        let mut state = self.state.lock().unwrap();
+        if let Some(side) = params["threadId"]
+            .as_str()
+            .and_then(|id| state.side_threads.get(id).and_then(Weak::upgrade))
+        {
+            drop(state);
+            side.notification(&method, &params);
+            return None;
+        }
+        if method == "account/rateLimits/updated" {
+            Self::update_limits(&params, &mut state);
+        } else if method == "account/updated" {
+            if !params["threadId"].is_null() {
+                return None;
+            }
+            state.account_revision += 1;
+            state.limits_revision += 1;
+            state.limits.clear();
+            Self::publish_limits(&state, &[]);
+            let app = Arc::clone(self);
+            tokio::spawn(async move {
+                let _ = app.refresh_limits().await;
+            });
+        } else if let Some(id) = params["threadId"].as_str() {
+            if method == "thread/closed"
+                || (method == "thread/status/changed" && params["status"]["type"] == "notLoaded")
+            {
+                if let Some(live) = state.threads.remove(id).and_then(|weak| weak.upgrade()) {
+                    live.close(Some(
+                        "Codex unloaded the thread. Check its last result before continuing."
+                            .into(),
+                    ));
+                }
+            } else if let Some(live) = state.threads.get(id).and_then(Weak::upgrade) {
+                live.notification(&method, &params);
+                if live.flow.congested() {
+                    return Some(live.flow.clone());
+                }
+            }
+        } else if mapping::global_notice(&method) {
+            for live in state.threads.values().filter_map(Weak::upgrade) {
+                live.notification(&method, &params);
+            }
+        }
+        None
+    }
+
+    async fn dispatch_request(
+        app: &Arc<App>,
+        params: Value,
+        id: arco_agent_api::jsonrpc::Id,
+        method: String,
+    ) -> bool {
+        let (side, live) = {
+            let state = app.state.lock().unwrap();
+            params["threadId"]
+                .as_str()
+                .map_or((false, None), |thread_id| {
+                    (
+                        state.side_threads.contains_key(thread_id),
+                        state.threads.get(thread_id).and_then(Weak::upgrade),
+                    )
+                })
+        };
+        if side {
+            app.deny_side_request(id, &method).await;
+            return true;
+        }
+        let supported = live.is_some_and(|live| live.request(id.clone(), &method, &params));
+        if !supported {
+            let _ = app
+                .peer
+                .respond(
+                    id,
+                    Err(RemoteError {
+                        code: -32601,
+                        message: "Unsupported Codex server request or unattached thread".into(),
+                        data: None,
+                    }),
+                )
+                .await;
+        }
+        false
+    }
+
+    async fn close_sessions(app: Weak<Self>) {
+        if let Some(app) = app.upgrade() {
+            app.peer.finish_incoming();
+            let status = tokio::time::timeout(Duration::from_millis(300), app.peer.wait()).await;
+            app.close(Some(match status {
+                Ok(Ok(status)) => format!("Codex app-server exited ({status})"),
+                _ => "Codex app-server connection closed".into(),
+            }));
+            let _ = app.peer.kill().await;
+        }
+    }
+
+    fn update_limits(params: &Value, state: &mut AppState) -> bool {
+        if !params["threadId"].is_null() {
+            return true;
+        }
+        state.limits_revision += 1;
+        let new = &params["rateLimits"];
+        let bucket = state
+            .limits
+            .entry(mapping::limit_id(new))
+            .or_insert_with(|| json!({}));
+        if let Some(fields) = new.as_object() {
+            for (key, value) in fields.iter().filter(|(_, value)| !value.is_null()) {
+                bucket[key] = value.clone();
+            }
+        }
+        Self::publish_limits(state, &mapping::rate_limits(&state.limits));
+        false
+    }
+}
+
+pub(super) async fn call(peer: &Peer, method: &str, params: Value) -> Result<Value> {
+    tokio::time::timeout(TIMEOUT, peer.request(method, Some(params)))
+        .await
+        .map_err(|_| unavailable(format!("Codex {method} timed out")))?
+        .map_err(transport_error)
+}

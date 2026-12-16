@@ -336,18 +336,7 @@ fn rewind_links_match_the_ordered_walk() {
     let attachment =
         |id: &str, parent: &str| json!({"type":"attachment","uuid":id,"parentUuid":parent});
     let cases = [
-        vec![
-            user("one", None, "First"),
-            answer("one-a", "one", "First answer"),
-            attachment("between", "one-a"),
-            user("two", Some("between"), "Second"),
-            answer("two-a", "two", "Second answer"),
-            user("three", Some("two-a"), "Third"),
-            cut("three"),
-            cut("two"),
-            user("again", Some("between"), "Edited"),
-            cut("one"),
-        ],
+        rewound_branch(),
         // Children written before their parent.
         vec![
             user("b", Some("a"), "B"),
@@ -402,4 +391,21 @@ fn rewind_links_match_the_ordered_walk() {
         }
         assert_eq!(links.rewound, swept(&rows), "{rows:?}");
     }
+}
+
+fn rewound_branch() -> Vec<Value> {
+    let attachment =
+        |id: &str, parent: &str| json!({"type":"attachment","uuid":id,"parentUuid":parent});
+    vec![
+        user("one", None, "First"),
+        answer("one-a", "one", "First answer"),
+        attachment("between", "one-a"),
+        user("two", Some("between"), "Second"),
+        answer("two-a", "two", "Second answer"),
+        user("three", Some("two-a"), "Third"),
+        cut("three"),
+        cut("two"),
+        user("again", Some("between"), "Edited"),
+        cut("one"),
+    ]
 }

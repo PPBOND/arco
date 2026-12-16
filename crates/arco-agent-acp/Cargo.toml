@@ -16,6 +16,7 @@ tokio = { version = "1", features = ["process", "rt", "sync", "time"] }
 arco-agent-api = { path = "../arco-agent-api" }
 arco-proto = { path = "../arco-proto" }
 arco-store-sqlite = { path = "../arco-store-sqlite" }
+crossbeam-utils = "0.8.23"
 
 [dev-dependencies]
 tempfile = "3"

@@ -1,0 +1,419 @@
+use super::*;
+
+pub(crate) fn read_file(
+    cwd: Option<&Path>,
+    raw: &str,
+    remote: bool,
+) -> Result<WorkspaceFileResult> {
+    let relative = if remote {
+        Some(relative_path(raw)?)
+    } else {
+        None
+    };
+    let path = match &relative {
+        Some(path) => path.clone(),
+        None => expand_tilde(raw)?,
+    };
+    if !valid_preview_path(&path) {
+        return Err(bad_request("Invalid file preview path"));
+    }
+    let target = match cwd {
+        Some(cwd) => cwd.join(path),
+        None if !remote && path.is_absolute() => path,
+        None => return Err(bad_request("File preview requires a workspace directory")),
+    };
+    let (file, metadata, resolved) = open_preview_file(&target, cwd)?;
+
+    let extension = file_extension(&target);
+    let image = image_format(&extension);
+    let limit = if image.is_some() {
+        IMAGE_LIMIT
+    } else {
+        TEXT_LIMIT
+    };
+    let mut data = Vec::new();
+    file.take(limit as u64 + 1)
+        .read_to_end(&mut data)
+        .map_err(internal)?;
+    let size_bytes = metadata.len().max(data.len() as u64);
+    let content = if let Some(format) = image {
+        image_content(&data, size_bytes, format)
+    } else {
+        text_preview(&data, &extension)
+    };
+    let (path, resolved_path) = match (cwd, relative) {
+        (Some(cwd), Some(relative)) => (
+            preview_relative(&relative),
+            preview_relative(resolved.strip_prefix(cwd).map_err(internal)?),
+        ),
+        _ => (raw.into(), resolved.to_string_lossy().into_owned()),
+    };
+    let review = review::file_snapshot(&content);
+    Ok(WorkspaceFileResult {
+        path,
+        resolved_path,
+        size_bytes,
+        content,
+        review,
+    })
+}
+
+pub(super) fn file_extension(path: &Path) -> String {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+}
+
+pub(super) fn image_format(extension: &str) -> Option<ImageFormat> {
+    match extension {
+        "png" => Some(("image/png", b"\x89PNG\r\n\x1a\n".as_slice())),
+        "jpg" | "jpeg" => Some(("image/jpeg", b"\xff\xd8\xff".as_slice())),
+        "webp" => Some(("image/webp", b"RIFF".as_slice())),
+        "gif" => Some(("image/gif", b"GIF".as_slice())),
+        _ => None,
+    }
+}
+
+pub(super) fn image_content(
+    data: &[u8],
+    size_bytes: u64,
+    (mime_type, magic): ImageFormat,
+) -> FilePreviewContent {
+    if size_bytes > IMAGE_LIMIT as u64 {
+        return unsupported("Image exceeds 4 MB preview limit");
+    }
+    if data.starts_with(magic)
+        && match mime_type {
+            "image/webp" => data.get(8..12) == Some(b"WEBP"),
+            "image/gif" => data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a"),
+            _ => true,
+        }
+    {
+        FilePreviewContent::Image {
+            mime_type: mime_type.into(),
+            base64: STANDARD.encode(data),
+        }
+    } else {
+        unsupported("Binary file cannot be previewed")
+    }
+}
+
+pub(crate) fn read_inline_image(cwd: &Path, raw: &str) -> Result<FilePreviewContent> {
+    let cwd = files::display_path(cwd.to_owned());
+    let path = relative_path(raw)?;
+    let format = image_format(&file_extension(&path))
+        .ok_or_else(|| bad_request("Expected a raster image"))?;
+    let target = cwd.join(path);
+    check_preview_target(&target, Some(&cwd))?;
+    let file = open_inline_image(&target).map_err(internal)?;
+    let metadata = file.metadata().map_err(internal)?;
+    if !metadata.is_file() {
+        return Err(bad_request("Expected a regular file"));
+    }
+    if metadata.len() > IMAGE_LIMIT as u64 {
+        return Ok(unsupported("Image exceeds 4 MB preview limit"));
+    }
+    let mut data = Vec::new();
+    file.take(IMAGE_LIMIT as u64 + 1)
+        .read_to_end(&mut data)
+        .map_err(internal)?;
+    Ok(image_content(&data, data.len() as u64, format))
+}
+
+#[cfg(windows)]
+pub(super) fn open_inline_image(path: &Path) -> io::Result<fs::File> {
+    use std::os::windows::{
+        ffi::OsStrExt,
+        fs::{MetadataExt, OpenOptionsExt},
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_SHARE_READ, GetDriveTypeW,
+    };
+
+    let denied = || {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Image preview requires a local path without links",
+        )
+    };
+    let mut components = path.components();
+    let mut prefix = match components.next() {
+        Some(Component::Prefix(prefix)) if matches!(prefix.kind(), std::path::Prefix::Disk(_)) => {
+            PathBuf::from(prefix.as_os_str())
+        }
+        _ => return Err(denied()),
+    };
+    if !matches!(components.next(), Some(Component::RootDir)) {
+        return Err(denied());
+    }
+    prefix.push(r"\");
+    let wide: Vec<_> = prefix.as_os_str().encode_wide().chain([0]).collect();
+    const DRIVE_FIXED: u32 = 3;
+    const DRIVE_RAMDISK: u32 = 6;
+    if !matches!(
+        unsafe { GetDriveTypeW(wide.as_ptr()) },
+        DRIVE_FIXED | DRIVE_RAMDISK
+    ) {
+        return Err(denied());
+    }
+    let mut options = fs::OpenOptions::new();
+    options
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS);
+    // Keep verified parents open without write or delete sharing while descending.
+    let mut parents = vec![options.open(&prefix)?];
+    let mut components = components.peekable();
+    while let Some(component) = components.next() {
+        prefix.push(component.as_os_str());
+        let file = options.open(&prefix)?;
+        if file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(denied());
+        }
+        if components.peek().is_none() {
+            return Ok(file);
+        }
+        parents.push(file);
+    }
+    Err(denied())
+}
+
+#[cfg(unix)]
+pub(super) fn open_inline_image(path: &Path) -> io::Result<fs::File> {
+    use std::os::{
+        fd::{AsRawFd, FromRawFd},
+        unix::ffi::OsStrExt,
+    };
+
+    let mut parent = fs::File::open("/")?;
+    let mut parts = path
+        .components()
+        .filter(|part| matches!(part, Component::Normal(_)))
+        .peekable();
+    while let Some(part) = parts.next() {
+        let name = std::ffi::CString::new(part.as_os_str().as_bytes())?;
+        let directory = if parts.peek().is_some() {
+            libc::O_DIRECTORY
+        } else {
+            0
+        };
+        let flags = libc::O_RDONLY
+            | libc::O_NOFOLLOW
+            | libc::O_CLOEXEC
+            | libc::O_NONBLOCK
+            | libc::O_NOCTTY
+            | directory;
+        let fd = unsafe { libc::openat(parent.as_raw_fd(), name.as_ptr(), flags) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        parent = unsafe { fs::File::from_raw_fd(fd) };
+    }
+    Ok(parent)
+}
+
+pub(super) fn open_preview_file(
+    target: &Path,
+    cwd: Option<&Path>,
+) -> Result<(fs::File, fs::Metadata, PathBuf)> {
+    let canonical = fs::canonicalize(target)
+        .map(files::display_path)
+        .map_err(|_| bad_request("File does not exist or cannot be opened"))?;
+    check_preview_target(&canonical, cwd)?;
+    if !canonical.is_file() {
+        return Err(bad_request("Expected a regular file"));
+    }
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
+    }
+    let file = options.open(&canonical).map_err(internal)?;
+    let metadata = file.metadata().map_err(internal)?;
+    if !metadata.is_file() {
+        return Err(bad_request("Expected a regular file"));
+    }
+    let resolved = files::display_path(opened_file_path(&file).map_err(internal)?);
+    check_preview_target(&resolved, cwd)?;
+    Ok((file, metadata, resolved))
+}
+
+pub(crate) fn preview_relative(path: &Path) -> String {
+    path.iter()
+        .map(|part| part.to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+pub(super) fn valid_preview_path(path: &Path) -> bool {
+    !path.as_os_str().is_empty()
+        && !has_git_component(path)
+        && path.components().all(|part| match part {
+            Component::ParentDir => false,
+            Component::Normal(name) => valid_preview_name(&name.to_string_lossy()),
+            #[cfg(windows)]
+            Component::Prefix(prefix) => {
+                matches!(
+                    prefix.kind(),
+                    std::path::Prefix::Disk(_) | std::path::Prefix::UNC(_, _)
+                ) && !prefix.as_os_str().to_string_lossy().contains('\0')
+            }
+            _ => true,
+        })
+        && (!matches!(
+            path.components().next(),
+            Some(Component::Prefix(_)) | Some(Component::RootDir)
+        ) || path.is_absolute())
+}
+
+#[cfg(not(windows))]
+pub(super) fn valid_preview_name(name: &str) -> bool {
+    !name.contains('\0')
+}
+
+#[cfg(windows)]
+pub(super) fn valid_preview_name(name: &str) -> bool {
+    if name.ends_with(['.', ' ']) || name.contains(['\0', ':', '<', '>', '"', '|', '?', '*']) {
+        return false;
+    }
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or(name)
+        .trim_end()
+        .to_ascii_uppercase();
+    !matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) && !stem
+        .strip_prefix("COM")
+        .or_else(|| stem.strip_prefix("LPT"))
+        .is_some_and(|suffix| {
+            matches!(
+                suffix,
+                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+            )
+        })
+}
+
+pub(super) fn check_preview_target(path: &Path, cwd: Option<&Path>) -> Result<()> {
+    if !path.is_absolute() || !valid_preview_path(path) {
+        return Err(bad_request("Invalid file preview path"));
+    }
+    if cwd.is_some_and(|cwd| !path.starts_with(cwd)) {
+        return Err(bad_request("Path is outside the workspace"));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+pub(super) fn opened_file_path(file: &fs::File) -> io::Result<PathBuf> {
+    use std::{
+        ffi::OsString,
+        os::windows::{ffi::OsStringExt, io::AsRawHandle},
+    };
+    use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
+
+    let handle = file.as_raw_handle();
+    let len = unsafe { GetFinalPathNameByHandleW(handle, std::ptr::null_mut(), 0, 0) };
+    if len == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut path = vec![0; len as usize];
+    let count = unsafe { GetFinalPathNameByHandleW(handle, path.as_mut_ptr(), len, 0) };
+    if count == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if count >= len {
+        return Err(io::Error::other("File path changed while opening"));
+    }
+    Ok(PathBuf::from(OsString::from_wide(&path[..count as usize])))
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn opened_file_path(file: &fs::File) -> io::Result<PathBuf> {
+    use std::os::fd::AsRawFd;
+
+    fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn opened_file_path(file: &fs::File) -> io::Result<PathBuf> {
+    use std::{
+        ffi::CStr,
+        os::{fd::AsRawFd, unix::ffi::OsStrExt},
+    };
+
+    let mut path = [0 as libc::c_char; libc::MAXPATHLEN as usize];
+    let result = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETPATH, path.as_mut_ptr()) };
+    if result == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    let bytes = unsafe { CStr::from_ptr(path.as_ptr()) }.to_bytes();
+    Ok(PathBuf::from(std::ffi::OsStr::from_bytes(bytes)))
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+pub(super) fn opened_file_path(_file: &fs::File) -> io::Result<PathBuf> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "File preview is unavailable on this platform",
+    ))
+}
+
+pub(super) fn text_preview(data: &[u8], extension: &str) -> FilePreviewContent {
+    let binary = || unsupported("Binary file cannot be previewed");
+    let truncated = data.len() > TEXT_LIMIT;
+    if data
+        .iter()
+        .any(|byte| *byte < b' ' && !matches!(byte, b'\n' | b'\r' | b'\t' | 0x0c))
+    {
+        return binary();
+    }
+    let text = match std::str::from_utf8(data) {
+        Ok(text) => text,
+        Err(error) if truncated && error.error_len().is_none() => {
+            std::str::from_utf8(&data[..error.valid_up_to()]).expect("validated UTF-8 prefix")
+        }
+        Err(_) => return binary(),
+    };
+    let mut end = text.len().min(TEXT_LIMIT);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let language = match extension {
+        "rs" => Some("rust"),
+        "ts" | "tsx" | "mts" | "cts" => Some("typescript"),
+        "js" | "jsx" | "mjs" | "cjs" => Some("javascript"),
+        "json" | "jsonl" => Some("json"),
+        "md" | "markdown" => Some("markdown"),
+        "toml" => Some("toml"),
+        "yml" | "yaml" => Some("yaml"),
+        "py" => Some("python"),
+        "css" => Some("css"),
+        "html" | "htm" | "xml" | "svg" => Some("xml"),
+        "sh" | "bash" | "zsh" => Some("bash"),
+        "ps1" | "psm1" => Some("powershell"),
+        "sql" => Some("sql"),
+        "go" => Some("go"),
+        "java" => Some("java"),
+        "c" | "h" => Some("c"),
+        "cc" | "cpp" | "hpp" => Some("cpp"),
+        _ => None,
+    };
+    FilePreviewContent::Text {
+        text: text[..end].into(),
+        language: language.map(str::to_owned),
+        truncated,
+    }
+}
+
+pub(super) fn unsupported(reason: &str) -> FilePreviewContent {
+    FilePreviewContent::Unsupported {
+        reason: reason.into(),
+    }
+}

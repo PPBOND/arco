@@ -1,0 +1,211 @@
+use super::{BTreeMap, Conversation, HashSet, ThreadSummary, assets, json};
+
+impl Conversation {
+    pub(crate) fn upsert(&mut self, threads: Vec<ThreadSummary>) {
+        self.product.catalogue.clock += 1;
+        for thread in &threads {
+            self.product
+                .catalogue
+                .changes
+                .insert(thread.id.clone(), self.product.catalogue.clock);
+        }
+        self.merge_summaries(threads);
+    }
+    pub(crate) fn merge_summaries(&mut self, threads: Vec<ThreadSummary>) {
+        if let Some(core) = self.core.upgrade() {
+            let logical = &mut self.product.continuity.logical;
+            let ids = threads
+                .iter()
+                .filter(|t| {
+                    t.parent.is_none()
+                        && !logical.by_id.contains_key(&t.id)
+                        && core.may_be_managed(&t.id)
+                        && logical.requested.insert(t.id.clone())
+                })
+                .map(|t| t.id.clone())
+                .collect();
+            self.request_bindings(ids);
+        }
+        let single = threads.len() == 1;
+        for thread in threads {
+            if thread.archived || thread.parent.is_some() {
+                self.clear_unread(&thread.id);
+            }
+            self.product.notices.observe(&thread, &self.product.prefs);
+            if thread.id == self.selected {
+                self.product.tools.raw.dirty |= self
+                    .product
+                    .thread
+                    .as_ref()
+                    .is_none_or(|before| before.status != thread.status);
+                self.product.thread = Some(thread.clone());
+            }
+            if let Some(&at) = self.product.catalogue.ids.get(&thread.id) {
+                let before = &self.catalog[at];
+                if before == &thread {
+                    continue;
+                }
+                if !self.product.sidebar.dirty {
+                    if single && crate::sidebar::model::same_placement(before, &thread) {
+                        // Update every visible copy, including pinned and attention rows.
+                        for row in &mut self.product.sidebar.rows {
+                            if let crate::sidebar::Row::Thread(summary, ..) = row
+                                && summary.id == thread.id
+                            {
+                                summary.as_mut().clone_from(&thread);
+                            }
+                        }
+                    } else {
+                        self.product.sidebar.dirty = true;
+                    }
+                }
+                self.catalog[at] = thread;
+            } else {
+                self.product.sidebar.dirty = true;
+                self.product
+                    .catalogue
+                    .ids
+                    .insert(thread.id.clone(), self.catalog.len());
+                self.catalog.push(thread);
+            }
+        }
+    }
+    pub(crate) fn remove_threads(&mut self, ids: Vec<String>) {
+        self.product.catalogue.clock += 1;
+        for id in &ids {
+            self.recent.remove(id);
+            self.clear_unread(id);
+            self.product.notices.remove(id);
+            self.product
+                .catalogue
+                .changes
+                .insert(id.clone(), self.product.catalogue.clock);
+            self.product
+                .catalogue
+                .pages
+                .remove(&crate::catalogue::Scope::Children(id.clone()));
+        }
+        let removed: HashSet<_> = ids.into_iter().collect();
+        if removed.contains(&self.child.id)
+            || self
+                .child
+                .list
+                .as_ref()
+                .is_some_and(|id| removed.contains(id))
+        {
+            self.close_child();
+        }
+        self.catalog.retain(|thread| !removed.contains(&thread.id));
+        self.product.catalogue.ids = self
+            .catalog
+            .iter()
+            .enumerate()
+            .map(|(at, thread)| (thread.id.clone(), at))
+            .collect();
+        if removed.contains(&self.selected) {
+            self.snapshot_ready = false;
+            self.new_thread(None);
+            self.product.new_thread_open = false;
+        }
+        self.product.side_questions.forget(&removed);
+        self.product.sidebar.dirty = true;
+        self.sync_subscriptions();
+    }
+    pub(crate) fn new_thread(&mut self, cwd: Option<String>) {
+        self.restoring_thread = false;
+        self.retain_current_session();
+        self.cancel_main_history();
+        self.close_child();
+        self.close_side_chat();
+        self.workspace.open = false;
+        #[cfg(windows)]
+        self.cancel_voice();
+        self.generation += 1;
+        self.product.tools.raw.clear();
+        self.product.new_thread_open = true;
+        self.product.composer.request_focus = true;
+        self.selected.clear();
+        self.clear_session_snapshot();
+        self.product.thread = None;
+        self.product.replace_options(Vec::new());
+        self.product.commands.clear();
+        self.product.queue.clear();
+        self.product.usage = Default::default();
+        self.product.new_options = Default::default();
+        self.opening = false;
+        self.open_error = None;
+        if self.product.connected {
+            self.status.clear();
+        }
+        self.product.settings_page = None;
+        self.sync_subscriptions();
+        if let Some(cwd) = cwd {
+            if crate::sidebar::path_key(&cwd) != crate::sidebar::path_key(&self.product.cwd) {
+                self.product.worktrees.draft.project_changed();
+            }
+            self.product.cwd = cwd;
+        }
+        // Branches and worktrees may have changed outside since the project was last asked.
+        let cwd = self.product.cwd.clone();
+        if !cwd.is_empty() {
+            self.request_worktrees(&cwd);
+        }
+        self.load_options(false);
+    }
+    pub(crate) fn load_options(&mut self, prepare: bool) {
+        let agent = self
+            .product
+            .thread
+            .as_ref()
+            .map(|t| t.agent_id.clone())
+            .unwrap_or_else(|| self.product.agent.clone());
+        let cwd = self
+            .product
+            .thread
+            .as_ref()
+            .and_then(|t| t.cwd.clone())
+            .unwrap_or_else(|| self.product.cwd.clone());
+        if !agent.is_empty() {
+            if self.selected.is_empty() {
+                let option_error = self.product.new_options.failure().map(str::to_owned);
+                let version = self
+                    .product
+                    .agents
+                    .iter()
+                    .find(|entry| entry.id == agent)
+                    .and_then(|entry| entry.version.as_deref());
+                let changed = self.product.new_options.begin(
+                    &agent,
+                    &cwd,
+                    version,
+                    self.product.prefs["bypassMemoryScope"] == "global",
+                );
+                if changed {
+                    self.product.replace_options(Vec::new());
+                }
+                if prepare {
+                    self.product.new_options.prepare();
+                }
+                if (changed || prepare)
+                    && (option_error.as_ref() == Some(&self.status)
+                        || self.status
+                            == assets::text(&self.product.prefs, "composer.modelUnavailable"))
+                {
+                    self.status.clear();
+                }
+            }
+            let selected = if self.selected.is_empty() {
+                self.product
+                    .new_options
+                    .model_request(&self.product.options)
+            } else {
+                BTreeMap::new()
+            };
+            self.fetch(
+                "agents.options",
+                json!({"agentId":agent,"cwd":cwd,"selected":selected,"prepare":prepare}),
+                "options",
+            );
+        }
+    }
+}

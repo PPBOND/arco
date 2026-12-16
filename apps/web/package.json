@@ -1,12 +1,13 @@
 {
   "name": "@arco/web",
-  "version": "1.1.3",
+  "version": "1.1.5",
   "private": true,
   "type": "module",
   "scripts": {
     "dev": "vite",
     "dev:mock": "vite --mode mock",
     "build": "tsc --noEmit && vite build",
+    "build:relay": "node scripts/relay-wasm.mjs && tsc --noEmit && vite build --mode relay --outDir dist-relay",
     "build:mock": "vite build --mode mock --outDir dist-mock",
     "check:i18n": "node scripts/check-i18n.mjs",
     "typecheck": "tsc --noEmit",

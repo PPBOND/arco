@@ -6,6 +6,36 @@ pub(crate) const BODY: f32 = 14.;
 pub(crate) const LATIN_LEADING: f32 = 1.625;
 pub(crate) const INLINE_SCALE: f32 = 0.92;
 
+#[derive(Clone, Copy)]
+pub struct ParagraphMetrics {
+    heading: bool,
+    cjk: bool,
+    pub(crate) links: bool,
+    pub(crate) math: bool,
+}
+
+impl ParagraphMetrics {
+    pub(crate) fn new(runs: &[Run]) -> Self {
+        let heading = runs.iter().any(|run| run.heading);
+        Self {
+            heading,
+            cjk: !heading && mostly_cjk(runs.iter().map(|run| run.text.as_str())),
+            links: runs.iter().any(|run| run.link.is_some()),
+            math: runs.iter().any(|run| run.math),
+        }
+    }
+
+    pub(crate) fn line(self, size: f32, font: FontKind) -> f32 {
+        size * if self.heading {
+            1.4
+        } else if self.cjk && font != FontKind::Mono {
+            1.75
+        } else {
+            LATIN_LEADING
+        }
+    }
+}
+
 pub(crate) fn heading_size(level: u8) -> f32 {
     BODY * match level {
         1 => 1.36,
@@ -26,6 +56,12 @@ pub(crate) fn weight(run: &Run, header: bool) -> FontWeight {
 pub(crate) fn line(size: f32, font: FontKind, runs: &[Run]) -> f32 {
     if runs.iter().any(|run| run.heading) {
         return size * 1.4;
+    }
+    if let Some(first) = runs.first() {
+        let bytes = first.text.as_bytes();
+        if (bytes.len() >= 128 || runs.len() == 1) && bytes[..bytes.len().min(128)].is_ascii() {
+            return size * LATIN_LEADING;
+        }
     }
     prose(size, font, runs.iter().map(|run| run.text.as_str()))
 }
@@ -63,6 +99,25 @@ fn mostly_cjk<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paragraph_metrics_ignore_geometry_and_refresh_on_stream_edits() {
+        for count in [2, 1024] {
+            let mut runs = crate::document::ParagraphRuns::from(vec![Run {
+                text: "语".repeat(count),
+                ..Default::default()
+            }]);
+            for font in [FontKind::Ui, FontKind::Mono] {
+                assert_eq!(runs.metrics().line(13., font), line(13., font, &runs));
+            }
+            let run = runs.first_mut().unwrap();
+            run.text = "edited".into();
+            run.link = Some("a.rs".into());
+            run.math = true;
+            assert!(runs.metrics().links && runs.metrics().math);
+            assert_eq!(runs.metrics().line(19., FontKind::Ui), 19. * LATIN_LEADING);
+        }
+    }
 
     #[test]
     fn script_detection_is_bounded_and_body_metrics_survive_stream_completion() {

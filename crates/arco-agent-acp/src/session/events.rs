@@ -1,0 +1,235 @@
+use super::*;
+
+impl AcpSession {
+    pub fn update(self: &Arc<Self>, value: &Value) {
+        let schedule = {
+            let mut state = self.state.lock().unwrap();
+            if state.closed {
+                return;
+            }
+            let update = value["sessionUpdate"].as_str();
+            if !Self::prepare_event(&mut state, update, value) {
+                return;
+            }
+            self.apply_event(&mut state, update, value);
+            state.schedule_autonomous_settle(update)
+        };
+        if let Some((turn_id, generation, delay)) = schedule {
+            Self::spawn_autonomous_settle(self, turn_id, generation, delay);
+        }
+    }
+
+    fn prepare_event(state: &mut State, update: Option<&str>, value: &Value) -> bool {
+        if let Some(turn) = state.turn.as_mut() {
+            turn.observed = true;
+        }
+        if state.awaiting_first_prompt
+            && state.turn.is_none()
+            && state.replay.is_none()
+            && matches!(update, Some("agent_message_chunk" | "agent_thought_chunk"))
+        {
+            return false;
+        }
+        if !state.awaiting_first_prompt
+            && state.turn.is_none()
+            && state.replay.is_none()
+            && matches!(
+                update,
+                Some(
+                    "agent_message_chunk"
+                        | "agent_thought_chunk"
+                        | "tool_call"
+                        | "tool_call_update"
+                        | "plan"
+                )
+            )
+            && !(update == Some("tool_call_update") && state.is_late_terminal_tool_update(value))
+        {
+            state.start_autonomous_turn();
+        }
+        true
+    }
+    fn apply_event(&self, state: &mut State, update: Option<&str>, value: &Value) {
+        match update {
+            Some("user_message_chunk") => {
+                state.message(Role::User, value, &self.connection.agent_id)
+            }
+            Some("agent_message_chunk") => {
+                state.message(Role::Agent, value, &self.connection.agent_id)
+            }
+            Some("agent_thought_chunk") => {
+                state.message(Role::Thought, value, &self.connection.agent_id)
+            }
+            Some("tool_call" | "tool_call_update") => {
+                state.flush_user();
+                state.tool(
+                    value,
+                    update == Some("tool_call"),
+                    &self.connection.agent_id,
+                );
+            }
+            Some("plan") => Self::update_plan(state, value),
+            Some("available_commands_update") => state.set_commands(&value["availableCommands"]),
+            Some("current_mode_update") => {
+                if let Some(mode) = value["currentModeId"].as_str()
+                    && state.config.set_mode(mode)
+                {
+                    state.sync_turbo();
+                    state.emit_options();
+                }
+            }
+            Some("config_option_update") => {
+                if state.config.update(value) {
+                    state.sync_turbo();
+                    state.emit_options();
+                }
+            }
+            Some("session_info_update") => self.session_info(state, value),
+            Some("usage_update") => state.update_usage(value),
+            _ => arco_agent_api::drift::report(
+                &self.connection.agent_id,
+                "ACP sessionUpdate",
+                update,
+            ),
+        }
+    }
+    fn update_plan(state: &mut State, value: &Value) {
+        state.flush_user();
+        state.end_message();
+        let entries = array(&value["entries"])
+            .filter_map(|entry| {
+                Some(PlanEntry {
+                    content: string(entry, "content")?,
+                    status: match entry["status"].as_str()? {
+                        "pending" => PlanStatus::Pending,
+                        "in_progress" => PlanStatus::InProgress,
+                        "completed" => PlanStatus::Completed,
+                        _ => return None,
+                    },
+                })
+            })
+            .collect();
+        let id = match &state.turn {
+            Some(turn) => format!("plan:{}", turn.id),
+            None => format!("plan:{}:{}", state.instance, state.replay_turn),
+        };
+        let draft = state.draft(id, ItemKind::Plan { entries });
+        state.upsert(draft);
+    }
+    fn session_info(&self, state: &mut State, value: &Value) {
+        if self.kiro_steering {
+            let update = &value["_meta"]["kiro"];
+            match update["kind"].as_str() {
+                Some("steering_injected") => {
+                    if let Some(id) = update["messageId"].as_str() {
+                        state.steering_receipt(id, true);
+                    }
+                }
+                Some("steering_cleared") => {
+                    for id in array(&update["messageIds"]).filter_map(Value::as_str) {
+                        state.steering_receipt(id, false);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(title) = string(value, "title") {
+            state.emit(SessionEvent::Title(title.clone()));
+            state.title = Some(title);
+        }
+    }
+
+    pub fn interaction(
+        self: &Arc<Self>,
+        wire_id: Id,
+        method: &str,
+        params: &Value,
+    ) -> std::result::Result<Option<Value>, RemoteError> {
+        let mut state = self.state.lock().unwrap();
+        if state.sink.is_none() || state.closed || state.detaching {
+            return Ok(Some(cancelled(method)));
+        }
+        let id = state.id("request");
+        let (protocol, request) = Interaction::parse(
+            method,
+            params,
+            id.clone(),
+            self.connection.agent_id == "kiro",
+        )?;
+        if matches!(&request.body, arco_proto::RequestBody::Permission { options } if options.is_empty())
+        {
+            return Ok(Some(cancelled(method)));
+        }
+        if state.turbo
+            && method == "session/request_permission"
+            && let Some(option_id) = auto_approve_permission_option(&request)
+            && let Ok(reply) =
+                protocol.reply(&request.body, &RequestResolution::Selected { option_id })
+        {
+            return Ok(Some(reply));
+        }
+        if state.turn.is_none() && state.replay.is_none() {
+            state.start_autonomous_turn();
+        }
+        if let Some(turn) = state.turn.as_mut().filter(|turn| turn.autonomous) {
+            turn.reply_closed = false;
+            turn.settle_gen += 1;
+        }
+        state.flush_user();
+        state.end_message();
+        let draft = state.draft(id.clone(), ItemKind::Request(request));
+        state.upsert(draft.clone());
+        if let Some(turn) = state.turn.as_mut() {
+            turn.observed = true;
+        }
+        state.interactions.insert(
+            id,
+            PendingInteraction {
+                wire_id,
+                protocol,
+                draft,
+            },
+        );
+        state.emit(SessionEvent::Status(ThreadStatus::AwaitingInput));
+        Ok(None)
+    }
+
+    pub(super) fn spawn_autonomous_settle(
+        session: &Arc<Self>,
+        turn_id: String,
+        expected_gen: u64,
+        delay: Duration,
+    ) {
+        let weak = Arc::downgrade(session);
+        tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            let Some(session) = weak.upgrade() else {
+                return;
+            };
+            let mut state = session.state.lock().unwrap();
+            if !state.closed
+                && state.interactions.is_empty()
+                && state.turn.as_ref().is_some_and(|turn| {
+                    turn.id == turn_id
+                        && turn.autonomous
+                        && turn.pending == 0
+                        && turn.settle_gen == expected_gen
+                        && turn.active_tools.is_empty()
+                })
+            {
+                Self::finish_prompt(&mut state, StopReason::EndTurn);
+                drop(state);
+                session.refresh_quota();
+            }
+        });
+    }
+
+    pub(super) fn has_turn(&self, turn_id: &str) -> bool {
+        self.state
+            .lock()
+            .unwrap()
+            .turn
+            .as_ref()
+            .is_some_and(|turn| turn.id == turn_id)
+    }
+}

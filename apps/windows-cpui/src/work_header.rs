@@ -83,50 +83,11 @@ impl Header<'_> {
                 .gap(if tool { 8 } else { 6 })
                 .items_center()
                 .children(|ui| {
-                    let disclosure = |ui: &mut Ui<'_>| {
-                        if let Some(expanded) = self.expanded {
-                            let color = token("iconMuted").alpha(0.7);
-                            let arrow = assets::icon_color_at(
-                                ui,
-                                if expanded {
-                                    "chevron-down"
-                                } else {
-                                    "chevron-right"
-                                },
-                                false,
-                                color,
-                                12. * scale,
-                            );
-                            ui.column()
-                                .size(16. * scale, 16. * scale)
-                                .center()
-                                .children(|ui| {
-                                    ui.image(&arrow).size(12. * scale, 12. * scale);
-                                });
-                        }
-                    };
+                    let disclosure = |ui: &mut Ui<'_>| self.disclosure(ui, scale);
                     if summary {
                         disclosure(ui);
                     }
-                    ui.column()
-                        .size(24. * scale, 24. * scale)
-                        .when(summary, |box_| box_.rounded(7).border(1, token("border")))
-                        .center()
-                        .children(|ui| {
-                            if self.spinning {
-                                ui.spinner().size(14. * scale);
-                            } else {
-                                let px = if summary { 13. } else { 16. } * scale;
-                                let icon = assets::icon_color_at(
-                                    ui,
-                                    self.icon,
-                                    false,
-                                    self.icon_color,
-                                    px,
-                                );
-                                ui.image(&icon).size(px, px);
-                            }
-                        });
+                    self.header_icon(ui, summary, scale);
                     ui.column().w_fill().children(|ui| {
                         label(ui);
                         if style == Style::Command {
@@ -137,23 +98,73 @@ impl Header<'_> {
                         label_width = Some(strip.paint(|_| {}).rect().w);
                     });
                     trailing(ui);
-                    if let Some(clock) = self.clock.filter(|_| wide) {
-                        let alpha = if response.hovered() || response.focused() {
-                            0.7
-                        } else {
-                            0.
-                        };
-                        let color = ui.theme().muted_foreground.alpha(alpha);
-                        ui.text(clock)
-                            .text_size(10.)
-                            .tabular_nums(true)
-                            .text_color(color);
-                    }
+                    self.show_clock(ui, wide, response.hovered() || response.focused());
                     if !summary {
                         disclosure(ui);
                     }
                 });
         });
+        self.describe(ui, response, style, wide, label_width)
+    }
+
+    fn disclosure(&self, ui: &mut Ui<'_>, scale: f32) {
+        if let Some(expanded) = self.expanded {
+            let color = token("iconMuted").alpha(0.7);
+            let arrow = assets::icon_color_at(
+                ui,
+                if expanded {
+                    "chevron-down"
+                } else {
+                    "chevron-right"
+                },
+                false,
+                color,
+                12. * scale,
+            );
+            ui.column()
+                .size(16. * scale, 16. * scale)
+                .center()
+                .children(|ui| {
+                    ui.image(&arrow).size(12. * scale, 12. * scale);
+                });
+        }
+    }
+
+    fn header_icon(&self, ui: &mut Ui<'_>, summary: bool, scale: f32) {
+        ui.column()
+            .size(24. * scale, 24. * scale)
+            .when(summary, |box_| box_.rounded(7).border(1, token("border")))
+            .center()
+            .children(|ui| {
+                if self.spinning {
+                    ui.spinner().size(14. * scale);
+                } else {
+                    let px = if summary { 13. } else { 16. } * scale;
+                    let icon = assets::icon_color_at(ui, self.icon, false, self.icon_color, px);
+                    ui.image(&icon).size(px, px);
+                }
+            });
+    }
+
+    fn show_clock(&self, ui: &mut Ui<'_>, wide: bool, active: bool) {
+        if let Some(clock) = self.clock.filter(|_| wide) {
+            let alpha = if active { 0.7 } else { 0. };
+            let color = ui.theme().muted_foreground.alpha(alpha);
+            ui.text(clock)
+                .text_size(10.)
+                .tabular_nums(true)
+                .text_color(color);
+        }
+    }
+
+    fn describe(
+        &self,
+        ui: &mut Ui<'_>,
+        response: Response,
+        style: Style,
+        wide: bool,
+        label_width: Option<f32>,
+    ) -> Response {
         let hint = self.hint.unwrap_or(self.name);
         let tip = match self.clock {
             Some(clock) => std::borrow::Cow::Owned(format!("{hint} · {clock}")),

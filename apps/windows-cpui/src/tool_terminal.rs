@@ -3,6 +3,7 @@ use arco_proto::{ToolCall, ToolContent, ToolKind};
 use cpui::Ui;
 use std::time::{Duration, Instant};
 
+mod output_view;
 const FONT_SIZE: f32 = 13.;
 const LINE_HEIGHT: f32 = 21.;
 
@@ -41,7 +42,6 @@ impl Terminal {
         surface: crate::tool_log::Surface,
         group: impl std::hash::Hash,
     ) {
-        let layout = &mut self.layouts[surface as usize];
         let theme = ui.theme();
         let fill = if theme.is_dark() {
             cpui::Color::hex(0xffffff).alpha(0.02)
@@ -57,144 +57,89 @@ impl Terminal {
             .clip_children()
             .children(|ui| {
                 if let Some(command) = &self.command {
-                    ui.row()
+                    self.command_row(ui, command, exit, &group);
+                }
+                if !output.is_empty() || running {
+                    ui.column()
                         .w_fill()
                         .px(12)
                         .py(9)
-                        .gap(8)
-                        .items_start()
-                        .children(|ui| {
-                            ui.text("$")
-                                .mono()
-                                .text_size(FONT_SIZE)
-                                .line_height(LINE_HEIGHT)
-                                .muted();
-                            // A long command has an intrinsic minimum width larger than the
-                            // card. Reserve both labels before allowing the command to wrap.
-                            let status = exit.map(|code| {
-                                (
-                                    code,
-                                    assets::t("item.exitCode").replace("{code}", &code.to_string()),
-                                )
-                            });
-                            let measure = |text: &str, size| {
-                                ui.font_system()
-                                    .measure(
-                                        cpui::Font::new(
-                                            cpui::FontKind::Mono,
-                                            theme.text_size(size),
-                                        ),
-                                        text,
-                                    )
-                                    .ceil()
-                            };
-                            let labels = measure("$", FONT_SIZE)
-                                + 8.
-                                + status.as_ref().map_or(0., |(_, s)| measure(s, 11.) + 8.);
-                            let room = (ui.available_width() - labels).max(1.);
-                            ui.column().w_fill().max_w(room).children(|ui| {
-                                ui.selection_block(
-                                    (&group, "terminal", self.lines.epoch),
-                                    [0, 0, 0],
-                                    |ui| {
-                                        ui.text(command)
-                                            .mono()
-                                            .text_size(FONT_SIZE)
-                                            .line_height(LINE_HEIGHT)
-                                            .w_fill()
-                                            .selectable();
-                                    },
-                                );
-                            });
-                            if let Some((code, label)) = status {
-                                ui.text(label)
-                                    .mono()
-                                    .text_size(11.)
-                                    .text_color(if code == 0 {
-                                        theme.muted_foreground
-                                    } else {
-                                        crate::work_header::token("errorForeground")
-                                    });
-                            }
-                        });
-                    ui.column().w_fill().h(1).bg(theme.border).children(|_| {});
-                }
-                if !output.is_empty() || running {
-                    ui.column().w_fill().px(12).py(9).children(|ui| {
-                        let scale = ui.theme().text_scale;
-                        let pitch = LINE_HEIGHT * scale;
-                        let ink = theme.foreground.mix(theme.background, 0.24);
-                        let geometry = (
-                            ui.theme().text_size(FONT_SIZE).to_bits(),
-                            ui.available_width().to_bits(),
-                            ui.font_system().revision(),
-                        );
-                        if layout.geometry != Some(geometry) {
-                            layout.geometry = Some(geometry);
-                            layout.viewport = 0.;
-                        }
-                        let count = self.lines.rows.len().max(usize::from(running));
-                        let limit = 288. * scale;
-                        let height = if layout.viewport > 0. {
-                            layout.viewport
-                        } else {
-                            (count as f32 * pitch).min(limit)
-                        };
-                        let list = ui.list(count).h(height).estimated_row_height_px(pitch);
-                        let list = if running { list.stick_to_end() } else { list };
-                        let list = list.row_key(|i| i).show(|ui, i| {
-                            let text = self
-                                .lines
-                                .rows
-                                .get(i)
-                                .map(|r| &output[r.clone()])
-                                .unwrap_or("")
-                                .trim_end_matches('\r');
-                            let cursor = running && i + 1 == count;
-                            ui.selection_block(
-                                (&group, "terminal", self.lines.epoch),
-                                [i as u64 + 1, 0, 0],
-                                |ui| {
-                                    ui.rich_text::<()>(|rich| {
-                                        rich.text(if text.is_empty() && !cursor {
-                                            " "
-                                        } else {
-                                            text
-                                        })
-                                        .text_color(ink);
-                                        if cursor {
-                                            let phase = self.cursor.elapsed().as_secs_f32()
-                                                * std::f32::consts::PI;
-                                            rich.text("▌").text_color(
-                                                theme
-                                                    .muted_foreground
-                                                    .alpha(0.45 + 0.15 * phase.cos()),
-                                            );
-                                        }
-                                    })
-                                    .font(cpui::FontKind::Mono)
-                                    .text_size(FONT_SIZE)
-                                    .line_height(LINE_HEIGHT)
-                                    .w(cpui::Sizing::Percent(1.))
-                                    .selectable();
-                                },
-                            );
-                            if cursor {
-                                ui.request_repaint_after(Duration::from_millis(80));
-                            }
-                        });
-                        let measured = ui.list_content_height(&list).min(limit);
-                        if measured > 0. && (layout.viewport - measured).abs() > 0.5 {
-                            layout.viewport = measured;
-                            ui.request_repaint_after(Duration::ZERO);
-                        }
-                    });
+                        .children(|ui| self.output_rows(ui, output, running, surface, &group));
                 }
             });
         if let Some(range) = ui.take_selection_copy((&group, "terminal", self.lines.epoch)) {
             ui.copy_text(self.copy(output, range));
         }
     }
+
+    fn command_row(
+        &self,
+        ui: &mut Ui<'_>,
+        command: &str,
+        exit: Option<i32>,
+        group: &impl std::hash::Hash,
+    ) {
+        let theme = ui.theme();
+        ui.row()
+            .w_fill()
+            .px(12)
+            .py(9)
+            .gap(8)
+            .items_start()
+            .children(|ui| {
+                ui.text("$")
+                    .mono()
+                    .text_size(FONT_SIZE)
+                    .line_height(LINE_HEIGHT)
+                    .muted();
+                // A long command has an intrinsic minimum width larger than the
+                // card. Reserve both labels before allowing the command to wrap.
+                let status = exit.map(|code| {
+                    (
+                        code,
+                        assets::t("item.exitCode").replace("{code}", &code.to_string()),
+                    )
+                });
+                let room = Self::command_width(ui, &status);
+                ui.column().w_fill().max_w(room).children(|ui| {
+                    ui.selection_block((group, "terminal", self.lines.epoch), [0, 0, 0], |ui| {
+                        ui.text(command)
+                            .mono()
+                            .text_size(FONT_SIZE)
+                            .line_height(LINE_HEIGHT)
+                            .w_fill()
+                            .selectable();
+                    });
+                });
+                if let Some((code, label)) = status {
+                    ui.text(label)
+                        .mono()
+                        .text_size(11.)
+                        .text_color(if code == 0 {
+                            theme.muted_foreground
+                        } else {
+                            crate::work_header::token("errorForeground")
+                        });
+                }
+            });
+        ui.column().w_fill().h(1).bg(theme.border).children(|_| {});
+    }
+    fn command_width(ui: &mut Ui<'_>, status: &Option<(i32, String)>) -> f32 {
+        let theme = ui.theme();
+        let measure = |text: &str, size| {
+            ui.font_system()
+                .measure(
+                    cpui::Font::new(cpui::FontKind::Mono, theme.text_size(size)),
+                    text,
+                )
+                .ceil()
+        };
+        let labels = measure("$", FONT_SIZE)
+            + 8.
+            + status.as_ref().map_or(0., |(_, s)| measure(s, 11.) + 8.);
+        (ui.available_width() - labels).max(1.)
+    }
+
     fn copy(&self, output: &str, mut range: cpui::SelectionRange) -> String {
         if range.start.order[0] > 0 {
             range.start.order[0] -= 1;

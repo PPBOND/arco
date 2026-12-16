@@ -138,8 +138,8 @@ individual scroll trial remained slower than its neighboring control.
 The benchmark loads its conversation before timing. Codex SQL, actual network
 speed and disk access cannot explain these frame-time differences.
 
-The comparison is scoped to the Windows fixture. The original Verre 0.5.33
-prototype results, a live VM, full application latency, memory and process-tree
+The comparison is scoped to the Windows fixture. Results from the separate
+0.5.33 prototype, a live VM, full application latency, memory and process-tree
 thread counts were outside this targeted comparison.
 
 ## Isolating typography costs

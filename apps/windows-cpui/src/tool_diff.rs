@@ -30,44 +30,7 @@ fn aligned<'a>(old: &'a str, new: &'a str, mut emit: impl FnMut(Change, &'a str)
         ae -= 1;
         be -= 1;
     }
-    let unique = |lines: &[&'a str], end: usize| {
-        let mut positions = HashMap::new();
-        for (at, &text) in lines.iter().enumerate().take(end).skip(start) {
-            positions
-                .entry(text)
-                .and_modify(|p| *p = None)
-                .or_insert(Some(at));
-        }
-        positions
-    };
-    let left = unique(&a, ae);
-    let right = unique(&b, be);
-    let mut pairs = Vec::<(usize, usize)>::new();
-    let mut tails = Vec::<usize>::new();
-    let mut previous = Vec::<Option<usize>>::new();
-    for (at, &text) in a.iter().enumerate().take(ae).skip(start) {
-        if left[&text] != Some(at) {
-            continue;
-        }
-        let Some(&Some(next)) = right.get(text) else {
-            continue;
-        };
-        let pos = tails.partition_point(|&p| pairs[p].1 < next);
-        previous.push(pos.checked_sub(1).map(|i| tails[i]));
-        if pos == tails.len() {
-            tails.push(pairs.len())
-        } else {
-            tails[pos] = pairs.len()
-        }
-        pairs.push((at, next));
-    }
-    let mut anchors = Vec::new();
-    let mut cursor = tails.last().copied();
-    while let Some(at) = cursor {
-        anchors.push(pairs[at]);
-        cursor = previous[at];
-    }
-    anchors.reverse();
+    let anchors = unique_anchors(&a[..ae], &b[..be], start);
     let (mut i, mut j) = (start, start);
     let mut gap = |end_a: usize, end_b: usize, emit: &mut dyn FnMut(Change, &'a str)| {
         while i < end_a && j < end_b && a[i] == b[j] {
@@ -106,6 +69,49 @@ fn aligned<'a>(old: &'a str, new: &'a str, mut emit: impl FnMut(Change, &'a str)
         emit(Change::Context, text)
     }
 }
+
+fn unique_anchors<'a>(a: &[&'a str], b: &[&'a str], start: usize) -> Vec<(usize, usize)> {
+    let (ae, be) = (a.len(), b.len());
+    let unique = |lines: &[&'a str], end: usize| {
+        let mut positions = HashMap::new();
+        for (at, &text) in lines.iter().enumerate().take(end).skip(start) {
+            positions
+                .entry(text)
+                .and_modify(|p| *p = None)
+                .or_insert(Some(at));
+        }
+        positions
+    };
+    let left = unique(a, ae);
+    let right = unique(b, be);
+    let mut pairs = Vec::<(usize, usize)>::new();
+    let mut tails = Vec::<usize>::new();
+    let mut previous = Vec::<Option<usize>>::new();
+    for (at, &text) in a.iter().enumerate().take(ae).skip(start) {
+        if left[&text] != Some(at) {
+            continue;
+        }
+        let Some(&Some(next)) = right.get(text) else {
+            continue;
+        };
+        let pos = tails.partition_point(|&p| pairs[p].1 < next);
+        previous.push(pos.checked_sub(1).map(|i| tails[i]));
+        if pos == tails.len() {
+            tails.push(pairs.len())
+        } else {
+            tails[pos] = pairs.len()
+        }
+        pairs.push((at, next));
+    }
+    let mut anchors = Vec::new();
+    let mut cursor = tails.last().copied();
+    while let Some(at) = cursor {
+        anchors.push(pairs[at]);
+        cursor = previous[at];
+    }
+    anchors.reverse();
+    anchors
+}
 pub(crate) fn visit<'a>(content: &'a ToolContent, mut emit: impl FnMut(Change, &'a str)) {
     let ToolContent::Diff {
         old_text,
@@ -117,55 +123,59 @@ pub(crate) fn visit<'a>(content: &'a ToolContent, mut emit: impl FnMut(Change, &
         return;
     };
     if let Some(text) = unified.as_deref().filter(|s| !s.is_empty()) {
-        let hunks = text.split('\n').any(|line| line.starts_with("@@"));
-        let (mut old, mut new) = (0u64, 0u64);
-        let mut file_header = false;
-        let mut lines = text.split('\n').peekable();
-        while let Some(line) = lines.next() {
-            if !hunks {
-                emit(Change::Add, line);
-                continue;
-            }
-            if old + new > 0 {
-                if let Some(text) = line.strip_prefix('+') {
-                    new = new.saturating_sub(1);
-                    emit(Change::Add, text)
-                } else if let Some(text) = line.strip_prefix('-') {
-                    old = old.saturating_sub(1);
-                    emit(Change::Delete, text)
-                } else if line.starts_with('\\') {
-                    emit(Change::Context, line)
-                } else {
-                    old = old.saturating_sub(1);
-                    new = new.saturating_sub(1);
-                    emit(Change::Context, line.strip_prefix(' ').unwrap_or(line))
-                }
-                continue;
-            }
-            let header = line.starts_with("diff --git")
-                || line.starts_with("index ")
-                || (line.starts_with("--- ")
-                    && lines.peek().is_some_and(|next| next.starts_with("+++ ")))
-                || (file_header && line.starts_with("+++ "));
-            file_header = header;
-            if !header {
-                if line.starts_with("@@") {
-                    (old, new) = hunk_lengths(line).unwrap_or((0, 0));
-                    emit(Change::Hunk, line)
-                } else if let Some(text) = line.strip_prefix('+') {
-                    emit(Change::Add, text)
-                } else if let Some(text) = line.strip_prefix('-') {
-                    emit(Change::Delete, text)
-                } else {
-                    emit(Change::Context, line.strip_prefix(' ').unwrap_or(line))
-                }
-            }
-        }
+        visit_unified(text, emit);
     } else if let Some(old) = old_text {
         aligned(old, new_text.as_deref().unwrap_or(""), emit)
     } else {
         for line in new_text.as_deref().unwrap_or("").split('\n') {
             emit(Change::Add, line)
+        }
+    }
+}
+
+fn visit_unified<'a>(text: &'a str, mut emit: impl FnMut(Change, &'a str)) {
+    let hunks = text.split('\n').any(|line| line.starts_with("@@"));
+    let (mut old, mut new) = (0u64, 0u64);
+    let mut file_header = false;
+    let mut lines = text.split('\n').peekable();
+    while let Some(line) = lines.next() {
+        if !hunks {
+            emit(Change::Add, line);
+            continue;
+        }
+        if old != 0 || new != 0 {
+            if let Some(text) = line.strip_prefix('+') {
+                new = new.saturating_sub(1);
+                emit(Change::Add, text)
+            } else if let Some(text) = line.strip_prefix('-') {
+                old = old.saturating_sub(1);
+                emit(Change::Delete, text)
+            } else if line.starts_with('\\') {
+                emit(Change::Context, line)
+            } else {
+                old = old.saturating_sub(1);
+                new = new.saturating_sub(1);
+                emit(Change::Context, line.strip_prefix(' ').unwrap_or(line))
+            }
+            continue;
+        }
+        let header = line.starts_with("diff --git")
+            || line.starts_with("index ")
+            || (line.starts_with("--- ")
+                && lines.peek().is_some_and(|next| next.starts_with("+++ ")))
+            || (file_header && line.starts_with("+++ "));
+        file_header = header;
+        if !header {
+            if line.starts_with("@@") {
+                (old, new) = hunk_lengths(line).unwrap_or((0, 0));
+                emit(Change::Hunk, line)
+            } else if let Some(text) = line.strip_prefix('+') {
+                emit(Change::Add, text)
+            } else if let Some(text) = line.strip_prefix('-') {
+                emit(Change::Delete, text)
+            } else {
+                emit(Change::Context, line.strip_prefix(' ').unwrap_or(line))
+            }
         }
     }
 }

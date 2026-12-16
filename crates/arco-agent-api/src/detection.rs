@@ -20,25 +20,7 @@ pub fn search_directories() -> Vec<PathBuf> {
             home.join(".local/share/pnpm"),
             home.join("Library/pnpm"),
         ]);
-        for (variable, default, suffix) in [
-            ("NVM_BIN", "", ""),
-            ("FNM_MULTISHELL_PATH", "", "bin"),
-            ("BUN_INSTALL", ".bun", "bin"),
-            ("CARGO_HOME", ".cargo", "bin"),
-            ("NPM_CONFIG_PREFIX", ".npm-global", "bin"),
-            ("PNPM_HOME", "", ""),
-        ] {
-            if let Some(root) = env::var_os(variable)
-                .map(PathBuf::from)
-                .or_else(|| (!default.is_empty()).then(|| home.join(default)))
-            {
-                dirs.push(if suffix.is_empty() {
-                    root
-                } else {
-                    root.join(suffix)
-                });
-            }
-        }
+        add_toolchain_paths(&home, &mut dirs);
         let nvm = env_path("NVM_DIR")
             .or_else(|| env_path("XDG_CONFIG_HOME").map(|root| root.join("nvm")))
             .unwrap_or_else(|| home.join(".nvm"));
@@ -72,6 +54,28 @@ pub fn search_directories() -> Vec<PathBuf> {
         dirs.extend(windows_registry_path_dirs());
     }
     dirs.into_iter().filter(|path| path.is_absolute()).collect()
+}
+
+fn add_toolchain_paths(home: &std::path::Path, dirs: &mut Vec<PathBuf>) {
+    for (variable, default, suffix) in [
+        ("NVM_BIN", "", ""),
+        ("FNM_MULTISHELL_PATH", "", "bin"),
+        ("BUN_INSTALL", ".bun", "bin"),
+        ("CARGO_HOME", ".cargo", "bin"),
+        ("NPM_CONFIG_PREFIX", ".npm-global", "bin"),
+        ("PNPM_HOME", "", ""),
+    ] {
+        if let Some(root) = env::var_os(variable)
+            .map(PathBuf::from)
+            .or_else(|| (!default.is_empty()).then(|| home.join(default)))
+        {
+            dirs.push(if suffix.is_empty() {
+                root
+            } else {
+                root.join(suffix)
+            });
+        }
+    }
 }
 
 #[cfg(windows)]

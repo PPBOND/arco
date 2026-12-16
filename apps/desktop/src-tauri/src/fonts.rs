@@ -217,16 +217,6 @@ fn platform_family_names() -> Result<Vec<String>, String> {
         let _ = tx.send(buf);
     });
 
-    fn kill_group(child: &mut std::process::Child, pid: u32) {
-        if let Ok(pgid) = i32::try_from(pid) {
-            unsafe {
-                libc::kill(-pgid, libc::SIGKILL);
-            }
-        }
-        let _ = child.kill();
-        let _ = child.wait();
-    }
-
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         match child.try_wait().map_err(|error| error.to_string())? {
@@ -252,6 +242,17 @@ fn platform_family_names() -> Result<Vec<String>, String> {
             None => std::thread::sleep(Duration::from_millis(25)),
         }
     }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn kill_group(child: &mut std::process::Child, pid: u32) {
+    if let Ok(pgid) = i32::try_from(pid) {
+        unsafe {
+            libc::kill(-pgid, libc::SIGKILL);
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 #[cfg(test)]

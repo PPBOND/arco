@@ -10,17 +10,24 @@ mod history;
 pub mod home;
 mod links;
 mod live_index;
+pub mod mcp;
 mod presence;
 mod rate_limits;
+mod redaction;
 pub mod registry;
 pub mod server;
 pub mod service;
 mod sessions;
+#[cfg(windows)]
+pub mod ssh_projects;
 pub mod storage;
+mod transcript;
 pub mod updater;
 mod voice;
 pub mod workspace;
 
+#[cfg(feature = "codex")]
+pub use arco_agent_codex::supports_side_chat as codex_supports_side_chat;
 pub use service::{Core, WindowTheme};
 pub use sessions::ExitWork;
 

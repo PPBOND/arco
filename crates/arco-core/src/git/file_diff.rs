@@ -167,16 +167,7 @@ fn rows(
         );
         let tail = (old.len() as u32 - hunks[last].before.end).min(CONTEXT);
         let (old_end, new_end) = (hunks[last].before.end + tail, hunks[last].after.end + tail);
-        rows.push(GitReviewRow {
-            kind: GitReviewRowKind::Hunk,
-            text: format!(
-                "@@ -{} +{} @@",
-                range(old_start, old_end),
-                range(new_start, new_end)
-            ),
-            old_line: None,
-            new_line: None,
-        });
+        rows.push(hunk_header(old_start, old_end, new_start, new_end));
         let (mut o, mut n) = (old_start, new_start);
         for hunk in &hunks[first..=last] {
             while o < hunk.before.start {
@@ -188,22 +179,7 @@ fn rows(
                 ));
                 (o, n) = (o + 1, n + 1);
             }
-            for line in hunk.before.clone() {
-                rows.push(row(
-                    GitReviewRowKind::Removed,
-                    &old[line as usize],
-                    Some(line),
-                    None,
-                ));
-            }
-            for line in hunk.after.clone() {
-                rows.push(row(
-                    GitReviewRowKind::Added,
-                    &new[line as usize],
-                    None,
-                    Some(line),
-                ));
-            }
+            append_changes(rows, hunk, old, new);
             (o, n) = (hunk.before.end, hunk.after.end);
             if rows.len() >= ROW_LIMIT {
                 rows.truncate(ROW_LIMIT);
@@ -223,6 +199,38 @@ fn rows(
         first = last + 1;
     }
     true
+}
+
+fn append_changes(rows: &mut Vec<GitReviewRow>, hunk: &Hunk, old: &[String], new: &[String]) {
+    for line in hunk.before.clone() {
+        rows.push(row(
+            GitReviewRowKind::Removed,
+            &old[line as usize],
+            Some(line),
+            None,
+        ));
+    }
+    for line in hunk.after.clone() {
+        rows.push(row(
+            GitReviewRowKind::Added,
+            &new[line as usize],
+            None,
+            Some(line),
+        ));
+    }
+}
+
+fn hunk_header(old_start: u32, old_end: u32, new_start: u32, new_end: u32) -> GitReviewRow {
+    GitReviewRow {
+        kind: GitReviewRowKind::Hunk,
+        text: format!(
+            "@@ -{} +{} @@",
+            range(old_start, old_end),
+            range(new_start, new_end)
+        ),
+        old_line: None,
+        new_line: None,
+    }
 }
 
 /// A hunk header range from 0-based bounds, written as Git does: an empty range names the line

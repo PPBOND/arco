@@ -40,20 +40,14 @@ fn block(budget: &mut Budget, mut block: &Block) -> Option<()> {
         block = content;
     }
     match block {
-        Block::Paragraph(crate::document::ParagraphRuns::Inline(text), _)
+        Block::Paragraph(crate::document::ParagraphRuns::Inline(text, _), _)
         | Block::Highlighted(text) => runs(budget, text)?,
-        Block::Paragraph(crate::document::ParagraphRuns::Shared(run), _) => {
+        Block::Paragraph(crate::document::ParagraphRuns::Shared(run, _), _) => {
             budget.add(size_of::<Run>() + 2 * size_of::<usize>())?;
             budget.string(&run.text)?;
             optional(budget, &run.link)?;
         }
-        Block::Table(cells, _) => {
-            budget.add(2 * size_of::<usize>())?;
-            slots::<Vec<Run>>(budget, cells.len())?;
-            for cell in cells.iter() {
-                runs(budget, cell)?;
-            }
-        }
+        Block::Table(cells, _) => table_bytes(budget, cells)?,
         Block::Answered(rows) => {
             slots::<crate::user_message::Answer>(budget, rows.capacity())?;
             for row in rows {
@@ -88,6 +82,15 @@ fn block(budget: &mut Budget, mut block: &Block) -> Option<()> {
         }
         Block::CodeFold(_) | Block::CodeEnd | Block::Rule | Block::TurnEnd => {}
         Block::Markup { .. } => unreachable!(),
+    }
+    Some(())
+}
+
+fn table_bytes(budget: &mut Budget, cells: &[Vec<Run>]) -> Option<()> {
+    budget.add(2 * size_of::<usize>())?;
+    slots::<Vec<Run>>(budget, cells.len())?;
+    for cell in cells {
+        runs(budget, cell)?;
     }
     Some(())
 }
@@ -362,6 +365,10 @@ mod tests {
         assert!(timeline.thoughts["3"].content.is_none());
         assert_eq!(timeline.cache_bytes(8 * 1024 * 1024), None);
         assert!(timeline.thoughts["3"].content.is_none());
+        check_reserved_capacity()
+    }
+
+    fn check_reserved_capacity() {
         let mut reserved = String::with_capacity(1024 * 1024);
         reserved.push('x');
         let mut timeline = Timeline::default();

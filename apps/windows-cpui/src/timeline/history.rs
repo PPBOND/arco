@@ -1,0 +1,493 @@
+use super::{
+    Block, FinalMessage, Item, ItemKind, Prepared, Row, Stream, Timeline, blocks,
+    defer_tool_summary, prepare_history, remap_selection, selected_rows,
+};
+
+impl Timeline {
+    pub fn set(&mut self, item: Item) {
+        self.final_messages.remove(&item.id);
+        self.set_inner(item, None);
+    }
+
+    pub(crate) fn set_live(&mut self, item: Item) {
+        let defer = match &item.kind {
+            ItemKind::AgentMessage {
+                text,
+                streaming: false,
+            } => text.len() >= 4096,
+            ItemKind::ToolCall(call) => defer_tool_summary(call),
+            _ => false,
+        };
+        if defer {
+            self.final_messages.insert(
+                item.id.clone(),
+                FinalMessage {
+                    item: std::sync::Arc::new(item),
+                    ready: None,
+                    suffix: String::new(),
+                },
+            );
+        } else {
+            self.set(item);
+        }
+    }
+
+    pub(crate) fn has_pending_final(&self) -> bool {
+        !self.final_messages.is_empty()
+    }
+
+    pub(crate) fn poll_final_messages(&mut self, waker: &cpui::Waker) -> bool {
+        use std::sync::{Arc, mpsc};
+        let mut finished = None;
+        let mut retry = false;
+        for (id, pending) in &mut self.final_messages {
+            if let Some(receiver) = &pending.ready {
+                match receiver.try_recv() {
+                    Ok(prepared) => {
+                        finished = Some((id.clone(), prepared));
+                        break;
+                    }
+                    Err(mpsc::TryRecvError::Empty) => continue,
+                    Err(mpsc::TryRecvError::Disconnected) => pending.ready = None,
+                }
+            }
+            if !pending.suffix.is_empty()
+                && matches!(pending.item.kind, ItemKind::AgentMessage { .. })
+                && let ItemKind::AgentMessage { text, .. } =
+                    &mut Arc::make_mut(&mut pending.item).kind
+            {
+                text.push_str(&pending.suffix);
+                pending.suffix.clear();
+            }
+            let (send, receiver) = mpsc::channel();
+            let item = Arc::downgrade(&pending.item);
+            let waker = waker.clone();
+            if crate::history_load::background(move || {
+                if let Some(item) = item.upgrade() {
+                    let result = prepare_history(&item);
+                    drop(item);
+                    let _ = send.send(result);
+                    waker.wake();
+                }
+            })
+            .is_ok()
+            {
+                pending.ready = Some(receiver);
+            } else {
+                retry = true;
+                break;
+            }
+        }
+        self.apply_final_message(finished, retry)
+    }
+
+    fn apply_final_message(
+        &mut self,
+        finished: Option<(String, crate::timeline::Prepared)>,
+        mut retry: bool,
+    ) -> bool {
+        if let Some((id, prepared)) = finished {
+            let pending = self.final_messages.remove(&id).unwrap();
+            let mut item = std::sync::Arc::unwrap_or_clone(pending.item);
+            if !pending.suffix.is_empty()
+                && let ItemKind::AgentMessage { text, .. } = &mut item.kind
+            {
+                text.push_str(&pending.suffix);
+                self.set_live(item);
+            } else {
+                // Text output cannot change the diff counts. Merge it once,
+                // including deltas received before the worker was scheduled.
+                if !pending.suffix.is_empty()
+                    && let ItemKind::ToolCall(call) = &mut item.kind
+                {
+                    call.append_output(&pending.suffix);
+                }
+                self.set_history(item, prepared);
+            }
+            retry |= !self.final_messages.is_empty();
+        }
+        retry
+    }
+
+    pub(crate) fn set_history(&mut self, item: Item, prepared: Prepared) {
+        self.final_messages.remove(&item.id);
+        self.set_inner(item, Some(prepared));
+    }
+
+    fn set_inner(&mut self, item: Item, mut prepared: Option<Prepared>) {
+        if prepared.is_none()
+            && let ItemKind::AgentMessage {
+                text,
+                streaming: false,
+            } = &item.kind
+            && text.len() >= 1024
+        {
+            prepared = Some(prepare_history(&item));
+        }
+        self.update_message_actions(&item, prepared.as_ref());
+        let tool_summary = if let ItemKind::ToolCall(call) = &item.kind {
+            Some(
+                prepared
+                    .as_ref()
+                    .and_then(|p| p.tool_summary)
+                    .unwrap_or_else(|| crate::tool_diff::counts(&call.content)),
+            )
+        } else {
+            None
+        };
+        let metadata = crate::work_projection::Metadata::with_requests(
+            &item,
+            self.inline_requests,
+            tool_summary,
+        );
+        let ordinal = item.ordinal;
+        self.index_message(&item);
+        let previous = self.ids.insert(item.id.clone(), ordinal);
+        debug_assert!(previous.is_none_or(|old| old == ordinal));
+        let (start, end) = self.row_range(ordinal);
+        self.update_user_folds(&item, prepared.as_mut(), start, end);
+        if end == 0
+            && !self.rows.is_empty()
+            && matches!(
+                item.kind,
+                ItemKind::UserMessage { .. }
+                    | ItemKind::AgentMessage {
+                        streaming: false,
+                        ..
+                    }
+            )
+        {
+            let before = self.rows.len();
+            self.insert_blocks(ordinal, item.kind, prepared, true);
+            self.projection
+                .set(ordinal, metadata, self.rows.len() - before);
+            return;
+        }
+        self.replace_rows(item, prepared, tool_summary, metadata, (start, end));
+    }
+
+    fn row_range(&self, ordinal: u64) -> (usize, usize) {
+        if self.rows.back().is_none_or(|r| r.ordinal < ordinal) {
+            return (self.rows.len(), self.rows.len());
+        }
+        if self.rows.front().is_some_and(|r| r.ordinal > ordinal) {
+            return (0, 0);
+        }
+        let start = self.bound(ordinal, false);
+        let end = if self.rows.get(start).is_some_and(|r| r.ordinal == ordinal) {
+            self.bound(ordinal, true)
+        } else {
+            start
+        };
+        (start, end)
+    }
+
+    fn replace_rows(
+        &mut self,
+        item: Item,
+        prepared: Option<Prepared>,
+        tool_summary: Option<(u64, u64)>,
+        metadata: crate::work_projection::Metadata,
+        (start, end): (usize, usize),
+    ) {
+        let ordinal = item.ordinal;
+        let selected = selected_rows(&self.selection, &self.rows, start, end);
+        let mut selection = self.selection.take();
+        let suffix = self.rows.split_off(end);
+        self.rows.truncate(start);
+        // The suffix is unchanged by insertion, including the initial streaming delta.
+        let trailing = suffix.len();
+        self.insert_item_rows(item, prepared, tool_summary, suffix);
+        let end = self.rows.len() - trailing;
+        if let Some(selected) = selected {
+            remap_selection(&mut selection, &selected, &self.rows, start, end);
+        }
+        self.selection = selection;
+        self.projection.set(ordinal, metadata, end - start);
+    }
+
+    fn update_message_actions(&mut self, item: &Item, prepared: Option<&Prepared>) {
+        self.actions.set_prepared(
+            item,
+            prepared.map(|p| p.blocks.as_slice()).unwrap_or_default(),
+        );
+        self.rail.set(item);
+        if self
+            .rows
+            .back()
+            .is_none_or(|row| row.ordinal <= item.ordinal)
+        {
+            self.live_revision += 1;
+        }
+    }
+
+    fn index_message(&mut self, item: &Item) {
+        match &item.kind {
+            ItemKind::Request(request) if request.resolution.is_none() => {
+                self.requests.insert(item.id.clone(), request.clone());
+            }
+            _ => {
+                self.requests.remove(&item.id);
+            }
+        }
+        let ordinal = item.ordinal;
+        if matches!(&item.kind, ItemKind::TurnEnd { .. }) {
+            self.last_end = Some(self.last_end.map_or(ordinal, |old| old.max(ordinal)));
+        }
+        self.oldest = Some(self.oldest.map_or(ordinal, |n| n.min(ordinal)));
+        let unsettled = match &item.kind {
+            ItemKind::AgentMessage { streaming, .. } | ItemKind::Reasoning { streaming, .. } => {
+                *streaming
+            }
+            ItemKind::ToolCall(call) => matches!(
+                call.status,
+                arco_proto::ToolStatus::InProgress | arco_proto::ToolStatus::Pending
+            ),
+            ItemKind::Request(request) => request.resolution.is_none(),
+            _ => false,
+        };
+        if unsettled {
+            self.unsettled.insert(ordinal);
+        } else {
+            self.unsettled.remove(&ordinal);
+        }
+        if let (ItemKind::UserMessage { .. }, Some(ts)) = (&item.kind, item.ts) {
+            self.user_times.insert(ordinal, ts);
+        }
+        self.streaming.remove(&item.id);
+    }
+
+    fn update_user_folds(
+        &mut self,
+        item: &Item,
+        prepared: Option<&mut Prepared>,
+        start: usize,
+        end: usize,
+    ) {
+        let ordinal = item.ordinal;
+        if start < end {
+            self.user_folds.invalidate(
+                ordinal,
+                if matches!(&item.kind, ItemKind::UserMessage { .. }) {
+                    end - start
+                } else {
+                    0
+                },
+            );
+        }
+        if let Some(prepared) = prepared {
+            for (part, bytes, spans) in prepared.user_spans.drain(..) {
+                self.user_folds.install((ordinal, part), bytes, spans);
+            }
+        }
+    }
+
+    fn insert_item_rows(
+        &mut self,
+        item: Item,
+        prepared: Option<Prepared>,
+        tool_summary: Option<(u64, u64)>,
+        suffix: imbl::Vector<Row>,
+    ) {
+        let ordinal = item.ordinal;
+        match item.kind {
+            ItemKind::Request(request) if self.inline_requests && request.resolution.is_none() => {
+                self.rows.push_back(Row {
+                    ordinal,
+                    part: 0,
+                    block: Block::Request(item.id),
+                });
+            }
+            // Localized here, on the window's thread: history pages are prepared elsewhere.
+            ItemKind::Request(request) if request.resolution.is_some() => {
+                self.rows.push_back(Row {
+                    ordinal,
+                    part: 0,
+                    block: Block::Note(crate::document::resolved_request(&request)),
+                });
+            }
+            ItemKind::Reasoning { text, streaming } => {
+                self.insert_thought(ordinal, item.id, item.ts, text, streaming)
+            }
+            ItemKind::ToolCall(call) => self.insert_tool(
+                ordinal,
+                item.id,
+                item.ts,
+                call,
+                tool_summary.expect("tool summary computed before insertion"),
+            ),
+            ItemKind::AgentMessage {
+                text,
+                streaming: true,
+            } => return self.insert_stream(ordinal, item.id, text, prepared, suffix),
+            kind => self.insert_blocks(ordinal, kind, prepared, false),
+        }
+        self.rows.append(suffix);
+    }
+    fn insert_thought(
+        &mut self,
+        ordinal: u64,
+        id: String,
+        ts: Option<i64>,
+        text: String,
+        streaming: bool,
+    ) {
+        use std::collections::hash_map::Entry;
+        match self.thoughts.entry(id) {
+            Entry::Occupied(mut slot) => {
+                slot.get_mut().update(text, streaming, ts);
+            }
+            Entry::Vacant(slot) => {
+                let at = self
+                    .thought_rows
+                    .binary_search_by(|(other, _)| other.cmp(&ordinal))
+                    .unwrap_or_else(|at| at);
+                self.thought_rows.insert(at, (ordinal, slot.key().clone()));
+                slot.insert(crate::reasoning::Thought::new(text, streaming, ts));
+            }
+        }
+        self.rows.push_back(Row {
+            ordinal,
+            part: 0,
+            block: Block::Thought(String::new()),
+        });
+    }
+    fn insert_tool(
+        &mut self,
+        ordinal: u64,
+        id: String,
+        ts: Option<i64>,
+        call: arco_proto::ToolCall,
+        summary: (u64, u64),
+    ) {
+        use std::collections::hash_map::Entry;
+        self.tool_revision += 1;
+        let title = call.title.clone();
+        let mut tool = crate::tool_log::Tool::with_summary(call, summary);
+        tool.clock = ts.filter(|ts| *ts != 0).map(crate::tool_log::clock);
+        match self.tools.entry(id) {
+            Entry::Vacant(slot) => {
+                let at = self
+                    .tool_rows
+                    .binary_search_by(|(other, _)| other.cmp(&ordinal))
+                    .unwrap_or_else(|at| at);
+                self.tool_rows.insert(at, (ordinal, slot.key().clone()));
+                slot.insert(tool);
+            }
+            Entry::Occupied(mut slot) => {
+                tool.revision = slot.get().revision + 1;
+                slot.insert(tool);
+            }
+        }
+        self.rows.push_back(Row {
+            ordinal,
+            part: 0,
+            block: Block::Tool(title),
+        });
+    }
+    fn insert_stream(
+        &mut self,
+        ordinal: u64,
+        id: String,
+        text: String,
+        prepared: Option<Prepared>,
+        suffix: imbl::Vector<Row>,
+    ) {
+        if let Some(Prepared {
+            blocks,
+            stream: Some(stream),
+            ..
+        }) = prepared
+        {
+            self.streaming.insert(id, stream);
+            self.rows
+                .extend(blocks.into_iter().enumerate().map(|(part, block)| Row {
+                    ordinal,
+                    part,
+                    block: crate::document::localize(block),
+                }));
+            self.rows.append(suffix);
+        } else {
+            self.streaming.insert(id.clone(), Stream::default());
+            self.rows.push_back(Row {
+                ordinal,
+                part: 0,
+                block: Block::Live(String::new()),
+            });
+            self.rows.append(suffix);
+            self.stream_delta(&id, &text);
+        }
+    }
+    fn insert_blocks(
+        &mut self,
+        ordinal: u64,
+        kind: ItemKind,
+        prepared: Option<Prepared>,
+        prepend: bool,
+    ) {
+        let answer = matches!(kind, ItemKind::AgentMessage { .. });
+        let mut parts: Vec<Block> = prepared
+            .map(|p| {
+                p.blocks
+                    .into_iter()
+                    .map(crate::document::localize)
+                    .collect()
+            })
+            .unwrap_or_else(|| blocks(kind));
+        if answer {
+            let open = &self.code_open;
+            crate::document::fold_code(&mut parts, |index| open.contains(&(ordinal, index)));
+        }
+        let rows = parts.into_iter().enumerate().map(|(part, block)| Row {
+            ordinal,
+            part,
+            block,
+        });
+        if prepend {
+            for row in rows.rev() {
+                self.rows.push_front(row);
+            }
+        } else {
+            self.rows.extend(rows);
+        }
+    }
+
+    /// Opens or folds the long code block whose control is the item's row `part`; only that
+    /// item's rows are rebuilt.
+    pub(crate) fn toggle_code(&mut self, ordinal: u64, part: usize) {
+        let (start, end) = (self.bound(ordinal, false), self.bound(ordinal, true));
+        if start + part >= end {
+            return;
+        }
+        let selected = selected_rows(&self.selection, &self.rows, start, end);
+        let suffix = self.rows.split_off(end);
+        self.user_folds.invalidate(ordinal, 0);
+        let mut blocks: Vec<Block> = self
+            .rows
+            .split_off(start)
+            .into_iter()
+            .map(|row| row.block)
+            .collect();
+        if let Some(header) = crate::document::toggle_code(&mut blocks, part) {
+            let index = blocks[..header]
+                .iter()
+                .filter(|block| matches!(block.content(), Block::CodeHeader(..)))
+                .count();
+            if !self.code_open.remove(&(ordinal, index)) {
+                self.code_open.insert((ordinal, index));
+            }
+        }
+        let rows = blocks.len();
+        self.rows
+            .extend(blocks.into_iter().enumerate().map(|(part, block)| Row {
+                ordinal,
+                part,
+                block,
+            }));
+        self.rows.append(suffix);
+        if let Some(old) = selected {
+            remap_selection(&mut self.selection, &old, &self.rows, start, start + rows);
+        }
+        self.projection.rows_changed(ordinal, rows);
+    }
+}

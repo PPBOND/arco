@@ -116,6 +116,17 @@ impl Lanes {
                 }
             }
         }
+        self.assign_lanes(id, parents, width_before, lines, window)
+    }
+
+    fn assign_lanes(
+        &mut self,
+        id: &ObjectId,
+        parents: &[ObjectId],
+        width_before: usize,
+        mut lines: Vec<arco_proto::rpc::GitGraphLine>,
+        window: Option<&Range<usize>>,
+    ) -> Option<GitGraphRow> {
         let (lane, color) = match self.lane_of.get(id) {
             Some(&lane) => (lane, self.waiting[lane].expect("waiting lane").1),
             None => {

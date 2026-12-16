@@ -45,12 +45,28 @@ async fn native_stream_permission_queue_and_resume() {
         .unwrap();
     let first = turn(&mut events).await;
     let hook = first.hook;
+    let (request, queue_replies) = exercise_queue(&session, &mut events).await;
+    session.set_option("mode", "manual").await.unwrap();
+    session.set_option("model", "haiku").await.unwrap();
+    let id = session.native_id().to_owned();
+    session.detach().await;
+    print_trimmed(&session);
+
+    let resumed = verify_resume(&agent, &id).await;
+    verify_conversation(&agent, &id, &first, hook, request, &queue_replies).await;
+    assert_eq!(resumed.native_id(), id);
+}
+
+async fn exercise_queue(
+    session: &Arc<dyn Session>,
+    events: &mut UnboundedReceiver<SessionEvent>,
+) -> (Option<InteractionRequest>, Vec<Turn>) {
     let permission = session.send(prompt(
         "Use the Write tool once to create arco-permission-probe.txt with the text OK in the current directory, then reply with exactly: P",
     )).await.is_ok();
     assert!(permission);
     let mut request = None;
-    while let Some(event) = next(&mut events).await {
+    while let Some(event) = next(events).await {
         if let SessionEvent::Item(item) = event {
             match item.kind {
                 ItemKind::Request(value) if value.resolution.is_none() => {
@@ -77,30 +93,28 @@ async fn native_stream_permission_queue_and_resume() {
             )
             .await
             .unwrap();
-        queue_replies.push(turn(&mut events).await);
+        queue_replies.push(turn(events).await);
         if !queue_replies[0]
             .text
             .iter()
             .any(|text| text.trim() == "QUEUE")
         {
-            queue_replies.push(turn(&mut events).await);
+            queue_replies.push(turn(events).await);
         }
     }
-    session.set_option("mode", "manual").await.unwrap();
-    session.set_option("model", "haiku").await.unwrap();
-    let id = session.native_id().to_owned();
-    session.detach().await;
-    print_trimmed(&session);
+    (request, queue_replies)
+}
 
+async fn verify_resume(agent: &ClaudeAgent, id: &str) -> Arc<dyn Session> {
     let (sink, _resume_events) = unbounded_channel();
-    let resumed = agent.attach(&id, None, sink).await.unwrap();
+    let resumed = agent.attach(id, None, sink).await.unwrap();
     resumed.set_option("model", "haiku").await.unwrap();
     let resume_log = resumed.wire_log().snapshot();
     let resume_spawn: Value = serde_json::from_str(&resume_log[0].text).unwrap();
     let resume_args = resume_spawn["args"].as_array().unwrap();
     assert_eq!(
         resume_args[resume_args.len() - 2..],
-        [json!("--resume"), json!(&id)]
+        [json!("--resume"), json!(id)]
     );
     assert!(
         resume_log
@@ -111,6 +125,17 @@ async fn native_stream_permission_queue_and_resume() {
     );
     resumed.detach().await;
     print_trimmed(&resumed);
+    resumed
+}
+
+async fn verify_conversation(
+    agent: &ClaudeAgent,
+    id: &str,
+    first: &Turn,
+    hook: bool,
+    request: Option<InteractionRequest>,
+    queue_replies: &[Turn],
+) {
     println!(
         "queue turns: {:?}",
         queue_replies
@@ -125,7 +150,7 @@ async fn native_stream_permission_queue_and_resume() {
         .find(|record| record.native_id == id)
         .unwrap();
     println!("native entrypoint: {:?}", record.origin);
-    let history = agent.read(&id, None).await.unwrap();
+    let history = agent.read(id, None).await.unwrap();
     println!(
         "first assistant message retained its ID: {}",
         first
@@ -146,7 +171,6 @@ async fn native_stream_permission_queue_and_resume() {
             .iter()
             .any(|turn| turn.text.iter().any(|text| text.trim() == "QUEUE"))
     );
-    assert_eq!(resumed.native_id(), id);
 }
 
 #[tokio::test]
@@ -179,18 +203,7 @@ async fn native_file_rewind() {
         )
         .await
         .unwrap();
-    let mut checkpoint = None;
-    while let Some(event) = next(&mut events).await {
-        match event {
-            SessionEvent::Closed { error } => panic!("Claude closed early: {error:?}"),
-            SessionEvent::Item(item) => match item.kind {
-                ItemKind::UserMessage { .. } => checkpoint = Some(item.id),
-                ItemKind::TurnEnd { .. } => break,
-                _ => {}
-            },
-            _ => {}
-        }
-    }
+    let checkpoint = rewind_checkpoint(&mut events).await;
     println!("native session: {}", session.native_id());
     assert!(probe.exists(), "Claude did not write the probe file");
     let checkpoint = checkpoint.expect("no user message id");
@@ -214,6 +227,22 @@ async fn native_file_rewind() {
     assert!(applied.can_rewind && applied.error.is_none());
     assert_eq!(applied.skipped_links, 0);
     assert!(!probe.exists(), "the rewind left the probe file in place");
+}
+
+async fn rewind_checkpoint(events: &mut UnboundedReceiver<SessionEvent>) -> Option<String> {
+    let mut checkpoint = None;
+    while let Some(event) = next(events).await {
+        match event {
+            SessionEvent::Closed { error } => panic!("Claude closed early: {error:?}"),
+            SessionEvent::Item(item) => match item.kind {
+                ItemKind::UserMessage { .. } => checkpoint = Some(item.id),
+                ItemKind::TurnEnd { .. } => break,
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    checkpoint
 }
 
 #[tokio::test]

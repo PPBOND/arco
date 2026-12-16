@@ -22,6 +22,16 @@ mod tests {
         history.receive(json!({"snapshot":"fixed","start":start,"loaded":start+PAGE,"complete":false,"commits":(start..start+PAGE).map(|n|json!({"id":n})).collect::<Vec<_>>(),"graph":[]}));
     }
     #[test]
+    fn empty_history_checks_for_the_first_commit_after_refresh() {
+        let mut log = History::default();
+        let lanes = Lanes::default();
+        log.begin(0, lanes);
+        log.receive(json!({"snapshot":"empty","start":0,"complete":true,"loaded":0,"commits":[]}));
+        assert!(log.wanted(lanes).is_none());
+        log.revalidate();
+        assert_eq!(log.wanted(lanes).unwrap().0, 0);
+    }
+    #[test]
     fn cache_retains_at_most_thirty_pages_and_refetches_evicted_positions() {
         let mut history = History::default();
         for start in (0..PAGE * 50).step_by(PAGE) {
@@ -222,6 +232,16 @@ impl History {
         if self.pending.is_some() || !self.error.is_empty() {
             return None;
         }
+        // An empty history has no visible row to trigger normal paging.
+        if self.complete
+            && self.loaded == 0
+            && self
+                .pages
+                .get(&0)
+                .is_none_or(|page| page.stamp != self.stamp)
+        {
+            return Some((0, Lanes::request(shown, self.widest)));
+        }
         let end = if self.complete {
             self.end.min(self.loaded)
         } else {
@@ -293,6 +313,10 @@ impl History {
                 lanes: request.lanes,
             },
         );
+        self.center_window()
+    }
+
+    fn center_window(&mut self) {
         let center = (self.first + self.end) / 2 / PAGE;
         while self.pages.len() > KEEP {
             let farthest = self

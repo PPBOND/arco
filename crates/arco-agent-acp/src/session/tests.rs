@@ -1,0 +1,194 @@
+use tokio::sync::mpsc;
+
+use super::*;
+
+fn autonomous_state() -> (State, mpsc::UnboundedReceiver<SessionEvent>) {
+    let (sink, events) = mpsc::unbounded_channel();
+    let state = State {
+        sink: Some(sink),
+        instance: 1,
+        timings: SettleTimings {
+            reply_closed: Duration::from_millis(20),
+            message_quiet: Duration::from_millis(60),
+            tool_quiet: Duration::from_millis(100),
+        },
+        ..State::default()
+    };
+    (state, events)
+}
+
+#[test]
+fn autonomous_settle_tracks_tools_and_usage_updates() {
+    let (mut state, mut events) = autonomous_state();
+    state.update_usage(&json!({ "used": 10, "size": 100 }));
+    assert!(state.turn.is_none());
+    assert!(matches!(events.try_recv().unwrap(), SessionEvent::Usage(_)));
+
+    state.start_autonomous_turn();
+    assert!(matches!(
+        events.try_recv().unwrap(),
+        SessionEvent::Status(ThreadStatus::Running)
+    ));
+
+    state.tool(
+        &json!({ "toolCallId": "c1", "title": "Search", "status": "in_progress" }),
+        true,
+        "antigravity",
+    );
+    assert_eq!(state.schedule_autonomous_settle(Some("tool_call")), None);
+
+    assert_tool_activity(&mut state);
+
+    AcpSession::finish_prompt(&mut state, StopReason::EndTurn);
+    assert!(state.turn.is_none());
+    let drained: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+    assert!(
+        !drained
+            .iter()
+            .any(|event| matches!(event, SessionEvent::TurnConfirmed { .. }))
+    );
+    assert!(drained.iter().any(|event| matches!(
+            event,
+            SessionEvent::Item(item) if matches!(&item.kind, ItemKind::AgentMessage { text, streaming: false } if text == "Final.")
+        )));
+    assert!(drained.iter().any(|event| matches!(
+            event,
+            SessionEvent::Item(item) if matches!(&item.kind, ItemKind::TurnEnd { stop_reason: StopReason::EndTurn, .. })
+        )));
+    assert!(matches!(
+        drained.last(),
+        Some(SessionEvent::Status(ThreadStatus::Idle))
+    ));
+}
+
+fn assert_tool_activity(state: &mut State) {
+    state.tool(
+        &json!({ "toolCallId": "c1", "status": "completed" }),
+        false,
+        "antigravity",
+    );
+    let first = state
+        .schedule_autonomous_settle(Some("tool_call_update"))
+        .unwrap();
+    assert_eq!(first.2, Duration::from_millis(100));
+
+    state.message(
+        Role::Agent,
+        &json!({ "content": { "type": "text", "text": "Done." } }),
+        "antigravity",
+    );
+    let second = state
+        .schedule_autonomous_settle(Some("agent_message_chunk"))
+        .unwrap();
+    assert_eq!(second.2, Duration::from_millis(60));
+    assert!(second.1 > first.1);
+
+    state.update_usage(&json!({ "used": 20, "size": 100 }));
+    let third = state
+        .schedule_autonomous_settle(Some("usage_update"))
+        .unwrap();
+    assert_eq!(third.2, Duration::from_millis(20));
+
+    // Mid-continuation tool after usage_update cancels reply_closed fast-settle.
+    state.tool(
+        &json!({ "toolCallId": "c2", "title": "Next", "status": "pending" }),
+        true,
+        "antigravity",
+    );
+    assert_eq!(state.schedule_autonomous_settle(Some("tool_call")), None);
+    assert!(!state.turn.as_ref().unwrap().reply_closed);
+
+    state.tool(
+        &json!({ "toolCallId": "c2", "status": "completed" }),
+        false,
+        "antigravity",
+    );
+    state.message(
+        Role::Agent,
+        &json!({ "content": { "type": "text", "text": "Final." } }),
+        "antigravity",
+    );
+    state.update_usage(&json!({ "used": 30, "size": 100 }));
+    let fourth = state
+        .schedule_autonomous_settle(Some("usage_update"))
+        .unwrap();
+    assert!(fourth.1 > third.1);
+}
+
+#[test]
+fn acp_shared_native_id_keeps_thought_and_answer_separate() {
+    let (mut state, mut events) = autonomous_state();
+    state.replay = Some(Replay::default());
+    for (role, text) in [
+        (Role::Thought, "Thinking"),
+        (Role::Agent, "First"),
+        (Role::Thought, " again"),
+        (Role::Agent, " answer"),
+    ] {
+        state.message(
+            role,
+            &json!({
+                "messageId": "dsh-message",
+                "content": {"type": "text", "text": text}
+            }),
+            "deepseek",
+        );
+    }
+    state.end_message();
+    let transcript = state.replay.take().unwrap().transcript;
+    assert_eq!(transcript.items.len(), 2);
+    let thought = &transcript.items[0];
+    let answer = &transcript.items[1];
+    assert_ne!(thought.id, answer.id);
+    assert!(
+        matches!(&thought.kind, ItemKind::Reasoning { text, streaming: false } if text == "Thinking again")
+    );
+    assert!(
+        matches!(&answer.kind, ItemKind::AgentMessage { text, streaming: false } if text == "First answer")
+    );
+    let emitted: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+    assert!(emitted.iter().any(|event| matches!(event,
+        SessionEvent::Item(item) if item == answer
+    )));
+}
+
+#[test]
+fn replay_mode_never_starts_autonomous_turn() {
+    let (mut state, _events) = autonomous_state();
+    state.replay = Some(Replay::default());
+    state.start_autonomous_turn();
+    assert!(state.turn.is_none());
+}
+
+#[test]
+fn late_terminal_tool_update_and_dangling_usage_settle_safely() {
+    let (mut state, _events) = autonomous_state();
+    state.start_autonomous_turn();
+    state.tool(
+        &json!({ "toolCallId": "done", "title": "Read", "status": "completed" }),
+        true,
+        "antigravity",
+    );
+    AcpSession::finish_prompt(&mut state, StopReason::EndTurn);
+    assert!(state.turn.is_none());
+    assert!(state.is_late_terminal_tool_update(&json!({
+        "toolCallId": "done",
+        "status": "completed"
+    })));
+    assert!(!state.is_late_terminal_tool_update(&json!({
+        "toolCallId": "new-tool",
+        "status": "completed"
+    })));
+
+    state.start_autonomous_turn();
+    state.tool(
+        &json!({ "toolCallId": "dangling", "title": "Run", "status": "in_progress" }),
+        true,
+        "antigravity",
+    );
+    assert_eq!(state.schedule_autonomous_settle(Some("tool_call")), None);
+    let fallback = state
+        .schedule_autonomous_settle(Some("usage_update"))
+        .unwrap();
+    assert_eq!(fallback.2, Duration::from_millis(100));
+}

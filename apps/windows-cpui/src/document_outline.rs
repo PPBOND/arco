@@ -148,16 +148,7 @@ pub(super) fn paragraph<I>(
     if runs.len() < 3 || !structure.path.is_empty() {
         return;
     }
-    let mut breaks = 0;
-    let mut tags = 0;
-    let mut at_start = true;
-    for r in runs.iter() {
-        if at_start && record(r).is_some() {
-            tags += 1;
-        }
-        at_start = r.text == "\n" && !r.code && !r.math && r.link.is_none();
-        breaks += usize::from(at_start);
-    }
+    let (breaks, tags) = paragraph_shape(runs);
     if breaks == 0 {
         return;
     }
@@ -171,15 +162,7 @@ pub(super) fn paragraph<I>(
     let mut table: Option<(usize, usize)> = None;
     let mut source = std::mem::take(runs).into_iter().peekable();
     while source.peek().is_some() {
-        let mut line = Vec::new();
-        let mut newline = None;
-        for r in source.by_ref() {
-            if r.text == "\n" && !r.code && !r.math && r.link.is_none() {
-                newline = Some(r);
-                break;
-            }
-            line.push(r);
-        }
+        let (mut line, newline) = take_line(&mut source);
         let label = line.first().and_then(record).filter(|_| tags >= 2);
         if label.is_none() {
             table = None;
@@ -202,47 +185,93 @@ pub(super) fn paragraph<I>(
             continue;
         }
         joined = false;
-        let (kind, offset) = label.unwrap();
-        let mut marker = Run {
-            text: line[0].text.drain(..offset).collect(),
-            annotation: true,
-            ..Default::default()
-        };
-        if kind == Kind::Table
-            && let Some(count) = columns(&line)
-        {
-            let first = table.is_none_or(|(_, width)| width != count);
-            let header = first
-                && marker
-                    .text
-                    .split_ascii_whitespace()
-                    .next()
-                    .is_some_and(|s| s.ends_with(".00") || !s.contains('.'));
-            let mut row = cells(line);
-            marker.text.truncate(marker.text.trim_end().len());
-            row.insert(0, vec![marker]);
-            let index = out.len();
-            out.push(structure.wrap(Block::Table(row.into(), header)));
-            if first {
-                tables.push((index..index + 1, vec![Alignment::None; count + 1]));
-                table = Some((tables.len() - 1, count));
-            } else if let Some((at, _)) = table {
-                tables[at].0.end = index + 1;
-            }
-            continue;
-        }
-        table = None;
-        let scale = if let Kind::Heading(level) = kind {
-            for span in &mut line {
-                span.heading = true;
-            }
-            crate::typography::heading_size(level)
-        } else {
-            size
-        };
-        line.insert(0, marker);
-        emit(line, scale, out, structure, false);
+        emit_record(
+            line,
+            label.unwrap(),
+            size,
+            out,
+            structure,
+            tables,
+            &mut table,
+        );
     }
+}
+
+fn paragraph_shape(runs: &[Run]) -> (usize, usize) {
+    let mut breaks = 0;
+    let mut tags = 0;
+    let mut at_start = true;
+    for r in runs.iter() {
+        if at_start && record(r).is_some() {
+            tags += 1;
+        }
+        at_start = r.text == "\n" && !r.code && !r.math && r.link.is_none();
+        breaks += usize::from(at_start);
+    }
+    (breaks, tags)
+}
+
+fn take_line(source: &mut impl Iterator<Item = Run>) -> (Vec<Run>, Option<Run>) {
+    let mut line = Vec::new();
+    let mut newline = None;
+    for r in source {
+        if r.text == "\n" && !r.code && !r.math && r.link.is_none() {
+            newline = Some(r);
+            break;
+        }
+        line.push(r);
+    }
+    (line, newline)
+}
+
+fn emit_record<I>(
+    mut line: Vec<Run>,
+    (kind, offset): (Kind, usize),
+    size: f32,
+    out: &mut Vec<Block<I>>,
+    structure: &mut Structure<'_>,
+    tables: &mut Vec<(Range<usize>, Vec<Alignment>)>,
+    table: &mut Option<(usize, usize)>,
+) {
+    let mut marker = Run {
+        text: line[0].text.drain(..offset).collect(),
+        annotation: true,
+        ..Default::default()
+    };
+    if kind == Kind::Table
+        && let Some(count) = columns(&line)
+    {
+        let first = table.is_none_or(|(_, width)| width != count);
+        let header = first
+            && marker
+                .text
+                .split_ascii_whitespace()
+                .next()
+                .is_some_and(|s| s.ends_with(".00") || !s.contains('.'));
+        let mut row = cells(line);
+        marker.text.truncate(marker.text.trim_end().len());
+        row.insert(0, vec![marker]);
+        let index = out.len();
+        out.push(structure.wrap(Block::Table(row.into(), header)));
+        if first {
+            tables.push((index..index + 1, vec![Alignment::None; count + 1]));
+            *table = Some((tables.len() - 1, count));
+        } else if let Some((at, _)) = table {
+            tables[*at].0.end = index + 1;
+        }
+        return;
+    }
+    *table = None;
+    let scale = if let Kind::Heading(level) = kind {
+        for span in &mut line {
+            span.heading = true;
+        }
+        crate::typography::heading_size(level)
+    } else {
+        size
+    };
+    line.insert(0, marker);
+    emit(line, scale, out, structure, false);
 }
 
 #[cfg(test)]

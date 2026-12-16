@@ -1,0 +1,231 @@
+use super::*;
+
+#[test]
+fn imports_only_present_local_coding_catalog_rows() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("catalog.db");
+    let catalog = Connection::open(&path).unwrap();
+    catalog
+        .execute_batch(
+            "CREATE TABLE local_thread_catalog(thread_id, display_title, source_created_at,
+             source_updated_at, cwd, host_id, source_kind, missing_candidate);
+             INSERT INTO local_thread_catalog VALUES
+                ('local','Local',1.0,2.0,'/project','local','cli',0),
+                ('local-web','Web',1.0,2.0,NULL,'local','chatgpt',0),
+                ('web','Web',1.0,2.0,NULL,'chatgpt','chatgpt',0),
+                ('remote','Remote',1.0,2.0,'/private/tmp/arco-probe','remote-control:mac','cli',0),
+                ('missing','Missing',1.0,2.0,NULL,'local','cli',1)",
+        )
+        .unwrap();
+    let mut files = HashMap::new();
+    read_catalog(&path, &mut files).unwrap();
+    assert_eq!(files.len(), 1);
+    let record = files["local"].record.as_ref().unwrap();
+    assert_eq!(record.source, ThreadSource::Desktop);
+    assert_eq!(record.cwd.as_deref(), Some(Path::new("/project")));
+    assert!(!record.resumable);
+}
+
+#[test]
+fn projection_spans_group_unindexed_turns_and_distinguish_homes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let roots = [tmp.path().join("a"), tmp.path().join("b")];
+    for root in &roots {
+        fs::create_dir(root).unwrap();
+        fs::write(root.join("thread_history_9.sqlite"), "older").unwrap();
+        let history = Connection::open(root.join("thread_history_10.sqlite")).unwrap();
+        history
+            .execute_batch(
+                "CREATE TABLE thread_history_projection_state(thread_id, next_rollout_ordinal);
+                     CREATE TABLE thread_turns(thread_id, started_at, completed_at);
+                     WITH RECURSIVE ids(i) AS (
+                        VALUES(1) UNION ALL SELECT i+1 FROM ids WHERE i<1024
+                     ) INSERT INTO thread_history_projection_state SELECT 'id-'||i, i FROM ids;
+                     INSERT INTO thread_turns SELECT thread_id, 10, 20
+                        FROM thread_history_projection_state;
+                     INSERT INTO thread_turns VALUES ('id-1', 5, 8), ('id-1', 25, NULL),
+                        ('orphan', 1, 2);
+                     INSERT INTO thread_history_projection_state VALUES ('empty', 5);",
+            )
+            .unwrap();
+    }
+    let first = super::super::super::inventory("codex", &roots).unwrap();
+    assert!(first.errors.is_empty());
+    assert_eq!(first.files.len(), 1024);
+    let record = first.files["id-1"].record.as_ref().unwrap();
+    assert_eq!(record.created_at, Some(5));
+    assert_eq!(record.updated_at, 25);
+    assert!(!first.files.contains_key("empty"));
+    assert!(!first.files.contains_key("orphan"));
+    let other = super::super::super::inventory("codex", &roots[1..]).unwrap();
+    assert_ne!(first.files["id-1"].mark, other.files["id-1"].mark);
+}
+
+#[test]
+fn codex_profile_does_not_follow_a_copied_rollout_path_into_another_home() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("profile");
+    fs::create_dir(&root).unwrap();
+    let id = "01a07c95-7d45-7983-a759-ad414c92947e";
+    let external = tmp
+        .path()
+        .join(format!("rollout-2026-09-07T00-00-00-{id}.jsonl"));
+    fs::write(
+        &external,
+        r#"{"type":"event_msg","payload":{"type":"user_message","message":"external"}}"#,
+    )
+    .unwrap();
+    let state = Connection::open(root.join("state_5.sqlite")).unwrap();
+    state
+        .execute_batch("CREATE TABLE threads(id, source, rollout_path)")
+        .unwrap();
+    state
+        .execute(
+            "INSERT INTO threads VALUES (?1, 'cli', ?2)",
+            (id, external.to_str().unwrap()),
+        )
+        .unwrap();
+    assert!(inventory(&root, true).unwrap().files[id].paths.is_empty());
+    assert!(fallback(&root, id, None, true).unwrap().is_none());
+    assert_eq!(
+        inventory(&root, false).unwrap().files[id].paths,
+        vec![external]
+    );
+}
+
+#[test]
+fn missing_state_rollout_is_a_cached_miss_until_the_next_inventory() {
+    let root = tempfile::tempdir().unwrap();
+    let id = "01a07c95-7d45-7983-a759-ad414c92947e";
+    let path = root
+        .path()
+        .join(format!("rollout-2026-09-07T00-00-00-{id}.jsonl"));
+    let state = Connection::open(root.path().join("state_5.sqlite")).unwrap();
+    state
+        .execute_batch("CREATE TABLE threads(id, source, rollout_path)")
+        .unwrap();
+    state
+        .execute(
+            "INSERT INTO threads VALUES (?1, 'cli', ?2)",
+            (id, path.to_str().unwrap()),
+        )
+        .unwrap();
+    let first = inventory(root.path(), false).unwrap();
+    assert!(first.files[id].paths.is_empty());
+    fs::write(
+        &path,
+        r#"{"type":"event_msg","payload":{"type":"user_message","message":"new"}}"#,
+    )
+    .unwrap();
+    assert!(
+        fallback(root.path(), id, Some(Vec::new()), false)
+            .unwrap()
+            .is_none()
+    );
+    let next = inventory(root.path(), false).unwrap();
+    assert_eq!(next.files[id].paths, vec![path]);
+    assert_ne!(first.files[id].mark, next.files[id].mark);
+    assert!(fallback(root.path(), id, None, false).unwrap().is_some());
+}
+
+#[test]
+fn cancelled_database_discovery_cannot_become_a_missing_profile() {
+    let root = tempfile::tempdir().unwrap();
+    let token = arco_agent_api::blocking::Cancellation::default();
+    token.scope(|| {
+        token.cancel();
+        assert!(databases(root.path()).is_err());
+        assert!(
+            ProjectionCache::default()
+                .find(root.path(), "missing", "test")
+                .is_err()
+        );
+    });
+}
+
+#[test]
+fn web_state_records_cannot_be_reintroduced_by_projections() {
+    let root = tempfile::tempdir().unwrap();
+    let state = Connection::open(root.path().join("state_1.sqlite")).unwrap();
+    state
+        .execute_batch(
+            "CREATE TABLE threads(id, source);
+             INSERT INTO threads VALUES ('local','cli'), ('web','chatgpt'), ('cloud','\"cloud\"');",
+        )
+        .unwrap();
+    let history = Connection::open(root.path().join("thread_history_1.sqlite")).unwrap();
+    history
+        .execute_batch(
+            "CREATE TABLE thread_history_projection_state(thread_id, next_rollout_ordinal);
+             INSERT INTO thread_history_projection_state VALUES ('web',1), ('projected',1);
+             CREATE TABLE thread_turns(thread_id, started_at, completed_at);
+             INSERT INTO thread_turns VALUES ('web',1,2), ('projected',1,2);",
+        )
+        .unwrap();
+    let result = inventory(root.path(), false).unwrap();
+    assert!(result.authoritative);
+    assert!(result.errors.is_empty());
+    assert_eq!(result.files.len(), 2);
+    assert!(result.files.contains_key("local"));
+    assert!(result.files.contains_key("projected"));
+}
+
+#[test]
+fn two_codex_homes_keep_their_own_threads_and_prefer_the_primary_on_a_collision() {
+    let tmp = tempfile::tempdir().unwrap();
+    let roots = [tmp.path().join("primary"), tmp.path().join("second")];
+    for (root, id) in roots.iter().zip(["one", "two"]) {
+        fs::create_dir(root).unwrap();
+        let conn = Connection::open(root.join("state_5.sqlite")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE threads(id TEXT PRIMARY KEY, source TEXT);
+                INSERT INTO threads VALUES ('duplicate','cli'), ('web','chatgpt');",
+        )
+        .unwrap();
+        conn.execute("INSERT INTO threads VALUES (?1, 'cli')", [id])
+            .unwrap();
+    }
+    let found = super::super::super::inventory("codex", &roots).unwrap();
+    assert!(found.authoritative);
+    assert_eq!(found.files.len(), 3);
+    assert_eq!(found.codex_sources.len(), 1);
+    assert_eq!(found.codex_sources["two"], 1);
+    assert_eq!(thread_home(&roots, "one").unwrap(), None);
+    assert_eq!(thread_home(&roots, "duplicate").unwrap(), None);
+    assert_eq!(thread_home(&roots, "two").unwrap(), Some(roots[1].clone()));
+    assert!(thread_home(&roots, "missing").is_err());
+    assert!(thread_home(&roots, "web").is_err());
+    fs::remove_file(roots[1].join("state_5.sqlite")).unwrap();
+    assert!(
+        !super::super::super::inventory("codex", &roots)
+            .unwrap()
+            .authoritative
+    );
+}
+
+#[test]
+fn bad_databases_do_not_hide_records_from_healthy_sources() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path();
+    fs::create_dir(path.join("sqlite")).unwrap();
+    for name in [
+        "state_1.sqlite",
+        "thread_history_1.sqlite",
+        "sqlite/codex.db",
+    ] {
+        fs::write(path.join(name), "corrupt").unwrap();
+    }
+    let catalog = Connection::open(path.join("sqlite/codex-dev.db")).unwrap();
+    catalog.execute_batch(
+            "CREATE TABLE local_thread_catalog(thread_id, display_title, source_created_at,
+             source_updated_at, cwd, host_id, source_kind, missing_candidate);
+             INSERT INTO local_thread_catalog VALUES ('healthy','Desktop',1.0,2.0,NULL,'local','cli',0)"
+        ).unwrap();
+    let result = inventory(path, false).unwrap();
+    assert_eq!(result.errors.len(), 3);
+    assert!(!result.authoritative);
+    assert_eq!(
+        result.files["healthy"].record.as_ref().unwrap().title,
+        "Desktop"
+    );
+}

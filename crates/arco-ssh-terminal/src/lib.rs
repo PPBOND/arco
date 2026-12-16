@@ -132,6 +132,14 @@ impl Session {
             input,
             on_output,
         };
+        Self::watch_process_exit(session, process, askpass)
+    }
+
+    fn watch_process_exit(
+        session: Session,
+        process: std::os::windows::io::OwnedHandle,
+        askpass: Option<Askpass>,
+    ) -> io::Result<Self> {
         let console = Arc::clone(&session.console);
         let job = Arc::clone(&session.job);
         let grid = Arc::clone(&session.screen);

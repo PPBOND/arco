@@ -84,6 +84,15 @@ pub fn fonts(prefs: &Value) -> FontSet {
     let mut fonts = FontSet::default();
     fonts.ui = names("fontSans");
     fonts.mono = names("fontMono");
+    load_fallback_fonts(&mut fonts);
+    fonts.cjk_language = prefs["language"]
+        .as_str()
+        .filter(|s| *s != "system")
+        .map(str::to_owned);
+    fonts
+}
+
+fn load_fallback_fonts(fonts: &mut cpui::FontSet) {
     fonts.ui.push(FontSpec::Bytes(INTER_REGULAR));
     #[cfg(windows)]
     let (mono, serif) = {
@@ -121,11 +130,6 @@ pub fn fonts(prefs: &Value) -> FontSet {
     );
     fonts.mono.extend(mono);
     fonts.add(FontStack::proportional(serif));
-    fonts.cjk_language = prefs["language"]
-        .as_str()
-        .filter(|s| *s != "system")
-        .map(str::to_owned);
-    fonts
 }
 
 pub fn product() -> &'static Value {
@@ -145,6 +149,10 @@ pub fn text(prefs: &Value, key: &str) -> String {
 }
 pub fn t(key: &'static str) -> &'static str {
     localized(key)
+}
+#[cfg(windows)]
+pub(crate) fn current_language() -> &'static str {
+    LANGUAGE.get()
 }
 /// Borrow a label using the language already resolved at the start of this frame.
 pub(crate) fn localized(key: &str) -> &str {
@@ -334,95 +342,6 @@ fn palette_theme(p: &Value, dark: bool) -> Theme {
     theme
 }
 
-pub fn svg_bitmap(source: &str, width: u32, height: u32) -> Option<Bitmap> {
-    if width == 0 || height == 0 || u64::from(width) * u64::from(height) > 16 * 1024 * 1024 {
-        return None;
-    }
-    let tree = resvg::usvg::Tree::from_str(source, &resvg::usvg::Options::default()).ok()?;
-    let mut pixels = resvg::tiny_skia::Pixmap::new(width, height)?;
-    let transform = resvg::tiny_skia::Transform::from_scale(
-        width as f32 / tree.size().width(),
-        height as f32 / tree.size().height(),
-    );
-    if source.contains("<image") {
-        // The Antigravity badge is a single PNG, optionally inside the sidebar's
-        // inset group. Keep usvg's sizing and the original bicubic sampling.
-        use resvg::{
-            tiny_skia as sk,
-            usvg::{ImageKind, Node},
-        };
-        let mut nodes = tree.root().children();
-        while let [Node::Group(group)] = nodes {
-            nodes = group.children();
-        }
-        let [Node::Image(image)] = nodes else {
-            return None;
-        };
-        let ImageKind::PNG(bytes) = image.kind() else {
-            return None;
-        };
-        let png = sk::Pixmap::decode_png(bytes).ok()?;
-        let paint = sk::Paint {
-            shader: sk::Pattern::new(
-                png.as_ref(),
-                sk::SpreadMode::Pad,
-                sk::FilterQuality::Bicubic,
-                1.,
-                sk::Transform::identity(),
-            ),
-            ..Default::default()
-        };
-        let rect = sk::Rect::from_xywh(0., 0., png.width() as f32, png.height() as f32)?;
-        pixels.fill_rect(
-            rect,
-            &paint,
-            transform.pre_concat(image.abs_transform()),
-            None,
-        );
-    } else {
-        resvg::render(&tree, transform, &mut pixels.as_mut());
-    }
-    Bitmap::from_rgba(width, height, straight_rgba(pixels))
-}
-
-pub(crate) fn straight_rgba(pixels: resvg::tiny_skia::Pixmap) -> Vec<u8> {
-    let mut data = pixels.take();
-    for pixel in data.as_chunks_mut::<4>().0 {
-        if let Some(alpha) = std::num::NonZeroU32::new(u32::from(pixel[3])) {
-            for channel in &mut pixel[..3] {
-                *channel = (u32::from(*channel) * 255 / alpha).min(255) as u8;
-            }
-        }
-    }
-    data
-}
-
-/// Draw the multicolor app mark without SVG tinting or per-frame PNG decoding.
-pub(crate) fn arco_mark(ui: &mut Ui<'_>, size: f32) {
-    thread_local! {
-        static MARK: Bitmap = Bitmap::from_png(APP_MARK).expect("bundled app icon");
-    }
-    MARK.with(|icon| {
-        ui.image(icon).size(size, size);
-    });
-}
-
-pub fn project_folder(ui: &mut Ui<'_>, size: f32) {
-    let icon = icon_color_at(ui, "project-folder", false, Color::hex(0), size);
-    ui.image(&icon).size(size, size);
-}
-
-pub fn icon(ui: &Ui<'_>, name: &str, agent: bool) -> Bitmap {
-    icon_color(ui, name, agent, ui.theme().muted_foreground)
-}
-pub fn icon_color(ui: &Ui<'_>, name: &str, agent: bool, color: Color) -> Bitmap {
-    icon_color_at(ui, name, agent, color, 20.)
-}
-pub fn icon_color_at(ui: &Ui<'_>, name: &str, agent: bool, color: Color, size: f32) -> Bitmap {
-    let kind = if agent { IconKind::Agent } else { IconKind::Ui };
-    cached_icon(ui, name, kind, color, size)
-}
-
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum IconKind {
     Ui,
@@ -431,184 +350,22 @@ enum IconKind {
     Settings,
 }
 
-/// Render each category tile once per scale with the same bundled glyphs
-/// and bitmap cache as the rest of the application.
-pub(crate) fn settings_icon(ui: &Ui<'_>, name: &str, tint: u32, size: f32) -> Bitmap {
-    cached_icon(ui, name, IconKind::Settings, Color::hex(tint), size)
-}
-
 // Keep a separate last bitmap for each footer icon. Streaming frames with both
 // visible should never alternate cache keys or allocate icon names.
 type FooterIcon = RefCell<Option<([u32; 5], Bitmap)>>;
 
-pub(crate) fn usage_icon(ui: &Ui<'_>) -> Bitmap {
-    thread_local! { static CHART: FooterIcon = const {RefCell::new(None)}; }
-    footer_icon(ui, &CHART, "usage-chart")
+type IconVariant = (u32, bool, IconKind, [u8; 4]);
+type IconKey = (String, IconVariant);
+const ICON_CAPACITY: usize = 128;
+#[derive(Default)]
+struct IconCache {
+    // A borrowed name on hits avoids allocating a String for each visible row.
+    names: HashMap<String, Vec<(IconVariant, Bitmap, u64)>>,
+    clock: u64,
+    len: usize,
 }
 
-pub(crate) fn speed_icon(ui: &Ui<'_>) -> Bitmap {
-    thread_local! { static SPEED: FooterIcon = const {RefCell::new(None)}; }
-    footer_icon(ui, &SPEED, "output-speed")
-}
-
-fn footer_icon(
-    ui: &Ui<'_>,
-    cache: &'static std::thread::LocalKey<FooterIcon>,
-    name: &str,
-) -> Bitmap {
-    let color = ui.theme().muted_foreground;
-    let key = [
-        color.r,
-        color.g,
-        color.b,
-        color.a,
-        ui.scale_factor() * ui.zoom(),
-    ]
-    .map(f32::to_bits);
-    cache.with_borrow_mut(|slot| {
-        if let Some((last, image)) = slot
-            && *last == key
-        {
-            return image.clone();
-        }
-        let image = icon_color_at(ui, name, false, color, 16.);
-        *slot = Some((key, image.clone()));
-        image
-    })
-}
-
-pub fn sidebar_agent_icon(ui: &Ui<'_>, name: &str) -> Bitmap {
-    cached_icon(
-        ui,
-        name,
-        IconKind::SidebarAgent,
-        ui.theme().muted_foreground,
-        16.,
-    )
-}
-
-fn settings_tile(source: &str, rgba: [u8; 4]) -> String {
-    let glyph = source.replace("currentColor", "white").replacen(
-        "<svg ",
-        r#"<svg x="3.5" y="3.5" width="17" height="17" "#,
-        1,
-    );
-    format!(
-        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
-        <linearGradient id="shine" x2="0" y2="1">
-        <stop stop-color="white" stop-opacity=".19"/>
-        <stop offset="1" stop-color="white" stop-opacity="0"/>
-        </linearGradient>
-        <rect width="24" height="24" rx="6" fill="#{:02x}{:02x}{:02x}"/>
-        <rect width="24" height="24" rx="6" fill="url(#shine)"/>
-        {glyph}</svg>"##,
-        rgba[0], rgba[1], rgba[2]
-    )
-}
-
-fn cached_icon(ui: &Ui<'_>, name: &str, kind: IconKind, color: Color, size: f32) -> Bitmap {
-    let name = if matches!(kind, IconKind::Agent | IconKind::SidebarAgent)
-        && arco_core::registry::is_codex_profile(name)
-    {
-        "codex"
-    } else {
-        name
-    };
-    type IconKey = (String, u32, bool, IconKind, [u8; 4]);
-    thread_local! {static CACHE: RefCell<HashMap<IconKey, Bitmap>> = RefCell::new(HashMap::new());}
-    let dark = ui.theme().is_dark();
-    let resolution = (size * ui.scale_factor() * ui.zoom()).ceil().max(size) as u32;
-    let rgba = [color.r, color.g, color.b, color.a].map(|v| (v.clamp(0., 1.) * 255.).round() as u8);
-    CACHE.with_borrow_mut(|cache| {
-        let key = (name.to_owned(), resolution, dark, kind, rgba);
-        if cache.len() >= 128 && !cache.contains_key(&key) {
-            cache.clear();
-        }
-        cache
-            .entry(key)
-            .or_insert_with(|| {
-                let source = if matches!(kind, IconKind::Agent | IconKind::SidebarAgent) {
-                    product()["agents"][name][if dark { "dark" } else { "light" }].as_str()
-                } else if name == "output-speed" {
-                    Some(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M4 19a10 10 0 1 1 16 0H4Z" stroke-linejoin="round"/><path d="M12 5v1.5M5.8 9l1.3.8M12 14l5-5"/><circle cx="12" cy="14" r="1" fill="currentColor"/></svg>"#)
-                } else if name == "usage-chart" {
-                    Some(r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 4v14a2 2 0 0 0 2 2h16M8 15v-4m5 4V4m5 11V8"/></svg>"#)
-                } else if name == "project-folder" {
-                    Some(include_str!("../assets/project-folder.svg"))
-                } else {
-                    product()["icons"][name].as_str()
-                };
-                let source = source.unwrap_or_else(|| product()["icons"]["bot"].as_str().unwrap());
-                let source = if kind == IconKind::Settings {
-                    settings_tile(source, rgba)
-                } else {
-                    source.replace(
-                        "currentColor",
-                        &format!(
-                            "#{:02x}{:02x}{:02x}{:02x}",
-                            rgba[0], rgba[1], rgba[2], rgba[3]
-                        ),
-                    )
-                };
-                // Keep the sidebar's 16 px slot so the 12 px mark does not shift the title.
-                let source = if kind == IconKind::SidebarAgent {
-                    let icon = source.replacen("<svg ", r#"<svg x="2" y="2" width="12" height="12" "#, 1);
-                    format!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">{icon}</svg>"#)
-                } else {
-                    source
-                };
-                svg_bitmap(&source, resolution, resolution).expect("bundled icon")
-            })
-            .clone()
-    })
-}
-
-/// The bundled icon name of a file's type: by its whole name, such as `Dockerfile`, else by its
-/// extension, else the plain file. On a light page an icon too pale for it is swapped for its
-/// darker twin.
-pub fn file_icon_name(path: &str, dark: bool) -> &'static str {
-    let icons = &product()["fileIcons"];
-    let file = path
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(path)
-        .to_lowercase();
-    let extension = file.rsplit_once('.').map(|(_, extension)| extension);
-    let name = icons["names"][file.as_str()]
-        .as_str()
-        .or_else(|| extension.and_then(|extension| icons["extensions"][extension].as_str()))
-        .or_else(|| icons["file"].as_str())
-        .unwrap_or("file");
-    if dark {
-        return name;
-    }
-    icons["light"][name].as_str().unwrap_or(name)
-}
-
-/// A file type's icon in its own colours, `size` pixels square with `gap` clear pixels after it,
-/// so it can sit in a line of text; each size is rendered once.
-pub fn file_icon(ui: &Ui<'_>, path: &str, size: f32, gap: f32) -> Option<Bitmap> {
-    type Key = (&'static str, u32, u32);
-    thread_local! {static CACHE: RefCell<HashMap<Key, Option<Bitmap>>> = RefCell::new(HashMap::new());}
-    let name = file_icon_name(path, ui.theme().is_dark());
-    let scale = ui.scale_factor() * ui.zoom();
-    let height = (size * scale).ceil().max(size) as u32;
-    let width = ((size + gap) * scale).ceil().max(size + gap) as u32;
-    CACHE.with_borrow_mut(|cache| {
-        cache
-            .entry((name, width, height))
-            .or_insert_with(|| {
-                let source = product()["fileIcons"]["icons"][name].as_str()?;
-                let icon = source.replacen("<svg ", &format!(r#"<svg width="{size}" height="{size}" "#), 1);
-                let line = format!(
-                    r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {} {size}">{icon}</svg>"#,
-                    size + gap
-                );
-                svg_bitmap(&line, width, height)
-            })
-            .clone()
-    })
-}
+thread_local! {static ICONS: RefCell<IconCache> = RefCell::new(IconCache::default());}
 
 /// Only the open menu materializes these icons. Keep the row target and the native
 /// keyboard, focus, dismissal and disabled semantics of a CPUI menu item.
@@ -679,128 +436,25 @@ pub fn tooltip_if_clipped(
 #[path = "font_probe_tests.rs"]
 mod font_probe_tests;
 
+#[path = "assets/tests.rs"]
 #[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn embedded_png_badge_keeps_sidebar_inset_and_theme_variants() {
-        for mode in ["light", "dark"] {
-            let source = product()["agents"]["antigravity"][mode].as_str().unwrap();
-            let inset = source.replacen("<svg ", r#"<svg x="2" y="2" width="12" height="12" "#, 1);
-            let inset = format!(
-                r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">{inset}</svg>"#
-            );
-            for size in [16, 20, 24, 32] {
-                let blank =
-                    Bitmap::from_rgba(size, size, vec![0; (size * size * 4) as usize]).unwrap();
-                let full = svg_bitmap(source, size, size).unwrap();
-                let sidebar = svg_bitmap(&inset, size, size).unwrap();
-                assert!(full != blank && sidebar != blank && full != sidebar);
-            }
-        }
-    }
+mod tests;
 
-    #[test]
-    fn framework_words_follow_the_app_language() {
-        let words = |language: &str| locale(&serde_json::json!({ "language": language }));
-        assert_eq!(words("zh").cancel, "取消");
-        assert_eq!(words("en").cancel, "Cancel");
-        assert_eq!(words("zh").cancel, "取消");
-        let german = words("de");
-        assert_eq!(german.cancel, "Abbrechen");
-        assert_eq!(german.no_results, "Keine Treffer");
-        assert_eq!(german.cut, cpui::Locale::en().cut);
-    }
-    #[cfg(windows)]
-    #[test]
-    fn default_windows_fonts_avoid_family_enumeration_and_keep_configured_fonts_first() {
-        let defaults = fonts(&serde_json::json!({}));
-        assert!(
-            defaults
-                .ui
-                .iter()
-                .chain(&defaults.mono)
-                .chain(defaults.stacks.iter().flat_map(|stack| &stack.fonts))
-                .all(|spec| !matches!(spec, FontSpec::Name(_) | FontSpec::Generic(_)))
-        );
-        assert_eq!(defaults.stacks.len(), 1);
-        let system = cpui::FontSystem::new(&defaults).unwrap();
-        for kind in [FontKind::Ui, FontKind::Mono, FontKind::Custom(0)] {
-            assert!(system.measure(cpui::Font::new(kind, 15.5), "中文消息与 Latin 123") > 0.);
-        }
-        let configured = fonts(&serde_json::json!({"fontSans":"Arial", "fontMono":"Consolas"}));
-        assert_eq!(configured.ui.first(), Some(&FontSpec::Name("Arial".into())));
-        assert_eq!(
-            configured.mono.first(),
-            Some(&FontSpec::Name("Consolas".into()))
-        );
-        assert!(
-            configured
-                .ui
-                .iter()
-                .any(|spec| matches!(spec, FontSpec::Bytes(_)))
-        );
-        assert!(
-            configured
-                .mono
-                .iter()
-                .any(|spec| matches!(spec, FontSpec::Path(_)))
-        );
-    }
-    #[test]
-    fn font_presets_and_numeric_bounds_match_the_original_reader() {
-        assert_eq!(chat_size(&serde_json::json!({"fontScale":"large"})), 15.5);
-        assert_eq!(chat_size(&serde_json::json!({"fontScale":"xlarge"})), 17.);
-        assert_eq!(
-            chat_size(&serde_json::json!({"fontScale":"xlarge","chatFontSize":15.5})),
-            15.5
-        );
-        assert_eq!(chat_size(&serde_json::json!({"chatFontSize":80})), 24.);
-        assert_eq!(chat_size(&serde_json::json!({"chatFontSize":2})), 11.);
-    }
-    #[test]
-    fn default_secondary_caption_and_icon_tokens_keep_stylesheet_defaults() {
-        let theme = product()["themes"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|t| t["id"] == "default")
-            .unwrap();
-        assert_eq!(
-            theme["dark"]["secondaryLabel"],
-            serde_json::json!([143, 143, 143, 255])
-        );
-        assert_eq!(theme["dark"]["iconMuted"], theme["dark"]["mutedForeground"]);
-        assert_eq!(
-            theme["light"]["secondaryLabel"],
-            theme["light"]["mutedForeground"]
-        );
-    }
-    #[test]
-    fn product_assets_cover_original_themes_and_icons() {
-        assert_eq!(product()["themes"].as_array().unwrap().len(), 10);
-        for theme in product()["themes"].as_array().unwrap() {
-            for mode in ["light", "dark"] {
-                assert_eq!(theme[mode]["background"].as_array().unwrap().len(), 4);
-            }
-        }
-        for icon in product()["icons"].as_object().unwrap().values() {
-            assert!(svg_bitmap(icon.as_str().unwrap(), 20, 20).is_some());
-        }
-        for agent in product()["agents"].as_object().unwrap().values() {
-            for mode in ["light", "dark"] {
-                assert!(
-                    svg_bitmap(
-                        &agent[mode]
-                            .as_str()
-                            .unwrap()
-                            .replace("currentColor", "#777777"),
-                        20,
-                        20
-                    )
-                    .is_some()
-                );
-            }
-        }
-    }
-}
+#[path = "assets/icons.rs"]
+mod icons;
+pub(crate) use icons::arco_mark;
+pub use icons::icon;
+pub use icons::project_folder;
+pub(crate) use icons::straight_rgba;
+pub use icons::svg_bitmap;
+
+pub use icons::icon_color_at;
+pub(crate) use icons::settings_icon;
+pub use icons::sidebar_agent_icon;
+pub(crate) use icons::speed_icon;
+pub(crate) use icons::usage_icon;
+pub(crate) use icons::warm_settings_icons;
+
+pub use icons::file_icon;
+#[cfg(test)]
+pub use icons::file_icon_name;

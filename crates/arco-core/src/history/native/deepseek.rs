@@ -263,29 +263,7 @@ fn parse(path: &Path, id: &str, items: bool) -> io::Result<(SessionRecord, Trans
     };
     let mut reader = BufReader::new(arco_agent_api::blocking::Reader(reader)).take(MAX_LOG + 1);
     let mut line = Vec::new();
-    let header = match row(&mut reader, &mut line, 256 * 1024)? {
-        Row::Event(header) => header,
-        _ => return Err(io::Error::other("Invalid DSH session header")),
-    };
-    if header["type"] != "session" || header["version"] != 4 || header["id"] != id {
-        arco_agent_api::drift::report(
-            "deepseek",
-            "DSH history header",
-            Some("unsupported or mismatched"),
-        );
-        return Err(io::Error::other(
-            "Unsupported or mismatched DSH session header",
-        ));
-    }
-    let mut record = blank(id.into(), path, id);
-    record.cwd = header["cwd"]
-        .as_str()
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute());
-    record.created_at = header["createdAt"].as_i64();
-    record.internal = matches!(header["origin"].as_str(), Some("subagent" | "job"));
-    record.resumable = record.cwd.is_some() && header["origin"] != "subagent";
-
+    let mut record = read_header(&mut reader, &mut line, path, id)?;
     let mut timeline = Timeline::default();
     let mut updated = None;
     let mut sequence = 0;
@@ -308,60 +286,7 @@ fn parse(path: &Path, id: &str, items: bool) -> io::Result<(SessionRecord, Trans
         let data = &row["data"];
         let ts = row["time"].as_i64().or_else(|| row["timestamp"].as_i64());
         updated = updated.max(ts);
-        match row["type"].as_str() {
-            Some("session/title") => {
-                if let Some(title) = data["title"]
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|title| !title.is_empty())
-                {
-                    record.title = title.into();
-                }
-            }
-            Some("user/message") if data["source"]["kind"] == "user" => {
-                let content: Vec<_> = data["content"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|part| match part["type"].as_str()? {
-                        "text" => Some(ContentBlock::Text {
-                            text: part["text"].as_str()?.into(),
-                        }),
-                        "image" => {
-                            let mime = part["attachment"]["mediaType"].as_str()?;
-                            if !matches!(
-                                mime,
-                                "image/png" | "image/jpeg" | "image/webp" | "image/gif"
-                            ) {
-                                return None;
-                            }
-                            Some(ContentBlock::Image {
-                                mime_type: mime.into(),
-                                data: None,
-                                uri: None,
-                            })
-                        }
-                        _ => None,
-                    })
-                    .collect();
-                if record.preview.is_none() {
-                    record.preview = text_parts(&data["content"], "text")
-                        .next()
-                        .map(|text| text.trim().chars().take(300).collect());
-                }
-                if items && !content.is_empty() {
-                    timeline.message(
-                        data,
-                        "user",
-                        ts,
-                        sequence,
-                        ItemKind::UserMessage { content },
-                    );
-                }
-            }
-            Some(kind) if items => timeline.event(kind, data, ts, sequence),
-            _ => {}
-        }
+        apply_row(&row, data, &mut record, &mut timeline, items, ts, sequence);
     }
     if items && (incomplete || reader.limit() == 0) {
         timeline
@@ -369,25 +294,47 @@ fn parse(path: &Path, id: &str, items: bool) -> io::Result<(SessionRecord, Trans
             .items
             .push(history_notice("Some DSH history could not be read."));
     }
-    if record.title == id
-        && let Some(preview) = &record.preview
-    {
-        record.title = preview
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .chars()
-            .take(80)
-            .collect();
-        if record.title.is_empty() {
-            record.title = id.into();
-        }
-    }
+    fallback_title(&mut record, id);
     if let Some(updated) = updated {
         record.updated_at = updated;
     }
     Ok((record, timeline.transcript))
 }
+
+fn read_header(
+    reader: &mut impl BufRead,
+    line: &mut Vec<u8>,
+    path: &Path,
+    id: &str,
+) -> io::Result<SessionRecord> {
+    let header = match row(reader, line, 256 * 1024)? {
+        Row::Event(header) => header,
+        _ => return Err(io::Error::other("Invalid DSH session header")),
+    };
+    if header["type"] != "session" || header["version"] != 4 || header["id"] != id {
+        arco_agent_api::drift::report(
+            "deepseek",
+            "DSH history header",
+            Some("unsupported or mismatched"),
+        );
+        return Err(io::Error::other(
+            "Unsupported or mismatched DSH session header",
+        ));
+    }
+    let mut record = blank(id.into(), path, id);
+    record.cwd = header["cwd"]
+        .as_str()
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute());
+    record.created_at = header["createdAt"].as_i64();
+    record.internal = matches!(header["origin"].as_str(), Some("subagent" | "job"));
+    record.resumable = record.cwd.is_some() && header["origin"] != "subagent";
+    Ok(record)
+}
+
+#[path = "deepseek/replay.rs"]
+mod replay;
+use replay::{apply_row, fallback_title};
 
 enum Row {
     Event(Value),
@@ -442,56 +389,10 @@ impl Timeline {
                     .map(|turn| (format!("replay:dsh:{turn}:{seq}"), ts))
             }
             "assistant/message" => {
-                let message = &data["message"];
-                let content = &message["content"];
-                let thought = text_parts(content, "reasoning").collect::<String>();
-                let answer = text_parts(content, "text").collect::<String>();
-                if !thought.is_empty() {
-                    self.message(
-                        message,
-                        "thought",
-                        ts,
-                        seq,
-                        ItemKind::Reasoning {
-                            text: thought,
-                            streaming: false,
-                        },
-                    );
-                }
-                if !answer.is_empty() {
-                    self.message(
-                        message,
-                        "agent",
-                        ts,
-                        seq,
-                        ItemKind::AgentMessage {
-                            text: answer,
-                            streaming: false,
-                        },
-                    );
-                }
+                self.record_message(data, ts, seq);
             }
             "tool/call" => {
-                if let (Some(id), Some(name)) = (data["callId"].as_str(), data["name"].as_str()) {
-                    self.push(
-                        format!("tool:{id}"),
-                        ts,
-                        ItemKind::ToolCall(ToolCall {
-                            call_id: id.into(),
-                            kind: ToolKind::Other,
-                            name: Some(name.into()),
-                            title: name.into(),
-                            status: ToolStatus::Pending,
-                            input: data["arguments"]
-                                .as_str()
-                                .and_then(|args| serde_json::from_str(args).ok()),
-                            output: None,
-                            content: Vec::new(),
-                            locations: Vec::new(),
-                            child_thread_ids: Vec::new(),
-                        }),
-                    );
-                }
+                self.record_tool(data, ts);
             }
             "tool/result" => {
                 let message = &data["message"];
@@ -512,19 +413,7 @@ impl Timeline {
             }
             "turn/end" => {
                 if let Some((turn, started)) = self.turn.take() {
-                    for item in self
-                        .transcript
-                        .items
-                        .iter_mut()
-                        .rev()
-                        .take_while(|item| item.turn_id.as_deref() == Some(&turn))
-                    {
-                        if let ItemKind::ToolCall(tool) = &mut item.kind
-                            && matches!(tool.status, ToolStatus::Pending | ToolStatus::InProgress)
-                        {
-                            tool.status = ToolStatus::Failed;
-                        }
-                    }
+                    self.fail_open_tools(&turn);
                     let duration = ts
                         .zip(started)
                         .and_then(|(end, start)| end.checked_sub(start)?.try_into().ok());
@@ -541,6 +430,76 @@ impl Timeline {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn record_message(&mut self, data: &Value, ts: Option<i64>, seq: usize) {
+        let message = &data["message"];
+        let content = &message["content"];
+        let thought = text_parts(content, "reasoning").collect::<String>();
+        let answer = text_parts(content, "text").collect::<String>();
+        if !thought.is_empty() {
+            self.message(
+                message,
+                "thought",
+                ts,
+                seq,
+                ItemKind::Reasoning {
+                    text: thought,
+                    streaming: false,
+                },
+            );
+        }
+        if !answer.is_empty() {
+            self.message(
+                message,
+                "agent",
+                ts,
+                seq,
+                ItemKind::AgentMessage {
+                    text: answer,
+                    streaming: false,
+                },
+            );
+        }
+    }
+
+    fn record_tool(&mut self, data: &Value, ts: Option<i64>) {
+        if let (Some(id), Some(name)) = (data["callId"].as_str(), data["name"].as_str()) {
+            self.push(
+                format!("tool:{id}"),
+                ts,
+                ItemKind::ToolCall(ToolCall {
+                    call_id: id.into(),
+                    kind: ToolKind::Other,
+                    name: Some(name.into()),
+                    title: name.into(),
+                    status: ToolStatus::Pending,
+                    input: data["arguments"]
+                        .as_str()
+                        .and_then(|args| serde_json::from_str(args).ok()),
+                    output: None,
+                    content: Vec::new(),
+                    locations: Vec::new(),
+                    child_thread_ids: Vec::new(),
+                }),
+            );
+        }
+    }
+
+    fn fail_open_tools(&mut self, turn: &str) {
+        for item in self
+            .transcript
+            .items
+            .iter_mut()
+            .rev()
+            .take_while(|item| item.turn_id.as_deref() == Some(turn))
+        {
+            if let ItemKind::ToolCall(tool) = &mut item.kind
+                && matches!(tool.status, ToolStatus::Pending | ToolStatus::InProgress)
+            {
+                tool.status = ToolStatus::Failed;
+            }
         }
     }
 

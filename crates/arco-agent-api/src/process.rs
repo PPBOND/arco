@@ -75,6 +75,23 @@ pub struct Process {
     before_first_prompt: OnceLock<HashSet<ProcessIdentity>>,
 }
 
+fn logged_args(args: &[OsString]) -> Vec<std::borrow::Cow<'_, str>> {
+    let mut hide = false;
+    args.iter()
+        .map(|arg| {
+            let text = arg.to_string_lossy();
+            let redact =
+                hide || text.starts_with("mcp_servers.") || text.starts_with("--mcp-config=");
+            hide = text == "--mcp-config";
+            if redact {
+                "<redacted MCP configuration>".into()
+            } else {
+                text
+            }
+        })
+        .collect()
+}
+
 impl Process {
     /// Launches a native executable. The caller must be on a Tokio runtime.
     /// Consume stdout concurrently, or drop its receiver to drain it to the log alone.
@@ -83,17 +100,32 @@ impl Process {
             RawDirection::Spawn,
             json!({
                 "program": spec.program.as_os_str().to_string_lossy(),
-                "args": spec.args.iter().map(|arg| arg.to_string_lossy()).collect::<Vec<_>>(),
+                "args": logged_args(&spec.args),
                 "cwd": spec.cwd.as_ref().map(|cwd| cwd.as_os_str().to_string_lossy()),
                 "env": spec.env.keys().map(|key| (key.to_string_lossy(), "<redacted>"))
                     .collect::<BTreeMap<_, _>>(),
             })
             .to_string(),
         );
+        Self::start_transport(spec, log, MAX_LINE, 128)
+    }
+
+    /// Probes never publish a transcript. Bound each line before allocating a
+    /// complete response and keep at most two unread messages in the channel.
+    pub fn spawn_probe(spec: SpawnSpec) -> io::Result<(Self, Stdout)> {
+        Self::start_transport(spec, Arc::new(WireLog::new(0)), PROBE_LINE, 2)
+    }
+
+    fn start_transport(
+        spec: SpawnSpec,
+        log: Arc<WireLog>,
+        line_limit: usize,
+        capacity: usize,
+    ) -> io::Result<(Self, Stdout)> {
         let child = platform::spawn(spec)?;
         let tree = Arc::new(child.tree);
         let (stdin, writes) = mpsc::channel(32);
-        let (stdout, lines) = mpsc::channel(128);
+        let (stdout, lines) = mpsc::channel(capacity);
         let (exit, exited) = watch::channel(None);
 
         tokio::spawn(write_lines(
@@ -107,7 +139,7 @@ impl Process {
             Some(stdout),
             Arc::clone(&log),
             RawDirection::Received,
-            MAX_LINE,
+            line_limit,
         ));
         let stderr = Arc::new(WireLog::new(16 * 1024));
         let tail = stderr.clone();
@@ -237,7 +269,15 @@ impl Process {
     /// Enqueues a line without its terminator and waits for the write to complete.
     /// Once enqueued, a write still runs if the waiting future is cancelled.
     pub async fn send_line(&self, line: impl Into<String>) -> io::Result<()> {
-        let text = line.into();
+        self.send_line_with_receipt(line.into(), || {}).await
+    }
+
+    /// Notify the caller when the writer owns the line, before waiting for the pipe.
+    pub(crate) async fn send_line_with_receipt(
+        &self,
+        text: String,
+        enqueued: impl FnOnce(),
+    ) -> io::Result<()> {
         if text.contains(['\r', '\n']) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -255,6 +295,7 @@ impl Process {
             .send(WriteLine { text, done })
             .await
             .map_err(|_| stdin_closed())?;
+        enqueued();
         drop(stdin);
         written.await.map_err(|_| stdin_closed())?
     }
@@ -348,6 +389,7 @@ async fn write_lines(
 }
 
 /// The longest stdout line kept, far above any image or tool result an agent sends in one message.
+const PROBE_LINE: usize = (2 << 20) + 1;
 const MAX_LINE: usize = 256 << 20;
 /// The longest stderr line kept. Progress output that never ends a line stays within this.
 const MAX_STDERR_LINE: usize = 1 << 20;
@@ -373,6 +415,17 @@ async fn read_lines(
             .as_ref()
             .is_ok_and(|&count| count == limit && bytes.last() != Some(&b'\n'))
         {
+            if limit == PROBE_LINE {
+                if let Some(sender) = stdout {
+                    let _ = sender
+                        .send(Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "MCP response too large",
+                        )))
+                        .await;
+                }
+                break;
+            }
             read = skip_line(&mut reader).await.map(|()| limit);
         }
         match read {
@@ -393,7 +446,9 @@ async fn read_lines(
         }
         let text = String::from_utf8_lossy(&bytes).into_owned();
         if let Some(sender) = &stdout {
-            log.record(direction, text.clone());
+            if limit != PROBE_LINE {
+                log.record(direction, text.clone());
+            }
             if sender.send(Ok(text)).await.is_err() {
                 stdout = None;
             }
@@ -482,6 +537,41 @@ fn redact_stderr_line(line: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mcp_launch_values_are_opaque_in_logs() {
+        let args = vec![
+            "app-server".into(),
+            "-c".into(),
+            "mcp_servers.demo={url='private'}".into(),
+            "--mcp-config".into(),
+            "private".into(),
+            "--verbose".into(),
+        ];
+        let logged = logged_args(&args);
+        assert!(!logged.join(" ").contains("private"));
+        assert_eq!(logged.last().unwrap(), "--verbose");
+    }
+
+    #[tokio::test]
+    async fn probe_rejects_excess_data_without_waiting_for_newline() {
+        let (mut writer, reader) = tokio::io::duplex(8192);
+        let (send, mut receive) = mpsc::channel(2);
+        tokio::spawn(read_lines(
+            reader,
+            Some(send),
+            Arc::new(WireLog::new(0)),
+            RawDirection::Received,
+            PROBE_LINE,
+        ));
+        writer.write_all(&vec![b'x'; PROBE_LINE]).await.unwrap();
+        let error = tokio::time::timeout(Duration::from_secs(2), receive.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
 
     #[tokio::test]
     async fn a_stalled_write_fails_and_drops_the_writes_behind_it() {

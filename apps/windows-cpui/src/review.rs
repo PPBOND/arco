@@ -1,4 +1,4 @@
-//! Review drafts use the same textual wire representation as the web composer.
+//! File and webpage comments share the composer and serialize as ordinary message text.
 use crate::assets;
 use arco_proto::rpc::{ReviewNote, ReviewSide};
 use serde::{Deserialize, Serialize};
@@ -6,32 +6,139 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct Draft {
-    #[serde(flatten)]
-    pub note: ReviewNote,
-    pub agent_path: String,
-    pub commit: Option<String>,
+#[serde(untagged)]
+pub(crate) enum Draft {
+    // Preserve the existing flattened file draft format on disk.
+    File {
+        #[serde(flatten)]
+        note: ReviewNote,
+        #[serde(rename = "agentPath")]
+        agent_path: String,
+        commit: Option<String>,
+    },
+    Web {
+        id: String,
+        page: String,
+        quote: WebQuote,
+        text: String,
+    },
 }
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum WebQuote {
+    Text(String),
+    Image(String),
+}
+
+impl WebQuote {
+    pub fn preview(&self) -> &str {
+        match self {
+            Self::Text(s) | Self::Image(s) => s,
+        }
+    }
+}
+
 impl Draft {
+    pub fn id(&self) -> &str {
+        match self {
+            Self::File { note, .. } => &note.id,
+            Self::Web { id, .. } => id,
+        }
+    }
+    pub fn text(&self) -> &str {
+        match self {
+            Self::File { note, .. } => &note.text,
+            Self::Web { text, .. } => text,
+        }
+    }
     pub fn label(&self, agent: bool) -> String {
-        let range = describe(&self.note);
-        let path = if agent {
-            &self.agent_path
-        } else {
-            &self.note.path
-        };
-        let commit = self
-            .commit
-            .as_ref()
-            .map(|id| format!(" @ {}", id.chars().take(7).collect::<String>()))
-            .unwrap_or_default();
-        format!("{path}:{range}{commit}")
+        match self {
+            Self::File {
+                note,
+                agent_path,
+                commit,
+            } => {
+                let range = describe(note);
+                let path = if agent { agent_path } else { &note.path };
+                let commit = commit
+                    .as_ref()
+                    .map(|id| format!(" @ {}", id.chars().take(7).collect::<String>()))
+                    .unwrap_or_default();
+                format!("{path}:{range}{commit}")
+            }
+            Self::Web { page, quote, .. } if agent => match quote {
+                WebQuote::Text(selection) => {
+                    format!("{page}\n> {}", selection.replace('\n', "\n> "))
+                }
+                WebQuote::Image(source) => format!("{page}\n> {source}"),
+            },
+            Self::Web { page, quote, .. } => {
+                let preview = quote
+                    .preview()
+                    .chars()
+                    .take(70)
+                    .collect::<String>()
+                    .replace(['\r', '\n'], " ");
+                format!("{preview} · {page}")
+            }
+        }
     }
     pub fn message(&self) -> String {
-        format!("{}\n{}", self.label(true), self.note.text)
+        format!("{}\n{}", self.label(true), self.text())
     }
 }
+
+pub(crate) enum Destination {
+    Reply {
+        focus: bool,
+        editing: bool,
+    },
+    File {
+        pending: bool,
+    },
+    Composer {
+        focus: bool,
+        image: bool,
+        editing: bool,
+    },
+}
+
+pub(crate) enum Edit {
+    Cancel,
+    Save,
+}
+/// Web selections and message replies share a non-modal layer in the main window.
+pub(crate) fn card<R>(
+    ui: &mut cpui::Ui<'_>,
+    anchor: cpui::Rect,
+    draw: impl FnOnce(&mut cpui::Ui<'_>) -> R,
+) -> (R, cpui::Rect) {
+    let mut theme = ui.theme();
+    #[cfg(windows)]
+    {
+        theme = crate::browser::chrome_theme(theme);
+    }
+    theme.font_size = 13.;
+    theme.radius = 8.;
+    let (result, response) = ui.with_theme(theme, |ui| {
+        ui.overlay(cpui::Place::Below(anchor))
+            .w(340)
+            .p(10)
+            .gap(10)
+            .bg(theme.surface)
+            .rounded(12)
+            .border(1, theme.border)
+            .shadow_md()
+            .children_with_response(draw)
+    });
+    let bounds = response.rect();
+    if bounds.w <= 0. || bounds.h <= 0. {
+        ui.request_repaint();
+    }
+    (result, bounds)
+}
+
 pub(crate) fn describe(note: &ReviewNote) -> String {
     let end = if note.start_line == note.end_line {
         String::new()
@@ -110,6 +217,74 @@ impl Marks {
     }
 }
 
+pub(crate) fn chip(
+    ui: &mut cpui::Ui<'_>,
+    page: &str,
+    quote: &str,
+    text: &str,
+) -> (cpui::Response, bool) {
+    let theme = ui.theme().with_accent(ui.theme().foreground);
+    let host = page
+        .split_once("://")
+        .map_or(page, |(_, rest)| rest.split('/').next().unwrap_or(rest));
+    let body = text.lines().next().unwrap_or_default();
+    let width = |ui: &mut cpui::Ui<'_>, s: &str, size: f32, max: f32| {
+        (ui.font_system().measure(cpui::Font::ui(size), s).ceil() + 2.).min(max)
+    };
+    let host_width = width(ui, host, 11., 86.);
+    let body_width = width(ui, body, 12.5, 205. - host_width);
+    ui.row()
+        .items_center()
+        .h(28)
+        .rounded(8)
+        .gap(3)
+        .pl(8)
+        .pr(2)
+        .bg(theme.foreground.alpha(0.045))
+        .border(1, theme.border.alpha(0.65))
+        .children(|ui| {
+            let chip = ui.action_row(text, None, |ui, response| {
+                let icon =
+                    assets::icon_color_at(ui, "message-square-text", false, theme.accent, 14.);
+                ui.row().gap(6).items_center().children(|ui| {
+                    ui.image(&icon).size(14, 14);
+                    ui.text(body)
+                        .text_size(12.5)
+                        .truncate()
+                        .w(body_width)
+                        .text_color(if response.hovered() {
+                            theme.accent
+                        } else {
+                            theme.foreground
+                        });
+                    ui.text(host)
+                        .text_size(11.)
+                        .muted()
+                        .truncate()
+                        .w(host_width);
+                });
+            });
+            ui.hover_card(&chip).side(cpui::Side::Top).children(|ui| {
+                ui.column().w(280).gap(6).children(|ui| {
+                    ui.text(page).text_sm().muted().truncate().w_fill();
+                    ui.text(quote).text_sm().w_fill().line_clamp(4);
+                    ui.separator();
+                    ui.text(text).font_medium().w_fill().line_clamp(4);
+                });
+            });
+            let close = assets::icon_color_at(ui, "x", false, theme.muted_foreground, 13.);
+            let remove = ui
+                .button(assets::t("common.close"))
+                .icon(&close)
+                .icon_only()
+                .small()
+                .ghost()
+                .tooltip(assets::t("common.close"))
+                .clicked();
+            (chip, remove)
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -146,6 +321,15 @@ mod tests {
         assert_eq!(path("/repo/", "src/file"), "/repo/src/file");
     }
     #[test]
+    fn original_file_drafts_remain_compatible_with_web_comments() {
+        let file = json!({"id":"first","snapshot":"snap","side":"source","path":"example.rs",
+            "startLine":1,"endLine":2,"text":"check","agentPath":"C:/example.rs","commit":null});
+        let draft: Draft = serde_json::from_value(file.clone()).unwrap();
+        assert_eq!(draft.message(), "C:/example.rs:1–2\ncheck");
+        assert_eq!(serde_json::to_value(draft).unwrap(), file);
+    }
+
+    #[test]
     fn review_only_send_preserves_newly_staged_notes_and_uses_original_owner() {
         let mut app = crate::Conversation::default();
         app.product.connected = true;
@@ -159,7 +343,7 @@ mod tests {
             ("chat".into(), "C:/repo".into(), Some("abcdef012345".into())),
             &note("first"),
         );
-        assert_eq!(app.product.reviews["chat"].len(), 1);
+        assert_eq!(app.product.composer.reviews["chat"].len(), 1);
         app.send_draft();
         let id = app.product.next;
         match &app.product.pending[&id] {
@@ -174,7 +358,7 @@ mod tests {
         app.selected = "other".into();
         app.drafts.insert("other".into(), "new draft".into());
         app.receive_reply(id, json!({}));
-        assert_eq!(app.product.reviews["chat"][0].note.id, "later");
+        assert_eq!(app.product.composer.reviews["chat"][0].id(), "later");
         assert_eq!(app.drafts["other"], "new draft");
     }
 }

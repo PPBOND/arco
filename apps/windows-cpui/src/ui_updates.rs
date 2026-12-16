@@ -12,7 +12,7 @@ fn history_phase(update: &crate::backend::Update) -> Option<(&'static str, usize
         return None;
     }
     let (kind, count) = match update {
-        crate::backend::Update::Opened(_, open) => ("history-open", open.items.len()),
+        crate::backend::Update::Opened(_, open) => ("history-open", open.count),
         crate::backend::Update::Earlier(_, page) => ("history-page", page.items.len()),
         _ => return None,
     };
@@ -28,7 +28,9 @@ impl Conversation {
         let Some(backend) = &mut self.backend else {
             return;
         };
-        if !backend.begin_drain(now()) {
+        // Posting publishes the entry before arming the wake. When idle,
+        // a producer racing this load will still wake the event loop.
+        if backend.updates_drained() || !backend.begin_drain(now()) {
             return;
         }
         let started = Instant::now();

@@ -48,6 +48,70 @@ The [history preparation pool](../apps/windows-cpui/src/history_load.rs) uses tw
 
 Keep raw samples and screenshots with the measured revision and scenario. Label offscreen frame timings, replay fixtures, core RPC samples and real window measurements separately. Repeat the affected cases and reuse prior evidence for unchanged paths.
 
+### Measure the native conversation
+
+Use the [release test executable](../apps/windows-cpui/README.md#native-tests)
+with a disposable profile, a fixed CPU affinity and tracing disabled.
+
+```powershell
+$env:ARCO_PERF_SIZES = "3000"
+& $testExe perf_open_and_switch --ignored --nocapture --test-threads=1
+& $testExe perf_scroll_cost --ignored --nocapture --test-threads=1
+& $testExe perf_five_threads --ignored --nocapture --test-threads=1
+& $testExe perf_reading_long_replies --ignored --nocapture --test-threads=1
+& $testExe perf_mention_context --ignored --nocapture --test-threads=1
+& $testExe perf_prepared_page_insert --ignored --nocapture --test-threads=1
+& $codexTestExe perf_reasoning_append --ignored --nocapture --test-threads=1
+```
+
+The five-thread test loads 250 items in each thread before rotating back
+through them once. Compare the number of cache hits as well as time to the
+first drawn tail. The long-reply test separates lines, outlines and tables.
+Compare frame time and build time separately from Markdown parsing.
+
+The last three tests compare algorithms in one release binary in both orders.
+The mention test repeats the Markdown context check on a 34 KiB draft
+with an unchanged prefix. It excludes the file search and suggestion menu.
+The page test inserts 200 prepared answers before 2,800 loaded ones. It
+excludes parsing, rendering and disk reads. The Codex test feeds 8-byte
+fragments to the old join and incremental append paths. It excludes network
+and inference time. All three check the result after timing.
+
+For cache checks, open a settled thread, page back past 600 items and switch
+away and back within 30 seconds. Check the newest 50 items, the retained
+anchor if it belongs to that page, and the cursor for the next older read.
+The aggregate cache still accepts at most 600 items, 4,096 rows and 8 MiB
+of estimated data. A changed snapshot or pending work can force a fresh read.
+
+For stream checks, queue a page followed by one text byte and verify there
+is no resync. Separately overflow the delta budget and verify one resync.
+The ordered JSON-RPC reader limits admission to 512 envelopes and 8 MiB of
+wire data. An oversized envelope occupies the byte budget alone. Codex
+dispatch pauses above the 4 MiB event estimate and resumes at 2 MiB while
+the core is listening. These estimates do not bound process memory.
+Adjacent text for the same item can share a delivery up to 32 fragments
+and 64 KiB. Control messages retain their position.
+
+The switch test starts at navigation, waits for the history worker's signal
+and records the completion of the first drawn frame containing the target
+tail. It excludes checking the label. The page is synthetic, so measure
+database reads and transport separately. External accessibility polling can
+add scheduler delays to this interval.
+
+The wheel test replays 120 events in each direction at two distances with a
+fixed frame clock. Compare thread cycles, frame counts, frame time and P95.
+The cycle counter covers the UI thread. Check process CPU separately to
+include workers. Set `ARCO_PERF_COMPARE_RAIL=1` for a diagnostic run without
+the right-hand tick marks. Leave it unset for the paired comparison.
+
+For a separate native-window diagnosis, enable `CPUI_TRACE=1`. Match
+`arco-ui: wheel` lines for the intended pane with the enclosing draw's
+`cpui: wheel` and `cpui: frame` records. Inspect pointer presence, hit,
+offset change, edge and top row. A clamped offset can result from reaching
+an edge. A changed damage region alone does not establish that text moved.
+CPUI's wheel total covers dispatch inside the app through drawing. It
+excludes display scanout and remote desktop encoding.
+
 ## Check browser history
 
 Run the browser history tests when changing pagination or streaming state in the web client.

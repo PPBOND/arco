@@ -8,15 +8,76 @@ use std::sync::{
 
 const QUEUED: usize = 4;
 
+/// Keep small first frames only for the displayed draft. A text edit never
+/// hashes, decodes or copies the original image. Queue one thumbnail at a time.
+#[derive(Default)]
+pub(crate) struct Thumbnails {
+    owner: String,
+    ready: Vec<Option<Bitmap>>,
+    pending: Option<Pending>,
+}
+
+impl Thumbnails {
+    pub(crate) fn invalidate(&mut self, key: &str) {
+        if self.owner == key {
+            self.ready.clear();
+            self.pending = None;
+        }
+    }
+
+    pub(crate) fn get(
+        &mut self,
+        ui: &mut cpui::Ui<'_>,
+        owner: &str,
+        index: usize,
+        mime: &str,
+        data: &str,
+    ) -> Option<Bitmap> {
+        if self.owner != owner {
+            *self = Self {
+                owner: owner.to_owned(),
+                ..Self::default()
+            };
+        }
+        if index == self.ready.len() && index < 32 {
+            if let Some(job) = &self.pending {
+                if let Poll::Ready(result) = job.take() {
+                    self.pending = None;
+                    self.ready.push(match result {
+                        Some(Decoded::Still(bitmap)) => Some(bitmap),
+                        _ => None,
+                    });
+                }
+            } else if data.len() > 32 * 1024 * 1024 || data.is_empty() {
+                self.ready.push(None);
+            } else {
+                let work = Work::Thumbnail {
+                    mime: mime.to_owned(),
+                    data: data.to_owned(),
+                };
+                match submit(work, ui.waker()) {
+                    Ok(pending) => self.pending = Some(pending),
+                    Err(Rejected::Busy(_)) => {
+                        ui.request_repaint_after(std::time::Duration::from_millis(60))
+                    }
+                    Err(Rejected::Stopped) => self.ready.push(None),
+                }
+            }
+        }
+        self.ready.get(index).cloned().flatten()
+    }
+}
+
 pub(super) enum Work {
     Decode { mime: String, data: String },
+    Thumbnail { mime: String, data: String },
     Advance(Box<AnimatedGif>),
 }
 
 impl Work {
     fn memory_usage(&self) -> usize {
         match self {
-            Self::Decode { data, .. } => data.capacity(),
+            Self::Decode { data, .. } | Self::Thumbnail { data, .. } => data.capacity(),
             Self::Advance(gif) => gif.memory_usage(),
         }
     }
@@ -153,6 +214,13 @@ pub(super) fn submit(work: Work, waker: Waker) -> Result<Pending, Rejected> {
 
 fn decode(work: Work) -> Option<Decoded> {
     match work {
+        Work::Thumbnail { mime, data } => {
+            let bitmap = match decode(Work::Decode { mime, data })? {
+                Decoded::Still(bitmap) => bitmap,
+                Decoded::Playing(gif) => gif.bitmap().clone(),
+            };
+            Some(Decoded::Still(bitmap.thumbnail(144)))
+        }
         Work::Decode { mime, data } => {
             let bytes = STANDARD.decode(data).ok()?;
             match mime.as_str() {

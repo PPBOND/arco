@@ -168,31 +168,7 @@ fn respond(request: InteractionRequest, yes: bool) -> io::Result<RequestResoluti
         eprintln!("{detail}");
     }
     match request.body {
-        RequestBody::Permission { options } => {
-            if yes
-                && let Some(option) = options
-                    .iter()
-                    .find(|option| option.kind == PermissionOptionKind::AllowOnce)
-            {
-                return Ok(RequestResolution::Selected {
-                    option_id: option.id.clone(),
-                });
-            }
-            for (index, option) in options.iter().enumerate() {
-                eprintln!("  {}. {}", index + 1, option.label);
-            }
-            loop {
-                let answer = input("Choose an option number (blank to cancel): ")?;
-                if answer.trim().is_empty() {
-                    return Ok(RequestResolution::Cancelled);
-                }
-                if let Some(option) = option_index(&answer).and_then(|index| options.get(index)) {
-                    return Ok(RequestResolution::Selected {
-                        option_id: option.id.clone(),
-                    });
-                }
-            }
-        }
+        RequestBody::Permission { options } => choose_permission(&options, yes),
         RequestBody::Questions { questions } => {
             let mut answers = BTreeMap::new();
             for question in questions {
@@ -228,6 +204,35 @@ fn respond(request: InteractionRequest, yes: bool) -> io::Result<RequestResoluti
                 answers.insert(question.id, answer);
             }
             Ok(RequestResolution::Answered { answers })
+        }
+    }
+}
+
+fn choose_permission(
+    options: &[arco_proto::PermissionOption],
+    yes: bool,
+) -> io::Result<RequestResolution> {
+    if yes
+        && let Some(option) = options
+            .iter()
+            .find(|option| option.kind == PermissionOptionKind::AllowOnce)
+    {
+        return Ok(RequestResolution::Selected {
+            option_id: option.id.clone(),
+        });
+    }
+    for (index, option) in options.iter().enumerate() {
+        eprintln!("  {}. {}", index + 1, option.label);
+    }
+    loop {
+        let answer = input("Choose an option number (blank to cancel): ")?;
+        if answer.trim().is_empty() {
+            return Ok(RequestResolution::Cancelled);
+        }
+        if let Some(option) = option_index(&answer).and_then(|index| options.get(index)) {
+            return Ok(RequestResolution::Selected {
+                option_id: option.id.clone(),
+            });
         }
     }
 }

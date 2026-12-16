@@ -1,0 +1,297 @@
+use super::*;
+
+pub(super) fn text_output(tool: &ToolCall) -> impl Iterator<Item = &str> {
+    tool.output
+        .as_ref()
+        .and_then(Value::as_str)
+        .into_iter()
+        .chain(tool.content.iter().filter_map(|content| match content {
+            ToolContent::Text { text } | ToolContent::Terminal { output: text, .. } => {
+                Some(text.as_str())
+            }
+            _ => None,
+        }))
+}
+
+pub(crate) fn output_ids(tool: &ToolCall, allow_bare: bool, ids: &mut Vec<String>) {
+    if let Some(output) = &tool.output {
+        collect_ids(output, false, allow_bare, ids);
+    }
+    for text in text_output(tool) {
+        text_ids(text, allow_bare, ids);
+    }
+}
+
+pub(crate) fn shell_reference(tool: &ToolCall) -> Option<&str> {
+    string(
+        tool.input.as_ref()?,
+        &["shell_id", "shellId", "bash_id", "task_id", "taskId"],
+    )
+    .filter(|id| valid_handle(id))
+}
+
+pub(crate) fn background_shell(tool: &ToolCall) -> Option<&str> {
+    tool.output
+        .as_ref()
+        .and_then(|output| string(output, &["shell_id", "shellId", "backgroundTaskId"]))
+        .filter(|id| valid_handle(id))
+        .or_else(|| {
+            text_output(tool).find_map(|text| {
+                text.trim()
+                    .strip_prefix("Command running in background with ID: ")
+                    .and_then(|suffix| suffix.trim_start().split(|ch| !id_character(ch)).next())
+            })
+        })
+        .filter(|id| valid_handle(id))
+}
+
+pub(super) fn valid_handle(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 128 && id.chars().all(id_character)
+}
+
+pub(super) fn string<'a>(value: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    keys.iter().find_map(|key| value[*key].as_str())
+}
+
+pub(super) fn collect_ids(value: &Value, keyed: bool, allow_bare: bool, ids: &mut Vec<String>) {
+    if arco_agent_api::blocking::cancelled() {
+        return;
+    }
+    match value {
+        Value::String(text) => {
+            if keyed {
+                push_id(text, ids);
+            } else {
+                text_ids(text, allow_bare, ids);
+            }
+        }
+        Value::Array(values) => {
+            for value in values {
+                collect_ids(value, keyed, allow_bare, ids);
+            }
+        }
+        Value::Object(values) => {
+            for (key, value) in values {
+                let key = key.replace('_', "").to_ascii_lowercase();
+                collect_ids(
+                    value,
+                    matches!(
+                        key.as_str(),
+                        "sessionid"
+                            | "conversationid"
+                            | "threadid"
+                            | "agentid"
+                            | "receiverthreadids"
+                            | "childthreadid"
+                            | "agentthreadid"
+                            | "spawnedagent"
+                    ),
+                    allow_bare,
+                    ids,
+                );
+            }
+        }
+        _ => {}
+    }
+}
+
+pub(super) fn text_ids(text: &str, allow_bare: bool, ids: &mut Vec<String>) {
+    for line in text.lines() {
+        if arco_agent_api::blocking::cancelled() {
+            return;
+        }
+        let trimmed = line.trim();
+        if trimmed.starts_with('{')
+            && trimmed.len() <= 256 * 1024
+            && let Ok(value) = serde_json::from_str::<Value>(trimmed)
+        {
+            collect_ids(&value, false, allow_bare, ids);
+            continue;
+        }
+        labelled_ids(line, ids);
+        if !allow_bare {
+            continue;
+        }
+        for word in line.split(|character| !id_character(character)) {
+            if word.len() == 36
+                && word.bytes().enumerate().all(|(index, byte)| {
+                    if matches!(index, 8 | 13 | 18 | 23) {
+                        byte == b'-'
+                    } else {
+                        byte.is_ascii_hexdigit()
+                    }
+                })
+            {
+                push_id(word, ids);
+            }
+        }
+    }
+}
+
+fn labelled_ids(line: &str, ids: &mut Vec<String>) {
+    let lower = line.to_ascii_lowercase();
+    for label in [
+        "session id:",
+        "session_id",
+        "conversation_id",
+        "thread_id",
+        "agentid:",
+        "agent id:",
+        "agent_id:",
+    ] {
+        for (offset, _) in lower.match_indices(label) {
+            if line[..offset].ends_with(id_character) {
+                continue;
+            }
+            let suffix = line[offset + label.len()..]
+                .trim_start_matches(['"', '\''])
+                .trim_start();
+            let candidate = if label.ends_with(':') {
+                suffix
+            } else if let Some(value) = suffix.strip_prefix([':', '=']) {
+                value
+            } else {
+                continue;
+            };
+            let candidate = candidate.trim_start().trim_start_matches(['"', '\'']);
+            let end = candidate
+                .find(|character: char| !id_character(character))
+                .unwrap_or(candidate.len());
+            push_id(&candidate[..end], ids);
+        }
+    }
+}
+
+pub(super) fn id_character(character: char) -> bool {
+    character.is_ascii_alphanumeric() || matches!(character, '-' | '_')
+}
+
+pub(super) fn push_id(candidate: &str, ids: &mut Vec<String>) {
+    if !candidate.is_empty() && candidate.len() <= 128 && candidate.chars().all(id_character) {
+        ids.push(candidate.to_ascii_lowercase());
+    }
+}
+
+pub(super) fn shell_words(command: &str) -> Vec<(String, bool)> {
+    let mut quote = None;
+    let mut literal = false;
+    let mut word = String::new();
+    let mut words = Vec::new();
+    let mut chars = command.chars().peekable();
+    while let Some(character) = chars.next() {
+        if matches!(character, '\\' | '`')
+            && chars
+                .peek()
+                .is_some_and(|next| next.is_whitespace() || matches!(next, '\'' | '"'))
+            && quote != Some('\'')
+        {
+            word.push(chars.next().unwrap());
+        } else if quote == Some(character) {
+            quote = None;
+        } else if quote.is_none() && matches!(character, '"' | '\'') {
+            quote = Some(character);
+            literal = true;
+        } else if quote.is_none() && (character.is_whitespace() || "|;&<>()".contains(character)) {
+            if !word.is_empty() {
+                words.push((std::mem::take(&mut word), literal));
+            }
+            literal = false;
+            if !character.is_whitespace() {
+                words.push((character.to_string(), false));
+            }
+        } else {
+            word.push(character);
+        }
+    }
+    if !word.is_empty() {
+        words.push((word, literal));
+    }
+    words
+}
+
+pub(super) fn invocations(command: &str) -> Vec<String> {
+    let words = shell_words(command);
+    let mut agents = Vec::new();
+    let mut executable = true;
+    for (index, (word, quoted)) in words.iter().enumerate() {
+        if !quoted && matches!(word.as_str(), "|" | ";" | "&" | "(") {
+            executable = true;
+            continue;
+        }
+        if !executable {
+            if *quoted
+                && index > 0
+                && matches!(
+                    words[index - 1].0.as_str(),
+                    "-c" | "-lc" | "-Command" | "/c"
+                )
+            {
+                agents.extend(invocations(word));
+            }
+            continue;
+        }
+        let name = word
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(word)
+            .to_ascii_lowercase();
+        let name = name
+            .trim_end_matches(".exe")
+            .trim_end_matches(".cmd")
+            .trim_end_matches(".ps1");
+        if name.contains('=')
+            || matches!(
+                name,
+                "env" | "command" | "time" | "timeout" | "nohup" | "uvx" | "npx"
+            )
+            || word.starts_with('-')
+            || word.chars().all(|character| character.is_ascii_digit())
+        {
+            continue;
+        }
+        executable = false;
+        command_targets(&words, index, name, &mut agents);
+    }
+    agents
+}
+
+fn command_targets(words: &[(String, bool)], index: usize, name: &str, agents: &mut Vec<String>) {
+    let args = words[index + 1..].iter().take_while(|(arg, quoted)| {
+        *quoted || !matches!(arg.as_str(), "|" | ";" | "&" | "<" | ">" | ")")
+    });
+    if name == "kiro-cli" {
+        let mut args = args.map(|(arg, _)| arg.as_str()).peekable();
+        if args.next() == Some("chat") {
+            while let Some(arg) = args.next() {
+                if arg == "--" {
+                    break;
+                }
+                if matches!(arg, "--no-interactive" | "--output-format=stream-json")
+                    || (arg == "--output-format" && args.peek() == Some(&"stream-json"))
+                {
+                    agents.push("kiro".into());
+                    break;
+                }
+            }
+        }
+        return;
+    }
+    let (agent, modes): (&str, &[&str]) = match name {
+        "codex" => ("codex", &["exec", "e"]),
+        "claude" => ("claude", &["-p", "--print"]),
+        "agy" => ("antigravity", &["-p", "--prompt"]),
+        "devin" => ("devin", &["-p", "--print", "--prompt"]),
+        _ => return,
+    };
+    if args.into_iter().any(|(arg, quoted)| {
+        !quoted
+            && modes.iter().any(|mode| {
+                arg == mode
+                    || arg
+                        .strip_prefix(mode)
+                        .is_some_and(|rest| rest.starts_with('='))
+            })
+    }) {
+        agents.push(agent.into());
+    }
+}

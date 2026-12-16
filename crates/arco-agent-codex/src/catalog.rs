@@ -26,7 +26,7 @@ pub(crate) struct Catalog {
 }
 
 /// The tier Codex documents as standard speed.
-const STANDARD_TIER: &str = "default";
+pub(crate) const STANDARD_TIER: &str = "default";
 
 impl Catalog {
     pub(crate) async fn load(app: &App, cwd: Option<&Path>) -> Result<Self> {
@@ -101,19 +101,19 @@ impl Catalog {
     }
 
     pub(crate) fn options(&self, selected: &BTreeMap<String, String>) -> Vec<ConfigOption> {
+        let mut options = self
+            .inference_options(selected)
+            .into_iter()
+            .chain(self.access_options(selected))
+            .filter(|entry| !entry.choices.is_empty())
+            .collect::<Vec<_>>();
+        arco_agent_api::normalize_option_danger(&mut options);
+        options
+    }
+
+    fn inference_options(&self, selected: &BTreeMap<String, String>) -> [ConfigOption; 3] {
         let model = self.model(selected);
-        let models = self.models.iter().filter_map(|model| {
-            let id = model_id(model)?;
-            let mut option = choice(
-                id,
-                model["displayName"].as_str().unwrap_or(id),
-                string(model, "description"),
-            );
-            if model["arcoManual"] == true {
-                option.group = Some("Manual".into());
-            }
-            Some(option)
-        });
+        let models = self.models.iter().filter_map(Self::model_choice);
         let efforts = model
             .into_iter()
             .flat_map(|entry| array(&entry["supportedReasoningEfforts"]))
@@ -122,68 +122,7 @@ impl Catalog {
                 Some(choice(id, id, string(entry, "description")))
             });
         let speeds = self.speeds(model);
-        let modes = self.modes.iter().filter_map(|entry| {
-            let id = entry["mode"].as_str()?;
-            Some(choice(id, entry["name"].as_str().unwrap_or(id), None))
-        });
-        let permissions: Vec<_> = self
-            .permissions
-            .iter()
-            .filter(|profile| profile["allowed"] != false)
-            .filter_map(|profile| {
-                let id = profile["id"].as_str()?;
-                let name = match id {
-                    ":read-only" => "Read only",
-                    ":workspace" => "Workspace",
-                    ":danger-full-access" => "Full access",
-                    other => profile["name"].as_str().unwrap_or(other),
-                };
-                let description = string(profile, "description")
-                    .or_else(|| sandbox_description(id.trim_start_matches(':')).map(str::to_owned));
-                Some(choice(id, name, description))
-            })
-            .collect();
-        let approvals: Vec<_> = match &self.approvals {
-            Some(allowed) => allowed.iter().filter_map(choice_id).collect(),
-            None => ["on-request", "never"]
-                .into_iter()
-                .chain(
-                    self.default_approval
-                        .as_deref()
-                        .filter(|value| !matches!(*value, "on-request" | "never")),
-                )
-                .map(str::to_owned)
-                .collect(),
-        };
-        let approvals = approvals.iter().map(|id| match id.as_str() {
-            "on-request" => choice(
-                id,
-                "On request",
-                Some("Ask for approval when needed".into()),
-            ),
-            "never" => choice(
-                id,
-                "Never ask",
-                Some("Run commands and edits without approval prompts".into()),
-            ),
-            value if value.starts_with('{') => choice(id, "Granular", None),
-            value => choice(id, value, None),
-        });
-        let sandboxes = self
-            .sandbox_modes()
-            .into_iter()
-            .filter(|_| permissions.is_empty())
-            .map(|id| {
-                let name = match id {
-                    "read-only" => "Read only",
-                    "workspace-write" => "Workspace",
-                    "danger-full-access" => "Full access",
-                    value => value,
-                };
-                choice(id, name, sandbox_description(id).map(str::to_owned))
-            })
-            .collect::<Vec<_>>();
-        let mut options: Vec<_> = [
+        [
             option(
                 "model",
                 "Model",
@@ -211,6 +150,80 @@ impl Catalog {
                     .or(Some(STANDARD_TIER)),
                 speeds.into_iter(),
             ),
+        ]
+    }
+    fn model_choice(model: &Value) -> Option<ConfigChoice> {
+        let id = model_id(model)?;
+        let mut option = choice(
+            id,
+            model["displayName"].as_str().unwrap_or(id),
+            string(model, "description"),
+        );
+        if model["arcoManual"] == true {
+            option.group = Some("Manual".into());
+        }
+        Some(option)
+    }
+    fn permission_choices(&self) -> Vec<ConfigChoice> {
+        self.permissions
+            .iter()
+            .filter(|profile| profile["allowed"] != false)
+            .filter_map(|profile| {
+                let id = profile["id"].as_str()?;
+                let name = match id {
+                    ":read-only" => "Read only",
+                    ":workspace" => "Workspace",
+                    ":danger-full-access" => "Full access",
+                    other => profile["name"].as_str().unwrap_or(other),
+                };
+                let description = string(profile, "description")
+                    .or_else(|| sandbox_description(id.trim_start_matches(':')).map(str::to_owned));
+                Some(choice(id, name, description))
+            })
+            .collect()
+    }
+    fn approval_choices(&self) -> impl Iterator<Item = ConfigChoice> {
+        let approvals: Vec<_> = match &self.approvals {
+            Some(allowed) => allowed.iter().filter_map(choice_id).collect(),
+            None => ["on-request", "never"]
+                .into_iter()
+                .chain(
+                    self.default_approval
+                        .as_deref()
+                        .filter(|value| !matches!(*value, "on-request" | "never")),
+                )
+                .map(str::to_owned)
+                .collect(),
+        };
+        approvals.into_iter().map(|id| match id.as_str() {
+            "on-request" => choice(
+                &id,
+                "On request",
+                Some("Ask for approval when needed".into()),
+            ),
+            "never" => choice(
+                &id,
+                "Never ask",
+                Some("Run commands and edits without approval prompts".into()),
+            ),
+            value if value.starts_with('{') => choice(&id, "Granular", None),
+            value => choice(&id, value, None),
+        })
+    }
+    fn access_options(&self, selected: &BTreeMap<String, String>) -> [ConfigOption; 4] {
+        let modes = self.modes.iter().filter_map(|entry| {
+            let id = entry["mode"].as_str()?;
+            Some(choice(id, entry["name"].as_str().unwrap_or(id), None))
+        });
+        let permissions = self.permission_choices();
+        let approvals = self.approval_choices();
+        let sandboxes = permissions
+            .is_empty()
+            .then(|| self.sandbox_modes())
+            .into_iter()
+            .flatten()
+            .map(Self::sandbox_choice);
+        [
             option(
                 "mode",
                 "Collaboration mode",
@@ -244,14 +257,18 @@ impl Catalog {
                 ConfigCategory::Mode,
                 selected,
                 self.default_sandbox.as_deref(),
-                sandboxes.into_iter(),
+                sandboxes,
             ),
         ]
-        .into_iter()
-        .filter(|entry| !entry.choices.is_empty())
-        .collect();
-        arco_agent_api::normalize_option_danger(&mut options);
-        options
+    }
+    fn sandbox_choice(id: &str) -> ConfigChoice {
+        let name = match id {
+            "read-only" => "Read only",
+            "workspace-write" => "Workspace",
+            "danger-full-access" => "Full access",
+            value => value,
+        };
+        choice(id, name, sandbox_description(id).map(str::to_owned))
     }
 
     /// Standard speed plus the service tiers the model offers, named as Codex names them. Empty when
@@ -501,104 +518,6 @@ fn launch_browser(url: &str) -> Result<()> {
     Ok(())
 }
 
+#[path = "catalog/tests.rs"]
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn manual_ids_cannot_override_native_models_or_claim_speed_tiers() {
-        let mut catalog = Catalog {
-            models: vec![json!({"id":"native","displayName":"Native"})],
-            ..Default::default()
-        };
-        catalog.add_manual(&[
-            "native".into(),
-            "other:model".into(),
-            "other:model".into(),
-            "bad model".into(),
-        ]);
-        assert_eq!(catalog.models.len(), 2);
-        assert_eq!(catalog.models[0]["displayName"], "Native");
-        assert!(catalog.speeds(Some(&catalog.models[1])).is_empty());
-        assert!(
-            catalog
-                .validate("model", "other:model", &BTreeMap::new())
-                .is_ok()
-        );
-    }
-
-    #[test]
-    fn service_tier_ids_remain_native_and_belong_to_the_effective_model() {
-        let catalog = Catalog {
-            models: vec![
-                json!({"model":"standard-model", "isDefault":true,
-                    "serviceTiers":[{"id":"priority","name":"Fast"}]}),
-                json!({"model":"fast-model", "serviceTiers":[
-                    {"id":"ultrafast","name":"Ultra fast","description":"Native tier"}]}),
-            ],
-            ..Default::default()
-        };
-        assert!(
-            catalog
-                .validate("serviceTier", "ultrafast", &BTreeMap::new())
-                .is_err()
-        );
-        let selected = BTreeMap::from([
-            ("model".into(), "fast-model".into()),
-            ("serviceTier".into(), "ultrafast".into()),
-        ]);
-        let options = catalog.options(&selected);
-        let speed = options
-            .iter()
-            .find(|option| option.id == "serviceTier")
-            .unwrap();
-        assert_eq!(speed.current_value, "ultrafast");
-        assert_eq!(
-            speed
-                .choices
-                .iter()
-                .map(|choice| choice.value.as_str())
-                .collect::<Vec<_>>(),
-            ["default", "ultrafast"]
-        );
-        assert_eq!(speed.choices[1].name, "Ultra fast");
-        assert_eq!(speed.choices[1].description.as_deref(), Some("Native tier"));
-        let (thread, turn) = catalog
-            .start_params(Path::new("scratch"), &selected)
-            .unwrap();
-        assert_eq!(thread["serviceTier"], "ultrafast");
-        assert!(thread.get("collaborationMode").is_none());
-        assert!(turn.get("collaborationMode").is_none());
-    }
-
-    #[test]
-    fn an_empty_current_tier_catalog_does_not_reintroduce_deprecated_tiers() {
-        let mut catalog = Catalog {
-            models: vec![json!({"model":"model", "isDefault":true, "serviceTiers":[],
-                "additionalSpeedTiers":["ultrafast"]})],
-            ..Default::default()
-        };
-        assert!(
-            catalog
-                .options(&BTreeMap::new())
-                .iter()
-                .all(|option| option.id != "serviceTier")
-        );
-        catalog.models[0]
-            .as_object_mut()
-            .unwrap()
-            .remove("serviceTiers");
-        assert!(
-            catalog
-                .validate("serviceTier", "ultrafast", &BTreeMap::new())
-                .is_ok()
-        );
-        catalog.speed_disabled = true;
-        assert!(
-            catalog
-                .options(&BTreeMap::new())
-                .iter()
-                .all(|option| option.id != "serviceTier")
-        );
-    }
-}
+mod tests;

@@ -143,7 +143,7 @@ fn finish_model_lookup(driver: &mut Driver<Page>) {
 
 fn opened(conversation: &Conversation, id: &str) -> ThreadOpenResult {
     ThreadOpenResult {
-        thread: conversation.catalog[conversation.product.catalog_ids[id]].clone(),
+        thread: conversation.catalog[conversation.product.catalogue.ids[id]].clone(),
         items: vec![],
         has_more: false,
         seq: 0,
@@ -152,6 +152,26 @@ fn opened(conversation: &Conversation, id: &str) -> ThreadOpenResult {
         usage: Default::default(),
         queue: vec![],
     }
+}
+
+#[test]
+fn opening_preview_is_bounded_and_belongs_to_the_target_only() {
+    let mut d = fixture(false, 740.);
+    let text = "New preview 中文";
+    let app = &mut d.app.conversation;
+    let mut thread = app.catalog[0].clone();
+    thread.id = app.selected.clone();
+    thread.preview = Some(text.into());
+    app.product.thread = Some(thread);
+    d.frame();
+    assert!(has_text(&d, text));
+    assert!(d.app.conversation.timeline.rows.is_empty());
+    d.app.conversation.product.thread.as_mut().unwrap().preview = Some("文".repeat(800));
+    d.frame();
+    assert!(has_text(&d, &"文".repeat(170)));
+    d.app.conversation.selected = "unrelated".into();
+    d.frame();
+    assert!(!has_text(&d, &"文".repeat(170)));
 }
 
 #[test]
@@ -329,120 +349,6 @@ fn disconnected_open_shows_the_specific_failure_without_an_endless_spinner() {
 }
 
 #[test]
-fn child_open_rejection_retry_and_late_replies_keep_their_own_epoch() {
-    let mut driver = fixture(true, 900.);
-    assert!(!progress(&driver).is_empty());
-    assert!(!has_button(&driver, "Retry"));
-    let old_epoch = driver.app.conversation.child.epoch;
-    let rejected = driver.app.conversation.product.next;
-    pump(
-        &mut driver,
-        [Update::Rejected(
-            rejected,
-            "timeout".into(),
-            "Child history timed out.".into(),
-        )],
-    );
-    assert!(has_text(&driver, "Child history timed out."));
-    assert!(progress(&driver).is_empty());
-    driver.click(Role::Button, "Retry");
-    driver.frame();
-    let epoch = driver.app.conversation.child.epoch;
-    assert!(epoch > old_epoch);
-    assert!(!has_text(&driver, "Child history timed out."));
-    assert!(!progress(&driver).is_empty());
-    let child = driver.app.conversation.child.id.clone();
-    let result = opened(&driver.app.conversation, &child);
-    driver.app.conversation.child_rejected(
-        old_epoch,
-        child::Read::Open,
-        "timeout",
-        "Obsolete child failure".into(),
-    );
-    driver.app.conversation.child_reply(
-        old_epoch,
-        child::Read::Open,
-        serde_json::to_value(&result).unwrap(),
-    );
-    driver.frame();
-    assert!(!has_text(&driver, "Obsolete child failure"));
-    assert!(!progress(&driver).is_empty());
-    let reply = driver.app.conversation.product.next;
-    pump(
-        &mut driver,
-        [Update::Reply(reply, serde_json::to_value(result).unwrap())],
-    );
-    assert!(progress(&driver).is_empty());
-    assert!(!has_button(&driver, "Retry"));
-    assert!(driver.app.conversation.open_error.is_none());
-    assert_eq!(driver.app.conversation.child.epoch, epoch);
-}
-
-#[test]
-fn a_partial_final_snapshot_keeps_the_unseen_bookmark_until_its_row_arrives() {
-    let mut driver = fixture(false, 900.);
-    let selected = driver.app.conversation.selected.clone();
-    driver
-        .app
-        .conversation
-        .bookmarks
-        .insert(selected.clone(), (63, 0, -4.));
-    driver.app.conversation.reopen();
-    let generation = driver.app.conversation.generation;
-    let mut result = opened(&driver.app.conversation, &driver.app.conversation.selected);
-    result.items = (0..64)
-        .map(|ordinal| arco_proto::Item {
-            id: format!("bookmark-{ordinal}"),
-            ordinal,
-            ts: None,
-            turn_id: None,
-            kind: arco_proto::ItemKind::AgentMessage {
-                text: if ordinal == 63 {
-                    "Restored bookmark target".into()
-                } else {
-                    format!("History row {ordinal}")
-                },
-                streaming: false,
-            },
-        })
-        .collect();
-    result.has_more = false;
-    driver
-        .app
-        .conversation
-        .update_model(Update::opened(generation, result));
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while driver.app.conversation.timeline.rows.is_empty() {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "history worker did not prepare the first frame"
-        );
-        // A clock that spends the whole budget on the first row keeps the snapshot partial.
-        let start = std::time::Instant::now();
-        let mut reads = 0;
-        driver
-            .app
-            .conversation
-            .poll_history_with_clock(cpui::Waker::new(|| {}), || {
-                reads += 1;
-                start + std::time::Duration::from_millis(if reads > 1 { 5 } else { 0 })
-            });
-        std::thread::sleep(std::time::Duration::from_millis(1));
-    }
-    assert!(driver.app.conversation.opening);
-    assert!(!driver.app.conversation.timeline.projection.contains(63));
-    driver.frame();
-    assert_eq!(driver.app.conversation.restore, Some((63, 0, -4.)));
-    driver.app.conversation.finish_history_for_test();
-    for _ in 0..6 {
-        driver.frame();
-    }
-    assert!(!driver.app.conversation.opening);
-    assert!(driver.app.conversation.restore.is_none());
-    assert!(has_text(&driver, "Restored bookmark target"));
-}
-
-#[test]
 fn latest_page_stays_at_the_end_and_older_history_waits_for_an_upward_scroll() {
     let mut driver = fixture(false, 900.);
     let mut result = opened(&driver.app.conversation, &driver.app.conversation.selected);
@@ -491,6 +397,14 @@ fn latest_page_stays_at_the_end_and_older_history_waits_for_an_upward_scroll() {
             }],
         },
     }];
+    reject_stale_page(driver, other_result, original)
+}
+
+fn reject_stale_page(
+    mut driver: crate::test_driver::Driver<crate::conversation_open_tests::Page>,
+    other_result: arco_proto::rpc::ThreadOpenResult,
+    original: String,
+) {
     let other_generation = driver.app.conversation.generation;
     pump(
         &mut driver,
@@ -581,6 +495,12 @@ fn a_running_turn_shows_progress_and_streams_its_thinking() {
     for _ in 0..3 {
         driver.frame();
     }
+    verify_streamed_progress(driver)
+}
+
+fn verify_streamed_progress(
+    mut driver: crate::test_driver::Driver<crate::conversation_open_tests::Page>,
+) {
     let shown = texts(&driver);
     eprintln!("after user: {shown:?}");
     assert!(
@@ -632,3 +552,6 @@ fn a_running_turn_shows_progress_and_streams_its_thinking() {
         "{shown:?}"
     );
 }
+
+#[path = "conversation_open_tests/children.rs"]
+mod children;

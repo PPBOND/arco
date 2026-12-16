@@ -1,0 +1,598 @@
+use super::*;
+
+#[async_trait]
+impl Agent for AcpAgent {
+    fn validate_takeover(
+        &self,
+        content: &[arco_proto::ContentBlock],
+        _cwd: &std::path::Path,
+        _images: bool,
+    ) -> arco_agent_api::Result<()> {
+        mapping::prompt(content, _cwd, _images).map(|_| ())
+    }
+
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn snapshot(&self) -> Option<AgentInfo> {
+        let spec = self.resolved_spec();
+        let installed = spec.is_ok();
+        let path = spec
+            .ok()
+            .map(|spec| spec.program.to_string_lossy().into_owned());
+        Some(AgentInfo {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            kind: AgentKind::Acp,
+            installed,
+            path,
+            version: self.version.get().cloned().flatten(),
+            auth: AgentAuth {
+                state: AuthState::Unknown,
+                methods: Vec::new(),
+                account: None,
+                provider: None,
+                endpoint: None,
+            },
+            capabilities: AgentCapabilities {
+                mid_turn_input: self.steering,
+                history_edit: self.history_edit_capabilities(),
+                ..AgentCapabilities::default()
+            },
+            error: (!installed)
+                .then(|| format!("ACP binary not found: {}", self.spec.program.display())),
+            rate_limits: Vec::new(),
+            rate_limits_updated_at: None,
+            rate_limits_source: None,
+            rate_limits_external: false,
+        })
+    }
+
+    async fn info(&self) -> AgentInfo {
+        let spec = self.resolved_spec();
+        let installed = spec.is_ok();
+        let path = spec
+            .as_ref()
+            .ok()
+            .map(|spec| spec.program.to_string_lossy().into_owned());
+        let version = self.installed_version(spec.as_ref().ok());
+        let probes = async {
+            let auth = match &spec {
+                Ok(spec) if self.id == "devin" => devin_auth_status(spec).await,
+                _ => (AuthState::Unknown, None),
+            };
+            let quota = async {
+                match (&self.quota, &spec) {
+                    (Some(reader), Ok(spec)) => reader.read(spec, QUOTA_MAX_AGE).await,
+                    _ => None,
+                }
+            };
+            let (runtime, quota) = tokio::join!(self.runtime(None), quota);
+            (auth, runtime, quota)
+        };
+        let (version, ((auth_state, account), runtime, quota)) = if self.id == "antigravity" {
+            let result = probes.await;
+            (version.await, result)
+        } else {
+            tokio::join!(version, probes)
+        };
+        let (rate_limits, rate_limits_updated_at) =
+            quota.map_or((Vec::new(), None), |(limits, at)| (limits, Some(at)));
+        let info = AgentInfo {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            kind: AgentKind::Acp,
+            installed,
+            path,
+            version,
+            auth: AgentAuth {
+                state: auth_state,
+                methods: Vec::new(),
+                account,
+                provider: None,
+                endpoint: None,
+            },
+            capabilities: AgentCapabilities::default(),
+            error: None,
+            rate_limits,
+            rate_limits_updated_at,
+            rate_limits_source: None,
+            rate_limits_external: false,
+        };
+        self.provider_info(runtime, info).await
+    }
+
+    async fn authenticate(&self, method_id: &str) -> Result<AuthenticateResult> {
+        self.runtime(None)
+            .await?
+            .connection
+            .authenticate(method_id)
+            .await?;
+        Ok(AuthenticateResult::default())
+    }
+
+    fn process_auth(&self) -> Option<AuthState> {
+        self.previous_method.as_ref()?;
+        self.connection
+            .lock()
+            .unwrap()
+            .upgrade()
+            .filter(|connection| connection.alive())
+            .map(|connection| connection.auth_state())
+    }
+
+    async fn recover_auth(&self) -> Result<bool> {
+        let Some(previous_method) = &self.previous_method else {
+            return Ok(false);
+        };
+        let Some(runtime) = self.runtime.lock().await.clone() else {
+            return Ok(false);
+        };
+        let needs_method = previous_method.lock().unwrap().is_none()
+            && runtime.connection.auth_state() == AuthState::Required;
+        let fallback = if needs_method
+            && runtime
+                .methods
+                .iter()
+                .any(|method| method.id == "devin-browser")
+        {
+            match self.resolved_spec() {
+                Ok(spec) if devin_auth_status(&spec).await.0 == AuthState::Ok => {
+                    Some("devin-browser")
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        runtime.connection.recover_auth(fallback).await
+    }
+
+    fn options_need_session(&self) -> bool {
+        true
+    }
+
+    async fn options(
+        &self,
+        cwd: Option<&Path>,
+        _selected: &BTreeMap<String, String>,
+    ) -> Result<AgentOptions> {
+        self.options_without_session(cwd).await
+    }
+
+    fn prepare_options_on_cache_miss(&self) -> bool {
+        self.id == "antigravity"
+    }
+
+    async fn warm_draft(
+        &self,
+        cwd: Option<&Path>,
+        _native_id: Option<&str>,
+        _options: &BTreeMap<String, String>,
+    ) -> Result<()> {
+        // session/new writes an empty database. Only negotiate the shared connection.
+        if self.id == "antigravity" && !self.runtime_running() {
+            self.runtime(cwd).await?;
+        }
+        Ok(())
+    }
+
+    async fn options_without_session(&self, cwd: Option<&Path>) -> Result<AgentOptions> {
+        if self.id != "kiro" {
+            return Ok(AgentOptions::default());
+        }
+        let cwd = self.cwd(cwd)?;
+        let runtime = self.runtime(Some(&cwd)).await?;
+        Ok(AgentOptions {
+            options: runtime
+                .permission_preset(&cwd, None)
+                .await?
+                .into_iter()
+                .collect(),
+            commands: Vec::new(),
+        })
+    }
+
+    async fn prepare_options(
+        &self,
+        cwd: Option<&Path>,
+        selected: &BTreeMap<String, String>,
+    ) -> Result<AgentOptions> {
+        let cwd = self.cwd(cwd)?;
+        let runtime = self.runtime(Some(&cwd)).await?;
+        let _lifecycle = runtime.connection.lifecycle.lock().await;
+        let previous = runtime.prepared.lock().unwrap().take();
+        let session = match previous {
+            Some((created, session)) if session.cwd == cwd && created.elapsed() < PREPARED_TTL => {
+                session
+            }
+            previous => {
+                if let Some((_, session)) = previous {
+                    runtime.discard_prepared(session).await;
+                }
+                let permissions = runtime.permission_preset(&cwd, None).await?;
+                self.new_session(&runtime, cwd, None, permissions.as_ref())
+                    .await?
+            }
+        };
+        let mut selected = selected.clone();
+        selected.remove(KIRO_PERMISSIONS);
+        let applied = apply_options(&session, &selected, true).await;
+        let options = session.options();
+        *runtime.prepared.lock().unwrap() = Some((Instant::now(), session));
+        applied?;
+        Ok(options)
+    }
+
+    async fn list(&self, cursor: Option<String>) -> Result<SessionPage> {
+        if cursor.is_none()
+            && let Ok(Some(page)) = self.list_without_runtime().await
+        {
+            for record in &page.sessions {
+                if let Some(cwd) = &record.cwd {
+                    self.remember(&record.native_id, cwd);
+                }
+            }
+            return Ok(page);
+        }
+        let runtime = self.runtime(None).await?;
+        self.list_on(&runtime, cursor).await
+    }
+
+    async fn list_without_runtime(&self) -> Result<Option<SessionPage>> {
+        if self.id == "devin" {
+            return devin_history::list(&self.spec).await;
+        }
+        Ok(None)
+    }
+
+    async fn read_without_runtime(&self, native_id: &str) -> Result<Option<Transcript>> {
+        if self.id == "devin" {
+            return devin_history::read(&self.spec, native_id).await;
+        }
+        Ok(None)
+    }
+
+    async fn read(&self, native_id: &str, cwd: Option<&Path>) -> Result<Transcript> {
+        let snapshot = self.read_without_runtime(native_id).await;
+        if let Ok(Some(transcript)) = snapshot {
+            return Ok(transcript);
+        }
+        let mut transcript = self.read_replay(native_id, cwd).await.map_err(|error| {
+            if let Err(snapshot_error) = snapshot {
+                return AgentError::new(
+                    error.code,
+                    format!("{}; local history: {snapshot_error}", error.message),
+                );
+            }
+            error
+        })?;
+        if self.id == "kiro" {
+            kiro_history::enrich_replay(&self.spec, native_id, &mut transcript).await;
+        }
+        Ok(transcript)
+    }
+
+    async fn start(&self, req: StartRequest, sink: EventSink) -> Result<Arc<dyn Session>> {
+        arco_agent_api::preparing_prompt();
+        let cwd = self.cwd(Some(&req.cwd))?;
+        let runtime = self.runtime(Some(&cwd)).await?;
+        mapping::prompt(&req.content, &cwd, runtime.capabilities.image)?;
+        let mut choices = req.options;
+        let permissions = runtime
+            .permission_preset(&cwd, choices.remove(KIRO_PERMISSIONS).as_deref())
+            .await?;
+        let uses_default_permissions = permissions
+            .as_ref()
+            .is_none_or(|option| option.current_value == KIRO_DEFAULT_PERMISSIONS);
+        let (session, reused) = {
+            let _lifecycle = runtime.connection.lifecycle.lock().await;
+            let previous = runtime.prepared.lock().unwrap().take();
+            match previous {
+                Some((created, session))
+                    if session.cwd == cwd
+                        && created.elapsed() < PREPARED_TTL
+                        && uses_default_permissions =>
+                {
+                    session.activate(&Value::Null, sink);
+                    (session, true)
+                }
+                previous => {
+                    if let Some((_, session)) = previous {
+                        runtime.discard_prepared(session).await;
+                    }
+                    (
+                        self.new_session(&runtime, cwd.clone(), Some(sink), permissions.as_ref())
+                            .await?,
+                        false,
+                    )
+                }
+            }
+        };
+        session.capture_initial_options();
+        self.remember(&session.id, &cwd);
+        Self::activate_session(session, choices, reused, runtime, req.content).await
+    }
+
+    async fn attach(
+        &self,
+        native_id: &str,
+        cwd: Option<&Path>,
+        sink: EventSink,
+    ) -> Result<Arc<dyn Session>> {
+        self.attach_with_options(native_id, cwd, BTreeMap::new(), sink)
+            .await
+    }
+
+    fn resume_option_at_launch(&self, id: &str) -> bool {
+        self.id == "kiro" && id == KIRO_PERMISSIONS
+    }
+
+    fn resume_option_requires_detach(&self, id: &str) -> bool {
+        self.resume_option_at_launch(id)
+    }
+
+    async fn attach_with_options(
+        &self,
+        native_id: &str,
+        cwd: Option<&Path>,
+        options: BTreeMap<String, String>,
+        sink: EventSink,
+    ) -> Result<Arc<dyn Session>> {
+        let runtime = self.runtime(cwd).await?;
+        let method = if runtime.capabilities.resume && !runtime.capabilities.kiro_presets {
+            "session/resume"
+        } else if runtime.capabilities.load {
+            "session/load"
+        } else {
+            return Err(AgentError::new(
+                ErrorCode::NotResumable,
+                "ACP agent cannot attach sessions",
+            ));
+        };
+        let cwd = self.stored_cwd(&runtime, native_id, cwd).await?;
+        let permissions = runtime
+            .permission_preset(&cwd, options.get(KIRO_PERMISSIONS).map(String::as_str))
+            .await?;
+        let _lifecycle = runtime.connection.lifecycle.lock().await;
+        let session = AcpSession::new(
+            Arc::clone(&runtime.connection),
+            native_id.to_owned(),
+            cwd.clone(),
+            &runtime.capabilities,
+            None,
+            false,
+        );
+        session.set_permission_preset(permissions.clone());
+        runtime.connection.register(native_id, &session)?;
+        let live = Arc::downgrade(&session);
+        let reply = runtime
+            .connection
+            .call_ordered(
+                method,
+                with_permissions(session_params(native_id, &cwd), permissions.as_ref()),
+                move |reply| {
+                    if let (Ok(value), Some(session)) = (reply, live.upgrade()) {
+                        session.activate(value, sink);
+                    }
+                },
+            )
+            .await;
+        runtime.connection.observe_auth(method, &reply);
+        if let Err(error) = reply {
+            runtime.connection.unregister(native_id);
+            return Err(session_error(error, &self.id, native_id));
+        }
+        self.remember(native_id, &cwd);
+        Ok(session)
+    }
+
+    async fn fork(
+        &self,
+        native_id: &str,
+        cwd: Option<&Path>,
+        turn_id: Option<&str>,
+        sink: EventSink,
+    ) -> Result<Arc<dyn Session>> {
+        if turn_id.is_some() {
+            return Err(AgentError::new(
+                ErrorCode::BadRequest,
+                "This ACP agent only supports forking the whole session",
+            ));
+        }
+        let runtime = self.runtime(cwd).await?;
+        if !runtime.capabilities.fork {
+            return Err(AgentError::new(
+                ErrorCode::NotResumable,
+                "ACP agent does not support native session forking",
+            ));
+        }
+        let cwd = self.stored_cwd(&runtime, native_id, cwd).await?;
+        let _lifecycle = runtime.connection.lifecycle.lock().await;
+        let _capture = runtime.connection.capture_new();
+        let result = runtime
+            .call("session/fork", session_params(native_id, &cwd))
+            .await?;
+        let id = string(&result, "sessionId").ok_or_else(|| {
+            AgentError::new(ErrorCode::Internal, "ACP session/fork omitted sessionId")
+        })?;
+        let session = AcpSession::new(
+            Arc::clone(&runtime.connection),
+            id.clone(),
+            cwd.clone(),
+            &runtime.capabilities,
+            Some(sink),
+            false,
+        );
+        session.initialize(&result);
+        runtime.connection.register(&id, &session)?;
+        session.capture_initial_options();
+        self.remember(&id, &cwd);
+        Ok(session)
+    }
+
+    async fn shutdown(&self) {
+        let mut current = self.runtime.lock().await;
+        if let Some(runtime) = current.take() {
+            let prepared = runtime.prepared.lock().unwrap().take();
+            if let Some((_, session)) = prepared {
+                let _ =
+                    tokio::time::timeout(Duration::from_secs(2), runtime.discard_prepared(session))
+                        .await;
+            }
+            runtime.connection.stop().await;
+        }
+    }
+
+    async fn maintain(&self) {
+        let runtime = self.runtime.lock().await.clone();
+        if let Some(runtime) = runtime {
+            let _lifecycle = runtime.connection.lifecycle.lock().await;
+            if let Some(session) = runtime.take_expired_prepared() {
+                let _ =
+                    tokio::time::timeout(Duration::from_secs(2), runtime.discard_prepared(session))
+                        .await;
+            }
+        }
+    }
+
+    fn runtime_running(&self) -> bool {
+        self.connection
+            .lock()
+            .unwrap()
+            .upgrade()
+            .is_some_and(|connection| connection.alive())
+    }
+
+    fn session_watch(&self) -> Option<SessionWatch> {
+        match self.id.as_str() {
+            "kiro" => Some(SessionWatch {
+                paths: vec![kiro_history::sessions_root(&self.spec)?],
+                relevant: |name| name == "session.json",
+            }),
+            "devin" => Some(SessionWatch {
+                paths: vec![devin_history::store_path(&self.spec)?.parent()?.to_owned()],
+                relevant: |name| name.starts_with("sessions.db"),
+            }),
+            _ => None,
+        }
+    }
+}
+
+impl AcpAgent {
+    // Other ACP implementations may report the adapter version instead of the CLI.
+    async fn installed_version(&self, spec: Option<&SpawnSpec>) -> Option<String> {
+        let spec = spec?;
+        self.version
+            .get_or_init(|| version(spec.clone()))
+            .await
+            .clone()
+    }
+}
+
+impl AcpAgent {
+    async fn activate_session(
+        session: Arc<crate::session::AcpSession>,
+        choices: std::collections::BTreeMap<String, String>,
+        reused: bool,
+        runtime: Arc<Runtime>,
+        content: Vec<arco_proto::ContentBlock>,
+    ) -> Result<Arc<dyn Session>> {
+        let applied = apply_options(&session, &choices, reused)
+            .await
+            .and_then(|()| {
+                let current = session.options().options;
+                if let Some((id, value)) = choices.iter().find(|(id, value)| {
+                    !current
+                        .iter()
+                        .any(|option| option.id == **id && option.current_value == **value)
+                }) {
+                    return Err(AgentError::new(
+                        ErrorCode::BadRequest,
+                        format!("The agent did not apply {id}={value}. Load the available options and try again"),
+                    ));
+                }
+                Ok(())
+            });
+        match applied {
+            Ok(()) => {}
+            Err(error) => {
+                // Prompt has not been sent yet; clean up the empty native session when supported.
+                let _lifecycle = runtime.connection.lifecycle.lock().await;
+                runtime.discard_prepared(session).await;
+                return Err(error);
+            }
+        }
+        if let Err(error) = arco_agent_api::verify_reviewed_access(session.as_ref()) {
+            session.detach().await;
+            return Err(error);
+        }
+        if let Err(error) = session.send(content).await {
+            session.detach().await;
+            return Err(error);
+        }
+        Ok(session)
+    }
+}
+
+impl AcpAgent {
+    async fn provider_info(&self, runtime: Result<Arc<Runtime>>, mut info: AgentInfo) -> AgentInfo {
+        match runtime {
+            Ok(runtime) => {
+                let caps = &runtime.capabilities;
+                info.capabilities = AgentCapabilities {
+                    image_input: caps.image,
+                    mid_turn_input: caps.steering || caps.kiro_steering,
+                    resume: caps.load || caps.resume,
+                    list_sessions: caps.list,
+                    fork: arco_proto::ForkCapabilities {
+                        whole: caps.fork,
+                        at_turn: false,
+                    },
+                    history_edit: self.history_edit_capabilities(),
+                    side_question: false,
+                    mention_targets: false,
+                };
+                info.auth.methods.clone_from(&runtime.methods);
+                if self.id != "devin"
+                    && caps.list
+                    && runtime.connection.auth_state() == AuthState::Unknown
+                {
+                    runtime
+                        .auth_probe
+                        .get_or_init(|| async {
+                            let result = tokio::time::timeout(
+                                Duration::from_secs(5),
+                                runtime.connection.call("session/list", json!({})),
+                            )
+                            .await;
+                            if let Ok(reply) = result {
+                                runtime.connection.observe_auth("session/list", &reply);
+                            }
+                        })
+                        .await;
+                }
+                let process_auth = runtime.connection.auth_state();
+                if process_auth != AuthState::Unknown {
+                    info.auth.state = process_auth;
+                }
+            }
+            Err(error) => info.error = Some(error.message),
+        }
+        info
+    }
+}
+
+pub(super) fn session_params(id: &str, cwd: &Path) -> Value {
+    json!({ "sessionId": id, "cwd": cwd, "mcpServers": [] })
+}
+
+pub(super) fn with_permissions(mut params: Value, permissions: Option<&ConfigOption>) -> Value {
+    if let Some(option) =
+        permissions.filter(|option| option.current_value != KIRO_DEFAULT_PERMISSIONS)
+    {
+        params["_meta"] = json!({ "kiro": { "policyPreset": [option.current_value] } });
+    }
+    params
+}

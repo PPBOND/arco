@@ -12,6 +12,27 @@ Host-only actions (adding or removing projects, changing settings, running agent
 - **Background host:** in the desktop app, under **Settings → General**, enable **Keep running when the window closes** so closing the window keeps the core online for paired devices, and **Start at sign-in** to have Arco waiting in the tray after the computer starts. Use **Quit** in the tray or menu bar to shut down.
 - **Resume at launch:** remote access starts turned off. Turn on **Resume remote access at launch** under Settings → Remote access to have Arco restart it the same way when it was on as Arco last quit. Right after sign-in Arco retries for about a minute while Tailscale or Wi-Fi comes up; if it still fails, the reason appears under the switch. Stopping remote access yourself means it stays off next time.
 
+## Relay
+
+Use the [standalone relay](https://github.com/PPBOND/arco-relay) and matching v2 clients. The host, native controllers and WebAssembly client must be updated together. V2 uses the `arco.relay.v2` WebSocket subprotocol and `/v2/` routes. Invitations still begin with `ARCO1.`. The invitation format does not select the transport protocol.
+
+On the Windows computer running the agents, open **Settings → Remote access** or choose **Add device** in the sidebar and allow access to this computer. Ask your relay administrator for the address and access key over a secure channel. If you operate the relay, see [server setup](https://github.com/PPBOND/arco-relay#build-and-configure).
+
+1. Enter the **Relay address**, for example `relay.example.org:50000`. Arco uses HTTPS automatically. You can also enter `https://relay.example.org:50000`.
+2. Paste the full Arco **Access key** and choose **Connect**. Keep the key on the host. Give other devices only the temporary invitation described below.
+
+Arco remembers this relay after you stop access. Choose **Connect** to use it again. To rotate the key, choose **Change…** beside **Access key**. Existing paired devices can reconnect to the same address. If you change the address, provide the key for the new relay and pair devices again. Arco never forwards a saved key to a different address.
+
+When the host shows **Connected**, choose **Add device**. The QR code and countdown appear in place. Use one of these methods on the device you are adding.
+
+- **Phone** — Open Arco and scan the QR code inside the app.
+- **Windows computer** — Choose **Copy invitation** on the host. On the other computer, open **Settings → Remote access** and choose **Connect another computer** in the devices section. If that computer already hosts a relay, use the menu beside **Add device**. Paste the entire invitation. The sidebar **+** menu offers the same shortcut.
+- **Browser** — Select **Browser** on the host. Enter the HTTPS origin of your [trusted Arco Web deployment](../apps/web/src/relay/README.md), which must be in the relay's `web_origins`. Scan the updated QR code with a system camera or copy the full link including `#ARCO1.…`.
+
+Keep the invitation private, including any clipboard copies. It expires after ten minutes. **Regenerate** immediately replaces the previous invitation. Leaving settings hides the code but does not revoke a copy already shared. Stop the relay to disable access.
+
+Check the relay address on the receiving device before connecting. Within one minute, compare all five code groups there and in **Remote access** on the host. Allow access only if you initiated the request and every group matches. Otherwise deny it. Paired devices can reconnect without a new code or bringing the host window forward.
+
 ## Tailscale Serve
 
 Tailscale puts your devices on a private network (a *tailnet*) that works across Wi-Fi, mobile data, and NAT without opening router ports. The free personal plan is enough. Settings → Remote access shows these steps until it detects the first two are done, and rechecks when you switch back to Arco.

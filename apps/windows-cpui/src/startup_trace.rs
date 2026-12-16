@@ -9,7 +9,7 @@ use std::sync::{
 
 static SEEN: AtomicU8 = AtomicU8::new(0);
 
-fn enabled() -> bool {
+pub(crate) fn enabled() -> bool {
     static TRACE: OnceLock<bool> = OnceLock::new();
     *TRACE.get_or_init(|| std::env::var_os("CPUI_TRACE").is_some())
 }

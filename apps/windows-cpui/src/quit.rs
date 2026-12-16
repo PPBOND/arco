@@ -42,6 +42,11 @@ impl Conversation {
                     }
                     None
                 } else {
+                    #[cfg(windows)]
+                    if crate::remote_project::link::target().is_some() {
+                        self.quit_check = Check::Idle;
+                        return self.finish_quit_check(None);
+                    }
                     Some(Vec::new())
                 }
             }
@@ -65,6 +70,37 @@ impl Conversation {
         let mut add = |icon: &str, title: &str, reason: &str| {
             rows.push(json!({"icon":icon,"title":title,"reason":reason}));
         };
+        self.quit_reasons(result, zh, &mut add);
+        #[cfg(windows)]
+        for title in self.ssh.live_titles() {
+            add("square-terminal", title, tr("终端已连接", "Open terminal"));
+        }
+        if self.pending_delivery() {
+            add(
+                "arrow-up",
+                tr("消息发送或编辑", "Message delivery or edit"),
+                tr("等待回执", "Unconfirmed"),
+            );
+        }
+        if rows.is_empty() {
+            self.request_shutdown();
+            return true;
+        }
+        self.product.dialogs.confirm = Some((
+            "quit",
+            json!({"work":rows}),
+            tr("退出 Arco？", "Quit Arco?").into(),
+        ));
+        false
+    }
+
+    fn quit_reasons(
+        &self,
+        result: Option<Vec<ExitWork>>,
+        zh: bool,
+        add: &mut impl FnMut(&str, &str, &str),
+    ) {
+        let tr = |cn, en| if zh { cn } else { en };
         if result.is_none() {
             add(
                 "triangle-alert",
@@ -105,27 +141,6 @@ impl Conversation {
                 }
             }
         }
-        #[cfg(windows)]
-        for title in self.ssh.live_titles() {
-            add("square-terminal", title, tr("终端已连接", "Open terminal"));
-        }
-        if self.pending_delivery() {
-            add(
-                "arrow-up",
-                tr("消息发送或编辑", "Message delivery or edit"),
-                tr("等待回执", "Unconfirmed"),
-            );
-        }
-        if rows.is_empty() {
-            self.request_shutdown();
-            return true;
-        }
-        self.product.confirm = Some((
-            "quit",
-            json!({"work":rows}),
-            tr("退出 Arco？", "Quit Arco?").into(),
-        ));
-        false
     }
 }
 
@@ -231,7 +246,7 @@ mod tests {
         assert!(confirm.x1 < 1060. && confirm.y1 < 680.);
         d.click(Role::Button, "取消");
         d.frame();
-        assert!(!d.app.0.shutting_down() && d.app.0.product.confirm.is_none());
+        assert!(!d.app.0.shutting_down() && d.app.0.product.dialogs.confirm.is_none());
         assert!(d.app.0.finish_quit_check(Some(Vec::new())));
         assert!(d.app.0.shutting_down());
     }
@@ -242,7 +257,7 @@ mod tests {
         assert!(!d.app.0.finish_quit_check(None));
         d.app.0.product.pending_sends.insert("sending".into());
         assert!(!d.app.0.finish_quit_check(Some(vec![])));
-        let (_, params, _) = d.app.0.product.confirm.as_ref().unwrap();
+        let (_, params, _) = d.app.0.product.dialogs.confirm.as_ref().unwrap();
         assert_eq!(params["work"][0]["reason"], "等待回执");
     }
 
@@ -251,7 +266,7 @@ mod tests {
         for (zoom, name) in [(1.0, "caret-normal"), (1.25, "caret-zoom")] {
             let mut d = fixture(1100.);
             d.app.0.product.prefs["uiZoom"] = json!(zoom);
-            d.app.0.product.focus_composer = true;
+            d.app.0.product.composer.request_focus = true;
             for _ in 0..5 {
                 d.frame();
             }
@@ -270,6 +285,51 @@ mod tests {
     }
 
     #[test]
+    fn files_and_changes_reserve_the_closed_terminal_only_on_the_right() {
+        use crate::ssh::Footer;
+        let mut d = fixture(1280.);
+        d.app.0.product.prefs["sidebarCollapsed"] = json!(false);
+        let usage = |d: &Driver<Page>| d.node(Role::Button, "用量").bounds().unwrap();
+        for _ in 0..4 {
+            d.frame();
+        }
+        let baseline = usage(&d);
+        assert_eq!(d.app.0.ssh.footer, Footer::Gutter);
+        for tab in ["files", "changes"] {
+            d.app.0.workspace.open = true;
+            d.app.0.workspace.tab = tab.into();
+            for _ in 0..4 {
+                d.frame();
+            }
+            assert_eq!(d.app.0.ssh.footer, Footer::Workspace);
+            let terminal = d
+                .node(Role::Button, assets::t("ssh.title"))
+                .bounds()
+                .unwrap();
+            let current = usage(&d);
+            assert!(
+                (baseline.y1 - current.y1).abs() <= 1.,
+                "{baseline:?} {current:?}"
+            );
+            assert!(terminal.x0 > current.x1 && terminal.y0 < current.y1);
+            crate::render_tests::save(&d.r, &format!("split-footer-{tab}"));
+        }
+        d.click(Role::Button, assets::t("ssh.title"));
+        d.frame();
+        assert!(d.app.0.ssh.open);
+        assert_eq!(d.app.0.ssh.footer, Footer::Below);
+        assert!(usage(&d).y1 < baseline.y1 - 100.);
+
+        let mut narrow = fixture(740.);
+        narrow.app.0.workspace.open = true;
+        narrow.app.0.workspace.tab = "changes".into();
+        for _ in 0..4 {
+            narrow.frame();
+        }
+        assert_eq!(narrow.app.0.ssh.footer, Footer::Below);
+    }
+
+    #[test]
     fn compact_queue_and_terminal_share_the_gutter_only_when_there_is_room() {
         for (width, overlay) in [(1280., true), (690., false)] {
             let mut d = fixture(width);
@@ -279,7 +339,7 @@ mod tests {
                     text: "继续检查这部分代码".into(),
                 }],
             });
-            d.app.0.product.focus_composer = true;
+            d.app.0.product.composer.request_focus = true;
             for _ in 0..5 {
                 d.frame();
             }
@@ -295,7 +355,7 @@ mod tests {
                     "compact-narrow"
                 },
             );
-            assert_eq!(d.app.0.ssh.in_gutter, overlay);
+            assert_eq!(d.app.0.ssh.footer == crate::ssh::Footer::Gutter, overlay);
             let exit = d
                 .node(Role::Button, assets::t("ssh.title"))
                 .bounds()

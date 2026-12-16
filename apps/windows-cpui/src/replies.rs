@@ -95,19 +95,7 @@ fn popover_width(ui: &Ui<'_>) -> f32 {
 }
 impl Conversation {
     pub(crate) fn selection_actions(&mut self, ui: &mut Ui<'_>, trigger: &Response) {
-        let mut state = std::mem::take(&mut self.product.selection_actions);
-        if !state.owner.as_ref().is_some_and(|(generation, thread)| {
-            *generation == self.generation && *thread == self.selected
-        }) {
-            if let Some((_, thread)) = &state.owner {
-                ui.clear_document_selection(("conversation", thread));
-            }
-            ui.clear_document_selection(("conversation", &self.selected));
-            state = Selection {
-                owner: Some((self.generation, self.selected.clone())),
-                ..Default::default()
-            };
-        }
+        let mut state = self.answer_selection(ui);
         let group = ("conversation", &self.selected);
         let detached = self.timeline.sync_document_selection(ui, group);
         let current = ui.document_selection(group);
@@ -139,6 +127,50 @@ impl Conversation {
         {
             state.open = false;
         }
+        let (action, holding) = Self::answer_popover(ui, trigger, &mut state);
+        // The trigger spans the entire history, so a click in the answer
+        // is not an outside click as far as the generic popover is concerned.
+        if interacting && !holding {
+            state.open = false;
+            ui.request_repaint_after(std::time::Duration::ZERO);
+        }
+        state.pressing_action = holding && state.open;
+        if action.is_some() {
+            state.open = false;
+            ui.clear_document_selection(("conversation", &self.selected));
+        }
+        if matches!(action, Some(crate::history_actions::Action::Reply(_))) {
+            self.product.composer.reply_anchor =
+                cpui::Rect::new(state.anchor.0, state.anchor.1 + 40., 1., 20.);
+        }
+        self.product.composer.selection_actions = state;
+        if let Some(action) = action {
+            self.history_action(action);
+        }
+    }
+
+    fn answer_selection(&mut self, ui: &mut Ui<'_>) -> Selection {
+        let mut state = std::mem::take(&mut self.product.composer.selection_actions);
+        if !state.owner.as_ref().is_some_and(|(generation, thread)| {
+            *generation == self.generation && *thread == self.selected
+        }) {
+            if let Some((_, thread)) = &state.owner {
+                ui.clear_document_selection(("conversation", thread));
+            }
+            ui.clear_document_selection(("conversation", &self.selected));
+            state = Selection {
+                owner: Some((self.generation, self.selected.clone())),
+                ..Default::default()
+            };
+        }
+        state
+    }
+
+    fn answer_popover(
+        ui: &mut Ui<'_>,
+        trigger: &Response,
+        state: &mut Selection,
+    ) -> (Option<crate::history_actions::Action>, bool) {
         let mut action = None;
         let mut holding = false;
         ui.global_key("answer-selection-actions", |ui| {
@@ -163,129 +195,150 @@ impl Conversation {
                     });
                 });
         });
-        // The trigger spans the entire history, so a click in the answer
-        // is not an outside click as far as the generic popover is concerned.
-        if interacting && !holding {
-            state.open = false;
-            ui.request_repaint_after(std::time::Duration::ZERO);
-        }
-        state.pressing_action = holding && state.open;
-        if action.is_some() {
-            state.open = false;
-            ui.clear_document_selection(("conversation", &self.selected));
-        }
-        self.product.selection_actions = state;
-        if let Some(action) = action {
-            self.history_action(action);
-        }
+        (action, holding)
     }
     pub(crate) fn reply_dialog(&mut self, ui: &mut Ui<'_>) {
-        if !self.product.reply_open {
-            ui.close_dialog("reply-selection");
+        if !self.product.composer.reply_open {
             return;
         }
-        if !self.product.reply_shown {
-            ui.open_dialog("reply-selection");
-            self.product.reply_shown = true;
-        } else if !ui.is_dialog_open("reply-selection") {
-            self.product.reply_shown = false;
-            self.product.reply_open = false;
+        let (thread, quote) = self.reply_target();
+        let composer = &mut self.product.composer;
+        let outside = ui.input().pressed
+            && ui
+                .input()
+                .pointer
+                .is_some_and(|(x, y)| composer.reply_bounds.is_some_and(|r| !r.contains(x, y)));
+        if self.selected != thread
+            || outside
+            || (ui.input().preedit.is_empty() && ui.take_key(cpui::Key::Escape))
+        {
+            composer.reply_open = false;
+            composer.reply_shown = false;
+            composer.reply_bounds = None;
             return;
         }
+        let anchor = composer.reply_anchor;
+        let focus = !composer.reply_shown;
+        composer.reply_shown = true;
+        let editing = self.product.dialogs.fields.contains_key("reply:id");
+        let mut text = self
+            .product
+            .dialogs
+            .fields
+            .remove("reply:text")
+            .unwrap_or_default();
+        let (action, bounds) = ui.global_key("reply-selection", |ui| {
+            crate::review::card(ui, anchor, |ui| {
+                let icon =
+                    assets::icon_color_at(ui, "quote", false, ui.theme().muted_foreground, 14.);
+                ui.row().w_fill().gap(6).items_center().children(|ui| {
+                    ui.image(&icon).size(14, 14);
+                    ui.text(quote.lines().next().unwrap_or_default())
+                        .text_size(12.5)
+                        .font_medium()
+                        .w_fill()
+                        .truncate()
+                        .tooltip(&quote);
+                });
+                Self::comment_editor(
+                    ui,
+                    &mut text,
+                    crate::review::Destination::Reply { focus, editing },
+                    false,
+                )
+            })
+        });
+        self.product.composer.reply_bounds = Some(bounds);
+        if matches!(action, Some(crate::review::Edit::Save)) {
+            self.commit_reply(&thread, &mut text, quote);
+            self.product.composer.request_focus = true;
+        }
+        if action.is_some() {
+            self.product.composer.reply_open = false;
+            self.product.composer.reply_shown = false;
+            self.product.composer.reply_bounds = None;
+            self.product.dialogs.fields.remove("reply:id");
+        }
+        self.product
+            .dialogs
+            .fields
+            .insert("reply:text".into(), text);
+    }
+
+    fn commit_reply(&mut self, thread: &str, text: &mut String, quote: String) {
+        let editing = self.product.dialogs.fields.remove("reply:id");
+        let replies = self
+            .product
+            .composer
+            .replies
+            .entry(thread.to_owned())
+            .or_default();
+        if let Some(reply) = editing
+            .as_ref()
+            .and_then(|id| replies.iter_mut().find(|reply| &reply.id == id))
+        {
+            reply.text = text.trim().into();
+        } else {
+            replies.push(Reply {
+                id: uuid::Uuid::new_v4().to_string(),
+                quote,
+                text: text.trim().into(),
+            });
+        }
+        self.mark_draft(thread);
+        text.clear();
+    }
+
+    fn reply_target(&mut self) -> (String, String) {
         let thread = self
             .product
+            .dialogs
             .fields
             .get("reply:thread")
             .cloned()
             .unwrap_or_default();
         let quote = self
             .product
+            .dialogs
             .fields
             .get("reply:quote")
             .cloned()
             .unwrap_or_default();
-        let mut text = self.product.fields.remove("reply:text").unwrap_or_default();
-        let mut close = false;
-        let mut save = false;
-        ui.dialog("reply-selection")
-            .title(assets::t("selection.reply"))
-            .w(crate::settings::DIALOG_WIDTH)
-            .children(|ui| {
-                ui.text(&quote).text_sm().muted().line_clamp(3).w_fill();
-                let response = ui
-                    .text_input(&mut text)
-                    .multiline(2)
-                    .max_length(65536)
-                    .w_fill()
-                    .aria_label(assets::t("selection.replyText"))
-                    .response();
-                save = response.submitted();
-                crate::settings::dialog_footer(ui, |ui| {
-                    close = ui.button(assets::t("common.cancel")).ghost().clicked();
-                    save |= ui
-                        .button(assets::t("selection.addReply"))
-                        .primary()
-                        .disabled(text.trim().is_empty())
-                        .clicked();
-                });
-            });
-        if save && !text.trim().is_empty() {
-            let editing = self.product.fields.remove("reply:id");
-            let replies = self.product.replies.entry(thread.clone()).or_default();
-            if let Some(reply) = editing
-                .as_ref()
-                .and_then(|id| replies.iter_mut().find(|reply| &reply.id == id))
-            {
-                reply.text = text.trim().into();
-            } else {
-                replies.push(Reply {
-                    id: uuid::Uuid::new_v4().to_string(),
-                    quote,
-                    text: text.trim().into(),
-                });
-            }
-            self.mark_draft(&thread);
-            text.clear();
-            close = true;
-            self.product.focus_composer = true;
-        }
-        if close {
-            self.product.reply_open = false;
-            self.product.reply_shown = false;
-            self.product.fields.remove("reply:id");
-            ui.close_dialog("reply-selection");
-        }
-        self.product.fields.insert("reply:text".into(), text);
+        (thread, quote)
     }
     pub(crate) fn composer_replies(&mut self, ui: &mut Ui<'_>, selected: &str) {
-        let replies = self.product.replies.remove(selected).unwrap_or_default();
+        let replies = self
+            .product
+            .composer
+            .replies
+            .remove(selected)
+            .unwrap_or_default();
         let mut remove = None;
         let mut edit = None;
         if !replies.is_empty() {
-            ui.scroll().w_fill().max_h(160).gap(4).children(|ui| {
-                for reply in &replies {
-                    ui.key(&reply.id, |ui| {
-                        ui.row().w_fill().gap(4).children(|ui| {
-                            ui.column().w_fill().gap(2).children(|ui| {
-                                ui.text(&reply.quote)
-                                    .line_clamp(2)
-                                    .text_sm()
-                                    .muted()
-                                    .w_fill();
-                                ui.text(&reply.text).text_sm().w_fill().selectable();
-                            });
-                            if assets::button(ui, "pencil", assets::t("selection.editReply")) {
-                                edit = Some(reply.clone());
-                            }
-                            if assets::button(ui, "x", assets::t("composer.removeAttachment")) {
-                                remove = Some(reply.id.clone());
-                            }
-                        })
-                    });
-                }
+            ui.scroll().w_fill().max_h(128).children(|ui| {
+                ui.row().w_fill().gap(6).flex_wrap().children(|ui| {
+                    for reply in &replies {
+                        let (chip, close) = ui.key(&reply.id, |ui| {
+                            crate::review::chip(
+                                ui,
+                                assets::t("selection.reply"),
+                                &reply.quote,
+                                &reply.text,
+                            )
+                        });
+                        if chip.clicked() {
+                            edit = Some(reply.clone());
+                            self.product.composer.reply_anchor = chip.rect();
+                        }
+                        if close {
+                            remove = Some(reply.id.clone());
+                        }
+                    }
+                });
             });
         }
-        self.product.replies.insert(
+        self.product.composer.replies.insert(
             selected.into(),
             replies
                 .into_iter()
@@ -302,10 +355,10 @@ impl Conversation {
                 ("reply:quote", reply.quote),
                 ("reply:text", reply.text),
             ] {
-                self.product.fields.insert(key.into(), value);
+                self.product.dialogs.fields.insert(key.into(), value);
             }
-            self.product.reply_open = true;
-            self.product.reply_shown = false;
+            self.product.composer.reply_open = true;
+            self.product.composer.reply_shown = false;
         }
     }
 }
@@ -436,7 +489,7 @@ mod tests {
         let mut app = Conversation::default();
         app.product.connected = true;
         app.selected = "chat".into();
-        app.product.replies.insert(
+        app.product.composer.replies.insert(
             "chat".into(),
             vec![Reply {
                 id: "first".into(),
@@ -451,8 +504,8 @@ mod tests {
         } else {
             panic!("reply-only send");
         }
-        app.product.replies.get_mut("chat").unwrap()[0].text = "edited".into();
+        app.product.composer.replies.get_mut("chat").unwrap()[0].text = "edited".into();
         app.receive_reply(receipt, serde_json::json!({}));
-        assert_eq!(app.product.replies["chat"][0].text, "edited");
+        assert_eq!(app.product.composer.replies["chat"][0].text, "edited");
     }
 }

@@ -73,6 +73,85 @@ fn contents(app: &Conversation) -> Vec<&str> {
 }
 
 #[test]
+fn rotating_short_threads_uses_snapshots_without_another_open() {
+    let (mut app, mut commands) = fixture();
+    for id in ["d", "e", "f"] {
+        let mut thread = app.catalog[0].clone();
+        thread.id = id.into();
+        app.upsert(vec![thread]);
+    }
+    let ids = ["a", "b", "c", "d", "e", "f"];
+    for id in ids {
+        load(&mut app, id, id);
+    }
+    drain(&mut commands);
+    for id in ids {
+        app.open(id.into());
+        assert!(app.snapshot_ready && !app.opening);
+        assert_eq!(contents(&app), [id]);
+        assert_eq!(app.recent.ids().count(), ids.len() - 1);
+    }
+    assert!(
+        !drain(&mut commands)
+            .iter()
+            .any(|cmd| matches!(cmd, Command::Open(..)))
+    );
+}
+
+#[test]
+fn oversized_session_restores_a_page_and_only_an_anchor_inside_that_page() {
+    for (items, expected, anchor) in [(450, 1, None), (650, 601, Some(632)), (650, 601, Some(4))] {
+        let (mut app, mut commands) = fixture();
+        app.open("a".into());
+        let rows = (1..=items).map(|n| item(n, "page")).collect();
+        let result = snapshot(&app, rows, 41);
+        app.update_model(Update::opened(app.generation, result));
+        app.finish_history_for_test();
+        if let Some(at) = anchor {
+            app.bookmarks.insert("a".into(), (at, 0, -3.));
+        }
+        load(&mut app, "b", "B");
+        drain(&mut commands);
+        app.open("a".into());
+        assert!(app.snapshot_ready && !app.opening);
+        assert_eq!(app.timeline.item_count(), (items - expected + 1) as usize);
+        assert_eq!(app.timeline.rows.front().unwrap().ordinal, expected);
+        assert_eq!(app.restore.map(|v| v.0), anchor.filter(|&n| n >= expected));
+        assert!(
+            !drain(&mut commands)
+                .iter()
+                .any(|cmd| matches!(cmd, Command::Open(..)))
+        );
+        app.earlier();
+        assert!(
+            drain(&mut commands)
+                .iter()
+                .any(|cmd| matches!(cmd, Command::Earlier(_, _, n, 41) if *n == expected))
+        );
+    }
+}
+
+#[test]
+fn a_switch_sends_only_the_final_subscription_set() {
+    let (mut app, mut commands) = fixture();
+    load(&mut app, "a", "First");
+    load(&mut app, "b", "Second");
+    drain(&mut commands);
+    app.open("a".into());
+    let updates = drain(&mut commands)
+        .into_iter()
+        .filter_map(|cmd| match cmd {
+            Command::Subscriptions(ids) => Some(ids),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(updates.len(), 1);
+    assert_eq!(updates[0].len(), 2);
+    assert!(updates[0].iter().any(|id| id == "b"));
+    assert!(updates[0].iter().any(|id| id == "a"));
+}
+
+#[test]
 fn switching_back_moves_prepared_messages_keeps_drafts_and_loads_older_only_on_demand() {
     let (mut app, mut commands) = fixture();
     load(&mut app, "a", "Latest A");
@@ -239,7 +318,7 @@ fn a_resync_rereads_global_state_and_a_broadcast_outdates_older_reads() {
         },
     ));
     app.receive_reply(stale, serde_json::json!({"projects": []}));
-    assert_eq!(app.product.projects, vec![project]);
+    assert_eq!(app.product.catalogue.projects, vec![project]);
 }
 
 #[test]
@@ -250,7 +329,7 @@ fn inspecting_a_cached_thread_as_a_child_cannot_leave_a_clean_stale_main_snapsho
     app.open_child("a".into(), None);
     let epoch = app.child.epoch;
     let mut result = snapshot(&app, vec![item(301, "Updated child A")], 42);
-    result.thread = app.catalog[app.product.catalog_ids["a"]].clone();
+    result.thread = app.catalog[app.product.catalogue.ids["a"]].clone();
     app.child_reply(
         epoch,
         crate::child::Read::Open,

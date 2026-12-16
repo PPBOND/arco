@@ -42,23 +42,7 @@ fn trim_wire(log: &WireLog) {
                 if let Some(id) = id.as_u64() {
                     requests.insert(id, method.to_owned());
                 }
-                let params = &message["params"];
-                let summary = match method {
-                    "initialize" => {
-                        json!({"protocolVersion":params["protocolVersion"],"clientCapabilities":params["clientCapabilities"]})
-                    }
-                    "authenticate" => json!({"methodId":params["methodId"]}),
-                    "session/set_config_option" => {
-                        json!({"configId":params["configId"],"value":params["value"]})
-                    }
-                    "session/new" | "session/load" | "session/resume" => {
-                        json!({"mcpServers":params["mcpServers"]})
-                    }
-                    "session/prompt" => {
-                        json!({"contentBlocks":params["prompt"].as_array().map(Vec::len)})
-                    }
-                    _ => json!({}),
-                };
+                let summary = request_summary(method, &message["params"]);
                 println!("> {method} {summary}");
             } else if message.get("result").is_some() {
                 println!(
@@ -80,34 +64,57 @@ fn trim_wire(log: &WireLog) {
                 println!("< {method}");
             }
         } else if let Some(method) = id.as_u64().and_then(|id| requests.remove(&id)) {
-            let result = &message["result"];
-            let summary = if !message["error"].is_null() {
-                json!({"errorCode":message["error"]["code"]})
-            } else {
-                match method.as_str() {
-                    "initialize" => json!({
-                        "protocolVersion":result["protocolVersion"],
-                        "agentCapabilities":result["agentCapabilities"],
-                        "authMethods":result["authMethods"].as_array().into_iter().flatten().filter_map(|value|value["id"].as_str()).collect::<Vec<_>>()
-                    }),
-                    "session/list" => json!({
-                        "count":result["sessions"].as_array().map(Vec::len),
-                        "hasCursor":result["nextCursor"].is_string()
-                    }),
-                    "session/prompt" => json!({"stopReason":result["stopReason"]}),
-                    "session/new" | "session/load" | "session/resume" => json!({
-                        "hasSessionId":result["sessionId"].is_string(),
-                        "mode":result["modes"]["currentModeId"],
-                        "modes":result["modes"]["availableModes"].as_array().into_iter().flatten().filter_map(|mode|mode["id"].as_str()).collect::<Vec<_>>(),
-                        "configOptions":result["configOptions"].as_array().into_iter().flatten().map(|option|json!({
-                            "id":option["id"], "choiceCount":option["options"].as_array().map(Vec::len)
-                        })).collect::<Vec<_>>(),
-                    }),
-                    _ => json!({}),
-                }
-            };
+            let summary = response_summary(&method, &message);
             println!("< {method} {summary}");
         }
+    }
+}
+
+fn response_summary(method: &str, message: &Value) -> Value {
+    let result = &message["result"];
+    if !message["error"].is_null() {
+        json!({"errorCode":message["error"]["code"]})
+    } else {
+        match method {
+            "initialize" => json!({
+                "protocolVersion":result["protocolVersion"],
+                "agentCapabilities":result["agentCapabilities"],
+                "authMethods":result["authMethods"].as_array().into_iter().flatten().filter_map(|value|value["id"].as_str()).collect::<Vec<_>>()
+            }),
+            "session/list" => json!({
+                "count":result["sessions"].as_array().map(Vec::len),
+                "hasCursor":result["nextCursor"].is_string()
+            }),
+            "session/prompt" => json!({"stopReason":result["stopReason"]}),
+            "session/new" | "session/load" | "session/resume" => json!({
+                "hasSessionId":result["sessionId"].is_string(),
+                "mode":result["modes"]["currentModeId"],
+                "modes":result["modes"]["availableModes"].as_array().into_iter().flatten().filter_map(|mode|mode["id"].as_str()).collect::<Vec<_>>(),
+                "configOptions":result["configOptions"].as_array().into_iter().flatten().map(|option|json!({
+                    "id":option["id"], "choiceCount":option["options"].as_array().map(Vec::len)
+                })).collect::<Vec<_>>(),
+            }),
+            _ => json!({}),
+        }
+    }
+}
+
+fn request_summary(method: &str, params: &Value) -> Value {
+    match method {
+        "initialize" => {
+            json!({"protocolVersion":params["protocolVersion"],"clientCapabilities":params["clientCapabilities"]})
+        }
+        "authenticate" => json!({"methodId":params["methodId"]}),
+        "session/set_config_option" => {
+            json!({"configId":params["configId"],"value":params["value"]})
+        }
+        "session/new" | "session/load" | "session/resume" => {
+            json!({"mcpServers":params["mcpServers"]})
+        }
+        "session/prompt" => {
+            json!({"contentBlocks":params["prompt"].as_array().map(Vec::len)})
+        }
+        _ => json!({}),
     }
 }
 
@@ -163,16 +170,7 @@ async fn turn(
 #[ignore = "launches the installed Devin agent and spends its plan quota"]
 async fn devin_round_trip() {
     let cwd = scratch("devin");
-    let program = env::var_os("ARCO_ACP_DEVIN")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("devin"));
-    let mut spec = SpawnSpec::new(program);
-    spec.cwd = Some(cwd.clone());
-    spec.args = ["acp", "--process-model", "in-process"]
-        .into_iter()
-        .map(Into::into)
-        .collect();
-    let agent = AcpAgent::new("devin", "Devin", spec);
+    let agent = devin_fixture(&cwd);
     let info = agent.info().await;
     println!("Devin version {:?}", info.version);
     assert!(
@@ -206,10 +204,7 @@ async fn devin_round_trip() {
     assert_eq!(output.trim(), "OK");
     let id = session.native_id().to_owned();
     session.detach().await;
-    let replay = agent.read(&id, None).await.unwrap();
-    assert!(replay.items.iter().any(
-        |item| matches!(&item.kind, ItemKind::AgentMessage { text, .. } if text.trim() == "OK")
-    ));
+    verify_replayed_answer(&agent, &id).await;
     let (sink, mut events) = mpsc::unbounded_channel();
     let resumed = agent.attach(&id, Some(&cwd), sink).await.unwrap();
     assert_eq!(resumed.native_id(), id);
@@ -230,6 +225,26 @@ async fn devin_round_trip() {
         permission,
         "Devin ran the tool without requesting permission"
     );
+}
+
+async fn verify_replayed_answer(agent: &AcpAgent, id: &str) {
+    let replay = agent.read(id, None).await.unwrap();
+    assert!(replay.items.iter().any(
+        |item| matches!(&item.kind, ItemKind::AgentMessage { text, .. } if text.trim() == "OK")
+    ));
+}
+
+fn devin_fixture(cwd: &std::path::Path) -> AcpAgent {
+    let program = env::var_os("ARCO_ACP_DEVIN")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("devin"));
+    let mut spec = SpawnSpec::new(program);
+    spec.cwd = Some(cwd.to_owned());
+    spec.args = ["acp", "--process-model", "in-process"]
+        .into_iter()
+        .map(Into::into)
+        .collect();
+    AcpAgent::new("devin", "Devin", spec)
 }
 
 #[tokio::test]

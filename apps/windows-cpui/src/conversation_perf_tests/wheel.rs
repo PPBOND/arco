@@ -1,0 +1,131 @@
+//! Windows diagnostic. Compare identical recordings on the same hardware.
+//! No screenshots, accessibility queries or logging in the measured loop.
+use super::*;
+
+fn tail_y(bench: &Bench) -> f64 {
+    bench
+        .ctx
+        .accessibility()
+        .nodes
+        .iter()
+        .find_map(|(_, node)| {
+            (node.value() == Some("wheel row 99")).then(|| node.bounds().unwrap().y0)
+        })
+        .expect("last visible message")
+}
+
+#[test]
+fn timestamped_wheel_moves_the_body_on_the_first_draw_only_inside_the_viewport() {
+    let items = (0..100)
+        .map(|i| {
+            item(
+                i,
+                1,
+                ItemKind::AgentMessage {
+                    text: format!("wheel row {i}"),
+                    streaming: false,
+                },
+            )
+        })
+        .collect::<Vec<_>>();
+    let mut bench = Bench::new(loaded(&items), true);
+    for delta in [60., 180.] {
+        bench.reopen();
+        bench.settle(30, None);
+        let initial = tail_y(&bench);
+        for point in [
+            None,
+            Some((40., 150.)),
+            Some((500., 22.)),
+            Some((500., HEIGHT - 42.)),
+        ] {
+            notch(&mut bench, point, -delta);
+            assert_eq!(tail_y(&bench), initial, "{point:?}");
+        }
+        let point = Some(bench.chat_center());
+        let first = notch(&mut bench, point, -delta);
+        assert!(
+            first.drawn && tail_y(&bench) > initial,
+            "first wheel {delta}"
+        );
+        bench.settle(60, None);
+        assert!(!bench.label_visible("wheel row 99") || tail_y(&bench) > initial);
+        notch(&mut bench, point, delta);
+        bench.settle(60, None);
+        assert!((tail_y(&bench) - initial).abs() <= 1.);
+    }
+}
+
+fn notch(bench: &mut Bench, point: Option<(f32, f32)>, delta: f32) -> FrameOutput {
+    bench.ctx.input.pointer = point;
+    bench.ctx.input.scroll = delta;
+    bench.ctx.input.scroll_notches = true;
+    bench.ctx.input.scroll_at = bench.clock.map(|now| now + FRAME);
+    bench.frame().2
+}
+
+fn thread_cycles() -> u64 {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn QueryThreadCycleTime(handle: isize, cycles: *mut u64) -> i32;
+    }
+    let mut cycles = 0;
+    // SAFETY: -2 is the current thread pseudo-handle. The output is writable.
+    assert_ne!(unsafe { QueryThreadCycleTime(-2, &mut cycles) }, 0);
+    cycles
+}
+
+fn record(bench: &mut Bench, step: f32) -> Value {
+    const STEPS: usize = 120;
+    bench.reopen();
+    bench.settle(30, None);
+    bench.ctx.input.pointer = Some(bench.chat_center());
+    bench.settle(30, None);
+    let mut samples = Samples::default();
+    samples.frames.reserve(2 * STEPS + 60);
+    samples.phases.reserve(2 * STEPS + 60);
+    let mut damage = 0.;
+    let mut first = Vec::with_capacity(2);
+    let start = thread_cycles();
+    for delta in [-step, step] {
+        for index in 0..STEPS {
+            bench.ctx.input.scroll = delta;
+            bench.ctx.input.scroll_notches = true;
+            bench.ctx.input.scroll_at = bench.clock.map(|now| now + FRAME);
+            let (elapsed, phases, output) = bench.frame();
+            if index == 0 {
+                first.push(elapsed.as_micros());
+            }
+            damage += output.damaged;
+            samples.push(elapsed, phases);
+        }
+        bench.settle(30, Some(&mut samples));
+    }
+    let cycles = thread_cycles() - start;
+    json!({
+        "step": step, "input_count": STEPS * 2, "cycles": cycles,
+        "first_us": first, "damage_per_input": damage / (2 * STEPS) as f32,
+        "sum_ms": samples.frames.iter().sum::<f64>(), "timing": report(&samples),
+    })
+}
+
+#[test]
+#[ignore = "release wheel timings on an isolated offscreen window"]
+fn perf_scroll_cost() {
+    let items = conversation_items(3_000, "wheel-end");
+    let mut bench = Bench::new(loaded(&items), true);
+    bench.settle(30, None);
+    bench.decode_images();
+    let mut output = Vec::new();
+    let compare_rail = std::env::var_os("ARCO_PERF_COMPARE_RAIL").is_some();
+    for step in [60., 180.] {
+        output.push(record(&mut bench, step));
+    }
+    if compare_rail {
+        let rail = std::mem::take(&mut bench.conversation().timeline.rail);
+        let without = record(&mut bench, 180.);
+        bench.conversation().timeline.rail = rail;
+        output.push(json!({"without_rail": without}));
+    }
+    println!("WHEEL {}", json!(output));
+}

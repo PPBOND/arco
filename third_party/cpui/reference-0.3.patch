@@ -1,0 +1,196 @@
+diff --git a/crates/cpui/src/rich.rs b/crates/cpui/src/rich.rs
+index 64030c5..cbdab44 100644
+--- a/crates/cpui/src/rich.rs
++++ b/crates/cpui/src/rich.rs
+@@ -22,6 +22,8 @@ pub(crate) enum RunKind {
+     Code,
+     /// In the accent color.
+     Link,
++    /// A text link with a quiet underline and an optional leading bitmap.
++    Reference,
+     /// On a pill kept on one line.
+     Tag,
+ }
+@@ -67,6 +69,20 @@ pub(crate) struct Look {
+ }
+ 
+ impl Run {
++    // Inline math replaces its source. A reference icon is padding, so its
++    // label retains normal text selection, wrapping and accessibility.
++    fn replaces_text(&self) -> bool {
++        self.image.is_some() && self.kind != RunKind::Reference
++    }
++
++    fn leading(&self) -> f32 {
++        if self.kind == RunKind::Reference {
++            self.image.as_ref().map_or(0.0, |image| image.1)
++        } else {
++            0.0
++        }
++    }
++
+     pub(crate) fn new(text: (u32, u32), kind: RunKind) -> Run {
+         Run {
+             image: None,
+@@ -171,9 +187,12 @@ impl Measure for RunWidths<'_> {
+                 w += run.look.pad;
+             }
+             let piece = (lo - self.base) as usize..(hi - self.base) as usize;
+-            if let Some(image) = &run.image {
++            if let Some(image) = &run.image && run.kind != RunKind::Reference {
+                 w += image.1;
+             } else {
++                if run.kind == RunKind::Reference && lo == run.text.0 {
++                    w += run.leading();
++                }
+                 for (i, between) in text[piece].split('\t').enumerate() {
+                     if i > 0 {
+                         w = tab_stop(w, digit);
+@@ -192,7 +211,7 @@ impl Measure for RunWidths<'_> {
+         let at = self.base + at as u32;
+         let i = self.runs.partition_point(|r| r.text.1 <= at);
+         (self.runs.get(i))
+-            .is_some_and(|r| (r.kind == RunKind::Tag || r.image.is_some()) && r.text.0 < at)
++            .is_some_and(|r| (r.kind == RunKind::Tag || r.replaces_text()) && r.text.0 < at)
+     }
+ }
+ 
+@@ -277,9 +296,16 @@ impl Line<'_> {
+                 let pad = run.look.pad;
+                 let (starts, ends) = (from == run.text.0, to == run.text.1);
+                 let (left, right) = if rtl { (ends, starts) } else { (starts, ends) };
+-                let pads = (if left { pad } else { 0.0 }, if right { pad } else { 0.0 });
++                let mut pads = (if left { pad } else { 0.0 }, if right { pad } else { 0.0 });
++                if starts && run.kind == RunKind::Reference {
++                    if rtl {
++                        pads.1 += run.leading();
++                    } else {
++                        pads.0 += run.leading();
++                    }
++                }
+                 let s = &self.strings[from as usize..to as usize];
+-                let w = if let Some(image) = &run.image {
++                let w = if let Some(image) = &run.image && run.kind != RunKind::Reference {
+                     image.1
+                 } else if tab(from) {
+                     tab_stop(x + pads.0, digit) - (x + pads.0)
+@@ -360,7 +386,7 @@ impl Laid<'_> {
+             return a as usize - self.start;
+         };
+         let s = &self.strings[piece.range()];
+-        if self.runs[(piece.run - self.first_run) as usize].image.is_some() {
++        if self.runs[(piece.run - self.first_run) as usize].replaces_text() {
+             return (if x - piece.x < piece.w * 0.5 {
+                 piece.text.0
+             } else {
+@@ -388,7 +414,7 @@ impl Laid<'_> {
+         let starting = |p: &&Piece| p.text.0 == at;
+         let x = match pieces.iter().find(inside).or_else(|| pieces.iter().find(starting)) {
+             Some(p) => {
+-                if self.runs[(p.run - self.first_run) as usize].image.is_some() {
++                if self.runs[(p.run - self.first_run) as usize].replaces_text() {
+                     return (
+                         self.left + p.x + if at > p.text.0 { p.w } else { 0. },
+                         y,
+@@ -469,7 +495,7 @@ pub(crate) fn paint(
+         let lo = selected.0.max(piece.text.0);
+         let hi = selected.1.min(piece.text.1);
+         if lo < hi {
+-            if p.runs[piece.run as usize].image.is_some() {
++            if p.runs[piece.run as usize].replaces_text() {
+                 frame.rect_clipped(
+                     Rect::new(inner.x + piece.x, row_top(piece.row), piece.w, lb.line),
+                     0.0,
+@@ -495,23 +521,30 @@ pub(crate) fn paint(
+         let s = &p.strings[piece.range()];
+         let y = baseline(frame, piece.row);
+         let x = inner.x + piece.x;
+-        if let Some((bitmap, w, h, base)) = &p.runs[piece.run as usize].image {
++        let run = &p.runs[piece.run as usize];
++        if let Some((bitmap, w, h, base)) = &run.image {
+             let (width, height) = bitmap.size();
+-            frame.pixels_scaled(
+-                Rect::new(x, y - *base, *w, *h),
+-                width,
+-                height,
+-                bitmap.rgba(),
+-                clip,
+-            );
+-            continue;
++            if run.kind == RunKind::Reference {
++                if piece.text.0 == run.text.0 {
++                    let left = if piece.rtl { x + piece.w + w - h } else { x - w };
++                    frame.pixels_scaled(Rect::new(left, y - base, *h, *h), width, height, bitmap.rgba(), clip);
++                }
++            } else {
++                frame.pixels_scaled(Rect::new(x, y - base, *w, *h), width, height, bitmap.rgba(), clip);
++                continue;
++            }
+         }
+         frame.text_line(look.font, (x, y), s, piece.dir(), look.color, clip);
+         let rm = frame.metrics(look.font);
+         let thickness = (look.font.size / 14.0).max(1.0);
+         let scale = frame.scale();
+         if look.underline > 0.0 {
+-            let under = Rect::new(x, y + (rm.descent * 0.4).max(1.0), piece.w, thickness);
++            let under = if run.kind == RunKind::Reference {
++                let (left, right) = piece.span();
++                Rect::new(inner.x + left, y + (rm.descent * 0.7).max(2.0), right - left, 1.0)
++            } else {
++                Rect::new(x, y + (rm.descent * 0.4).max(1.0), piece.w, thickness)
++            };
+             frame.rect_clipped(
+                 rule(under, scale),
+                 0.0,
+diff --git a/crates/cpui/src/ui/rich_text.rs b/crates/cpui/src/ui/rich_text.rs
+index 4d65bbd..6284e51 100644
+--- a/crates/cpui/src/ui/rich_text.rs
++++ b/crates/cpui/src/ui/rich_text.rs
+@@ -375,6 +375,31 @@ impl<K> RichTextUi<'_, '_, K> {
+         self.interactive(text, key, RunKind::Link)
+     }
+ 
++    /// A link in the paragraph's ink with a quiet underline. The optional
++    /// square icon and its gap belong to the first glyph, not the source text.
++    pub fn reference(
++        &mut self,
++        text: impl Display,
++        key: K,
++        icon: Option<(&crate::Bitmap, f32)>,
++    ) -> TextRun<'_> {
++        let link = self.interactive(text, key, RunKind::Reference);
++        if let Some((bitmap, size)) = icon {
++            link.run.image = Some((bitmap.clone(), size + 5.0, size, size * 0.84));
++        }
++        link
++    }
++
++    /// Response for a tooltip on the most recent link. Attach the tooltip
++    /// after placing the paragraph so its text stays outside the label.
++    pub fn last_link_hover(&mut self) -> Option<Response> {
++        if !self.hovered || self.ui.ctx.links.len() <= self.links {
++            return None;
++        }
++        let &(id, _) = self.ui.ctx.links.last()?;
++        (self.ui.ctx.hovered() == Some(id)).then(|| self.ui.respond(id))
++    }
++
+     /// A tag, such as a mention or a topic: a pill in the look of a neutral
+     /// [badge](Ui::badge), kept on one line, reporting `key` when clicked.
+     ///
+@@ -1081,6 +1106,7 @@ fn look(run: &Run, t: &Theme, size: f32, color: Color, inherited: InheritedFont)
+         RunKind::Text => (color, None, 0.0, t.radius_sm),
+         RunKind::Code => (color, Some(t.muted), CODE_PAD, t.radius_sm),
+         // As a link button.
++        RunKind::Reference => (color, None, 0.0, t.radius_sm),
+         RunKind::Link => (t.accent.mix(t.accent_hover, hover), None, 0.0, t.radius_sm),
+         RunKind::Tag => {
+             // A neutral badge, darker under the pointer and more when held.
+@@ -1091,6 +1117,7 @@ fn look(run: &Run, t: &Theme, size: f32, color: Color, inherited: InheritedFont)
+     };
+     let underline = match run.kind {
+         RunKind::Link => hover,
++        RunKind::Reference => 0.25 + 0.55 * hover,
+         _ => 0.0,
+     };
+     Look {

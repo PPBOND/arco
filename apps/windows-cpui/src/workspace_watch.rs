@@ -71,18 +71,9 @@ impl Watch {
             return false;
         }
         let now = Instant::now();
-        let mut registered = false;
-        if let Some(receiver) = &self.opening {
-            match receiver.try_recv() {
-                Err(mpsc::TryRecvError::Empty) => return false,
-                result => {
-                    self.signal = result.ok().flatten();
-                    self.opening = None;
-                    self.retry = Some(now + Duration::from_secs(30));
-                    registered = true;
-                }
-            }
-        }
+        let Some(registered) = self.poll_registration(now) else {
+            return false;
+        };
         let interval = Duration::from_millis(800);
         if let Some(signal) = &self.signal {
             let next = self.check.unwrap_or(now);
@@ -127,5 +118,21 @@ impl Watch {
             ui.request_repaint_after(interval);
         }
         false
+    }
+
+    fn poll_registration(&mut self, now: Instant) -> Option<bool> {
+        let mut registered = false;
+        if let Some(receiver) = &self.opening {
+            match receiver.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => return None,
+                result => {
+                    self.signal = result.ok().flatten();
+                    self.opening = None;
+                    self.retry = Some(now + Duration::from_secs(30));
+                    registered = true;
+                }
+            }
+        }
+        Some(registered)
     }
 }

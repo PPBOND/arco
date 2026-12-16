@@ -49,265 +49,18 @@ impl Terminals {
                 .items_center()
                 .children(|ui| {
                     ui.row().w_fill().gap(8).items_center().children(|ui| {
-                        if let Some((target, ordinal, exit, ready)) =
-                            self.tabs.get(self.selected).map(|tab| {
-                                (
-                                    tab.title.clone(),
-                                    tab.ordinal,
-                                    tab.exited,
-                                    tab.session.is_some(),
-                                )
-                            })
-                        {
-                            let suffix = if ordinal > 1 {
-                                ui.font_system()
-                                    .measure(Font::mono(12.), &format!("({ordinal})"))
-                                    + 6.
-                            } else {
-                                0.
-                            };
-                            let count = if self.tabs.len() > 1 {
-                                ui.font_system()
-                                    .measure(Font::mono(10.), &self.tabs.len().to_string())
-                                    + 14.
-                            } else {
-                                0.
-                            };
-                            let width = (ui.font_system().measure(Font::mono(12.), &target).ceil()
-                                + 2.
-                                + if ready || exit.is_some() { 42. } else { 48. }
-                                + suffix
-                                + count)
-                                .min(switch_width);
-                            let response = ui.key("ssh-session-menu", |ui| {
-                                ui.row().w(width).gap(0).children(|ui| {
-                                    ui.disclosure_row(
-                                        assets::t("ssh.switchHost"),
-                                        Some(self.menu_open),
-                                        |ui, response| {
-                                            let fill = if self.menu_open || response.hovered() {
-                                                assets::color(&assets::current_palette()["accent"])
-                                            } else {
-                                                Color::hex(0).alpha(0.)
-                                            };
-                                            ui.row()
-                                                .w_fill()
-                                                .h(24)
-                                                .px(6)
-                                                .gap(6)
-                                                .rounded(6)
-                                                .bg(fill)
-                                                .items_center()
-                                                .children(|ui| {
-                                                    status_dot(ui, ready, exit.is_some());
-                                                    ui.text(&target)
-                                                        .text_sm()
-                                                        .mono()
-                                                        .truncate()
-                                                        .w_fill();
-                                                    if ordinal > 1 {
-                                                        ui.text(format!("({ordinal})"))
-                                                            .text_sm()
-                                                            .mono()
-                                                            .muted();
-                                                    }
-                                                    if self.tabs.len() > 1 {
-                                                        let bg = ui.theme().muted;
-                                                        ui.row()
-                                                            .h(16)
-                                                            .px(4)
-                                                            .rounded(4)
-                                                            .bg(bg)
-                                                            .items_center()
-                                                            .children(|ui| {
-                                                                ui.text(self.tabs.len())
-                                                                    .text_size(10.)
-                                                                    .mono()
-                                                                    .muted();
-                                                            });
-                                                    }
-                                                    let icon = assets::icon_color_at(
-                                                        ui,
-                                                        "chevron-down",
-                                                        false,
-                                                        ui.theme().muted_foreground,
-                                                        12.,
-                                                    );
-                                                    ui.image(&icon).size(12, 12);
-                                                });
-                                        },
-                                    )
-                                })
-                            });
-                            ui.tooltip(&response, assets::t("ssh.switchHost"));
-                            if response.clicked() {
-                                self.menu_open = !self.menu_open;
-                                self.host_menu_open = false;
-                            }
-                            let mut menu_open = self.menu_open;
-                            header = Some(response);
-                            ui.popover(&response)
-                                .open(&mut menu_open)
-                                .w(256)
-                                .compact()
-                                .children(|ui| {
-                                    // Heading 24, separator 9, new connection 28 and padding 8.
-                                    ui.column()
-                                        .w_fill()
-                                        .h((self.tabs.len() as f32 * 28.).min(192.) + 69.)
-                                        .p(4)
-                                        .gap(0)
-                                        .children(|ui| {
-                                            menu_heading(ui, assets::t("ssh.sessions"));
-                                            ui.scroll().fill().gap(0).children(|ui| {
-                                                for (index, tab) in self.tabs.iter().enumerate() {
-                                                    ui.key(("session-menu", tab.id), |ui| {
-                                                        if session_row(
-                                                            ui,
-                                                            tab,
-                                                            index == self.selected,
-                                                            true,
-                                                            &mut close,
-                                                        )
-                                                        .clicked()
-                                                        {
-                                                            selected = Some(index);
-                                                            ui.close_popover();
-                                                        }
-                                                    });
-                                                }
-                                            });
-                                            ui.menu_separator();
-                                            let new = ui.column().w_fill().disabled(full).children(
-                                                |ui| {
-                                                    menu_action(
-                                                        ui,
-                                                        "plus",
-                                                        assets::t("ssh.newConnection"),
-                                                    )
-                                                },
-                                            );
-                                            if new {
-                                                ui.close_popover();
-                                                self.open_picker(ui, prefs);
-                                            }
-                                        });
-                                });
-                            self.menu_open = menu_open;
-                            if let Some(exit) = exit {
-                                ui.text(
-                                    assets::t("ssh.exited").replace("{code}", &exit.to_string()),
-                                )
-                                .text_size(11.)
-                                .muted()
-                                .truncate();
-                            }
-                        } else {
-                            ui.row().px(4).gap(6).items_center().children(|ui| {
-                                let muted = ui.theme().muted_foreground;
-                                let icon =
-                                    assets::icon_color_at(ui, "square-terminal", false, muted, 14.);
-                                ui.image(&icon).size(14, 14);
-                                ui.text(assets::t("ssh.title"))
-                                    .text_sm()
-                                    .font_medium()
-                                    .muted();
-                            });
-                        }
+                        header = self.session_picker(
+                            ui,
+                            prefs,
+                            switch_width,
+                            full,
+                            &mut selected,
+                            &mut close,
+                        );
                     });
                     ui.row().gap(2).items_center().children(|ui| {
-                        if self.tabs.len() > 1 && wide {
-                            let label = assets::t(if list {
-                                "ssh.hideSessions"
-                            } else {
-                                "ssh.showSessions"
-                            });
-                            if header_button(
-                                ui,
-                                if list {
-                                    "panel-right-close"
-                                } else {
-                                    "panel-right-open"
-                                },
-                                label,
-                            ) {
-                                self.preferences
-                                    .push(("sshSessionList", serde_json::json!(!list)));
-                            }
-                        }
-                        let target = self.tabs.get(self.selected).map(|tab| tab.title.clone());
-                        let label = target
-                            .as_ref()
-                            .map(|target| assets::t("ssh.newSessionTo").replace("{target}", target))
-                            .unwrap_or_else(|| assets::t("ssh.newConnection").to_owned());
-                        ui.column().disabled(full).children(|ui| {
-                            if header_button(ui, "plus", &label) {
-                                if let Some(target) = target {
-                                    self.open_target(ui, prefs, target);
-                                } else {
-                                    self.open_picker(ui, prefs);
-                                }
-                            }
-                        });
-                        let icon = assets::icon(ui, "chevron-down", false);
-                        let host = ui
-                            .button(assets::t("ssh.chooseHost"))
-                            .icon(&icon)
-                            .icon_size(12.)
-                            .icon_only()
-                            .small()
-                            .ghost()
-                            .disabled(full)
-                            .expanded(self.host_menu_open)
-                            .tooltip(assets::t("ssh.chooseHost"))
-                            .response();
-                        if host.clicked() {
-                            self.host_menu_open = !self.host_menu_open;
-                            self.menu_open = false;
-                        }
-                        let mut host_menu_open = self.host_menu_open;
-                        ui.popover(&host)
-                            .open(&mut host_menu_open)
-                            .w(240)
-                            .compact()
-                            .children(|ui| {
-                                // Menu items take their height, padding, text size and hover fill
-                                // from the theme; these match the original's h-7 px-2 gap-2 text-xs
-                                // rows filled with the accent color.
-                                let mut theme = ui.theme();
-                                theme.row_height = 28.;
-                                theme.spacing = 8.;
-                                theme.font_size = 12.;
-                                theme.muted = assets::color(&assets::current_palette()["accent"]);
-                                let muted = theme.muted_foreground;
-                                ui.with_theme(theme, |ui| {
-                                    ui.column().w_fill().p(4).gap(0).children(|ui| {
-                                        let book = Book::read(prefs);
-                                        if !book.recent.is_empty() {
-                                            menu_heading(ui, assets::t("ssh.recentHosts"));
-                                            let server = assets::icon_color_at(
-                                                ui, "server", false, muted, 14.,
-                                            );
-                                            for target in &book.recent {
-                                                if ui.menu_item(target).icon(&server).clicked() {
-                                                    self.open_target(ui, prefs, target.clone());
-                                                }
-                                            }
-                                            ui.menu_separator();
-                                        }
-                                        let plus =
-                                            assets::icon_color_at(ui, "plus", false, muted, 14.);
-                                        if ui
-                                            .menu_item(assets::t("ssh.otherHost"))
-                                            .icon(&plus)
-                                            .clicked()
-                                        {
-                                            self.open_picker(ui, prefs);
-                                        }
-                                    });
-                                });
-                            });
-                        self.host_menu_open = host_menu_open;
+                        self.session_controls(ui, prefs, wide, list, full);
+                        self.host_menu(ui, prefs, full);
                         if header_button(ui, "x", assets::t("ssh.close")) {
                             if let Some(tab) = self.tabs.get(self.selected) {
                                 close = Some(tab.id);
@@ -329,6 +82,280 @@ impl Terminals {
             self.request_close(ui, id);
         }
         header
+    }
+
+    fn session_picker(
+        &mut self,
+        ui: &mut Ui<'_>,
+        prefs: &serde_json::Value,
+        switch_width: f32,
+        full: bool,
+        selected: &mut Option<usize>,
+        close: &mut Option<u64>,
+    ) -> Option<cpui::Response> {
+        let mut header = None;
+        if let Some(tab) = self.tabs.get(self.selected) {
+            let exit = tab.exited;
+            let response = self.switch_session(ui, tab, switch_width);
+            ui.tooltip(&response, assets::t("ssh.switchHost"));
+            if response.clicked() {
+                self.menu_open = !self.menu_open;
+                self.host_menu_open = false;
+            }
+            header = Some(response);
+            self.session_menu(ui, prefs, &response, full, selected, close);
+            if let Some(exit) = exit {
+                ui.text(assets::t("ssh.exited").replace("{code}", &exit.to_string()))
+                    .text_size(11.)
+                    .muted()
+                    .truncate();
+            }
+        } else {
+            ui.row().px(4).gap(6).items_center().children(|ui| {
+                let muted = ui.theme().muted_foreground;
+                let icon = assets::icon_color_at(ui, "square-terminal", false, muted, 14.);
+                ui.image(&icon).size(14, 14);
+                ui.text(assets::t("ssh.title"))
+                    .text_sm()
+                    .font_medium()
+                    .muted();
+            });
+        }
+        header
+    }
+
+    fn switch_session(&self, ui: &mut Ui<'_>, tab: &Tab, switch_width: f32) -> cpui::Response {
+        let ordinal = tab.ordinal;
+        let exit = tab.exited;
+        let ready = tab.session.is_some();
+        let suffix = if ordinal > 1 {
+            ui.font_system()
+                .measure(Font::mono(12.), &format!("({ordinal})"))
+                + 6.
+        } else {
+            0.
+        };
+        let count = if self.tabs.len() > 1 {
+            ui.font_system()
+                .measure(Font::mono(10.), &self.tabs.len().to_string())
+                + 14.
+        } else {
+            0.
+        };
+        let width = (ui.font_system().measure(Font::mono(12.), &tab.title).ceil()
+            + 2.
+            + if ready || exit.is_some() { 42. } else { 48. }
+            + suffix
+            + count)
+            .min(switch_width);
+        ui.key("ssh-session-menu", |ui| {
+            ui.row().w(width).gap(0).children(|ui| {
+                ui.disclosure_row(
+                    assets::t("ssh.switchHost"),
+                    Some(self.menu_open),
+                    |ui, response| {
+                        self.session_label(ui, tab, response.hovered());
+                    },
+                )
+            })
+        })
+    }
+    fn session_label(&self, ui: &mut Ui<'_>, tab: &Tab, hovered: bool) {
+        let fill = if self.menu_open || hovered {
+            assets::color(&assets::current_palette()["accent"])
+        } else {
+            Color::hex(0).alpha(0.)
+        };
+        ui.row()
+            .w_fill()
+            .h(24)
+            .px(6)
+            .gap(6)
+            .rounded(6)
+            .bg(fill)
+            .items_center()
+            .children(|ui| {
+                status_dot(ui, tab.session.is_some(), tab.exited.is_some());
+                ui.text(&tab.title).text_sm().mono().truncate().w_fill();
+                let ordinal = tab.ordinal;
+                if ordinal > 1 {
+                    ui.text(format!("({ordinal})")).text_sm().mono().muted();
+                }
+                self.session_count(ui);
+                let icon = assets::icon_color_at(
+                    ui,
+                    "chevron-down",
+                    false,
+                    ui.theme().muted_foreground,
+                    12.,
+                );
+                ui.image(&icon).size(12, 12);
+            });
+    }
+    fn session_count(&self, ui: &mut Ui<'_>) {
+        if self.tabs.len() > 1 {
+            let bg = ui.theme().muted;
+            ui.row()
+                .h(16)
+                .px(4)
+                .rounded(4)
+                .bg(bg)
+                .items_center()
+                .children(|ui| {
+                    ui.text(self.tabs.len()).text_size(10.).mono().muted();
+                });
+        }
+    }
+    fn session_menu(
+        &mut self,
+        ui: &mut Ui<'_>,
+        prefs: &serde_json::Value,
+        response: &cpui::Response,
+        full: bool,
+        selected: &mut Option<usize>,
+        close: &mut Option<u64>,
+    ) {
+        let mut menu_open = self.menu_open;
+        ui.popover(response)
+            .open(&mut menu_open)
+            .w(256)
+            .compact()
+            .children(|ui| {
+                // Heading 24, separator 9, new connection 28 and padding 8.
+                ui.column()
+                    .w_fill()
+                    .h((self.tabs.len() as f32 * 28.).min(192.) + 69.)
+                    .p(4)
+                    .gap(0)
+                    .children(|ui| {
+                        menu_heading(ui, assets::t("ssh.sessions"));
+                        ui.scroll().fill().gap(0).children(|ui| {
+                            for (index, tab) in self.tabs.iter().enumerate() {
+                                ui.key(("session-menu", tab.id), |ui| {
+                                    if session_row(ui, tab, index == self.selected, true, close)
+                                        .clicked()
+                                    {
+                                        *selected = Some(index);
+                                        ui.close_popover();
+                                    }
+                                });
+                            }
+                        });
+                        ui.menu_separator();
+                        let new =
+                            ui.column().w_fill().disabled(full).children(|ui| {
+                                menu_action(ui, "plus", assets::t("ssh.newConnection"))
+                            });
+                        if new {
+                            ui.close_popover();
+                            self.open_picker(ui, prefs);
+                        }
+                    });
+            });
+        self.menu_open = menu_open;
+    }
+    fn session_controls(
+        &mut self,
+        ui: &mut Ui<'_>,
+        prefs: &serde_json::Value,
+        wide: bool,
+        list: bool,
+        full: bool,
+    ) {
+        if self.tabs.len() > 1 && wide {
+            let label = assets::t(if list {
+                "ssh.hideSessions"
+            } else {
+                "ssh.showSessions"
+            });
+            if header_button(
+                ui,
+                if list {
+                    "panel-right-close"
+                } else {
+                    "panel-right-open"
+                },
+                label,
+            ) {
+                self.preferences
+                    .push(("sshSessionList", serde_json::json!(!list)));
+            }
+        }
+        let label = self
+            .tabs
+            .get(self.selected)
+            .map(|tab| assets::t("ssh.newSessionTo").replace("{target}", &tab.title))
+            .unwrap_or_else(|| assets::t("ssh.newConnection").to_owned());
+        ui.column().disabled(full).children(|ui| {
+            if header_button(ui, "plus", &label) {
+                if let Some(tab) = self.tabs.get(self.selected) {
+                    self.open_target(ui, prefs, tab.title.clone());
+                } else {
+                    self.open_picker(ui, prefs);
+                }
+            }
+        });
+    }
+    fn host_menu(&mut self, ui: &mut Ui<'_>, prefs: &serde_json::Value, full: bool) {
+        let icon = assets::icon(ui, "chevron-down", false);
+        let host = ui
+            .button(assets::t("ssh.chooseHost"))
+            .icon(&icon)
+            .icon_size(12.)
+            .icon_only()
+            .small()
+            .ghost()
+            .disabled(full)
+            .expanded(self.host_menu_open)
+            .tooltip(assets::t("ssh.chooseHost"))
+            .response();
+        if host.clicked() {
+            self.host_menu_open = !self.host_menu_open;
+            self.menu_open = false;
+        }
+        let mut host_menu_open = self.host_menu_open;
+        ui.popover(&host)
+            .open(&mut host_menu_open)
+            .w(240)
+            .compact()
+            .children(|ui| {
+                self.host_choices(ui, prefs);
+            });
+        self.host_menu_open = host_menu_open;
+    }
+    fn host_choices(&mut self, ui: &mut Ui<'_>, prefs: &serde_json::Value) {
+        // Menu items take their height, padding, text size and hover fill
+        // from the theme; these match the original's h-7 px-2 gap-2 text-xs
+        // rows filled with the accent color.
+        let mut theme = ui.theme();
+        theme.row_height = 28.;
+        theme.spacing = 8.;
+        theme.font_size = 12.;
+        theme.muted = assets::color(&assets::current_palette()["accent"]);
+        let muted = theme.muted_foreground;
+        ui.with_theme(theme, |ui| {
+            ui.column().w_fill().p(4).gap(0).children(|ui| {
+                let book = Book::read(prefs);
+                if !book.recent.is_empty() {
+                    menu_heading(ui, assets::t("ssh.recentHosts"));
+                    let server = assets::icon_color_at(ui, "server", false, muted, 14.);
+                    for target in &book.recent {
+                        if ui.menu_item(target).icon(&server).clicked() {
+                            self.open_target(ui, prefs, target.clone());
+                        }
+                    }
+                    ui.menu_separator();
+                }
+                let plus = assets::icon_color_at(ui, "plus", false, muted, 14.);
+                if ui
+                    .menu_item(assets::t("ssh.otherHost"))
+                    .icon(&plus)
+                    .clicked()
+                {
+                    self.open_picker(ui, prefs);
+                }
+            });
+        });
     }
     pub(super) fn session_list(&mut self, ui: &mut Ui<'_>) {
         let mut selected = None;
@@ -398,33 +425,7 @@ fn session_row(
                 } else {
                     ui.theme().muted_foreground
                 };
-                ui.row()
-                    .w_fill()
-                    .h(28)
-                    .pl(8)
-                    .pr(if menu { 8 } else { 0 })
-                    .gap(8)
-                    .items_center()
-                    .children(|ui| {
-                        status_dot(ui, tab.session.is_some(), tab.exited.is_some());
-                        ui.text(&tab.title)
-                            .text_sm()
-                            .mono()
-                            .text_color(color)
-                            .truncate()
-                            .w_fill();
-                        if tab.ordinal > 1 {
-                            ui.text(format!("({})", tab.ordinal))
-                                .text_sm()
-                                .mono()
-                                .muted();
-                        }
-                        if menu && selected {
-                            let muted = ui.theme().muted_foreground;
-                            let icon = assets::icon_color_at(ui, "check", false, muted, 12.);
-                            ui.image(&icon).size(12, 12);
-                        }
-                    });
+                session_title(ui, tab, selected, menu, color);
             });
             let shown = menu || response.hovered() || ui.input().touch;
             let label = format!("{} {}", assets::t("ssh.disconnect"), tab.label());
@@ -439,6 +440,36 @@ fn session_row(
             }
             response
         })
+}
+
+fn session_title(ui: &mut Ui<'_>, tab: &Tab, selected: bool, menu: bool, color: Color) {
+    ui.row()
+        .w_fill()
+        .h(28)
+        .pl(8)
+        .pr(if menu { 8 } else { 0 })
+        .gap(8)
+        .items_center()
+        .children(|ui| {
+            status_dot(ui, tab.session.is_some(), tab.exited.is_some());
+            ui.text(&tab.title)
+                .text_sm()
+                .mono()
+                .text_color(color)
+                .truncate()
+                .w_fill();
+            if tab.ordinal > 1 {
+                ui.text(format!("({})", tab.ordinal))
+                    .text_sm()
+                    .mono()
+                    .muted();
+            }
+            if menu && selected {
+                let muted = ui.theme().muted_foreground;
+                let icon = assets::icon_color_at(ui, "check", false, muted, 12.);
+                ui.image(&icon).size(12, 12);
+            }
+        });
 }
 /// The original's 20 px close button with a 12 px cross.
 fn close_button(ui: &mut Ui<'_>, label: &str) -> bool {
@@ -506,168 +537,6 @@ fn status_dot(ui: &mut Ui<'_>, ready: bool, exited: bool) {
     }
 }
 
+#[path = "ssh_sessions/tests.rs"]
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use cpui::{App, accesskit::Role};
-    struct Page(Conversation);
-    impl App for Page {
-        fn ui(&mut self, ui: &mut Ui<'_>) {
-            self.0.render(ui);
-        }
-    }
-    fn fixture() -> Conversation {
-        let mut app = Conversation::default();
-        app.ssh.open = true;
-        app.ssh.tabs = vec![
-            Tab {
-                id: 1,
-                title: "same".into(),
-                ordinal: 1,
-                error: "first error".into(),
-                ..Default::default()
-            },
-            Tab {
-                id: 2,
-                title: "same".into(),
-                ordinal: 2,
-                ..Default::default()
-            },
-        ];
-        app
-    }
-    #[test]
-    fn quit_counts_connecting_tabs_but_not_exited_or_empty_tabs() {
-        let mut app = fixture();
-        assert!(!app.ssh.has_sessions());
-        app.ssh.pending = Some(2);
-        assert_eq!(app.ssh.live_titles().collect::<Vec<_>>(), ["same"]);
-        app.ssh.tabs[1].exited = Some(0);
-        assert!(!app.ssh.has_sessions());
-    }
-
-    #[test]
-    fn disconnect_dialog_cancel_and_confirm_follow_the_requested_session() {
-        struct Prompt(Conversation, bool);
-        impl App for Prompt {
-            fn ui(&mut self, ui: &mut Ui<'_>) {
-                if std::mem::take(&mut self.1) {
-                    ui.open_dialog("ssh-disconnect");
-                }
-                self.0.ssh.close_dialog(ui);
-            }
-        }
-        let mut app = fixture();
-        app.ssh.confirm_close = Some(2);
-        let mut d = crate::test_driver::Driver::with_size(Prompt(app, true), 900., 600.);
-        d.frame();
-        d.click(Role::Button, assets::t("common.cancel"));
-        d.frame();
-        assert_eq!(d.app.0.ssh.tabs.len(), 2);
-        assert!(d.app.0.ssh.confirm_close.is_none());
-        d.app.0.ssh.confirm_close = Some(2);
-        d.app.1 = true;
-        d.frame();
-        d.app.0.ssh.tabs.swap(0, 1);
-        d.click(Role::Button, assets::t("ssh.disconnect"));
-        d.frame();
-        assert_eq!(d.app.0.ssh.tabs.len(), 1);
-        assert_eq!(d.app.0.ssh.tabs[0].id, 1);
-        assert!(d.app.0.ssh.confirm_close.is_none());
-    }
-    #[test]
-    fn session_ordinals_remain_stable_and_reuse_only_a_closed_slot() {
-        let mut app = fixture();
-        assert_eq!(app.ssh.free_ordinal("same"), 3);
-        assert_eq!(app.ssh.free_ordinal("other"), 1);
-        app.ssh.close_tab(0);
-        assert_eq!(app.ssh.tabs[0].label(), "same (2)");
-        assert_eq!(app.ssh.free_ordinal("same"), 1);
-    }
-    #[test]
-    fn long_host_header_retains_ordinal_and_last_close_restores_footer_focus() {
-        for width in [640., 1152.] {
-            let mut app = fixture();
-            app.product.prefs["sshSessionList"] = serde_json::json!(false);
-            for tab in &mut app.ssh.tabs {
-                tab.title = "long-host-name".repeat(16);
-            }
-            app.ssh.selected = 1;
-            let mut d = crate::test_driver::Driver::with_size(Page(app), width, 720.);
-            d.frame();
-            let trigger = d
-                .node(Role::Button, assets::t("ssh.switchHost"))
-                .bounds()
-                .unwrap();
-            let (before_width, before_pixels) = {
-                let before = d.r.snapshot();
-                (before.width, before.pixels.to_vec())
-            };
-            d.app.0.ssh.tabs[1].ordinal = 3;
-            d.frame();
-            let after = d.r.snapshot();
-            let mut changed = 0;
-            // The fixed suffix lies before the count and arrow. With the old
-            // whole-label truncation, changing 2 to 3 changed no visible pixels.
-            for y in trigger.y0 as usize..trigger.y1 as usize {
-                for x in trigger.x1 as usize - 80..trigger.x1 as usize - 24 {
-                    let at = y * before_width as usize + x;
-                    changed += usize::from(before_pixels[at] != after.pixels[at]);
-                }
-            }
-            assert!(
-                changed > 3,
-                "The long-host session ordinal must remain visible: {trigger:?}"
-            );
-        }
-        let mut app = fixture();
-        app.ssh.tabs.truncate(1);
-        let mut d = crate::test_driver::Driver::with_size(Page(app), 1152., 720.);
-        d.click(Role::Button, assets::t("ssh.close"));
-        d.frame();
-        assert!(d.app.0.ssh.tabs.is_empty());
-        assert!(!d.app.0.ssh.open);
-        assert_eq!(
-            d.ctx.accessibility().focus,
-            d.id(Role::Button, assets::t("ssh.title"))
-        );
-    }
-    #[test]
-    fn session_list_and_menu_preserve_independent_errors_and_original_width_breakpoint() {
-        let mut d = crate::test_driver::Driver::with_size(Page(fixture()), 1152., 720.);
-        d.frame();
-        let viewport = d.app.0.ssh.tabs[0].viewport.unwrap();
-        assert!((viewport.w - 704.).abs() < 0.1, "{viewport:?}");
-        let switch = assets::t("ssh.switchHost");
-        d.click(Role::Button, switch);
-        d.frame();
-        // Last matching button is in the session menu above the side list.
-        let row = d
-            .nodes()
-            .into_iter()
-            .rfind(|(_, node)| node.role() == Role::Button && node.label() == Some("same (2)"))
-            .unwrap()
-            .1;
-        d.click_node(&row);
-        d.frame();
-        assert_eq!(d.app.0.ssh.tabs[d.app.0.ssh.selected].id, 2);
-        assert_eq!(d.app.0.ssh.tabs[0].error, "first error");
-        assert!(d.app.0.ssh.tabs[1].error.is_empty());
-        let hide = assets::t("ssh.hideSessions");
-        d.click(Role::Button, hide);
-        d.frame();
-        assert_eq!(d.app.0.product.prefs["sshSessionList"], false);
-        let viewport = d.app.0.ssh.tabs[1].viewport.unwrap();
-        assert!((viewport.w - 880.).abs() < 0.1, "{viewport:?}");
-        let mut narrow = crate::test_driver::Driver::with_size(Page(fixture()), 640., 600.);
-        narrow.frame();
-        let viewport = narrow.app.0.ssh.tabs[0].viewport.unwrap();
-        assert!((viewport.w - 424.).abs() < 0.1, "{viewport:?}");
-        assert!(
-            !narrow
-                .nodes()
-                .iter()
-                .any(|(_, node)| node.role() == Role::Button && node.label() == Some(hide))
-        );
-    }
-}
+mod tests;

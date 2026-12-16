@@ -1,0 +1,314 @@
+use super::{
+    AgentError, Arc, ContentBlock, Core, ErrorCode, Instant, NoticeLevel, Result, Session, Thread,
+    ThreadSendMode, ThreadStatus, bad_request, take_ready_reply,
+};
+
+impl Thread {
+    pub(crate) async fn confirm_send(&self, key: &(String, String)) -> bool {
+        let _operation = self.operations.lock().await;
+        self.state.lock().unwrap().accepted_sends.contains(key)
+    }
+
+    pub(crate) async fn send(
+        self: &Arc<Self>,
+        content: Vec<ContentBlock>,
+        mode: Option<ThreadSendMode>,
+        attempt: Option<(String, String)>,
+    ) -> Result<bool> {
+        let _gate = self
+            .route_gate
+            .try_read()
+            .map_err(|_| crate::conversation::busy())?;
+        self.send_inner(content, mode, attempt, false).await
+    }
+
+    pub(crate) async fn send_inner(
+        self: &Arc<Self>,
+        content: Vec<ContentBlock>,
+        mode: Option<ThreadSendMode>,
+        attempt: Option<(String, String)>,
+        managed: bool,
+    ) -> Result<bool> {
+        let core = self.core();
+        let id = self.state.lock().unwrap().summary.id.clone();
+        let bound = !managed && core.membership_ready(&id).await;
+        let operation = self.operations.lock().await;
+        core.check_thread_visible(&id)?;
+        if attempt
+            .as_ref()
+            .is_some_and(|key| self.state.lock().unwrap().accepted_sends.contains(key))
+        {
+            return Ok(false);
+        }
+        if managed {
+            return self.send_managed(&core, content, attempt).await;
+        }
+        if !bound {
+            return self.dispatch_content(content, mode, attempt).await;
+        }
+        let receipt = self
+            .admit_message(&core, &content, attempt.as_ref())
+            .await?;
+        let previous = {
+            let mut state = self.state.lock().unwrap();
+            state.managed = receipt.is_some();
+            state.queue_seq
+        };
+        let Some((seq, expected)) = receipt else {
+            return self.dispatch_content(content, mode, attempt).await;
+        };
+        let trace = Arc::new(arco_agent_api::SubmissionTrace::default());
+        let _ = trace.target.set(expected);
+        let (result, rx) = self
+            .dispatch_traced(trace.clone(), content, mode, attempt)
+            .await;
+        let mut reply = Some(rx);
+        let queued = self.bind_queued_receipt(seq, previous);
+        let immediate = take_ready_reply(&mut reply, &id);
+        let settled = core
+            .settle_native(
+                seq,
+                &result,
+                queued,
+                trace.turn.get().cloned(),
+                Some((operation, Arc::downgrade(self))),
+                immediate,
+            )
+            .await;
+        self.finish_receipt(&core, queued, settled).await;
+        if let Some(rx) = reply {
+            core.track_submission(rx, Some(seq), None);
+        }
+        result
+    }
+
+    async fn dispatch_traced(
+        self: &Arc<Self>,
+        trace: Arc<arco_agent_api::SubmissionTrace>,
+        content: Vec<ContentBlock>,
+        mode: Option<ThreadSendMode>,
+        attempt: Option<(String, String)>,
+    ) -> (
+        Result<bool>,
+        tokio::sync::mpsc::UnboundedReceiver<arco_agent_api::SubmissionReply>,
+    ) {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let result = arco_agent_api::SUBMISSION_TRACE
+            .scope(
+                trace,
+                arco_agent_api::SUBMISSION_REPLY
+                    .scope(tx, self.dispatch_content(content, mode, attempt)),
+            )
+            .await;
+        (result, rx)
+    }
+
+    async fn send_managed(
+        self: &Arc<Self>,
+        core: &Arc<Core>,
+        content: Vec<ContentBlock>,
+        attempt: Option<(String, String)>,
+    ) -> Result<bool> {
+        // A takeover already has custody in its own transaction. It may
+        // dispatch immediately or fail, never fall back to the native queue.
+        {
+            let mut state = self.state.lock().unwrap();
+            if state.has_work() {
+                return Err(crate::conversation::busy());
+            }
+            state.managed = true;
+        }
+        let session = self.attach(None).await?;
+        self.send_now(core, session, content, true).await?;
+        self.state.lock().unwrap().record_send(attempt);
+        Ok(true)
+    }
+
+    async fn admit_message(
+        &self,
+        core: &Arc<Core>,
+        content: &[ContentBlock],
+        attempt: Option<&(String, String)>,
+    ) -> Result<Option<(i64, arco_agent_api::WriteTarget)>> {
+        {
+            let state = self.state.lock().unwrap();
+            if state.managed && state.queue_held {
+                return Err(AgentError::new(
+                    ErrorCode::Busy,
+                    "Discard your held messages or continue on the desktop",
+                ));
+            }
+            if state.managed && state.queue.len() >= 32 {
+                return Err(crate::conversation::busy());
+            }
+        }
+        core.admit_native(self.meter_snapshot(8, false), content, attempt, false)
+            .await
+    }
+
+    fn bind_queued_receipt(&self, seq: i64, previous: u64) -> bool {
+        let mut state = self.state.lock().unwrap();
+        if previous == state.queue_seq {
+            return false;
+        }
+        let id = format!("q:{}", state.queue_seq);
+        let queued = state.queue.iter().any(|q| q.id == id);
+        if queued {
+            state.queue_ops.insert(id, seq);
+        }
+        queued
+    }
+
+    async fn finish_receipt(&self, core: &Core, queued: bool, settled: Result<bool>) {
+        let resume = queued && settled.is_ok();
+        match settled {
+            Ok(true) => {
+                let mut state = self.state.lock().unwrap();
+                let notice = state.notice_with_level(
+                    NoticeLevel::Warning,
+                    "Conversation token warning threshold reached".into(),
+                );
+                state.emit(core, notice);
+            }
+            Ok(false) => {}
+            Err(_) => core.home.log("Managed receipt needs reconciliation"),
+        }
+        if resume {
+            self.send_queued().await;
+        }
+    }
+
+    pub(super) async fn dispatch_content(
+        self: &Arc<Self>,
+        content: Vec<ContentBlock>,
+        mode: Option<ThreadSendMode>,
+        attempt: Option<(String, String)>,
+    ) -> Result<bool> {
+        let core = self.core();
+        let agent_id = self.state.lock().unwrap().summary.agent_id.clone();
+        let steer = !matches!(mode, Some(ThreadSendMode::Queue))
+            && core
+                .agent_info(&agent_id)
+                .await?
+                .capabilities
+                .mid_turn_input;
+        let resume_queue = {
+            let mut state = self.state.lock().unwrap();
+            let awaiting_input = !state.pending.is_empty();
+            let active = state.active();
+            let can_steer = !state.managed
+                && state.session.as_ref().is_some_and(|session| {
+                    active && steer && session.can_send_during_turn(&content, awaiting_input)
+                });
+            let jump_queue =
+                !state.managed && can_steer && matches!(mode, Some(ThreadSendMode::Steer));
+            let behind_queue = !state.queue.is_empty() && !jump_queue;
+            if state.session.is_some() && active && (behind_queue || !can_steer) {
+                state.enqueue(&core, content, attempt)?;
+                if state.managed && matches!(mode, Some(ThreadSendMode::Steer)) {
+                    let notice = state.notice_with_level(NoticeLevel::Info,
+                        "Queued for the next turn. Managed conversations cannot steer a running turn.".into());
+                    state.emit(&core, notice);
+                }
+                return Ok(true);
+            }
+            behind_queue
+        };
+        let session = self.attach(None).await?;
+        if resume_queue {
+            self.state
+                .lock()
+                .unwrap()
+                .enqueue(&core, content, attempt)?;
+            if !self.state.lock().unwrap().managed {
+                self.drain_queue(&core).await;
+            }
+            return Ok(true);
+        }
+        self.send_now(&core, session, content, false).await?;
+        self.state.lock().unwrap().record_send(attempt);
+        Ok(true)
+    }
+
+    pub(super) async fn send_now(
+        &self,
+        core: &Core,
+        session: Arc<dyn Session>,
+        content: Vec<ContentBlock>,
+        takeover: bool,
+    ) -> Result<()> {
+        arco_agent_api::verify_reviewed_access(session.as_ref())?;
+        if let Ok(Some(expected)) =
+            arco_agent_api::SUBMISSION_TRACE.try_with(|t| t.target.get().cloned())
+        {
+            let (agent, native) = {
+                let s = self.state.lock().unwrap();
+                (s.summary.agent_id.clone(), s.summary.native_id.clone())
+            };
+            if expected.agent != agent
+                || session.native_id() != native
+                || core.target_account(&agent).flatten() != expected.account
+            {
+                return Err(bad_request(
+                    "The provider or account changed. Review the destination again.",
+                ));
+            }
+            expected.verify(session.as_ref())?;
+        }
+        self.dispatch_turn(takeover, core, session, content).await
+    }
+
+    async fn dispatch_turn(
+        &self,
+        takeover: bool,
+        core: &Core,
+        session: Arc<dyn Session>,
+        content: Vec<ContentBlock>,
+    ) -> Result<()> {
+        let (generation, was_active, agent_id, managed) = {
+            let mut state = self.state.lock().unwrap();
+            state.last_activity = Instant::now();
+            let was_active = state.active();
+            if (takeover && state.has_work()) || (state.managed && was_active) {
+                return Err(crate::conversation::busy());
+            }
+            if !was_active {
+                state.relay.start();
+            }
+            state.status = ThreadStatus::Running;
+            state.update_status();
+            state.changed(core);
+            (
+                state.generation,
+                was_active,
+                state.summary.agent_id.clone(),
+                state.managed,
+            )
+        };
+        let result = if managed {
+            core.submit_once(&core.registry(), &agent_id, || session.send(content))
+                .await
+        } else {
+            core.user_agent_call(&agent_id, || session.send(content.clone()))
+                .await
+        };
+        if let Err(error) = result {
+            let agent_id = {
+                let mut state = self.state.lock().unwrap();
+                if generation == state.generation {
+                    let status_before = state.status;
+                    if !was_active && state.status == ThreadStatus::Running {
+                        state.status = ThreadStatus::Error;
+                    }
+                    let notice = state.notice(error.message.clone());
+                    state.emit(core, notice);
+                    state.update_live_status(status_before);
+                    state.changed(core);
+                }
+                state.summary.agent_id.clone()
+            };
+            return core.auth_result(&agent_id, Err(error)).await;
+        }
+        Ok(())
+    }
+}

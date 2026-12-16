@@ -52,9 +52,11 @@ function rgba(css) {
 }
 
 const locales = {};
+const linkLocales = JSON.parse(await read("apps/windows-cpui/link-locales.json"));
 for (const locale of ['en', 'zh', 'zh-Hant', 'ja', 'ko', 'es', 'de', 'fr']) {
   const module = await load(`apps/web/src/i18n/${locale}.ts`);
   locales[locale] = module.default ?? module[locale.replace('-', '')] ?? Object.values(module)[0];
+  Object.assign(locales[locale], linkLocales[locale]);
   assert(locales[locale] && typeof locales[locale] === 'object', locale);
 }
 

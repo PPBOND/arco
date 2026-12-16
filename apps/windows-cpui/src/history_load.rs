@@ -12,6 +12,13 @@ use std::{
     },
     time::{Duration, Instant},
 };
+use tokio::sync::oneshot;
+
+mod opening;
+mod scroll_input;
+pub(crate) use opening::Opening;
+use opening::PageWork;
+pub(crate) use scroll_input::ScrollInput;
 
 fn worker_count(available_cpus: usize) -> usize {
     if available_cpus < 6 { 2 } else { 3 }
@@ -62,11 +69,12 @@ struct PreparedItem {
     item: Item,
     prepared: timeline::Prepared,
 }
-type ResultSlot = Arc<Mutex<Option<Result<VecDeque<PreparedItem>, String>>>>;
+type Chunk = VecDeque<PreparedItem>;
+type PreparedPage = Result<Chunk, String>;
 struct Job {
     items: Vec<Item>,
     cancelled: Arc<AtomicBool>,
-    result: ResultSlot,
+    result: oneshot::Sender<PreparedPage>,
     waker: Option<Waker>,
 }
 struct PageParts {
@@ -75,39 +83,37 @@ struct PageParts {
     shared: Arc<PageResult>,
 }
 
+struct PendingChunks {
+    slots: Vec<Option<Chunk>>,
+    remaining: usize,
+    result: oneshot::Sender<PreparedPage>,
+}
+
 struct PageResult {
-    slots: Mutex<(usize, Vec<Option<VecDeque<PreparedItem>>>)>,
+    // Only workers acquire this lock. The last completion takes the entire
+    // batch, then assembles it and wakes the UI outside the critical section.
+    pending: Mutex<Option<PendingChunks>>,
     cancelled: Arc<AtomicBool>,
-    result: ResultSlot,
     waker: Option<Waker>,
     started: Instant,
 }
 
 impl PageResult {
-    fn finish(&self, index: usize, prepared: Option<VecDeque<PreparedItem>>) {
+    fn finish(&self, index: usize, prepared: Option<Chunk>) {
         if self.cancelled.load(Ordering::Acquire) {
             return;
         }
-        let parts = {
-            let mut state = self.slots.lock().unwrap_or_else(|e| e.into_inner());
-            state.1[index] = prepared;
-            state.0 -= 1;
-            if state.0 != 0 {
+        let complete = {
+            let mut guard = self.pending.lock().unwrap_or_else(|err| err.into_inner());
+            let batch = guard.as_mut().expect("one completion per chunk");
+            batch.slots[index] = prepared;
+            batch.remaining -= 1;
+            if batch.remaining != 0 {
                 return;
             }
-            std::mem::take(&mut state.1)
+            guard.take().unwrap()
         };
-        let mut page = VecDeque::new();
-        let result = parts
-            .into_iter()
-            .try_for_each(|part| {
-                let mut part = part.ok_or_else(|| {
-                    "History preparation failed; retry opening the conversation".to_owned()
-                })?;
-                page.append(&mut part);
-                Ok(())
-            })
-            .map(|()| page);
+        let result = join_chunks(complete.slots);
         if self.cancelled.load(Ordering::Acquire) {
             return;
         }
@@ -117,11 +123,26 @@ impl PageResult {
                 self.started.elapsed().as_secs_f64() * 1000.
             );
         }
-        *self.result.lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
-        if let Some(waker) = &self.waker {
+        if complete.result.send(result).is_ok()
+            && let Some(waker) = &self.waker
+        {
             waker.wake();
         }
     }
+}
+
+fn preparation_error() -> String {
+    "History preparation failed; retry opening the conversation".to_owned()
+}
+
+fn join_chunks(slots: Vec<Option<Chunk>>) -> PreparedPage {
+    let mut chunks = slots.into_iter();
+    let mut page = chunks.next().flatten().ok_or_else(preparation_error)?;
+    page.reserve(chunks.as_slice().iter().flatten().map(VecDeque::len).sum());
+    for chunk in chunks {
+        page.append(&mut chunk.ok_or_else(preparation_error)?);
+    }
+    Ok(page)
 }
 
 type BackgroundTask = Box<dyn FnOnce() + Send>;
@@ -154,11 +175,15 @@ impl Pool {
                                     }
                                     let items = page.chunks.pop_front().expect("non-empty page");
                                     let index = page.next;
-                                    let target = page.shared.clone();
-                                    if !page.chunks.is_empty() {
+                                    // Transfer ownership on the last dispatch to avoid a clone.
+                                    let target = if page.chunks.is_empty() {
+                                        page.shared
+                                    } else {
+                                        let target = page.shared.clone();
                                         page.next += 1;
                                         queue.pages.push_back(page);
-                                    }
+                                        target
+                                    };
                                     break Box::new(move || {
                                         let prepared =
                                             std::panic::catch_unwind(std::panic::AssertUnwindSafe(
@@ -215,9 +240,12 @@ impl Pool {
         chunks.push_front(items);
         let count = chunks.len();
         let shared = Arc::new(PageResult {
-            slots: Mutex::new((count, (0..count).map(|_| None).collect())),
+            pending: Mutex::new(Some(PendingChunks {
+                slots: (0..count).map(|_| None).collect(),
+                remaining: count,
+                result,
+            })),
             cancelled,
-            result,
             waker,
             started: Instant::now(),
         });
@@ -278,12 +306,20 @@ fn pool() -> &'static Pool {
 }
 
 pub(crate) fn background<F: FnOnce() + Send + 'static>(task: F) -> Result<(), F> {
-    let pool = pool();
-    if pool.workers == 0 {
+    if pool().workers == 0 {
         // A failed OS thread allocation is permanent for this pool. Keep final
         // messages and disclosure usable instead of requesting frames forever.
         task();
         return Ok(());
+    }
+    try_background(task)
+}
+
+/// Optional work can fall back to the live view without blocking the UI.
+pub(crate) fn try_background<F: FnOnce() + Send + 'static>(task: F) -> Result<(), F> {
+    let pool = pool();
+    if pool.workers == 0 {
+        return Err(task);
     }
     let (queue, ready) = &*pool.shared;
     let mut queue = queue.lock().unwrap_or_else(|e| e.into_inner());
@@ -319,7 +355,7 @@ struct Batch {
     kind: Kind,
     cancelled: Arc<AtomicBool>,
     waiting: Option<Job>,
-    result: ResultSlot,
+    result: oneshot::Receiver<PreparedPage>,
     ready: Option<VecDeque<PreparedItem>>,
     replay: VecDeque<(u64, ThreadEvent)>,
     replay_seq: Option<u64>,
@@ -343,22 +379,18 @@ pub(crate) struct History {
 }
 impl History {
     fn begin(&mut self, lane: Lane, generation: u64, kind: Kind, items: Vec<Item>) {
+        self.install(lane, generation, kind, PageWork::new(items));
+    }
+
+    fn install(&mut self, lane: Lane, generation: u64, kind: Kind, work: PageWork) {
         self.cancel(lane);
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let result = Arc::new(Mutex::new(None));
-        let empty = items.is_empty();
         self.lanes[lane.index()] = Some(Batch {
             generation,
             kind,
-            cancelled: cancelled.clone(),
-            result: result.clone(),
-            waiting: (!empty).then_some(Job {
-                items,
-                cancelled,
-                result,
-                waker: None,
-            }),
-            ready: empty.then(VecDeque::new),
+            cancelled: work.cancelled,
+            result: work.result,
+            waiting: work.waiting,
+            ready: work.empty.then(VecDeque::new),
             replay: VecDeque::new(),
             replay_seq: None,
             replay_bytes: 0,
@@ -389,353 +421,16 @@ impl History {
                 batch.waiting = Some(job);
             }
         }
-        if batch.ready.is_none()
-            && let Some(result) = batch
-                .result
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .take()
-        {
-            batch.ready = Some(result?);
+        if batch.ready.is_none() {
+            match batch.result.try_recv() {
+                Ok(result) => batch.ready = Some(result?),
+                Err(oneshot::error::TryRecvError::Empty) => return Ok(false),
+                Err(oneshot::error::TryRecvError::Closed) => {
+                    return Err("History worker stopped before publishing a page".into());
+                }
+            }
         }
         Ok(batch.ready.is_some())
-    }
-}
-
-impl Conversation {
-    pub(crate) fn cancel_main_history(&mut self) {
-        self.history.cancel(Lane::Main);
-        self.history.main_pending_bytes = 0;
-        self.history.main_resync = false;
-    }
-    pub(crate) fn buffer_history_event(&mut self, seq: u64, event: ThreadEvent) {
-        if self.history.main_resync {
-            return;
-        }
-        let replay = self.history.lanes[Lane::Main.index()]
-            .as_ref()
-            .map_or(0, |batch| {
-                batch.replay.len() + usize::from(batch.replay_seq.is_some())
-            });
-        let bytes = event_bytes(&event);
-        if self.pending.len() + replay >= PENDING_EVENTS
-            || bytes.is_none_or(|bytes| {
-                self.history.main_pending_bytes.saturating_add(bytes) > PENDING_BYTES
-            })
-        {
-            self.pending.clear();
-            self.history.main_resync = true;
-            return;
-        }
-        self.history.main_pending_bytes += bytes.unwrap();
-        self.pending.push((seq, event));
-    }
-    pub(crate) fn history_event_buffering(&self) -> bool {
-        !self.history.replaying(Lane::Main) && (self.opening || self.history.active(Lane::Main))
-    }
-    pub(crate) fn begin_history_open(&mut self, generation: u64, mut open: ThreadOpenResult) {
-        if generation != self.generation {
-            return;
-        }
-        if self.history.main_resync {
-            self.reopen();
-            return;
-        }
-        self.opening = true;
-        self.snapshot_ready = false;
-        self.open_error = None;
-        self.has_more = open.has_more;
-        self.seq = open.seq;
-        self.snapshot_seq = open.seq;
-        self.history_before = open.items.iter().map(|item| item.ordinal).min();
-        self.product.thread = Some(open.thread);
-        self.product.sidebar_dirty = true;
-        self.product.replace_options(open.options);
-        self.product.commands = open.commands;
-        self.invalidate_completions();
-        self.product.queue = open.queue;
-        self.product.usage = open.usage;
-        self.product.tool_loads.clear();
-        if self.product.options.is_empty() {
-            self.load_options(false);
-        }
-        self.history.begin(
-            Lane::Main,
-            generation,
-            Kind::Open,
-            std::mem::take(&mut open.items),
-        );
-        if self.timeline.oldest.is_some() {
-            let mut staged = timeline::Timeline::default();
-            staged
-                .projection
-                .set_running(crate::work_projection::running(
-                    self.product.thread.as_ref(),
-                ));
-            self.history.lanes[Lane::Main.index()]
-                .as_mut()
-                .unwrap()
-                .staged = Some(staged);
-        }
-    }
-    pub(crate) fn begin_history_earlier(&mut self, generation: u64, page: ThreadItemsResult) {
-        if generation != self.generation {
-            return;
-        }
-        self.loading = true;
-        self.has_more = page.has_more && !page.items.is_empty();
-        if let Some(before) = page.items.iter().map(|item| item.ordinal).min() {
-            self.history_before = Some(before);
-        }
-        self.history
-            .begin(Lane::Main, generation, Kind::Earlier, page.items);
-    }
-    pub(crate) fn start_child_history(&mut self, epoch: u64, kind: Kind, items: Vec<Item>) {
-        self.history.begin(Lane::Child, epoch, kind, items);
-    }
-    pub(crate) fn poll_history(&mut self, waker: Waker) -> Option<Duration> {
-        let main = self.timeline.poll_final_messages(&waker);
-        let child = self.poll_child_final(&waker);
-        let delay = self.poll_history_with_clock(waker, Instant::now);
-        if main || child {
-            Some(delay.unwrap_or(APPLY_PAUSE).min(APPLY_PAUSE))
-        } else {
-            delay
-        }
-    }
-    #[cfg(test)]
-    pub(crate) fn finish_history_for_test(&mut self) {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while self.history.lanes.iter().any(Option::is_some) {
-            assert!(
-                Instant::now() < deadline,
-                "history preparation did not complete"
-            );
-            self.poll_history(Waker::new(|| {}));
-            std::thread::sleep(Duration::from_millis(1));
-        }
-    }
-    pub(crate) fn poll_history_with_clock(
-        &mut self,
-        waker: Waker,
-        mut now: impl FnMut() -> Instant,
-    ) -> Option<Duration> {
-        if self.shutting_down() {
-            self.cancel_main_history();
-            self.history.cancel(Lane::Child);
-            return None;
-        }
-        if self.history.main_resync {
-            self.reopen();
-        }
-        if !self.history.lanes.iter().any(Option::is_some) {
-            return None;
-        }
-        let started = now();
-        if let Some(due) = self.history.due.filter(|due| started < *due) {
-            return Some(due - started);
-        }
-        // Both lanes are idle once each was visited without progress: empty, or waiting for the
-        // worker, which wakes the app when it is done.
-        let mut idle = 0;
-        let mut applied = false;
-        let mut spent = false;
-        while idle < 2 {
-            if applied && now().saturating_duration_since(started) >= APPLY_TIME {
-                spent = true;
-                break;
-            }
-            let lane = if self.history.next_lane == 0 {
-                Lane::Main
-            } else {
-                Lane::Child
-            };
-            self.history.next_lane ^= 1;
-            let Some(generation) = self.history.lanes[lane.index()]
-                .as_ref()
-                .map(|batch| batch.generation)
-            else {
-                idle += 1;
-                continue;
-            };
-            let current = match lane {
-                Lane::Main => generation == self.generation,
-                Lane::Child => self.child_history_current(generation),
-            };
-            if !current {
-                self.history.cancel(lane);
-                continue;
-            }
-            match self.history.prepare(lane, &waker) {
-                Ok(false) => {
-                    idle += 1;
-                    continue;
-                }
-                Err(error) => {
-                    let kind = self.history.lanes[lane.index()].as_ref().unwrap().kind;
-                    self.history.cancel(lane);
-                    match lane {
-                        Lane::Main => {
-                            self.loading = false;
-                            if kind == Kind::Open {
-                                self.opening = false;
-                                self.open_error = Some(error.clone());
-                                self.pending.clear();
-                            } else {
-                                self.reopen();
-                            }
-                            self.history.main_pending_bytes = 0;
-                            self.status = error;
-                        }
-                        Lane::Child => self.child_history_failed(kind, error),
-                    }
-                    continue;
-                }
-                Ok(true) => {}
-            }
-            idle = 0;
-            applied = true;
-            let item = self.history.lanes[lane.index()]
-                .as_mut()
-                .unwrap()
-                .ready
-                .as_mut()
-                .unwrap()
-                .pop_front();
-            if let Some(PreparedItem { item, prepared }) = item {
-                let batch = self.history.lanes[lane.index()].as_mut().unwrap();
-                let replay_seq = batch.replay_seq.take();
-                let replay_bytes = std::mem::take(&mut batch.replay_bytes);
-                if lane == Lane::Main && replay_seq.is_some() {
-                    self.history.main_pending_bytes =
-                        self.history.main_pending_bytes.saturating_sub(replay_bytes);
-                }
-                match lane {
-                    Lane::Main => {
-                        if let Some(seq) = replay_seq {
-                            if seq <= self.seq {
-                                continue;
-                            }
-                            if seq != self.seq + 1 {
-                                self.reopen();
-                                continue;
-                            }
-                            self.seq = seq;
-                            self.product.raw.dirty = true;
-                            if self.pinned.is_none() {
-                                self.pinned = self
-                                    .bookmarks
-                                    .get(&self.selected)
-                                    .copied()
-                                    .map(|bookmark| (bookmark, 2));
-                            }
-                        }
-                        if matches!(&item.kind, arco_proto::ItemKind::Request(request) if request.resolution.is_some())
-                        {
-                            self.product
-                                .question_drafts
-                                .remove(&(self.selected.clone(), item.id.clone()));
-                        }
-                        let target = self.history.lanes[Lane::Main.index()]
-                            .as_mut()
-                            .and_then(|batch| batch.staged.as_mut())
-                            .unwrap_or(&mut self.timeline);
-                        target
-                            .projection
-                            .set_running(crate::work_projection::running(
-                                self.product.thread.as_ref(),
-                            ));
-                        target.set_history(item, prepared);
-                    }
-                    Lane::Child => self.child_apply_history_item(replay_seq, item, prepared),
-                }
-            } else {
-                if lane == Lane::Main
-                    && let Some(staged) = self.history.lanes[Lane::Main.index()]
-                        .as_mut()
-                        .and_then(|batch| batch.staged.take())
-                {
-                    self.timeline = staged;
-                }
-                if self.history.lanes[lane.index()]
-                    .as_ref()
-                    .unwrap()
-                    .replay
-                    .is_empty()
-                {
-                    let pending = match lane {
-                        Lane::Main => std::mem::take(&mut self.pending),
-                        Lane::Child => self.take_child_history_events(),
-                    };
-                    if let Some(batch) = &mut self.history.lanes[lane.index()] {
-                        batch.replay.extend(pending);
-                    }
-                }
-                let event = self.history.lanes[lane.index()]
-                    .as_mut()
-                    .and_then(|batch| batch.replay.pop_front());
-                if let Some((seq, event)) = event {
-                    let bytes = event_bytes(&event).unwrap_or(PENDING_BYTES);
-                    if let ThreadEvent::ItemAdded { item } | ThreadEvent::ItemUpdated { item } =
-                        event
-                    {
-                        let batch = self.history.lanes[lane.index()].as_mut().unwrap();
-                        let result = Arc::new(Mutex::new(None));
-                        batch.result = result.clone();
-                        batch.waiting = Some(Job {
-                            items: vec![item],
-                            cancelled: batch.cancelled.clone(),
-                            result,
-                            waker: None,
-                        });
-                        batch.ready = None;
-                        batch.replay_seq = Some(seq);
-                        batch.replay_bytes = bytes;
-                        continue;
-                    }
-                    if lane == Lane::Main {
-                        self.history.main_pending_bytes =
-                            self.history.main_pending_bytes.saturating_sub(bytes);
-                    }
-                    self.history.replaying = Some(lane);
-                    match lane {
-                        Lane::Main => self.event(seq, event),
-                        Lane::Child => self.replay_child_history_event(seq, event),
-                    }
-                    self.history.replaying = None;
-                } else if let Some(batch) = self.history.lanes[lane.index()].take() {
-                    match lane {
-                        Lane::Main => {
-                            if batch.kind == Kind::Open {
-                                self.opening = false;
-                                self.snapshot_ready = true;
-                                self.resolve_search_jump();
-                            } else {
-                                self.loading = false;
-                            }
-                        }
-                        Lane::Child => self.child_history_finished(batch.kind),
-                    }
-                }
-            }
-        }
-        let queued = self
-            .history
-            .lanes
-            .iter()
-            .flatten()
-            .any(|batch| batch.waiting.is_some());
-        if queued || (spent && self.history.lanes.iter().any(Option::is_some)) {
-            let due = now() + APPLY_PAUSE;
-            self.history.due = Some(due);
-            if let Some(backend) = &mut self.backend {
-                backend.defer_updates(due);
-            }
-            Some(APPLY_PAUSE)
-        } else {
-            self.history.due = None;
-            None
-        }
     }
 }
 
@@ -803,3 +498,6 @@ impl Upward {
 #[cfg(test)]
 #[path = "history_load_tests.rs"]
 mod tests;
+
+#[path = "history_load/application.rs"]
+mod application;

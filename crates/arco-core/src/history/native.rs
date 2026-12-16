@@ -37,62 +37,11 @@ pub(super) fn inventory(agent: &str, roots: &[PathBuf]) -> Result<Inventory> {
     let mut inventory = Inventory::default();
     match agent {
         "claude" if !roots.is_empty() => {
-            for root in roots {
-                arco_agent_api::blocking::check()?;
-                for project in paths(root)?
-                    .into_iter()
-                    .filter(|path| path.is_dir() && !path.is_symlink())
-                {
-                    for path in paths(&project)? {
-                        arco_agent_api::blocking::check()?;
-                        let Some(id) = path.file_stem().and_then(|id| id.to_str()).filter(|id| {
-                            uuid(id) && path.extension().is_some_and(|ext| ext == "jsonl")
-                        }) else {
-                            continue;
-                        };
-                        let mut extra = Fingerprint::new("history.claude-sidechains.v1");
-                        for sidechain in paths(&path.with_extension("").join("subagents"))? {
-                            arco_agent_api::blocking::check()?;
-                            if let Some(mark) = file_mark(&sidechain) {
-                                extra.field(sidechain.as_os_str().as_encoded_bytes());
-                                extra.field(mark.as_bytes());
-                            }
-                        }
-                        insert_file(
-                            &mut inventory.files,
-                            id.into(),
-                            vec![path],
-                            extra.finish(),
-                            false,
-                        );
-                    }
-                }
-            }
+            add_profile_roots(roots, &mut inventory)?;
             inventory.authoritative = true;
         }
         "antigravity" => {
-            for root in roots {
-                for path in paths(&root.join("conversations"))? {
-                    if path.extension().is_none_or(|extension| extension != "db") {
-                        continue;
-                    }
-                    let Some(id) = path.file_stem().and_then(|id| id.to_str()) else {
-                        continue;
-                    };
-                    let wal = file_mark(&path.with_extension("db-wal")).unwrap_or_default();
-                    if !insert_file(
-                        &mut inventory.files,
-                        id.into(),
-                        vec![path.clone()],
-                        wal,
-                        false,
-                    ) {
-                        inventory
-                            .errors
-                            .push(format!("Could not stat {}", path.display()));
-                    }
-                }
-            }
+            add_native_roots(roots, &mut inventory)?;
             inventory.antigravity_disk_scanned = !roots.is_empty();
         }
         #[cfg(feature = "acp")]
@@ -122,6 +71,75 @@ pub(super) fn inventory(agent: &str, roots: &[PathBuf]) -> Result<Inventory> {
         file.mark = super::native_mark(&file.mark);
     }
     Ok(inventory)
+}
+
+fn add_profile_roots(
+    roots: &[PathBuf],
+    inventory: &mut crate::history::native::Inventory,
+) -> Result<()> {
+    for root in roots {
+        arco_agent_api::blocking::check()?;
+        for project in paths(root)?
+            .into_iter()
+            .filter(|path| path.is_dir() && !path.is_symlink())
+        {
+            for path in paths(&project)? {
+                arco_agent_api::blocking::check()?;
+                let Some(id) = path
+                    .file_stem()
+                    .and_then(|id| id.to_str())
+                    .filter(|id| uuid(id) && path.extension().is_some_and(|ext| ext == "jsonl"))
+                else {
+                    continue;
+                };
+                let mut extra = Fingerprint::new("history.claude-sidechains.v1");
+                for sidechain in paths(&path.with_extension("").join("subagents"))? {
+                    arco_agent_api::blocking::check()?;
+                    if let Some(mark) = file_mark(&sidechain) {
+                        extra.field(sidechain.as_os_str().as_encoded_bytes());
+                        extra.field(mark.as_bytes());
+                    }
+                }
+                insert_file(
+                    &mut inventory.files,
+                    id.into(),
+                    vec![path],
+                    extra.finish(),
+                    false,
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn add_native_roots(
+    roots: &[PathBuf],
+    inventory: &mut crate::history::native::Inventory,
+) -> Result<()> {
+    for root in roots {
+        for path in paths(&root.join("conversations"))? {
+            if path.extension().is_none_or(|extension| extension != "db") {
+                continue;
+            }
+            let Some(id) = path.file_stem().and_then(|id| id.to_str()) else {
+                continue;
+            };
+            let wal = file_mark(&path.with_extension("db-wal")).unwrap_or_default();
+            if !insert_file(
+                &mut inventory.files,
+                id.into(),
+                vec![path.clone()],
+                wal,
+                false,
+            ) {
+                inventory
+                    .errors
+                    .push(format!("Could not stat {}", path.display()));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn paths(path: &Path) -> Result<Vec<PathBuf>> {
@@ -296,22 +314,7 @@ fn claude_record(path: &Path, id: String) -> Result<Option<SessionRecord>> {
         arco_agent_api::blocking::check()?;
         let Ok(line) = line else { break };
         last_activity = last_activity.max(latest_timestamp(&line));
-        if ![
-            b"\"custom-title\"".as_slice(),
-            b"\"ai-title\"",
-            b"\"summary\"",
-            b"\"relocated\"",
-            b"\"last-prompt\"",
-            b"\"user\"",
-            b"\"assistant\"",
-        ]
-        .iter()
-        .any(|tag| {
-            line.get(..160)
-                .unwrap_or(&line)
-                .windows(tag.len())
-                .any(|window| window == *tag)
-        }) {
+        if skip_record(&line) {
             continue;
         }
         let Ok(row) = serde_json::from_slice::<Value>(&line) else {
@@ -331,36 +334,7 @@ fn claude_record(path: &Path, id: String) -> Result<Option<SessionRecord>> {
                     .or(record.cwd)
             }
             Some("user" | "assistant") => {
-                if record.cwd.is_none() {
-                    record.cwd = string(&row, "cwd").map(PathBuf::from);
-                }
-                if record.origin.is_none() {
-                    record.origin = string(&row, "entrypoint");
-                }
-                record.created_at = record.created_at.or_else(|| timestamp(&row["timestamp"]));
-                record.parent_native_id = record
-                    .parent_native_id
-                    .or_else(|| string(&row, "parentSessionId"));
-                if row["type"] == "assistant" && record.model.is_none() {
-                    record.model =
-                        string(&row["message"], "model").filter(|model| !model.starts_with('<'));
-                }
-                if row["type"] == "user"
-                    && record.preview.is_none()
-                    && ![
-                        "isSynthetic",
-                        "isMeta",
-                        "isVisibleInTranscriptOnly",
-                        "isCompactSummary",
-                    ]
-                    .iter()
-                    .any(|key| row[*key] == true)
-                {
-                    record.preview = first_text(&row["message"]["content"]).filter(|text| {
-                        !text.starts_with("<local-command-")
-                            && !text.starts_with("<task-notification>")
-                    });
-                }
+                update_metadata(&mut record, &row);
             }
             _ => {}
         }
@@ -371,6 +345,46 @@ fn claude_record(path: &Path, id: String) -> Result<Option<SessionRecord>> {
     if let Some(last_activity) = last_activity {
         record.updated_at = last_activity;
     }
+    finish_summary(record, title, generated)
+}
+
+fn update_metadata(record: &mut arco_agent_api::SessionRecord, row: &Value) {
+    if record.cwd.is_none() {
+        record.cwd = string(row, "cwd").map(PathBuf::from);
+    }
+    if record.origin.is_none() {
+        record.origin = string(row, "entrypoint");
+    }
+    record.created_at = record.created_at.or_else(|| timestamp(&row["timestamp"]));
+    record.parent_native_id = record
+        .parent_native_id
+        .take()
+        .or_else(|| string(row, "parentSessionId"));
+    if row["type"] == "assistant" && record.model.is_none() {
+        record.model = string(&row["message"], "model").filter(|model| !model.starts_with('<'));
+    }
+    if row["type"] == "user"
+        && record.preview.is_none()
+        && ![
+            "isSynthetic",
+            "isMeta",
+            "isVisibleInTranscriptOnly",
+            "isCompactSummary",
+        ]
+        .iter()
+        .any(|key| row[*key] == true)
+    {
+        record.preview = first_text(&row["message"]["content"]).filter(|text| {
+            !text.starts_with("<local-command-") && !text.starts_with("<task-notification>")
+        });
+    }
+}
+
+fn finish_summary(
+    mut record: arco_agent_api::SessionRecord,
+    title: Option<String>,
+    generated: Option<String>,
+) -> Result<Option<SessionRecord>> {
     record.source = match record.origin.as_deref() {
         Some("cli") => ThreadSource::Cli,
         Some("sdk-cli" | "sdk-ts" | "sdk-py" | "print") => ThreadSource::Exec,
@@ -395,6 +409,25 @@ fn claude_record(path: &Path, id: String) -> Result<Option<SessionRecord>> {
         (record.cwd.is_some() || record.created_at.is_some() || record.preview.is_some())
             .then_some(record),
     )
+}
+
+fn skip_record(line: &[u8]) -> bool {
+    ![
+        b"\"custom-title\"".as_slice(),
+        b"\"ai-title\"",
+        b"\"summary\"",
+        b"\"relocated\"",
+        b"\"last-prompt\"",
+        b"\"user\"",
+        b"\"assistant\"",
+    ]
+    .iter()
+    .any(|tag| {
+        line.get(..160)
+            .unwrap_or(line)
+            .windows(tag.len())
+            .any(|window| window == *tag)
+    })
 }
 
 #[cfg(feature = "codex")]

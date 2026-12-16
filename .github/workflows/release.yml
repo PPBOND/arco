@@ -21,7 +21,29 @@ jobs:
     with:
       revision: ${{ inputs.tag }}
 
+  ssh-helper:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: node apps/windows-cpui/prepare-sdk.mjs
+      - run: sh apps/windows-cpui/build-ssh-helper.sh
+      - uses: actions/upload-artifact@v6
+        with:
+          name: ssh-helper-x64
+          path: |
+            target/release/arco-remote.gz
+            target/release/arco-remote.sha256
+          if-no-files-found: error
+          overwrite: true
+
   build:
+    needs: ssh-helper
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
     outputs:
@@ -196,17 +218,25 @@ jobs:
           } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $config
           "ARCO_UPDATER_CONFIG=$config" >> $env:GITHUB_ENV
 
+      - name: Download Linux SSH helper
+        if: runner.os == 'Windows'
+        uses: actions/download-artifact@v6
+        with:
+          name: ssh-helper-x64
+          path: ${{ runner.temp }}/arco-ssh
+
       - name: Build native Windows app and installer
         if: runner.os == 'Windows'
         shell: pwsh
         env:
+          ARCO_SSH_PAYLOAD: ${{ runner.temp }}/arco-ssh/arco-remote.gz
           ARCO_UPDATER_PUBKEY: ${{ secrets.ARCO_UPDATER_PUBKEY }}
         run: |
           if (!$env:ARCO_UPDATER_PUBKEY) { Remove-Item Env:ARCO_UPDATER_PUBKEY -ErrorAction SilentlyContinue }
           cargo build --locked --release -p arco-desktop --no-default-features
           if ($LASTEXITCODE) { throw "Windows compilation failed" }
           $tree = cargo tree --locked -p arco-desktop --no-default-features --edges normal,build --prefix none
-          if ($LASTEXITCODE -or ($tree -match '^(tauri[- ]|wry |webview2-)')) { throw "Unexpected Windows dependency tree" }
+          if ($LASTEXITCODE -or ($tree -match '^tauri[- ]') -or !($tree -match '^wry ')) { throw "Expected the native CPUI desktop with Wry" }
           $compiler = "${env:ProgramFiles(x86)}\NSIS\makensis.exe"
           if (!(Test-Path -LiteralPath $compiler)) {
             choco install nsis --yes --no-progress

@@ -8,6 +8,11 @@ use std::{
 };
 
 pub(crate) type Key = (String, String);
+pub(crate) enum Preview {
+    Link,
+    Placeholder,
+    Picture(Rc<RefCell<Picture>>),
+}
 const BUDGET: usize = 12 * 1024 * 1024;
 struct Entry {
     picture: Option<Rc<RefCell<Picture>>>,
@@ -36,8 +41,23 @@ impl Images {
         self.visible.clear();
         self.online = online;
     }
+    pub(crate) fn preview(&mut self, cwd: &str, href: &str) -> Preview {
+        let Some(path) = local_path(cwd, href) else {
+            return Preview::Link;
+        };
+        self.get_local(cwd, path)
+            .map_or(Preview::Placeholder, Preview::Picture)
+    }
+
+    #[cfg(test)]
     pub(crate) fn get(&mut self, cwd: &str, path: &str) -> Option<Rc<RefCell<Picture>>> {
-        let path = local_path(cwd, path)?;
+        match self.preview(cwd, path) {
+            Preview::Picture(picture) => Some(picture),
+            _ => None,
+        }
+    }
+
+    fn get_local(&mut self, cwd: &str, path: String) -> Option<Rc<RefCell<Picture>>> {
         let key = (cwd.into(), path);
         self.visible.insert(key.clone());
         self.clock += 1;
@@ -158,6 +178,9 @@ impl Images {
             .min()
     }
     fn prune(&mut self) {
+        if self.cache.is_empty() {
+            return;
+        }
         let now = Instant::now();
         self.cache.retain(|key, entry| {
             (entry.picture.is_some() && self.visible.contains(key))
@@ -171,6 +194,11 @@ impl Images {
                 .as_ref()
                 .map_or(0, |picture| picture.borrow().memory_usage());
             self.bytes = self.bytes.saturating_add(entry.bytes);
+        }
+        // Decoding can change a picture's size between passes, but the
+        // normal in-budget case needs neither cloned paths nor an LRU sort.
+        if self.cache.len() <= 64 && self.bytes <= BUDGET {
+            return;
         }
         let mut oldest: Vec<_> = self
             .cache
@@ -279,344 +307,6 @@ pub(crate) fn candidate(href: &str) -> bool {
         .is_some_and(|ext| matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif"))
 }
 
+#[path = "inline_images/tests.rs"]
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[cfg(windows)]
-    #[test]
-    fn asynchronously_loaded_images_keep_fit_and_actual_size_in_real_frames() {
-        use base64::{Engine, engine::general_purpose::STANDARD};
-        use cpui::accesskit::Role;
-        struct Page {
-            picture: RefCell<Picture>,
-            actual: bool,
-        }
-        impl cpui::App for Page {
-            fn ui(&mut self, ui: &mut cpui::Ui<'_>) {
-                crate::assets::set_current(&serde_json::json!({"language":"en"}), false);
-                ui.column().fill().children(|ui| {
-                    if crate::draw_picture(ui, &self.picture, self.actual, 64., Some(64.)) {
-                        self.actual = !self.actual;
-                    }
-                });
-            }
-        }
-        let mut driver = crate::test_driver::Driver::with_size(
-            Page {
-                picture: RefCell::new(Picture::Encoded {
-                    mime: "image/png".into(),
-                    data: STANDARD
-                        .encode(include_bytes!("../../desktop/src-tauri/icons/128x128.png")),
-                }),
-                actual: false,
-            },
-            320.,
-            240.,
-        );
-        let label = crate::assets::t("native.previewImage");
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !driver
-            .nodes()
-            .iter()
-            .any(|(_, node)| node.role() == Role::Button && node.label() == Some(label))
-        {
-            assert!(
-                Instant::now() < deadline,
-                "The decoded picture did not become visible"
-            );
-            std::thread::sleep(Duration::from_millis(1));
-            driver.frame();
-        }
-        let fit = driver.node(Role::Button, label).bounds().unwrap();
-        assert_eq!((fit.x1 - fit.x0, fit.y1 - fit.y0), (64., 64.));
-        driver.click(Role::Button, label);
-        driver.frame();
-        assert!(driver.app.actual);
-        let actual = driver.node(Role::Button, label).bounds().unwrap();
-        assert_eq!((actual.x1 - actual.x0, actual.y1 - actual.y0), (128., 128.));
-    }
-
-    #[test]
-    fn a_due_retry_keeps_its_attempt_while_other_reads_fill_both_slots() {
-        let mut images = Images::default();
-        images.begin(true);
-        images.get("C:/work", "a.png");
-        let key = images.requests().pop().unwrap();
-        images.failed(key.clone(), true);
-        images.cache.get_mut(&key).unwrap().expires = Instant::now() - Duration::from_millis(1);
-        images.active.insert(("C:/work".into(), "b.png".into()), 0);
-        images.active.insert(("C:/work".into(), "c.png".into()), 0);
-        images.get("C:/work", "a.png");
-        assert!(images.requests().is_empty());
-        assert!(images.retry_after().is_none());
-        images.finish(("C:/work".into(), "b.png".into()), None);
-        images.begin(true);
-        images.get("C:/work", "a.png");
-        assert_eq!(images.requests(), vec![key.clone()]);
-        images.failed(key.clone(), true);
-        assert_eq!(images.cache[&key].retry, None);
-    }
-    #[test]
-    fn a_visible_picture_survives_cache_ttl_and_an_idle_picture_expires() {
-        let mut images = Images::default();
-        images.begin(true);
-        images.get("C:/work", "a.gif");
-        let key = images.requests().pop().unwrap();
-        images.finish(
-            key.clone(),
-            Some(FilePreviewContent::Image {
-                mime_type: "image/gif".into(),
-                base64: "encoded".into(),
-            }),
-        );
-        let original = images.get("C:/work", "a.gif").unwrap();
-        images.cache.get_mut(&key).unwrap().expires = Instant::now() - Duration::from_millis(1);
-        images.begin(true);
-        let current = images.get("C:/work", "a.gif").unwrap();
-        assert!(Rc::ptr_eq(&original, &current));
-        assert!(images.requests().is_empty());
-        images.begin(true);
-        images.requests();
-        assert!(!images.cache.contains_key(&key));
-    }
-    #[test]
-    fn a_visible_failed_picture_can_be_read_again_after_its_negative_ttl() {
-        let mut images = Images::default();
-        images.begin(true);
-        images.get("C:/work", "a.png");
-        let key = images.requests().pop().unwrap();
-        images.finish(key.clone(), None);
-        images.cache.get_mut(&key).unwrap().expires = Instant::now() - Duration::from_millis(1);
-        images.begin(true);
-        images.get("C:/work", "a.png");
-        assert_eq!(images.requests(), vec![key]);
-    }
-    #[test]
-    fn image_captions_keep_surrounding_format_and_outer_links() {
-        use crate::document::{Block, markdown};
-        let blocks = markdown("**before ![art](a.png) after**");
-        assert!(
-            matches!(&blocks[0],Block::Paragraph(runs,_) if runs.iter().any(|run|run.text=="art" && run.bold))
-        );
-        let blocks = markdown("# *![art](a.png)*");
-        assert!(
-            matches!(&blocks[0],Block::Paragraph(runs,_) if runs.iter().any(|run|run.text=="art" && run.italic && run.heading))
-        );
-        let blocks = markdown("[![build](https://img/badge.png)](https://example.com)");
-        assert!(
-            matches!(&blocks[0],Block::Paragraph(runs,_) if runs.iter().any(|run|run.link.as_deref()==Some("https://example.com")))
-        );
-        assert_eq!(blocks.len(), 1);
-    }
-    #[test]
-    fn background_decoded_pixels_are_charged_before_idle_lru_reclaims_them() {
-        use base64::{Engine, engine::general_purpose::STANDARD};
-        let mut png = Vec::new();
-        {
-            let mut encoder = png::Encoder::new(&mut png, 2048, 2048);
-            encoder.set_color(png::ColorType::Rgba);
-            encoder.set_depth(png::BitDepth::Eight);
-            encoder
-                .write_header()
-                .unwrap()
-                .write_image_data(&vec![0; 2048 * 2048 * 4])
-                .unwrap();
-        }
-        let mut images = Images::default();
-        images.begin(true);
-        images.get("C:/work", "async.png");
-        let key = images.requests().pop().unwrap();
-        images.finish(
-            key.clone(),
-            Some(FilePreviewContent::Image {
-                mime_type: "image/png".into(),
-                base64: STANDARD.encode(png),
-            }),
-        );
-        let picture = images.get("C:/work", "async.png").unwrap();
-        let waker = cpui::Waker::new(|| {});
-        assert!(
-            picture
-                .borrow_mut()
-                .frame(Instant::now(), waker.clone())
-                .is_none()
-        );
-        assert!(picture.borrow().loading());
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            if let Some((bitmap, _)) = picture.borrow_mut().frame(Instant::now(), waker.clone()) {
-                assert_eq!(bitmap.size(), (2048, 2048));
-                break;
-            }
-            assert!(Instant::now() < deadline, "Background PNG did not complete");
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        images.requests();
-        assert!(images.bytes >= 2048 * 2048 * 4);
-        drop(picture);
-        images.begin(true);
-        images.requests();
-        assert!(images.bytes <= BUDGET && !images.cache.contains_key(&key));
-    }
-
-    #[test]
-    fn decoded_working_images_are_charged_and_reclaimed_when_they_leave_the_view() {
-        let mut images = Images::default();
-        images.begin(true);
-        images.get("C:/work", "big.png");
-        let key = images.requests().pop().unwrap();
-        images.finish(
-            key.clone(),
-            Some(FilePreviewContent::Image {
-                mime_type: "image/png".into(),
-                base64: "small encoded source".into(),
-            }),
-        );
-        let picture = images.get("C:/work", "big.png").unwrap();
-        *picture.borrow_mut() =
-            Picture::Still(cpui::Bitmap::from_rgba(2048, 2048, vec![0; 2048 * 2048 * 4]).unwrap());
-        images.requests();
-        assert!(images.bytes >= 2048 * 2048 * 4);
-        drop(picture);
-        images.begin(true);
-        images.requests();
-        assert!(images.bytes <= BUDGET && !images.cache.contains_key(&key));
-    }
-    #[test]
-    fn transient_reads_retry_once_after_a_delay_and_wait_while_disconnected() {
-        let mut images = Images::default();
-        images.begin(true);
-        images.get("C:/work", "a.png");
-        let key = images.requests().pop().unwrap();
-        images.failed(key.clone(), true);
-        assert!(images.retry_after().is_some());
-        images.cache.get_mut(&key).unwrap().expires = Instant::now() - Duration::from_millis(1);
-        images.begin(false);
-        images.get("C:/work", "a.png");
-        assert!(images.requests().is_empty());
-        images.begin(true);
-        images.get("C:/work", "a.png");
-        assert_eq!(images.requests(), vec![key.clone()]);
-        images.failed(key.clone(), true);
-        assert!(images.retry_after().is_none());
-        images.get("C:/work", "a.png");
-        assert!(images.requests().is_empty());
-    }
-    #[test]
-    fn a_label_that_only_repeats_the_image_path_leaves_the_preview_alone() {
-        use crate::document::{Block, markdown};
-        let text = |blocks: &[Block]| {
-            blocks
-                .iter()
-                .filter_map(|block| match block.content() {
-                    Block::Paragraph(runs, _) => {
-                        Some(runs.iter().map(|run| run.text.as_str()).collect::<String>())
-                    }
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-        };
-        let images = |blocks: &[Block]| {
-            blocks
-                .iter()
-                .filter(|block| matches!(block.content(), Block::InlineImage { .. }))
-                .count()
-        };
-        for source in [
-            "- [C:\\Users\\a\\diagrams\\01-basics.png](C:\\Users\\a\\diagrams\\01-basics.png)",
-            "- [01-basics.png](diagrams/01-basics.png)",
-            "![](diagrams/01-basics.png)",
-            "![01-basics.png](diagrams/01-basics.png)",
-        ] {
-            let blocks = markdown(source);
-            assert!(text(&blocks).iter().all(String::is_empty), "{source}");
-            assert_eq!(images(&blocks), 1, "{source}");
-        }
-        // A list item of an image alone carries its marker beside the preview.
-        let blocks = markdown("- [a.png](a.png)\n- [b.png](b.png)");
-        assert_eq!(text(&blocks).len(), 0);
-        assert!(blocks.iter().all(|block| {
-            block
-                .markup()
-                .is_some_and(|markup| !markup.markers.is_empty())
-        }));
-        // Words that say something stay.
-        let blocks = markdown("See [the layout](diagrams/01-basics.png).");
-        assert_eq!(text(&blocks), ["See the layout."]);
-        assert_eq!(images(&blocks), 1);
-        assert_eq!(crate::document::image_name("C:\\a\\b.png"), "b.png");
-        // HTML comments say nothing to the reader, on their own line or inside one.
-        let blocks =
-            markdown("Done.\n\n<!--next: tidy\nthe captions-->\n\nAfter <!-- note --> this.");
-        assert_eq!(text(&blocks), ["Done.", "After  this."]);
-    }
-    #[test]
-    fn image_labels_stay_in_paragraphs_and_table_cells_before_their_previews() {
-        use crate::document::{Block, markdown};
-        let blocks = markdown("before ![art](a.png) after [doc](b.gif)");
-        assert!(
-            matches!(&blocks[0],Block::Paragraph(runs,_) if runs.iter().map(|run|run.text.as_str()).collect::<String>()=="before art after doc")
-        );
-        assert!(matches!(&blocks[1],Block::InlineImage {path,..} if path=="a.png"));
-        assert!(matches!(&blocks[2],Block::InlineImage {path,..} if path=="b.gif"));
-        let blocks = markdown("| A | B |\n| --- | --- |\n| left ![art](a.png) right | next |\n");
-        assert!(
-            matches!(blocks[1].content(),Block::Table(cells,false) if cells[0].iter().map(|run|run.text.as_str()).collect::<String>()=="left art right")
-        );
-        assert!(matches!(&blocks[2],Block::InlineImage {path,..} if path=="a.png"));
-    }
-    #[test]
-    fn local_candidates_reject_network_parent_and_outside_paths_after_decoding() {
-        assert_eq!(
-            local_path("C:/work", "./images/a%20b.PNG"),
-            Some("images/a b.PNG".into())
-        );
-        assert_eq!(local_path("C:/work", "c:/WORK/a.gif"), Some("a.gif".into()));
-        for href in [
-            "https://example.org/a.png",
-            "//host/a.png",
-            "file://host/a.png",
-            "../a.png",
-            "%2e%2e/a.png",
-            "/outside/a.png",
-            "C:/work2/a.png",
-            "C:/other/a.png",
-            "data:image/png;base64,x",
-            "a.svg",
-            "a%00.png",
-        ] {
-            assert!(local_path("C:/work", href).is_none(), "{href}");
-        }
-    }
-    #[test]
-    fn only_visible_candidates_are_requested_with_two_active_reads_and_bounded_cache() {
-        let mut images = Images::default();
-        images.begin(true);
-        for i in 0..100 {
-            images.get("C:/work", &format!("{i}.png"));
-        }
-        let requests = images.requests();
-        assert_eq!(requests.len(), 2);
-        assert!(images.requests().is_empty());
-        images.begin(true);
-        images.get("C:/work", "new.png");
-        images.finish(requests[0].clone(), None);
-        assert_eq!(
-            images.requests(),
-            vec![("C:/work".into(), "new.png".into())]
-        );
-        for i in 0..10 {
-            let key = ("C:/work".into(), format!("loaded{i}.png"));
-            images.active.insert(key.clone(), 0);
-            images.finish(
-                key,
-                Some(FilePreviewContent::Image {
-                    mime_type: "image/png".into(),
-                    base64: "a".repeat(2 * 1024 * 1024),
-                }),
-            );
-            assert!(images.bytes <= BUDGET);
-        }
-    }
-}
+mod tests;

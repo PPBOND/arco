@@ -1,0 +1,816 @@
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import {
+  ArrowUp,
+  Check,
+  ChevronLeft,
+  ChevronDown,
+  ChevronRight,
+  FileCode2,
+  Folder,
+  FolderOpen,
+  GitCompare,
+  Laptop,
+  LogOut,
+  MessageSquare,
+  PanelLeft,
+  Plus,
+  ShieldAlert,
+  Square,
+  SquarePen,
+  Trash2,
+  X,
+  Terminal,
+  Sparkles,
+} from "lucide-react";
+import type { Attempt, Client } from "./client";
+import { Brand, More, Dialog, t, errorText } from "./ui";
+import { ThreadStream } from "./stream";
+import type { RelayThreadOpenResult as Snapshot } from "../api/bindings/RelayThreadOpenResult";
+import type { RelayPendingAction } from "../api/bindings/RelayPendingAction";
+import type { RequestResolution } from "../api/bindings/RequestResolution";
+import type { FilePreviewContent } from "../api/bindings/FilePreviewContent";
+import type { Item } from "../api/bindings/Item";
+import type { Result } from "../api/protocol";
+
+const drafts = new Map<string, string>();
+export function Workspace({
+  host,
+  stream,
+  leave,
+  client,
+  demo,
+  projectUpdate,
+  resync,
+}: {
+  projectUpdate: Result<"projects.list">["projects"] | undefined;
+  resync: number;
+  client: Client;
+  demo: boolean;
+  host: string;
+  stream: React.RefObject<ThreadStream | null>;
+  leave(): void;
+}) {
+  const [projects, setProjects] = useState<Result<"projects.list">["projects"]>([]);
+  const [agents, setAgents] = useState<Result<"agents.list">["agents"]>([]);
+  const [project, setProject] = useState("");
+  const [agent, setAgent] = useState("");
+  const [page, setPage] = useState<Result<"threads.list">>();
+  const [thread, setThread] = useState("");
+  const [snapshot, setSnapshot] = useState<Snapshot>();
+  const [path, setPath] = useState("");
+  const [preview, setPreview] = useState<FilePreviewContent>();
+  const [text, setText] = useState("");
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [revision, refresh] = useState(0);
+  const active = useRef(false);
+  const epoch = client.epoch;
+  const journal = client.journal();
+  const scope = JSON.stringify([client.card(), client.device, project, thread]);
+  const valid = () => epoch === client.epoch;
+  useEffect(() => {
+    setText(drafts.get(scope) ?? "");
+  }, [scope]);
+  async function run(fn: () => Promise<void>) {
+    if (active.current || !valid()) return;
+    active.current = true;
+    setBusy(true);
+    setError("");
+    try {
+      await fn();
+    } catch (e) {
+      if (valid()) setError(errorText(e));
+    } finally {
+      active.current = false;
+      setBusy(false);
+    }
+  }
+  // Project notifications do not change connection ownership or remount the chat.
+  const latestProjects = useRef(0);
+  useEffect(() => {
+    let disposed = false;
+    const generation = ++latestProjects.current;
+    void Promise.all([client.rpc("projects.list", {}), client.rpc("agents.list", {})])
+      .then(async ([list, available]) => {
+        if (disposed || !valid()) return;
+        setAgents(available.agents.filter((a) => a.installed));
+        if (generation !== latestProjects.current) return;
+        const visible = list.projects.filter((p) => p.exists && !p.hidden);
+        setProjects(visible);
+        if (project && !visible.some((p) => p.path === project)) await select("");
+        else if (demo && !project && visible[0]) await select(visible[0].path, "first");
+      })
+      .catch((e: unknown) => { if (!disposed && valid()) setError(errorText(e)); });
+    return () => { disposed = true; };
+  }, [resync]);
+  useEffect(() => {
+    if (!projectUpdate) return;
+    latestProjects.current++;
+    const visible = projectUpdate.filter((p) => p.exists && !p.hidden);
+    setProjects(visible);
+    if (project && !visible.some((p) => p.path === project)) {
+      void select("").catch((e: unknown) => setError(errorText(e)));
+    }
+  }, [projectUpdate]);
+  useEffect(() => {
+    if (!thread) return;
+    const live = new ThreadStream(
+      thread,
+      () => client.rpc("threads.open", { threadId: thread, limit: 40, deferTerminalOutput: true }),
+      (result) => {
+        if (valid()) setSnapshot(result);
+      },
+      () => setError(t("刷新失败，请重新打开会话。", "Refresh failed. Reopen the conversation.")),
+    );
+    stream.current = live;
+    void live.reopen();
+    return () => {
+      live.close();
+      stream.current = null;
+    };
+  }, [thread, revision]);
+
+  async function select(path: string, id = "") {
+    if (thread && thread !== id) await client.rpc("threads.close", { threadId: thread });
+    if (!valid()) return;
+    atBottom.current = true;
+    setCompose(false);
+    setFiles(false);
+    setSnapshot(undefined);
+    setThread(id);
+    setProject(path);
+    setPreview(undefined);
+    setPath("");
+    setAgent("");
+    if (path !== project) {
+      setPage(undefined);
+      if (path) setPage(await client.rpc("threads.list", { projectPath: path, limit: 40 }));
+    }
+  }
+
+  async function deliver(attempt: Attempt, recoverOnly = false) {
+    const id = await client.deliver(attempt, recoverOnly);
+    if (!valid()) return;
+    const first = attempt.params.content[0];
+    const original = first?.type === "text" ? first.text : undefined;
+    if (original !== undefined && drafts.get(attempt.scope) === original) {
+      drafts.delete(attempt.scope);
+      if (scope === attempt.scope) setText((value) => value === original ? "" : value);
+    }
+    if (attempt.method === "threads.start" && scope === attempt.scope) {
+      await select(attempt.project, id);
+      if (valid()) setPage(await client.rpc("threads.list", { projectPath: attempt.project, limit: 40 }));
+    } else if (thread === id) {
+      await stream.current?.reopen();
+    }
+  }
+
+  function submit(steer: boolean) {
+    void run(async () => {
+      if (!text.trim()) return;
+      const params = { content: [{ type: "text" as const, text }], clientMessageId: crypto.randomUUID() };
+      await deliver(thread
+        ? { scope, project, method: "threads.send", params: { ...params, threadId: thread, mode: steer ? "steer" : "queue" } }
+        : { scope, project, method: "threads.start", params: { ...params, cwd: project, agentId: agent, options: {} } });
+    });
+  }
+
+  const [files, setFiles] = useState(false);
+  const [compose, setCompose] = useState(false);
+  const [collapsed, setCollapsed] = useState(false);
+  const scroller = useRef<HTMLDivElement>(null);
+  const atBottom = useRef(true);
+  const projectName = projects.find((p) => p.path === project)?.name || project;
+  const title =
+    snapshot?.thread.title ||
+    page?.threads.find((s) => s.id === thread)?.title ||
+    t("新会话", "New conversation");
+  const opened = !!thread || compose;
+  const name = agents.find((a) => a.id === snapshot?.thread.agentId)?.name || snapshot?.thread.agentId;
+  useLayoutEffect(() => {
+    if (atBottom.current && scroller.current) scroller.current.scrollTop = scroller.current.scrollHeight;
+  }, [snapshot]);
+  function navigate(path: string, id = "") {
+    if (id && id === thread) return;
+    void run(() => select(path, id));
+  }
+  function newChat() {
+    void run(async () => {
+      await select(project);
+      setCompose(true);
+      if (agents.length === 1) setAgent(agents[0]!.id);
+    });
+  }
+  async function revoke() {
+    if (!confirm(t("撤销此浏览器对 " + host + " 的访问权限？", "Revoke this browser on " + host + "?")))
+      return;
+    const id = client.card();
+    try {
+      await client.rpc("remote.revokeDevice", { deviceId: client.device });
+    } catch {
+      setError(t("未能确认撤销，请在电脑上移除此浏览器。", "Check revocation on your computer."));
+      return;
+    }
+    if (valid()) {
+      leave();
+      client.switch("forget", { id });
+    }
+  }
+  const computer = (
+    <div className="computerBar">
+      <button className="switchHost" title={t("切换电脑", "Switch computer")} onClick={leave}>
+        <span className="tile">
+          <Laptop />
+        </span>
+        <span>
+          <strong>{host}</strong>
+          <small>
+            <i className="dot online" />
+            {t("已连接", "Connected")}
+          </small>
+        </span>
+        <ChevronDown />
+      </button>
+      <More>
+        <button onClick={leave}>
+          <LogOut />
+          {t("断开连接", "Disconnect")}
+        </button>
+        <button className="danger" onClick={() => void run(revoke)}>
+          <Trash2 />
+          {t("撤销此浏览器的权限", "Revoke this browser")}
+        </button>
+      </More>
+    </div>
+  );
+  const rows = (
+    <>
+      {" "}
+      {page?.threads.map((s) => (
+        <button
+          key={s.id}
+          className={"session row " + (thread === s.id ? "selected" : "")}
+          onClick={() => navigate(project, s.id)}
+        >
+          <MessageSquare />
+          <span>{s.title || t("未命名会话", "Untitled")}</span>
+          {s.status !== "idle" && (
+            <i
+              className={"dot " + s.status}
+              title={
+                s.status === "running"
+                  ? t("进行中", "Running")
+                  : s.status === "error"
+                    ? t("出错", "Error")
+                    : t("待确认", "Needs review")
+              }
+            />
+          )}
+        </button>
+      ))}
+      {page?.nextCursor && (
+        <button
+          className="ghost"
+          onClick={() =>
+            void run(async () => {
+              const next = await client.rpc("threads.list", {
+                projectPath: project,
+                cursor: page.nextCursor!,
+                limit: 40,
+              });
+              setPage({ ...next, threads: [...page.threads, ...next.threads] });
+            })
+          }
+        >
+          {t("加载更多", "Load more")}
+        </button>
+      )}
+      {page && !page.threads.length && <p className="quiet">{t("还没有会话", "No conversations yet")}</p>}
+    </>
+  );
+  return (
+    <main
+      className={
+        "workspace " +
+        (collapsed ? "collapsed " : "") +
+        (opened ? "chatView" : project ? "listView" : "projectView")
+      }
+    >
+      <fieldset disabled={busy} className="layout">
+        <aside>
+          <header className="sideHead">
+            <Brand />
+            <button
+              className="icon desktop"
+              title={t("收起侧栏", "Hide sidebar")}
+              onClick={() => setCollapsed(true)}
+            >
+              <PanelLeft />
+            </button>
+          </header>
+          {computer}
+          <div className="browse">
+            <header>
+              <h2>{t("项目", "Projects")}</h2>
+              <small>{projects.length}</small>
+            </header>
+            {!busy && !projects.length && (
+              <p className="quiet">{t("电脑上暂无可用项目", "No projects available")}</p>
+            )}
+            {projects.map((p) => (
+              <div key={p.path}>
+                <button className="row project" title={p.path} onClick={() => navigate(p.path)}>
+                  {project === p.path ? <FolderOpen /> : <Folder />}
+                  <span>{p.name}</span>
+                  {project === p.path ? (
+                    <ChevronDown className="trail" />
+                  ) : (
+                    <ChevronRight className="trail" />
+                  )}
+                </button>
+                {p.path === project && (
+                  <div className="desktop child">
+                    <button className="row create" onClick={newChat}>
+                      <Plus />
+                      {t("新会话", "New conversation")}
+                    </button>
+                    {rows}
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+        </aside>
+        <section className="room">
+          <header className="roomHead">
+            <button
+              className="icon mobile"
+              aria-label={t("返回", "Back")}
+              onClick={() => navigate(opened ? project : "")}
+            >
+              <ChevronLeft />
+            </button>
+            {collapsed && (
+              <button
+                className="icon desktop"
+                title={t("展开侧栏", "Show sidebar")}
+                onClick={() => setCollapsed(false)}
+              >
+                <PanelLeft />
+              </button>
+            )}
+            <div className="heading">
+              <strong>{opened ? title : projectName || t("工作区", "Workspace")}</strong>
+              <small>
+                {host}
+                {opened && " / " + projectName}
+              </small>
+            </div>
+            {project && (
+              <button
+                className="icon"
+                aria-label={t("文件和差异", "Files and changes")}
+                title={t("文件和差异", "Files and changes")}
+                onClick={() => setFiles(true)}
+              >
+                <FileCode2 />
+              </button>
+            )}
+            {project && !opened && (
+              <button className="icon mobile" aria-label={t("新会话", "New chat")} onClick={newChat}>
+                <SquarePen />
+              </button>
+            )}
+            {opened && (
+              <button className="icon mobile" aria-label={t("切换电脑", "Switch computer")} onClick={leave}>
+                <Laptop />
+              </button>
+            )}
+          </header>
+          {!opened ? (
+            <>
+              <div className="mobile browse">{rows}</div>
+              <div className="blank desktop">
+                <span className="tile">{project ? <MessageSquare /> : <Folder />}</span>
+                <h2>{project ? projectName : t("选择一个项目", "Choose a project")}</h2>
+                <p>
+                  {project
+                    ? t(
+                        "从侧栏打开会话，或开始新的对话。",
+                        "Open a conversation from the sidebar, or start a new one.",
+                      )
+                    : t(
+                        "从左侧打开电脑上的项目，继续上次的工作。",
+                        "Open a project from the sidebar to continue your work.",
+                      )}
+                </p>
+                {project && (
+                  <button className="primary" onClick={newChat}>
+                    <SquarePen />
+                    {t("新会话", "New conversation")}
+                  </button>
+                )}
+              </div>
+            </>
+          ) : (
+            <>
+              <div
+                className="scroll"
+                ref={scroller}
+                onScroll={(e) => {
+                  const el = e.currentTarget;
+                  atBottom.current = el.scrollHeight - el.clientHeight - el.scrollTop < 72;
+                }}
+              >
+                <div className="measure">
+                  {compose && (
+                    <div className="blank">
+                      <Sparkles />
+                      <h2>{t("想做点什么？", "What would you like to do?")}</h2>
+                    </div>
+                  )}
+                  {snapshot?.hasMore && (
+                    <button
+                      className="ghost"
+                      onClick={() =>
+                        void run(async () => {
+                          const before = snapshot.items[0]?.ordinal;
+                          if (before == null) return;
+                          const live = stream.current;
+                          if (!live) return;
+                          const snapshotSeq = live.snapshotSeq;
+                          try {
+                            const old = await client.rpc("threads.items", {
+                              threadId: thread,
+                              before,
+                              snapshotSeq,
+                              limit: 40,
+                              deferTerminalOutput: true,
+                            });
+                            live.prepend(old, snapshotSeq);
+                          } catch {
+                            await live.reopen();
+                          }
+                        })
+                      }
+                    >
+                      {t("更早的消息", "Earlier messages")}
+                    </button>
+                  )}
+                  {snapshot?.items.map((item) => (
+                    <Message key={item.id} item={item} />
+                  ))}
+                  {snapshot?.queue.map((q) => (
+                    <p className="queued" key={q.id}>
+                      {t("排队中", "Queued")} ·{" "}
+                      {q.content.map((c) => (c.type === "text" ? c.text : c.type)).join("")}
+                    </p>
+                  ))}
+                  {snapshot?.incarnation &&
+                    snapshot.pendingActions?.map((a) => (
+                      <Decision
+                        key={a.actionId}
+                        action={a}
+                        host={host + " · " + projectName}
+                        respond={(resolution) =>
+                          void run(async () => {
+                            await client.rpc("threads.respond", {
+                              threadId: thread,
+                              incarnation: snapshot.incarnation!,
+                              actionId: a.actionId,
+                              requestId: a.requestId,
+                              resolution,
+                            });
+                            await stream.current?.reopen();
+                          })
+                        }
+                      />
+                    ))}
+                </div>
+              </div>
+              <div className="dock">
+                <div className="measure">
+                  <div className="composer">
+                    <textarea
+                      rows={2}
+                      aria-label={t("消息", "Message")}
+                      placeholder={t("发消息，或描述一个任务…", "Send a message or describe a task…")}
+                      value={text}
+                      onChange={(e) => {
+                        drafts.set(scope, e.target.value);
+                        setText(e.target.value);
+                      }}
+                      onKeyDown={(e) => {
+                        if (
+                          !e.nativeEvent.isComposing &&
+                          e.key === "Enter" &&
+                          !e.shiftKey &&
+                          matchMedia("(pointer:fine)").matches &&
+                          (thread ? snapshot : agent)
+                        ) {
+                          e.preventDefault();
+                          submit(false);
+                        }
+                      }}
+                    />
+                    <div className="tools">
+                      <button
+                        className="icon"
+                        title={t("查看文件", "View files")}
+                        onClick={() => setFiles(true)}
+                      >
+                        <Plus />
+                      </button>
+                      {!thread ? (
+                        <select
+                          aria-label={t("选择助手", "Choose an agent")}
+                          value={agent}
+                          onChange={(e) => setAgent(e.target.value)}
+                        >
+                          <option value="">{t("选择助手", "Choose agent")}</option>
+                          {agents.map((a) => (
+                            <option key={a.id} value={a.id}>
+                              {a.name}
+                            </option>
+                          ))}
+                        </select>
+                      ) : (
+                        <small>{name}</small>
+                      )}
+                      <span className="spacer" />
+                      {snapshot?.turnId && snapshot.incarnation && (
+                        <>
+                          {text.trim() &&
+                            agents.find((a) => a.id === snapshot.thread.agentId)?.capabilities
+                              .midTurnInput && (
+                              <button onClick={() => submit(true)}>{t("补充", "Steer")}</button>
+                            )}
+                          <button
+                            className="icon stop"
+                            title={t("停止", "Stop")}
+                            onClick={() =>
+                              void run(async () => {
+                                if (
+                                  confirm(
+                                    t("停止 " + host + " 上的当前任务？", "Stop this turn on " + host + "?"),
+                                  )
+                                ) {
+                                  await client.rpc("threads.interrupt", {
+                                    threadId: thread,
+                                    turnId: snapshot.turnId!,
+                                    incarnation: snapshot.incarnation!,
+                                  });
+                                  await stream.current?.reopen();
+                                }
+                              })
+                            }
+                          >
+                            <Square fill="currentColor" size={14} />
+                          </button>
+                        </>
+                      )}
+                      <button
+                        className="icon primary"
+                        aria-label={t("发送", "Send")}
+                        disabled={!text.trim() || (thread ? !snapshot : !agent)}
+                        onClick={() => submit(false)}
+                      >
+                        <ArrowUp />
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </>
+          )}
+        </section>
+        {(error || journal.size > 0) && (
+          <div className="alerts">
+            {error && (
+              <div role="alert">
+                {error}
+                <button className="icon" onClick={() => setError("")}>
+                  <X />
+                </button>
+              </div>
+            )}
+            {[...journal].map(([id, a]) => (
+              <div key={id}>
+                {t("发送结果待确认", "Delivery unconfirmed")}
+                <button
+                  onClick={() =>
+                    void run(async () => {
+                      await deliver(a, true);
+                    })
+                  }
+                >
+                  {t("查回执", "Check receipt")}
+                </button>
+                <button
+                  onClick={() => {
+                    if (confirm(t("丢弃这条恢复记录？", "Discard this recovery record?"))) {
+                      journal.delete(id);
+                      refresh((n) => n + 1);
+                    }
+                  }}
+                >
+                  {t("丢弃", "Discard")}
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+      </fieldset>
+      {files && (
+        <Dialog title={t("查看文件", "Inspect files")} close={() => setFiles(false)}>
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              void run(async () =>
+                setPreview((await client.rpc("workspace.readFile", { cwd: project, path })).content),
+              );
+            }}
+          >
+            <input
+              autoFocus
+              aria-label={t("相对路径", "Relative path")}
+              placeholder={t("输入项目内路径", "Path inside this project")}
+              value={path}
+              onChange={(e) => {
+                setPath(e.target.value);
+                setPreview(undefined);
+              }}
+              disabled={busy}
+            />
+            <button className="primary" disabled={busy || !path}>
+              {t("打开", "Open")}
+            </button>
+            <button
+              type="button"
+              disabled={busy || !path}
+              onClick={() =>
+                void run(async () => {
+                  const r = await client.rpc("workspace.gitDiff", { cwd: project, path });
+                  setPreview({
+                    kind: "text",
+                    text: r.diff ?? t("无文本差异", "No text diff"),
+                    language: null,
+                    truncated: r.truncated,
+                  });
+                })
+              }
+            >
+              <GitCompare />
+              {t("差异", "Diff")}
+            </button>
+          </form>
+          {error && <p role="alert">{error}</p>}
+          {preview?.kind === "text" && (
+            <pre>
+              {preview.text}
+              {preview.truncated && t("\n[已截断]", "\n[Truncated]")}
+            </pre>
+          )}
+          {preview?.kind === "unsupported" && <p>{preview.reason}</p>}
+          {preview?.kind === "image" && /^image\/(png|jpeg|gif|webp)$/.test(preview.mimeType) && (
+            <img alt={t("预览", "Preview")} src={"data:" + preview.mimeType + ";base64," + preview.base64} />
+          )}
+        </Dialog>
+      )}
+    </main>
+  );
+}
+
+function Message({ item }: { item: Item }) {
+  switch (item.type) {
+    case "agent_message":
+      return <article>{item.text}</article>;
+    case "user_message":
+      return (
+        <article className="bubble">
+          {item.content.map((c) => (c.type === "text" ? c.text : t("[附件]", "[Attachment]"))).join("")}
+        </article>
+      );
+    case "tool_call":
+      return (
+        <p className="trace">
+          <Terminal />
+          {item.title}
+        </p>
+      );
+    case "notice":
+      return <p className="quiet">{item.text}</p>;
+    case "reasoning":
+      return (
+        <details>
+          <summary>{t("思考过程", "Reasoning")}</summary>
+          {item.text}
+        </details>
+      );
+    case "plan":
+      return (
+        <ol>
+          {item.entries.map((e, i) => (
+            <li key={i}>{e.content}</li>
+          ))}
+        </ol>
+      );
+    case "request":
+      return item.resolution ? (
+        <p className="trace">
+          <Check />
+          {item.title}
+        </p>
+      ) : null;
+    case "turn_end":
+      return item.stopReason === "error" ? <p role="alert">{t("本轮出错", "Turn failed")}</p> : null;
+  }
+}
+
+function Decision({
+  action,
+  host,
+  respond,
+}: {
+  action: RelayPendingAction;
+  host: string;
+  respond(r: RequestResolution): void;
+}) {
+  const { title, detail, body } = action.request;
+  return (
+    <section className="decision">
+      <div className="caption">
+        <ShieldAlert />
+        {t("等待确认", "Needs review")}
+        <small>{host}</small>
+      </div>
+      <h3>{title}</h3>
+      {detail && <pre>{detail}</pre>}
+      {action.uncertain ? (
+        <p>{t("结果待确认，请在电脑上查看。", "Check the result on your computer.")}</p>
+      ) : body.type === "permission" ? (
+        <div className="choices">
+          {body.options.map((p) => {
+            const kind = {
+              allow_once: t("允许一次", "Allow once"),
+              allow_always: t("始终允许", "Always allow"),
+              reject_once: t("拒绝", "Deny"),
+              reject_always: t("始终拒绝", "Always deny"),
+            }[p.kind];
+            return (
+              <button
+                className={p.kind}
+                key={p.id}
+                title={p.label}
+                onClick={() => {
+                  if (confirm(host + " · " + p.label + " · " + kind + "?"))
+                    respond({ type: "selected", optionId: p.id });
+                }}
+              >
+                {p.kind.startsWith("allow") ? <Check /> : <X />}
+                {p.label === kind || /^(Allow once|Always allow|Deny|Reject|Always deny)$/i.test(p.label)
+                  ? kind
+                  : p.label + " · " + kind}
+              </button>
+            );
+          })}
+        </div>
+      ) : body.type === "questions" ? (
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            const data = new FormData(e.currentTarget);
+            const answers = Object.fromEntries(
+              body.questions.map((q, i) => [q.id, data.getAll(String(i)).map(String).filter(Boolean)]),
+            );
+            if (body.questions.some((q) => {
+              const values = answers[q.id] ?? [];
+              return !values.length || (!q.multiSelect && values.length !== 1) || values.some((v) => !v.trim());
+            })) {
+              window.alert(t("请回答每个问题。单选题只能选择一项或填写一个答案。", "Answer every question. For single choice, select one option or enter one answer."));
+              return;
+            }
+            if (confirm(t("向 " + host + " 提交回答？", "Submit answers to " + host + "?")))
+              respond({ type: "answered", answers });
+          }}
+        >
+          {body.questions.map((q, i) => (
+            <div key={q.id}>
+              <p>{q.text}</p>
+              {q.choices.map((c) => (
+                <label key={c.label}>
+                  <input type={q.multiSelect ? "checkbox" : "radio"} name={String(i)} value={c.label} />
+                  {c.label} {c.description}
+                </label>
+              ))}
+              {q.allowFreeText && <input name={String(i)} aria-label={q.text} />}
+            </div>
+          ))}
+          <button className="primary">{t("提交回答", "Submit answers")}</button>
+        </form>
+      ) : (
+        t("请在电脑上处理", "Review on your computer")
+      )}
+    </section>
+  );
+}

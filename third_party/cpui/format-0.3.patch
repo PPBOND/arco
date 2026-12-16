@@ -1,0 +1,116 @@
+diff --git a/crates/cpui/src/platform/windows.rs b/crates/cpui/src/platform/windows.rs
+index c792552..23e0e2d 100644
+--- a/crates/cpui/src/platform/windows.rs
++++ b/crates/cpui/src/platform/windows.rs
+@@ -209,7 +209,8 @@ pub(crate) fn clipboard_files() -> Vec<std::path::PathBuf> {
+             }
+             Some(paths)
+         }
+-    }).unwrap_or_default()
++    })
++    .unwrap_or_default()
+ }
+ 
+ /// Copies an image: as the PNG that browsers and other programs read first, and as a bitmap with
+diff --git a/crates/cpui/src/rich.rs b/crates/cpui/src/rich.rs
+index cbdab44..7be4b6c 100644
+--- a/crates/cpui/src/rich.rs
++++ b/crates/cpui/src/rich.rs
+@@ -187,7 +187,9 @@ impl Measure for RunWidths<'_> {
+                 w += run.look.pad;
+             }
+             let piece = (lo - self.base) as usize..(hi - self.base) as usize;
+-            if let Some(image) = &run.image && run.kind != RunKind::Reference {
++            if let Some(image) = &run.image
++                && run.kind != RunKind::Reference
++            {
+                 w += image.1;
+             } else {
+                 if run.kind == RunKind::Reference && lo == run.text.0 {
+@@ -305,7 +307,9 @@ impl Line<'_> {
+                     }
+                 }
+                 let s = &self.strings[from as usize..to as usize];
+-                let w = if let Some(image) = &run.image && run.kind != RunKind::Reference {
++                let w = if let Some(image) = &run.image
++                    && run.kind != RunKind::Reference
++                {
+                     image.1
+                 } else if tab(from) {
+                     tab_stop(x + pads.0, digit) - (x + pads.0)
+@@ -526,11 +530,27 @@ pub(crate) fn paint(
+             let (width, height) = bitmap.size();
+             if run.kind == RunKind::Reference {
+                 if piece.text.0 == run.text.0 {
+-                    let left = if piece.rtl { x + piece.w + w - h } else { x - w };
+-                    frame.pixels_scaled(Rect::new(left, y - base, *h, *h), width, height, bitmap.rgba(), clip);
++                    let left = if piece.rtl {
++                        x + piece.w + w - h
++                    } else {
++                        x - w
++                    };
++                    frame.pixels_scaled(
++                        Rect::new(left, y - base, *h, *h),
++                        width,
++                        height,
++                        bitmap.rgba(),
++                        clip,
++                    );
+                 }
+             } else {
+-                frame.pixels_scaled(Rect::new(x, y - base, *w, *h), width, height, bitmap.rgba(), clip);
++                frame.pixels_scaled(
++                    Rect::new(x, y - base, *w, *h),
++                    width,
++                    height,
++                    bitmap.rgba(),
++                    clip,
++                );
+                 continue;
+             }
+         }
+@@ -541,7 +561,12 @@ pub(crate) fn paint(
+         if look.underline > 0.0 {
+             let under = if run.kind == RunKind::Reference {
+                 let (left, right) = piece.span();
+-                Rect::new(inner.x + left, y + (rm.descent * 0.7).max(2.0), right - left, 1.0)
++                Rect::new(
++                    inner.x + left,
++                    y + (rm.descent * 0.7).max(2.0),
++                    right - left,
++                    1.0,
++                )
+             } else {
+                 Rect::new(x, y + (rm.descent * 0.4).max(1.0), piece.w, thickness)
+             };
+diff --git a/crates/cpui/src/ui/rich_text.rs b/crates/cpui/src/ui/rich_text.rs
+index 6284e51..ba15a3e 100644
+--- a/crates/cpui/src/ui/rich_text.rs
++++ b/crates/cpui/src/ui/rich_text.rs
+@@ -899,7 +899,10 @@ impl<K> Element<'_, '_, RichText<K>> {
+         let secondary = self.spec().secondary.take();
+         let (key, mut response) = self.key_with_response();
+         response.secondary_clicked = secondary.is_some();
+-        (secondary.filter(|_| response.secondary_clicked).or(key), response)
++        (
++            secondary.filter(|_| response.secondary_clicked).or(key),
++            response,
++        )
+     }
+ 
+     /// Places the paragraph and returns the key of the link or tag clicked with the middle
+diff --git a/crates/cpui/src/ui/text_input.rs b/crates/cpui/src/ui/text_input.rs
+index 725b0c0..759ff72 100644
+--- a/crates/cpui/src/ui/text_input.rs
++++ b/crates/cpui/src/ui/text_input.rs
+@@ -810,7 +810,9 @@ impl Widget for TextInput<'_> {
+         let command = ctx.edit_command.take_if(|(target, _)| *target == id).map(|(_, cmd)| cmd);
+         let mut captured = false;
+         if let Some(output) = paste_image
+-            && !disabled && !read_only && !password
++            && !disabled
++            && !read_only
++            && !password
+             && (command == Some(crate::context::EditCommand::Paste)
+                 || (focused && ctx.input.shortcuts.iter().any(|s| s.pastes())))
+         {

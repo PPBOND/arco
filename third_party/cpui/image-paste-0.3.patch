@@ -1,0 +1,168 @@
+diff --git a/crates/cpui/src/platform.rs b/crates/cpui/src/platform.rs
+index 02b69ba..011dd51 100644
+--- a/crates/cpui/src/platform.rs
++++ b/crates/cpui/src/platform.rs
+@@ -38,7 +38,7 @@ use web::{clipboard_text as system_text, set_clipboard_text as set_system_text};
+ use windows::{set_text as set_system_text, text as system_text};
+ 
+ #[cfg(windows)]
+-pub(crate) use windows::raise_file_dialog;
++pub(crate) use windows::{clipboard_files, raise_file_dialog};
+ 
+ /// Prepares the event loop: on Windows, to read the flags of wheel messages.
+ #[cfg(not(target_os = "android"))]
+diff --git a/crates/cpui/src/platform/windows.rs b/crates/cpui/src/platform/windows.rs
+index 3f7bb7a..c792552 100644
+--- a/crates/cpui/src/platform/windows.rs
++++ b/crates/cpui/src/platform/windows.rs
+@@ -183,6 +183,35 @@ pub(crate) fn set_text(text: &str) {
+     });
+ }
+ 
++/// Windows Explorer places copied file paths in CF_HDROP, without pixel data.
++pub(crate) fn clipboard_files() -> Vec<std::path::PathBuf> {
++    use std::os::windows::ffi::OsStringExt;
++    use windows_sys::Win32::UI::Shell::DragQueryFileW;
++    with_clipboard(|| {
++        // SAFETY: the clipboard owns this handle for the duration of the callback.
++        // DragQueryFileW receives the actual UTF-16 buffer length, including the NUL.
++        unsafe {
++            let handle = GetClipboardData(15); // CF_HDROP
++            if handle.is_null() {
++                return None;
++            }
++            let count = DragQueryFileW(handle, u32::MAX, std::ptr::null_mut(), 0);
++            let mut paths = Vec::new();
++            for i in 0..count.min(32) {
++                let len = DragQueryFileW(handle, i, std::ptr::null_mut(), 0);
++                if !(1..=32767).contains(&len) {
++                    continue;
++                }
++                let mut path = vec![0; len as usize + 1];
++                if DragQueryFileW(handle, i, path.as_mut_ptr(), len + 1) == len {
++                    paths.push(std::ffi::OsString::from_wide(&path[..len as usize]).into());
++                }
++            }
++            Some(paths)
++        }
++    }).unwrap_or_default()
++}
++
+ /// Copies an image: as the PNG that browsers and other programs read first, and as a bitmap with
+ /// alpha, which the system turns into the other bitmap forms for programs that read only those.
+ pub(crate) fn set_image(image: &ClipboardImage) {
+diff --git a/crates/cpui/src/ui.rs b/crates/cpui/src/ui.rs
+index 386284c..bbc109f 100644
+--- a/crates/cpui/src/ui.rs
++++ b/crates/cpui/src/ui.rs
+@@ -842,6 +842,12 @@ impl<'a> Ui<'a> {
+         }
+     }
+ 
++    /// Copied files on Windows. Read only in response to an explicit paste.
++    #[cfg(windows)]
++    pub fn clipboard_files(&self) -> Vec<std::path::PathBuf> {
++        crate::platform::clipboard_files()
++    }
++
+     /// Sets the pointer shape. Call it every frame that needs it.
+     ///
+     /// # Examples
+diff --git a/crates/cpui/src/ui/image.rs b/crates/cpui/src/ui/image.rs
+index 1851a07..62612d3 100644
+--- a/crates/cpui/src/ui/image.rs
++++ b/crates/cpui/src/ui/image.rs
+@@ -224,6 +224,17 @@ impl Bitmap {
+         &self.rgba
+     }
+ 
++    /// Fits a bitmap inside a square without upscaling it. The edge is in pixels.
++    pub fn thumbnail(&self, edge: u32) -> Bitmap {
++        let (w, h) = self.size();
++        let largest = w.max(h);
++        if largest <= edge {
++            return self.clone();
++        }
++        let scale = |n: u32| ((u64::from(n) * u64::from(edge)) / u64::from(largest)).max(1) as u32;
++        self.scaled((0, 0, w, h), (scale(w), scale(h)))
++    }
++
+     /// Tells images apart: shared by clones, and new for each bitmap made, even from reused pixels.
+     pub(crate) fn key(&self) -> u64 {
+         self.key
+diff --git a/crates/cpui/src/ui/text_input.rs b/crates/cpui/src/ui/text_input.rs
+index 5b8d060..725b0c0 100644
+--- a/crates/cpui/src/ui/text_input.rs
++++ b/crates/cpui/src/ui/text_input.rs
+@@ -32,6 +32,7 @@ use editor::{CARET, Editor, Layout, masked};
+ #[derive(Debug)]
+ pub struct TextInput<'v> {
+     value: &'v mut String,
++    paste_image: Option<&'v mut Option<crate::ClipboardImage>>,
+     placeholder: Range<u32>,
+     width: Sizing,
+     height: Option<Sizing>,
+@@ -206,6 +207,7 @@ impl<'a> Ui<'a> {
+     pub fn text_input<'u>(&'u mut self, value: &'u mut String) -> Element<'u, 'a, TextInput<'u>> {
+         let input = TextInput {
+             value,
++            paste_image: None,
+             placeholder: 0..0,
+             width: Sizing::FILL,
+             height: None,
+@@ -234,7 +236,13 @@ impl<'a> Ui<'a> {
+     }
+ }
+ 
+-impl Element<'_, '_, TextInput<'_>> {
++impl<'v> Element<'_, '_, TextInput<'v>> {
++    /// Prefer a clipboard image to accompanying text on a paste into this input.
++    /// Other text inputs retain their normal paste and undo behavior.
++    pub fn image_paste(self, output: &'v mut Option<crate::ClipboardImage>) -> Self {
++        self.with(|input| input.paste_image = Some(output))
++    }
++
+     /// Text shown while empty.
+     ///
+     /// # Examples
+@@ -601,6 +609,7 @@ impl Widget for TextInput<'_> {
+         ui.ctx.composite = true;
+         let TextInput {
+             value,
++            paste_image,
+             placeholder,
+             width,
+             height: tall,
+@@ -798,7 +807,22 @@ impl Widget for TextInput<'_> {
+         if focused && ctx.touch.owner == Some(id) {
+             editor.touch(ctx, to_text);
+         }
+-        if let Some((_, command)) = ctx.edit_command.take_if(|(target, _)| *target == id) {
++        let command = ctx.edit_command.take_if(|(target, _)| *target == id).map(|(_, cmd)| cmd);
++        let mut captured = false;
++        if let Some(output) = paste_image
++            && !disabled && !read_only && !password
++            && (command == Some(crate::context::EditCommand::Paste)
++                || (focused && ctx.input.shortcuts.iter().any(|s| s.pastes())))
++        {
++            *output = match (&ctx.clipboard_image, &ctx.clipboard) {
++                (Some(image), _) => Some(image.clone()),
++                (None, Some(_)) => None,
++                (None, None) => crate::platform::clipboard_image(),
++            };
++            captured = output.is_some();
++            response.pasted |= captured;
++        }
++        if let Some(command) = command.filter(|_| !captured) {
+             editor.command(ctx, command, &mut response);
+         }
+         if focused {
+@@ -812,7 +836,7 @@ impl Widget for TextInput<'_> {
+                 editor.cursor = Cursor::all(editor.value);
+             }
+         }
+-        if focused {
++        if focused && !captured {
+             editor.keys(ctx, &mut response);
+         }
+         if ctx.secondary == Some(id) || ctx.text_menu.is_some_and(|m| m.target == id) {

@@ -23,7 +23,10 @@ use crate::{internal, now};
 pub struct Home {
     root: PathBuf,
     user_home: PathBuf,
-    settings: Mutex<Settings>,
+    settings: ArcSwap<Settings>,
+    // Serialize read-modify-write operations through persistence. Readers keep
+    // seeing the last committed snapshot while validation or disk I/O is slow.
+    settings_writer: Mutex<()>,
     state: ArcSwap<State>,
     state_writer: Mutex<()>,
     log_lock: Mutex<()>,
@@ -62,6 +65,9 @@ pub(crate) struct State {
     /// The remote connection started from Settings, kept until the user stops it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub remote: Option<RemoteSetParams>,
+    /// The last relay selection survives Stop. Credentials stay in its protected profile.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub saved_relay: Option<String>,
     /// The address local network access was turned on at, so it resumes only on that network.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lan_address: Option<String>,
@@ -121,18 +127,23 @@ impl Home {
     pub fn discover() -> Result<Self> {
         let user_home =
             std::env::home_dir().ok_or_else(|| internal("Home directory unavailable"))?;
-        let root = match std::env::var_os("ARCO_HOME") {
-            Some(root) => PathBuf::from(root),
-            None => {
-                let root = user_home.join(".arco");
-                adopt_former_settings(&user_home.join(".verre"), &root).map_err(internal)?;
-                root
-            }
-        };
-        Self::open(root, user_home)
+        if let Some(root) = std::env::var_os("ARCO_HOME") {
+            return Self::open(PathBuf::from(root), user_home);
+        }
+        Self::open_default(user_home)
+    }
+
+    fn open_default(user_home: PathBuf) -> Result<Self> {
+        let root = user_home.join(".arco");
+        let migrate = !root.exists();
+        Self::open_inner(root, user_home, migrate)
     }
 
     pub fn open(root: PathBuf, user_home: PathBuf) -> Result<Self> {
+        Self::open_inner(root, user_home, false)
+    }
+
+    fn open_inner(root: PathBuf, user_home: PathBuf, migrate: bool) -> Result<Self> {
         let root = std::path::absolute(root).map_err(internal)?;
         private_dir(&root).map_err(internal)?;
         let actual_root = fs::canonicalize(&root).map_err(internal)?;
@@ -150,6 +161,17 @@ impl Home {
             }
         }
 
+        if migrate {
+            migration::import_preferences(&user_home, &root)?;
+        }
+        Self::open_state(root, user_home, directory_lock)
+    }
+
+    fn open_state(
+        root: PathBuf,
+        user_home: PathBuf,
+        directory_lock: crate::home::DirectoryLock,
+    ) -> Result<Self> {
         let config = root.join("config.json");
         let settings = match read::<serde_json::Value>(&config)? {
             Some(raw) => {
@@ -174,20 +196,21 @@ impl Home {
         if changed {
             state.local_token = secret(32)?;
         }
-        changed |= adopt_former_prefs(&mut state.prefs);
         for device in state.devices.values_mut() {
             if !device.token_hash.starts_with("sha256:") {
                 device.token_hash = device_token_hash(&device.token_hash);
                 changed = true;
             }
         }
+        changed |= migration::normalize(&mut state.prefs);
         if changed {
             write(&state_path, &state)?;
         }
         Ok(Self {
             root,
             user_home,
-            settings: Mutex::new(settings),
+            settings: ArcSwap::from_pointee(settings),
+            settings_writer: Mutex::new(()),
             state: ArcSwap::from_pointee(state),
             state_writer: Mutex::new(()),
             log_lock: Mutex::new(()),
@@ -206,11 +229,15 @@ impl Home {
     }
 
     pub fn settings(&self) -> Settings {
-        self.settings.lock().unwrap().clone()
+        self.settings.load().as_ref().clone()
+    }
+
+    pub(crate) fn settings_snapshot(&self) -> Arc<Settings> {
+        self.settings.load_full()
     }
 
     pub fn close_to_tray(&self) -> bool {
-        self.settings.lock().unwrap().close_to_tray
+        self.settings.load().close_to_tray
     }
 
     pub fn local_token(&self) -> String {
@@ -387,8 +414,19 @@ impl Home {
         patch: serde_json::Value,
         validate: impl FnOnce(&Settings, &Settings) -> Result<T>,
     ) -> Result<(Settings, T)> {
-        let mut settings = self.settings.lock().unwrap();
-        let mut value = serde_json::to_value(&*settings).map_err(internal)?;
+        let _writer = self.settings_writer.lock().unwrap();
+        let settings = self.settings_snapshot();
+        let next = Self::merged_settings(&settings, patch)?;
+        let validated = validate(&settings, &next)?;
+        self.store_settings(&next)?;
+        Ok((next, validated))
+    }
+
+    pub(crate) fn merged_settings(
+        settings: &Settings,
+        patch: serde_json::Value,
+    ) -> Result<Settings> {
+        let mut value = serde_json::to_value(settings).map_err(internal)?;
         let patched_mode = patch
             .get("notifications")
             .and_then(|value| value.get("mode"))
@@ -407,10 +445,21 @@ impl Home {
                 next.notifications.mode = NotificationMode::Notifications;
             }
         }
-        let validated = validate(&settings, &next)?;
-        write(&self.root.join("config.json"), &next)?;
-        *settings = next.clone();
-        Ok((next, validated))
+        Ok(next)
+    }
+
+    pub(crate) fn commit_settings(&self, expected: &Arc<Settings>, next: &Settings) -> Result<()> {
+        let _writer = self.settings_writer.lock().unwrap();
+        if !Arc::ptr_eq(expected, &self.settings_snapshot()) {
+            return Err(crate::bad_request("Settings changed. Reload and retry."));
+        }
+        self.store_settings(next)
+    }
+
+    fn store_settings(&self, next: &Settings) -> Result<()> {
+        write(&self.root.join("config.json"), next)?;
+        self.settings.store(Arc::new(next.clone()));
+        Ok(())
     }
 
     pub(crate) fn read_raw(&self, thread_id: &str) -> Result<Vec<RawEntry>> {
@@ -493,269 +542,6 @@ impl Drop for DirectoryLock {
     }
 }
 
-fn directory_lock(root: &Path) -> Result<DirectoryLock> {
-    let path = root.join("core.lock");
-    match lock_file(&path) {
-        Ok(file) => Ok(DirectoryLock { _file: file }),
-        Err(error) if error.kind() == io::ErrorKind::WouldBlock => Err(AgentError::new(
-            ErrorCode::Busy,
-            format!(
-                "Arco is already using {}. Close the other instance or set ARCO_HOME to a separate directory.",
-                crate::files::normalize(root).display()
-            ),
-        )),
-        Err(error) => Err(internal(format!(
-            "Could not lock the Arco data directory {}: {error}",
-            crate::files::normalize(root).display()
-        ))),
-    }
-}
-
-#[cfg(unix)]
-fn lock_file(path: &Path) -> io::Result<File> {
-    use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
-
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)?;
-    if !file.metadata()?.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "invalid lock file",
-        ));
-    }
-    loop {
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-            return Ok(file);
-        }
-        let error = io::Error::last_os_error();
-        if error.kind() != io::ErrorKind::Interrupted {
-            return Err(error);
-        }
-    }
-}
-
-#[cfg(windows)]
-fn lock_file(path: &Path) -> io::Result<File> {
-    use std::os::windows::{
-        fs::{MetadataExt, OpenOptionsExt},
-        io::AsRawHandle,
-    };
-    use windows_sys::Win32::{
-        Foundation::ERROR_LOCK_VIOLATION,
-        Storage::FileSystem::{
-            FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
-            FILE_SHARE_WRITE, LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx,
-        },
-        System::IO::OVERLAPPED,
-    };
-
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path)?;
-    let metadata = file.metadata()?;
-    if !metadata.is_file() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "invalid lock file",
-        ));
-    }
-    let mut operation = OVERLAPPED::default();
-    let locked = unsafe {
-        LockFileEx(
-            file.as_raw_handle(),
-            LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
-            0,
-            1,
-            0,
-            &mut operation,
-        )
-    };
-    if locked != 0 {
-        return Ok(file);
-    }
-    let error = io::Error::last_os_error();
-    if error.raw_os_error() == Some(ERROR_LOCK_VIOLATION as i32) {
-        return Err(io::ErrorKind::WouldBlock.into());
-    }
-    Err(error)
-}
-
-/// Arco was called Verre. On the first start it keeps what the user chose under that name: the
-/// settings in `config.json` and the preferences, titles, pins and paired devices in
-/// `state.json`. The session index, raw logs and caches are rebuilt rather than copied.
-fn adopt_former_settings(former: &Path, root: &Path) -> io::Result<()> {
-    if root.exists() || !former.is_dir() {
-        return Ok(());
-    }
-    private_dir(root)?;
-    for name in ["config.json", "state.json"] {
-        match fs::copy(former.join(name), root.join(name)) {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
-            _ => {}
-        }
-    }
-    Ok(())
-}
-
-/// Preferences saved under the former name call Arco's own sessions "verre".
-fn adopt_former_prefs(prefs: &mut BTreeMap<String, serde_json::Value>) -> bool {
-    let mut changed = false;
-    for device in prefs.values_mut() {
-        if let Some(scope) = device.get_mut("sidebarScope")
-            && scope.as_str() == Some("verre")
-        {
-            *scope = "arco".into();
-            changed = true;
-        }
-        let sources = device
-            .pointer_mut("/filters/sources")
-            .and_then(serde_json::Value::as_array_mut);
-        for source in sources.into_iter().flatten() {
-            if source.as_str() == Some("verre") {
-                *source = "arco".into();
-                changed = true;
-            }
-        }
-    }
-    changed
-}
-
-fn private_dir(path: &Path) -> io::Result<()> {
-    let mut builder = fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder.create(path)
-}
-
-#[cfg(unix)]
-fn tighten(path: &Path) -> io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-
-    let metadata = fs::symlink_metadata(path)?;
-    if metadata.file_type().is_symlink() {
-        return Ok(());
-    }
-    if metadata.is_dir() {
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
-        for entry in fs::read_dir(path)? {
-            tighten(&entry?.path())?;
-        }
-    } else if metadata.is_file() {
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-    }
-    Ok(())
-}
-
-pub(crate) fn secret(size: usize) -> Result<String> {
-    let mut bytes = vec![0; size];
-    getrandom::fill(&mut bytes).map_err(internal)?;
-    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
-}
-
-pub(crate) fn equal(left: &str, right: &str) -> bool {
-    bool::from(left.as_bytes().ct_eq(right.as_bytes()))
-}
-
-pub(crate) fn device_token_hash(token: &str) -> String {
-    format!("sha256:{}", crate::sha256_hex(token.as_bytes()))
-}
-
-fn read<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
-    match File::open(path) {
-        Ok(file) => serde_json::from_reader(BufReader::new(file))
-            .map(Some)
-            .map_err(|error| internal(format!("{}: {error}", path.display()))),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(internal(error)),
-    }
-}
-
-fn write(path: &Path, value: &impl Serialize) -> Result<()> {
-    atomic(path, |file| {
-        serde_json::to_writer_pretty(&mut *file, value)?;
-        file.write_all(b"\n")
-    })
-}
-
-fn atomic(path: &Path, write: impl FnOnce(&mut File) -> io::Result<()>) -> Result<()> {
-    let mut tmp = tempfile::NamedTempFile::new_in(path.parent().unwrap()).map_err(internal)?;
-    write(tmp.as_file_mut()).map_err(internal)?;
-    tmp.as_file().sync_all().map_err(internal)?;
-    tmp.persist(path).map_err(internal)?;
-    Ok(())
-}
-
-#[cfg(test)]
-#[test]
-fn the_first_start_keeps_the_settings_saved_under_the_former_name() {
-    let temp = tempfile::tempdir().unwrap();
-    let former = temp.path().join(".verre");
-    fs::create_dir_all(former.join("raw")).unwrap();
-    fs::write(former.join("config.json"), r#"{"closeToTray":true}"#).unwrap();
-    fs::write(
-        former.join("state.json"),
-        r#"{"prefs":{"device":{"sidebarScope":"verre","filters":{"sources":["verre","cli"]}}}}"#,
-    )
-    .unwrap();
-    fs::write(former.join("raw/thread.jsonl"), "{}").unwrap();
-    let root = temp.path().join(".arco");
-    adopt_former_settings(&former, &root).unwrap();
-    assert!(!root.join("raw/thread.jsonl").exists());
-    let home = Home::open(root.clone(), temp.path().into()).unwrap();
-    assert!(home.close_to_tray());
-    assert_eq!(
-        home.prefs("device"),
-        serde_json::json!({"sidebarScope":"arco","filters":{"sources":["arco","cli"]}})
-    );
-    drop(home);
-    fs::write(former.join("config.json"), r#"{"closeToTray":false}"#).unwrap();
-    adopt_former_settings(&former, &root).unwrap();
-    let home = Home::open(root, temp.path().into()).unwrap();
-    assert!(
-        home.close_to_tray(),
-        "a later start leaves Arco's own settings alone"
-    );
-}
-
-#[cfg(test)]
-#[test]
-fn review_notes_reopen_from_the_data_directory() {
-    let temp = tempfile::tempdir().unwrap();
-    let path = temp.path().join(".arco");
-    let note = ReviewNote {
-        id: "01".repeat(16),
-        snapshot: "snapshot".into(),
-        side: arco_proto::rpc::ReviewSide::New,
-        path: "new path.md".into(),
-        start_line: 4,
-        end_line: 7,
-        text: "Verify this change".into(),
-    };
-    {
-        let home = Home::open(path.clone(), temp.path().to_owned()).unwrap();
-        assert_eq!(home.save_review_note("file", note.clone()).unwrap(), note);
-        assert_eq!(home.save_review_note("file", note.clone()).unwrap(), note);
-    }
-    let home = Home::open(path, temp.path().to_owned()).unwrap();
-    assert_eq!(home.review_notes("file").unwrap(), vec![note]);
-    assert!(home.review_notes("other").unwrap().is_empty());
-}
-
 fn merge(target: &mut serde_json::Value, patch: serde_json::Value) {
     use serde_json::Value;
     if let Value::Object(fields) = patch {
@@ -810,146 +596,18 @@ fn scratch_slug(title: &str) -> String {
     out.trim_end_matches('-').to_owned()
 }
 
+#[path = "home/filesystem.rs"]
+mod filesystem;
+pub(crate) use filesystem::device_token_hash;
+pub(crate) use filesystem::equal;
+pub(crate) use filesystem::secret;
+use filesystem::*;
+#[path = "home/migration.rs"]
+mod migration;
 #[cfg(test)]
-#[test]
-fn data_directory_has_one_owner_until_closed() {
-    let parent = tempfile::tempdir().unwrap();
-    let root = parent.path().join(".arco");
-    let user_home = parent.path().to_owned();
-    let first = Home::open(root.clone(), user_home.clone()).unwrap();
-    #[cfg(unix)]
-    let _inherited_handle = first._directory_lock._file.try_clone().unwrap();
-    let second = Home::open(root.join("."), user_home.clone());
-    assert!(matches!(second, Err(error) if error.code == ErrorCode::Busy));
-    let other = Home::open(parent.path().join("parallel"), user_home.clone()).unwrap();
-
-    first
-        .change_state(|state| {
-            state.projects.entry("first".into()).or_default().added = true;
-            state.threads.entry("thread".into()).or_default().pinned = Some(true);
-        })
-        .unwrap();
-    drop(first);
-    let next = Home::open(root, user_home).unwrap();
-    next.change_state(|state| {
-        state.projects.entry("second".into()).or_default().added = true;
-    })
-    .unwrap();
-    assert!(next.read_state(|state| state.projects["first"].added
-        && state.projects["second"].added
-        && state.threads["thread"].pinned == Some(true)));
-    assert!(other.read_state(|state| state.projects.is_empty()));
-}
+#[path = "home/ownership.rs"]
+mod ownership;
 
 #[cfg(test)]
-#[test]
-fn state_readers_keep_the_committed_snapshot_while_a_write_is_in_progress() {
-    let parent = tempfile::tempdir().unwrap();
-    let home = Home::open(parent.path().join(".arco"), parent.path().into()).unwrap();
-    std::thread::scope(|scope| {
-        let (started, writing) = std::sync::mpsc::channel();
-        let (resume, finish) = std::sync::mpsc::channel();
-        let (result, read) = std::sync::mpsc::channel();
-        let home_ref = &home;
-        scope.spawn(move || {
-            home_ref
-                .change_state(|state| {
-                    state.projects.entry("new".into()).or_default().added = true;
-                    started.send(()).unwrap();
-                    finish.recv().unwrap();
-                })
-                .unwrap();
-        });
-        writing.recv().unwrap();
-        scope.spawn(move || {
-            let _ = result.send(home_ref.read_state(|state| state.projects.contains_key("new")));
-        });
-        let observed = read.recv_timeout(std::time::Duration::from_secs(5));
-        resume.send(()).unwrap();
-        assert!(!observed.expect("reader must not wait for the writer"));
-    });
-    assert!(home.read_state(|state| state.projects.contains_key("new")));
-}
-
-#[cfg(test)]
-#[test]
-fn scratch_dir_creates_isolated_folders_inside_arco_home() {
-    assert_eq!(utc_date(0), "1970-01-01");
-    assert_eq!(utc_date(1_795_520_000_000), "2026-11-24");
-    assert_eq!(
-        scratch_slug("Fix Google Drive sync!"),
-        "fix-google-drive-sync"
-    );
-    assert_eq!(scratch_slug("我的云端硬盘空间不够"), "");
-
-    let parent = tempfile::tempdir().unwrap();
-    let home = Home::open(parent.path().join(".arco"), parent.path().into()).unwrap();
-    let first = home.create_scratch_dir("Check disk usage").unwrap();
-    let second = home.create_scratch_dir("中文快速对话").unwrap();
-    let root = home.scratch_root().unwrap();
-    assert!(first.is_dir());
-    assert!(second.is_dir());
-    assert_ne!(first, second);
-    assert_eq!(first.parent(), Some(root.as_path()));
-    assert_eq!(second.parent(), Some(root.as_path()));
-    assert!(
-        first
-            .file_name()
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .contains("-check-disk-usage-")
-    );
-}
-
-#[cfg(test)]
-#[test]
-fn worktree_slots_are_new_four_digit_folders_inside_arco_home() {
-    let parent = tempfile::tempdir().unwrap();
-    let home = Home::open(parent.path().join(".arco"), parent.path().into()).unwrap();
-    let first = home.create_worktree_slot().unwrap();
-    let second = home.create_worktree_slot().unwrap();
-    let root = crate::files::normalize(&parent.path().join(".arco").join("worktrees"));
-    assert_ne!(first, second);
-    for slot in [&first, &second] {
-        assert!(slot.is_dir());
-        assert_eq!(fs::read_dir(slot).unwrap().count(), 0);
-        assert_eq!(slot.parent(), Some(root.as_path()));
-        let id = slot.file_name().unwrap().to_str().unwrap();
-        assert_eq!(id.len(), 4);
-        assert!(id.bytes().all(|byte| byte.is_ascii_hexdigit()));
-    }
-}
-
-#[cfg(all(test, unix))]
-#[test]
-fn tightens_existing_directory_and_creates_private_files() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let parent = tempfile::tempdir().unwrap();
-    let root = parent.path().join(".arco");
-    fs::create_dir(&root).unwrap();
-    fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
-    fs::write(root.join("config.json"), "{}").unwrap();
-    fs::set_permissions(root.join("config.json"), fs::Permissions::from_mode(0o644)).unwrap();
-    let home = Home::open(root.clone(), parent.path().into()).unwrap();
-    let _index = crate::storage::Index::open(home.root()).unwrap();
-    home.log("test");
-    for name in ["", "raw", "logs"] {
-        assert_eq!(
-            fs::metadata(root.join(name)).unwrap().permissions().mode() & 0o777,
-            0o700
-        );
-    }
-    for name in [
-        "config.json",
-        "state.json",
-        crate::storage::INDEX_FILE,
-        "logs/core.log",
-    ] {
-        assert_eq!(
-            fs::metadata(root.join(name)).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
-    }
-}
+#[path = "home/settings_tests.rs"]
+mod settings_tests;

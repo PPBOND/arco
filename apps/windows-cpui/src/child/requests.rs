@@ -1,0 +1,392 @@
+use super::*;
+
+impl Conversation {
+    pub(crate) fn close_child(&mut self) {
+        self.reset_child();
+        self.sync_subscriptions();
+    }
+
+    pub(crate) fn reset_child(&mut self) {
+        self.history.cancel(crate::history_load::Lane::Child);
+        self.child = State {
+            epoch: self.child.epoch + 1,
+            ..Default::default()
+        };
+    }
+
+    pub(crate) fn open_child(&mut self, id: String, from_parent: Option<String>) {
+        if id == self.selected {
+            return;
+        }
+        if self.child.id == id {
+            return;
+        }
+        self.panel_picker = false;
+        self.close_side_chat();
+        self.close_child();
+        self.recent
+            .mark_dirty(&id, crate::hot_sessions::DirtyReason::Resync);
+        self.workspace.open = false;
+        self.child.id = id;
+        self.child.from_parent = from_parent;
+        self.reload_child();
+    }
+
+    pub(crate) fn reload_child(&mut self) {
+        self.history.cancel(crate::history_load::Lane::Child);
+        if let Some(parent) = self.child.list.clone() {
+            self.open_children(parent);
+            return;
+        }
+        if self.child.id.is_empty() {
+            return;
+        }
+        let epoch = self.child.epoch + 1;
+        let bookmark = self.child.restore.or(self.child.bookmark);
+        let disclosures = std::mem::take(&mut self.child.disclosures);
+        self.child = State {
+            epoch,
+            id: self.child.id.clone(),
+            from_parent: self.child.from_parent.clone(),
+            opening: true,
+            restore: bookmark,
+            bookmark,
+            disclosures,
+            sheet_opened: self.child.sheet_opened,
+            ..Default::default()
+        };
+        self.child.timeline.inline_requests = true;
+        self.sync_subscriptions();
+        self.rpc(
+            "threads.open",
+            json!({"threadId":self.child.id,"limit":crate::backend::OPEN_PAGE_LIMIT,"deferTerminalOutput":true}),
+            Pending::Child {
+                epoch,
+                read: Read::Open,
+            },
+        );
+    }
+
+    pub(crate) fn open_children(&mut self, parent: String) {
+        self.panel_picker = false;
+        self.close_side_chat();
+        self.close_child();
+        self.workspace.open = false;
+        self.child.list = Some(parent.clone());
+        self.child.directory_started = self.product.catalogue.clock;
+        self.child_directory_page();
+    }
+
+    pub(super) fn child_directory_page(&mut self) {
+        let Some(parent) = self.child.list.clone() else {
+            return;
+        };
+        if self.child.loading {
+            return;
+        }
+        self.child.loading = true;
+        self.child.clear_error(ErrorKind::Directory);
+        self.rpc("threads.list",json!({"parentId":parent,"includeChildren":true,"includeInternal":true,"includeArchived":true,"limit":200,"cursor":self.child.cursor}),Pending::Child{epoch:self.child.epoch,read:Read::Directory{started:self.product.catalogue.clock}});
+    }
+
+    pub(crate) fn child_event(&mut self, seq: u64, event: ThreadEvent) {
+        if ((!self.child.opening && !self.child.preparing) || self.child.replaying)
+            && seq <= self.child.seq
+        {
+            return;
+        }
+        if (self.child.opening || self.child.preparing) && !self.child.replaying {
+            self.child.event(seq, event);
+            return;
+        }
+        if seq != self.child.seq + 1 {
+            self.reload_child();
+            return;
+        }
+        if let ThreadEvent::Summary { thread } = &event {
+            self.upsert(vec![thread.clone()]);
+        }
+        if let ThreadEvent::ItemAdded { item } | ThreadEvent::ItemUpdated { item } = &event
+            && let arco_proto::ItemKind::Request(request) = &item.kind
+            && request.resolution.is_some()
+        {
+            self.child
+                .clear_error(ErrorKind::Response(request.request_id.clone()));
+            self.product
+                .composer
+                .question_drafts
+                .remove(&(self.child.id.clone(), item.id.clone()));
+        }
+        if self.child.event(seq, event) {
+            self.reload_child();
+        }
+    }
+
+    pub(crate) fn child_reply(&mut self, epoch: u64, read: Read, value: Value) {
+        if epoch != self.child.epoch || !self.child.visible() {
+            return;
+        }
+        match read {
+            Read::Respond { id } => {
+                self.child.responding.remove(&id);
+                self.child.clear_error(ErrorKind::Response(id));
+            }
+            Read::Directory { started } => {
+                self.receive_child_directory(value, started);
+            }
+            Read::Open => match serde_json::from_value::<ThreadOpenResult>(value) {
+                Ok(open) => {
+                    if self.child.resync {
+                        self.reload_child();
+                        return;
+                    }
+                    self.upsert(vec![open.thread]);
+                    self.child.preparing = true;
+                    self.child.seq = open.seq;
+                    self.child.snapshot_seq = open.seq;
+                    self.child.history_before = open.items.iter().map(|item| item.ordinal).min();
+                    self.child.has_more = open.has_more;
+                    self.start_child_history(epoch, crate::history_load::Kind::Open, open.items);
+                }
+                Err(error) => self.child_rejected(epoch, Read::Open, "decode", error.to_string()),
+            },
+            Read::Earlier => {
+                self.child_snapshot(value, epoch);
+            }
+            Read::Tool {
+                id,
+                ordinal,
+                revision,
+            } => {
+                if self
+                    .child
+                    .timeline
+                    .tools
+                    .get(&id)
+                    .is_none_or(|tool| tool.revision != revision)
+                {
+                    self.child.loads.insert(
+                        id,
+                        ToolLoad::Failed(
+                            "Tool output changed. Retry reading the current output.".into(),
+                        ),
+                    );
+                    return;
+                }
+                self.child_item(value, id, ordinal);
+            }
+        }
+    }
+
+    fn child_item(&mut self, value: Value, id: String, ordinal: u64) {
+        match serde_json::from_value::<ThreadItemsResult>(value) {
+            Ok(page) => {
+                if let Some(item) = page.items.into_iter().find(|item| {
+                    item.id == id
+                        && item.ordinal == ordinal
+                        && matches!(item.kind, arco_proto::ItemKind::ToolCall(_))
+                }) {
+                    self.child_set_item(item);
+                    self.child.loads.remove(&id);
+                } else {
+                    self.child.loads.insert(
+                        id,
+                        ToolLoad::Failed(
+                            "Tool output no longer matches this history snapshot.".into(),
+                        ),
+                    );
+                }
+            }
+            Err(error) => {
+                self.child
+                    .loads
+                    .insert(id, ToolLoad::Failed(error.to_string()));
+            }
+        }
+    }
+
+    fn child_snapshot(&mut self, value: Value, epoch: u64) {
+        self.child.pinned = self.child.bookmark.map(|bookmark| (bookmark, 2));
+        match serde_json::from_value::<ThreadItemsResult>(value) {
+            Ok(page) => {
+                self.child.clear_error(ErrorKind::History);
+                if let Some(before) = page.items.iter().map(|item| item.ordinal).min() {
+                    self.child.history_before = Some(before);
+                }
+                self.child.has_more = page.has_more && !page.items.is_empty();
+                self.child.preparing = true;
+                self.start_child_history(epoch, crate::history_load::Kind::Earlier, page.items);
+            }
+            Err(error) => {
+                self.child.loading = false;
+                self.child.fail(ErrorKind::History, error.to_string());
+            }
+        }
+    }
+
+    fn receive_child_directory(&mut self, value: Value, started: u64) {
+        self.child.loading = false;
+        match serde_json::from_value::<arco_proto::rpc::ThreadsListResult>(value) {
+            Ok(page) => {
+                self.child.clear_error(ErrorKind::Directory);
+                for thread in &page.threads {
+                    self.child.directory.members.insert(thread.id.clone());
+                }
+                self.child.cursor = page.next_cursor;
+                self.upsert_page(page.threads, started);
+                self.child.directory.revision = None;
+            }
+            Err(error) => self.child.fail(ErrorKind::Directory, error.to_string()),
+        }
+    }
+
+    pub(crate) fn child_rejected(&mut self, epoch: u64, read: Read, code: &str, message: String) {
+        if epoch != self.child.epoch || !self.child.visible() {
+            return;
+        }
+        if code == "history_changed" {
+            self.reload_child();
+            return;
+        }
+        match read {
+            Read::Tool { id, .. } => {
+                self.child.loads.insert(id, ToolLoad::Failed(message));
+            }
+            Read::Respond { id } => {
+                self.child.responding.remove(&id);
+                self.child.fail(ErrorKind::Response(id), message);
+            }
+            Read::Earlier => {
+                self.history.cancel(crate::history_load::Lane::Child);
+                self.child.preparing = false;
+                self.child.loading = false;
+                self.child.fail(ErrorKind::History, message);
+            }
+            Read::Directory { .. } => {
+                self.child.loading = false;
+                self.child.fail(ErrorKind::Directory, message);
+            }
+            Read::Open => {
+                self.history.cancel(crate::history_load::Lane::Child);
+                self.child.preparing = false;
+                self.child.opening = false;
+                self.child.pending.clear();
+                self.child.pending_bytes = 0;
+                self.child.resync = false;
+                self.child.fail(ErrorKind::Open, message);
+            }
+        }
+    }
+
+    pub(super) fn child_set_item(&mut self, item: arco_proto::Item) {
+        if let arco_proto::ItemKind::Request(request) = &item.kind
+            && request.resolution.is_some()
+        {
+            self.child
+                .clear_error(ErrorKind::Response(request.request_id.clone()));
+            self.product
+                .composer
+                .question_drafts
+                .remove(&(self.child.id.clone(), item.id.clone()));
+        }
+        self.child.timeline.set(item);
+    }
+
+    pub(crate) fn child_set_prepared(
+        &mut self,
+        item: arco_proto::Item,
+        prepared: crate::timeline::Prepared,
+    ) {
+        if let arco_proto::ItemKind::Request(request) = &item.kind
+            && request.resolution.is_some()
+        {
+            self.child
+                .clear_error(ErrorKind::Response(request.request_id.clone()));
+            self.product
+                .composer
+                .question_drafts
+                .remove(&(self.child.id.clone(), item.id.clone()));
+        }
+        self.child.timeline.set_history(item, prepared);
+    }
+
+    pub(crate) fn child_apply_history_item(
+        &mut self,
+        seq: Option<u64>,
+        item: arco_proto::Item,
+        prepared: crate::timeline::Prepared,
+    ) {
+        if let Some(seq) = seq {
+            if seq <= self.child.seq {
+                return;
+            }
+            if seq != self.child.seq + 1 {
+                self.reload_child();
+                return;
+            }
+            self.child.seq = seq;
+            if self.child.pinned.is_none() {
+                self.child.pinned = self.child.bookmark.map(|bookmark| (bookmark, 2));
+            }
+        }
+        self.child_set_prepared(item, prepared);
+    }
+
+    pub(crate) fn child_history_current(&mut self, epoch: u64) -> bool {
+        if epoch != self.child.epoch || !self.child.visible() {
+            return false;
+        }
+        if self.child.resync {
+            self.reload_child();
+            return false;
+        }
+        true
+    }
+
+    pub(crate) fn take_child_history_events(&mut self) -> Vec<(u64, ThreadEvent)> {
+        self.child.pending_bytes = 0;
+        std::mem::take(&mut self.child.pending)
+    }
+
+    pub(crate) fn replay_child_history_event(&mut self, seq: u64, event: ThreadEvent) {
+        let epoch = self.child.epoch;
+        self.child.replaying = true;
+        self.child_event(seq, event);
+        if self.child.epoch == epoch {
+            self.child.replaying = false;
+        }
+    }
+
+    pub(crate) fn child_history_finished(&mut self, kind: crate::history_load::Kind) {
+        self.child.preparing = false;
+        if kind == crate::history_load::Kind::Open {
+            self.child.opening = false;
+            self.child.clear_error(ErrorKind::Open);
+        } else {
+            self.child.loading = false;
+        }
+    }
+
+    pub(crate) fn child_history_failed(&mut self, kind: crate::history_load::Kind, error: String) {
+        self.child.preparing = false;
+        self.child.loading = false;
+        if kind == crate::history_load::Kind::Open {
+            self.child.opening = false;
+            self.child.pending.clear();
+            self.child.pending_bytes = 0;
+            self.child.fail(ErrorKind::Open, error);
+        } else {
+            self.reload_child();
+            self.status = error;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn child_history_timeline(&self) -> &Timeline {
+        &self.child.timeline
+    }
+
+    pub(crate) fn poll_child_final(&mut self, waker: &cpui::Waker) -> bool {
+        self.child.timeline.poll_final_messages(waker)
+    }
+}

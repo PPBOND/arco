@@ -1,0 +1,208 @@
+use super::{CatalogueRequest, SettingsRequest, SuggestionsRequest, WorkspaceRequest};
+mod content;
+mod data;
+mod delivery;
+mod navigation;
+mod options;
+use super::{
+    AgentInfo, ContentBlock, Conversation, FindResults, HashMap, HashSet, OptionChange, Pending,
+    ThreadSummary, ToolLoad, Value, assets, json,
+};
+
+impl Conversation {
+    pub(crate) fn receive_reply(&mut self, id: u64, value: Value) {
+        if self.product.updates.auto_request == Some(id) {
+            self.product.updates.auto_request = None;
+        }
+        self.discard_draft_rpc(id);
+        let Some(pending) = self.product.pending.remove(&id) else {
+            return;
+        };
+        if matches!(
+            &pending,
+            Pending::ConversationHealth(..) | Pending::ConversationUsage(..)
+        ) && !self.product.usage_view.accepts(id)
+        {
+            return;
+        }
+        self.dispatch_reply(id, pending, value);
+    }
+
+    fn dispatch_reply(&mut self, id: u64, pending: Pending, value: Value) {
+        match pending {
+            Pending::Workspace(request) => self.dispatch_workspace(id, request, value),
+            Pending::Settings(request) => self.dispatch_settings(request, value),
+            Pending::Suggestions(request) => self.dispatch_suggestions(request, value),
+            Pending::Catalogue(request) => self.dispatch_catalogue(request, value),
+            Pending::RecoveredBody(id) => self.reply_restore_body(id, value),
+            Pending::ReservationStatus(id, generation) => {
+                self.reply_reservation_status(id, generation, value)
+            }
+            Pending::ConversationHealth(id, generation) => {
+                self.reply_apply_health(id, generation, value)
+            }
+            Pending::Bindings(ids) => self.reply_apply_bindings(ids, value),
+            Pending::Past(id, generation) => self.reply_apply_past(id, generation, value),
+            Pending::RestoreLast(saved) => self.reply_restore_target(saved, value),
+            Pending::ActiveMember(id, generation) => {
+                self.reply_active_member(id, generation, value)
+            }
+            Pending::ConversationUsage(id, generation) => {
+                self.reply_apply_usage(id, generation, value)
+            }
+            Pending::RoutePreview(thread, params) => {
+                self.reply_apply_preview(thread, params, value)
+            }
+            Pending::SideQuestion { chat, entry } => self.side_reply(chat, entry, Ok(value)),
+            Pending::History { epoch, dry_run } => self.history_receipt(epoch, dry_run, Ok(value)),
+            Pending::Child { epoch, read } => self.child_reply(epoch, read, value),
+            Pending::Option(change) => self.reply_confirm_option(change, id, value),
+            Pending::Action {
+                method,
+                generation,
+                params,
+            } => self.reply_apply_action(method, generation, params, id, value),
+            Pending::Tool {
+                generation,
+                id,
+                ordinal,
+                revision,
+            } => self.reply_tool_output(generation, id, ordinal, revision, value),
+            Pending::Sent { .. } => self.finish_delivery(id, pending, value),
+            Pending::Attachment {
+                thread,
+                path,
+                inline_images,
+            } => self.reply_apply_attachment(thread, path, inline_images, value),
+            Pending::EditQueue {
+                thread, content, ..
+            } => self.restore_draft(&thread, content),
+            Pending::InlineImage(key) => self
+                .inline_images
+                .finish(key, serde_json::from_value(value).ok()),
+            Pending::Data(key, generation, revision) => {
+                self.reply_data(key, generation, revision, value)
+            }
+        }
+    }
+
+    fn dispatch_workspace(&mut self, id: u64, request: WorkspaceRequest, value: Value) {
+        match request {
+            WorkspaceRequest::WorkspaceFiles { cwd, read } => {
+                self.workspace_files_reply(&cwd, read, Ok(value))
+            }
+            WorkspaceRequest::ReviewNote {
+                stage,
+                generation,
+                text,
+                selection,
+            } => {
+                self.stage_review(stage, &value);
+                self.workspace_note_reply(generation, text, selection, value);
+            }
+            WorkspaceRequest::Worktrees(path) => self.reply_apply_worktrees(path, id, value),
+            WorkspaceRequest::GitBranches(cwd) => self.git_branches_reply(id, cwd, Ok(value)),
+            WorkspaceRequest::CreateWorktree {
+                cwd,
+                base,
+                generation,
+            } => self.worktree_created(cwd, base, generation, Ok(value)),
+            WorkspaceRequest::Context {
+                generation,
+                snapshot,
+                old_line,
+                new_line,
+                count,
+            } => self.reply_apply_context(generation, snapshot, old_line, new_line, count, value),
+            WorkspaceRequest::Blame { generation, epoch } => {
+                self.blame_reply(generation, epoch, value)
+            }
+        }
+    }
+
+    fn dispatch_settings(&mut self, request: SettingsRequest, value: Value) {
+        match request {
+            #[cfg(windows)]
+            SettingsRequest::VoiceModel { id, install } => {
+                self.product.host.voice = value;
+                if install && self.product.host.voice["activeModelId"] != id {
+                    let mut settings = self.product.settings["voice"].clone();
+                    if !settings.is_object() {
+                        settings = json!({});
+                    }
+                    settings["modelId"] = json!(id);
+                    self.setting("voice", settings);
+                }
+            }
+            SettingsRequest::Preferences(write) => self.preferences_written(write),
+            SettingsRequest::EnableCodex {
+                profile,
+                generation,
+            } => self.reply_enable_profile(profile, generation),
+            SettingsRequest::SelectCodex {
+                profile,
+                generation,
+            } => self.reply_select_profile(profile, generation, value),
+            #[cfg(windows)]
+            SettingsRequest::Voice {
+                epoch,
+                operation,
+                cleanup,
+            } => self.voice_reply(epoch, operation, cleanup, Ok(value)),
+        }
+    }
+
+    fn dispatch_suggestions(&mut self, request: SuggestionsRequest, value: Value) {
+        match request {
+            SuggestionsRequest::SwitchTargets(request) => self.reply_switch_targets(request, value),
+            SuggestionsRequest::PrepareSwitch(request) => self.reply_prepare_switch(request),
+            SuggestionsRequest::SlashCatalog(epoch) => self.reply_slash_catalog(epoch, value),
+            SuggestionsRequest::LoadTargets(epoch) => {
+                if self.product.completions.epoch == epoch {
+                    self.product.completions.epoch_models = None;
+                    self.product.completions.dirty = true;
+                }
+            }
+            SuggestionsRequest::ConversationPage(id, generation) => {
+                if self.selected == id
+                    && self.generation == generation
+                    && let Some((owner, data)) = &mut self.product.continuity.usage
+                    && owner == &id
+                {
+                    data["page"] = value;
+                }
+            }
+            SuggestionsRequest::Models(epoch) => {
+                let state = &mut self.product.completions;
+                if state.epoch == epoch {
+                    state.models = serde_json::from_value(value).ok();
+                    state.dirty = true;
+                }
+            }
+            SuggestionsRequest::Completion {
+                epoch,
+                request,
+                files,
+            } => self.completion_reply(epoch, request, files, Ok(value)),
+        }
+    }
+
+    fn dispatch_catalogue(&mut self, request: CatalogueRequest, value: Value) {
+        match request {
+            CatalogueRequest::Unread {
+                requested,
+                remaining,
+                started,
+                epoch,
+            } => self.receive_unread(requested, remaining, started, epoch, value),
+            CatalogueRequest::Active { started, request } => {
+                self.reply_active_threads(started, request, value)
+            }
+            CatalogueRequest::Page {
+                scope,
+                revision,
+                started,
+            } => self.receive_page(scope, revision, started, value),
+        }
+    }
+}

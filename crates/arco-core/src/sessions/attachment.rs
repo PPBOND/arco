@@ -1,0 +1,301 @@
+use super::{
+    AgentError, Arc, BTreeMap, Duration, ErrorCode, Instant, Path, Result, Session, SessionEvent,
+    Thread, ThreadEvent, bad_request, internal, mpsc, remove_incompatible_option,
+};
+
+use super::{ConfigOption, Core, ThreadSummary};
+use crate::registry::Registry;
+
+enum Attachment {
+    Existing(Arc<dyn Session>),
+    Resume(Box<ThreadSummary>),
+}
+struct Restoration<'a> {
+    core: &'a Arc<Core>,
+    registry: &'a Arc<Registry>,
+    summary: &'a ThreadSummary,
+    session: &'a dyn Session,
+    strict: bool,
+}
+impl Restoration<'_> {
+    async fn apply(
+        &self,
+        mut choices: Vec<(String, String)>,
+        replacing: Option<&str>,
+    ) -> Result<Option<Vec<ConfigOption>>> {
+        choices.sort_by_key(|(id, _)| match id.as_str() {
+            "model" => 0,
+            "mode" | "permissions" | "approvalPolicy" | "sandbox" => 1,
+            _ => 2,
+        });
+        let mut restored = None;
+        for (id, value) in choices {
+            // A deliberate replacement must still be possible when the old
+            // model has disappeared. Never relax restoration of other options.
+            if self.strict && replacing == Some(id.as_str()) {
+                continue;
+            }
+            let options = self.session.current_options();
+            let critical = self.strict
+                && (matches!(
+                    id.as_str(),
+                    "model" | "mode" | "permissions" | "approvalPolicy" | "sandbox"
+                ) || options.as_ref().is_some_and(|values| {
+                    values
+                        .iter()
+                        .any(|o| o.id == id && o.category == arco_proto::ConfigCategory::Model)
+                }));
+            if !options.as_ref().is_some_and(|options| {
+                options.iter().any(|option| {
+                    option.id == id && option.choices.iter().any(|choice| choice.value == value)
+                })
+            }) {
+                if critical {
+                    self.session.detach().await;
+                    return Err(bad_request(
+                        "Saved model or access is unavailable. Select the destination again.",
+                    ));
+                }
+                self.core.home.log(&format!(
+                    "Keeping unavailable saved option {id}={value} unapplied on {}",
+                    self.summary.id
+                ));
+                continue;
+            }
+            if let Some(applied) = self.apply_option(id, value, critical).await? {
+                restored = Some(applied);
+            }
+        }
+        Ok(restored)
+    }
+
+    async fn apply_option(
+        &self,
+        id: String,
+        value: String,
+        critical: bool,
+    ) -> Result<Option<Vec<ConfigOption>>> {
+        match self
+            .core
+            .user_agent_call_on(self.registry, &self.summary.agent_id, || {
+                self.session.set_option(&id, &value)
+            })
+            .await
+        {
+            Ok(options)
+                if !critical
+                    || options
+                        .iter()
+                        .any(|o| o.id == id && o.current_value == value) =>
+            {
+                Ok(Some(options))
+            }
+            Ok(_) => {
+                self.session.detach().await;
+                Err(bad_request(
+                    "The provider did not restore the approved settings.",
+                ))
+            }
+            Err(error) => {
+                if critical {
+                    self.session.detach().await;
+                    return Err(bad_request(
+                        "The approved model or access could not be restored. Nothing was sent.",
+                    ));
+                }
+                self.core.home.log(&format!(
+                    "Skipping unavailable saved option {id}={value} on {}: {error}",
+                    self.summary.id
+                ));
+                Ok(None)
+            }
+        }
+    }
+}
+
+impl Thread {
+    pub(super) async fn attach(
+        self: &Arc<Self>,
+        change: Option<(&str, &str)>,
+    ) -> Result<Arc<dyn Session>> {
+        self.attach_for(change, None).await
+    }
+
+    pub(super) async fn attach_for(
+        self: &Arc<Self>,
+        change: Option<(&str, &str)>,
+        replacing: Option<&str>,
+    ) -> Result<Arc<dyn Session>> {
+        let summary = match self.attachment_target(change)? {
+            Attachment::Existing(session) => return Ok(session),
+            Attachment::Resume(summary) => summary,
+        };
+        let core = self.core();
+        core.check_agent_enabled(&summary.agent_id)?;
+        let (sink, events) = mpsc::unbounded_channel();
+        let registry = core.registry();
+        let agent = registry.get(&summary.agent_id)?;
+        if change.is_some_and(|(id, _)| agent.resume_option_requires_detach(id)) {
+            self.release(false, Some(Duration::ZERO)).await?;
+        }
+        let saved = Self::resume_options(&core, &summary, change);
+        let (launch, choices): (BTreeMap<_, _>, BTreeMap<_, _>) = saved
+            .into_iter()
+            .partition(|(id, _)| agent.resume_option_at_launch(id));
+        let choices = choices.into_iter().collect();
+        let result = core
+            .user_agent_call_on(&registry, &summary.agent_id, || {
+                agent.attach_with_options(
+                    &summary.native_id,
+                    summary.cwd.as_deref().map(Path::new),
+                    launch.clone(),
+                    sink.clone(),
+                )
+            })
+            .await;
+        if let Err(error) = &result
+            && change.is_none()
+            && error.code == ErrorCode::NotResumable
+        {
+            let mut state = self.state.lock().unwrap();
+            state.summary.resumable = false;
+            state.changed(&core);
+        }
+        let session = result?;
+        let requested_options =
+            Self::verify_attachment(&core, &summary, session.as_ref(), change).await?;
+        let restoration = Restoration {
+            core: &core,
+            registry: &registry,
+            summary: &summary,
+            session: session.as_ref(),
+            strict: core.managed_thread(&summary.id) && change.is_none(),
+        };
+        let restored = restoration.apply(choices, replacing).await?;
+        if let Some(options) = restored {
+            let _ = sink.send(SessionEvent::Options(options));
+        }
+        drop(sink);
+        self.activate_session(&core, &summary.id, session, events, requested_options)
+            .await
+    }
+
+    fn attachment_target(&self, change: Option<(&str, &str)>) -> Result<Attachment> {
+        let summary = {
+            let state = self.state.lock().unwrap();
+            if let Some(session) = &state.session {
+                let Some((id, _)) = change else {
+                    return Ok(Attachment::Existing(session.clone()));
+                };
+                if !state.can_release_idle(Duration::ZERO) {
+                    return Err(AgentError::new(
+                        ErrorCode::Busy,
+                        format!("Wait for the current turn to finish before changing {id}"),
+                    ));
+                }
+            }
+            state.summary.clone()
+        };
+        if change.is_some() && self.background_processes() > 0 {
+            return Err(AgentError::new(
+                ErrorCode::BackgroundWork,
+                "Wait for the agent's background processes before restarting the session",
+            ));
+        }
+        if !summary.resumable {
+            return Err(AgentError::new(
+                ErrorCode::NotResumable,
+                "Thread is read-only",
+            ));
+        }
+        Ok(Attachment::Resume(Box::new(summary)))
+    }
+
+    fn resume_options(
+        core: &Core,
+        summary: &ThreadSummary,
+        change: Option<(&str, &str)>,
+    ) -> BTreeMap<String, String> {
+        let mut saved = core.home.read_state(|state| {
+            state
+                .threads
+                .get(&summary.id)
+                .map(|overlay| overlay.options.clone())
+                .unwrap_or_default()
+        });
+        if crate::history::is_codex(&summary.agent_id) && saved.contains_key("permissions") {
+            saved.remove("sandbox");
+        }
+        if let Some((id, value)) = change {
+            remove_incompatible_option(&summary.id, &mut saved, id);
+            saved.insert(id.to_owned(), value.to_owned());
+        }
+        saved
+    }
+
+    async fn verify_attachment(
+        core: &Core,
+        summary: &ThreadSummary,
+        session: &dyn Session,
+        change: Option<(&str, &str)>,
+    ) -> Result<Option<Vec<ConfigOption>>> {
+        if session.native_id() != summary.native_id {
+            session.detach().await;
+            return Err(internal("Agent attached to a different native session"));
+        }
+        let requested_options = if let Some((id, value)) = change {
+            let options = session.current_options().unwrap_or_default();
+            if !options
+                .iter()
+                .any(|option| option.id == id && option.current_value == value)
+            {
+                session.detach().await;
+                return Err(bad_request(format!("Agent did not apply {id}={value}")));
+            }
+            if let Err(error) = Self::save_option(core, &summary.id, id, value) {
+                session.detach().await;
+                return Err(error);
+            }
+            Some(options)
+        } else {
+            None
+        };
+        Ok(requested_options)
+    }
+
+    async fn activate_session(
+        self: &Arc<Self>,
+        core: &Arc<Core>,
+        id: &str,
+        session: Arc<dyn Session>,
+        events: mpsc::UnboundedReceiver<SessionEvent>,
+        requested_options: Option<Vec<ConfigOption>>,
+    ) -> Result<Arc<dyn Session>> {
+        let (previous, previous_generation) = {
+            let mut state = self.state.lock().unwrap();
+            let previous_generation = state.generation;
+            let previous = state.session.replace(session.clone());
+            let running = state.active();
+            state.relay.attach(running);
+            if previous.is_some() {
+                state.generation += 1;
+            }
+            if let Some(options) = requested_options {
+                state.set_options(&options);
+                state.emit(core, ThreadEvent::Options { options });
+            }
+            state.summary.live = true;
+            state.last_activity = Instant::now();
+            state.raw_saved_at = None;
+            state.changed(core);
+            self.listen(state.generation, events, session.event_consumer());
+            (previous, previous_generation)
+        };
+        if let Some(previous) = previous {
+            self.persist_log(core, id, &previous, previous_generation);
+            previous.detach().await;
+        }
+        self.request_index(core);
+        Ok(session)
+    }
+}

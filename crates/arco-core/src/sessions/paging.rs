@@ -1,0 +1,179 @@
+use super::{
+    Instant, ItemKind, MessageSearch, Result, Thread, ThreadEvent, ThreadFindResult,
+    ThreadItemsResult, ThreadOpenResult, ThreadUsage, message_text,
+};
+
+impl Thread {
+    // Preserve the actual tail cursor independently of the filtered evidence.
+    pub(crate) fn meter_snapshot(&self, limit: usize, proof: bool) -> (ThreadOpenResult, u64) {
+        let state = self.state.lock().unwrap();
+        let tail = &state.items[state.items.len().saturating_sub(limit)..];
+        let first = tail.last().map_or(0, |i| i.ordinal.saturating_add(1));
+        let items = tail
+            .iter()
+            .filter(|i| {
+                matches!(i.kind, ItemKind::TurnEnd { .. })
+                    || (proof && matches!(i.kind, ItemKind::UserMessage { .. }))
+            })
+            .cloned()
+            .collect();
+        let mut thread = state.summary.clone();
+        if let Some(o) = state
+            .options
+            .iter()
+            .find(|o| o.category == arco_proto::ConfigCategory::Model)
+        {
+            thread.model = Some(o.current_value.clone());
+        }
+        let usage = ThreadUsage {
+            last_turn: state.usage.last_turn.clone(),
+            total: state.usage.total.clone(),
+            ..Default::default()
+        };
+        (
+            ThreadOpenResult {
+                thread,
+                items,
+                has_more: state.items.len() > limit,
+                seq: state.seq,
+                options: vec![],
+                commands: vec![],
+                queue: vec![],
+                usage,
+            },
+            first,
+        )
+    }
+
+    pub(crate) fn snapshot(&self, limit: Option<u32>) -> ThreadOpenResult {
+        self.snapshot_with_page(limit, None, false)
+    }
+
+    pub(super) fn snapshot_with_page(
+        &self,
+        limit: Option<u32>,
+        stored: Option<ThreadItemsResult>,
+        defer: bool,
+    ) -> ThreadOpenResult {
+        let mut state = self.state.lock().unwrap();
+        state.last_access = Instant::now();
+        let page = match stored.filter(|_| state.paged_history) {
+            Some(mut page) => {
+                for item in &mut page.items {
+                    state.decorate(&mut item.kind);
+                }
+                page
+            }
+            None => state.page(state.items.len(), limit, defer),
+        };
+        ThreadOpenResult {
+            thread: self.core().overlay(state.summary.clone()),
+            items: page.items,
+            has_more: page.has_more,
+            seq: state.seq,
+            options: state.options.clone(),
+            commands: state.commands.clone(),
+            usage: state.usage.clone(),
+            queue: state.queue.iter().cloned().collect(),
+        }
+    }
+
+    pub(super) async fn read_page(
+        &self,
+        before: u64,
+        limit: usize,
+        snapshot_seq: Option<u64>,
+        defer: bool,
+    ) -> Result<Option<ThreadItemsResult>> {
+        let summary = {
+            let mut state = self.state.lock().unwrap();
+            state.check_history_seq(snapshot_seq)?;
+            if !state.paged_history {
+                return Ok(None);
+            }
+            state.last_access = Instant::now();
+            state.summary.clone()
+        };
+        let Some(mut page) = self
+            .core()
+            .read_history_page(&summary, before, limit, defer)
+            .await
+        else {
+            return Ok(None);
+        };
+        let state = self.state.lock().unwrap();
+        state.check_history_seq(snapshot_seq)?;
+        if !state.paged_history {
+            return Ok(None);
+        }
+        for item in &mut page.items {
+            state.decorate(&mut item.kind);
+        }
+        Ok(Some(page))
+    }
+
+    pub(super) async fn materialize_history(&self) -> Result<()> {
+        if !self.state.lock().unwrap().paged_history {
+            return Ok(());
+        }
+        let _operation = self.operations.lock().await;
+        let summary = {
+            let state = self.state.lock().unwrap();
+            if !state.paged_history {
+                return Ok(());
+            }
+            state.summary.clone()
+        };
+        let core = self.core();
+        let registry = core.registry();
+        let agent = registry.get(&summary.agent_id)?;
+        let transcript = core
+            .user_agent_call_on(&registry, &summary.agent_id, || {
+                core.read_history_items(&agent, &summary)
+            })
+            .await?;
+        let mut state = self.state.lock().unwrap();
+        if std::mem::take(&mut state.paged_history) {
+            state.rebuild(transcript);
+            let thread = core.overlay(state.summary.clone());
+            state.emit(&core, ThreadEvent::Summary { thread });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn items(
+        &self,
+        before: u64,
+        limit: Option<u32>,
+        snapshot_seq: Option<u64>,
+        defer: bool,
+    ) -> Result<ThreadItemsResult> {
+        let mut state = self.state.lock().unwrap();
+        state.check_history_seq(snapshot_seq)?;
+        state.last_access = Instant::now();
+        Ok(state.page(
+            state.items.partition_point(|item| item.ordinal < before),
+            limit,
+            defer,
+        ))
+    }
+
+    pub(crate) fn find(&self, query: &str) -> ThreadFindResult {
+        let Some(mut search) = MessageSearch::new(query) else {
+            return ThreadFindResult {
+                matches: Vec::new(),
+            };
+        };
+        // Searching the texts in place holds the lock for less time than copying them out did.
+        let state = self.state.lock().unwrap();
+        let matches = state
+            .items
+            .iter()
+            .filter_map(|item| {
+                let text = message_text(&item.kind)?;
+                search.find(&item.id, item.ordinal, &text)
+            })
+            .collect();
+        ThreadFindResult { matches }
+    }
+}

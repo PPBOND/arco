@@ -1,0 +1,559 @@
+use super::{
+    AgentError, AgentMentionsParams, AgentMentionsResult, AgentOptionsParams, AgentOptionsResult,
+    AuthState, BTreeMap, ConfigCategory, Core, ErrorCode, Future, Path, PathBuf, Registry, Result,
+    ThreadSummary, cache_options, files, internal, normalize_agent_options, option_key,
+    options_version,
+};
+
+use super::option_cache::OptionKey;
+type CatalogEntry<'a> = (bool, BTreeMap<String, String>, &'a AgentOptionsResult);
+
+struct OptionLookup<'a> {
+    agent: &'a str,
+    key: &'a str,
+    version: Option<&'a str>,
+    selected: &'a BTreeMap<String, String>,
+    auto_prepare: bool,
+    needs_session: bool,
+}
+
+impl OptionLookup<'_> {
+    fn cached(
+        &self,
+        core: &Core,
+        independent: arco_agent_api::AgentOptions,
+    ) -> Option<AgentOptionsResult> {
+        let cached = core.home.read_state(|state| {
+            state
+                .options
+                .get(self.key)
+                .filter(|result| !self.auto_prepare || !result.options.is_empty())
+                .cloned()
+                .or_else(|| self.fallback(&state.options, &independent))
+        });
+        if let Some(mut cached) = cached {
+            for option in independent.options {
+                if let Some(existing) = cached.options.iter_mut().find(|item| item.id == option.id)
+                {
+                    *existing = option;
+                } else {
+                    cached.options.push(option);
+                }
+            }
+            normalize_agent_options(self.agent, &mut cached.options);
+            return Some(cached);
+        }
+        (self.needs_session && !self.auto_prepare).then_some(AgentOptionsResult {
+            options: independent.options,
+            commands: independent.commands,
+            needs_session: true,
+        })
+    }
+
+    // Two-tier lookup: an agent that needs a session to report options falls back to any
+    // cached (agent, version, *, selected) snapshot from another directory, so switching
+    // projects does not require clicking "Load options" again. Other agents report this
+    // directory's own defaults and commands below.
+    fn fallback(
+        &self,
+        options: &BTreeMap<String, AgentOptionsResult>,
+        independent: &arco_agent_api::AgentOptions,
+    ) -> Option<AgentOptionsResult> {
+        if !self.needs_session {
+            return None;
+        }
+        options.iter().find_map(|(stored_key, value)| {
+            let (agent, version, _, selected): OptionKey = serde_json::from_str(stored_key).ok()?;
+            if agent != self.agent
+                || version.as_deref() != self.version
+                || &selected != self.selected
+                || value.options.is_empty()
+            {
+                return None;
+            }
+            Some(AgentOptionsResult {
+                options: value.options.clone(),
+                commands: independent.commands.clone(),
+                needs_session: false,
+            })
+        })
+    }
+}
+
+impl Core {
+    /// A managed prompt can have reached the provider even when auth expires.
+    /// Never run a prompt-producing closure a second time.
+    pub(crate) async fn submit_once<T, F: Future<Output = Result<T>>>(
+        &self,
+        registry: &Registry,
+        id: &str,
+        call: impl FnOnce() -> F,
+    ) -> Result<T> {
+        let _guard = registry.enter(id, true).await?;
+        self.submit_guarded(id, call).await
+    }
+
+    pub(crate) async fn submit_guarded<T, F: Future<Output = Result<T>>>(
+        &self,
+        id: &str,
+        call: impl FnOnce() -> F,
+    ) -> Result<T> {
+        let result = self
+            .auth_result(
+                id,
+                arco_agent_api::SINGLE_SUBMISSION.scope((), call()).await,
+            )
+            .await;
+        if arco_agent_api::SUBMISSION_TRACE
+            .try_with(|t| t.before_write())
+            .unwrap_or(false)
+        {
+            return result.map_err(|e| match e.code {
+                ErrorCode::BadRequest | ErrorCode::Busy | ErrorCode::NotResumable => e,
+                _ => AgentError::new(ErrorCode::AgentUnavailable, e.message),
+            });
+        }
+        result.map_err(|e| match e.code {
+            ErrorCode::BadRequest
+            | ErrorCode::NotResumable
+            | ErrorCode::Busy
+            | ErrorCode::DeliveryUnknown => e,
+            _ => AgentError::new(
+                ErrorCode::DeliveryUnknown,
+                "The provider did not confirm submission. Check native history.",
+            ),
+        })
+    }
+
+    pub(crate) async fn user_agent_call<T, F: Future<Output = Result<T>>>(
+        &self,
+        id: &str,
+        call: impl FnMut() -> F,
+    ) -> Result<T> {
+        let registry = self.registry();
+        self.user_agent_call_on(&registry, id, call).await
+    }
+
+    pub(crate) async fn user_agent_call_on<T, F: Future<Output = Result<T>>>(
+        &self,
+        registry: &Registry,
+        id: &str,
+        call: impl FnMut() -> F,
+    ) -> Result<T> {
+        let _guard = registry.enter(id, true).await?;
+        self.call_guarded(registry, id, call).await
+    }
+
+    pub(crate) async fn call_guarded<T, F: Future<Output = Result<T>>>(
+        &self,
+        registry: &Registry,
+        id: &str,
+        mut call: impl FnMut() -> F,
+    ) -> Result<T> {
+        let agent = registry.get(id)?;
+        let result = call().await;
+        if !result
+            .as_ref()
+            .is_err_and(|error| error.code == ErrorCode::AuthRequired)
+        {
+            return result;
+        }
+        self.update_cached_auth(id, AuthState::Required);
+        if agent.recover_auth().await? {
+            self.update_cached_auth(id, AuthState::Ok);
+            self.request_history_refresh();
+            let result = call().await;
+            if result
+                .as_ref()
+                .is_err_and(|error| error.code == ErrorCode::AuthRequired)
+            {
+                self.update_cached_auth(id, AuthState::Required);
+            }
+            return result;
+        }
+        result
+    }
+
+    fn option_cache_cwd(&self, cwd: Option<&Path>) -> Option<std::path::PathBuf> {
+        let cwd = cwd?;
+        let normalized = files::normalize(cwd);
+        if let Ok(scratch) = self.home.scratch_root() {
+            let scratch = files::normalize(&scratch);
+            if normalized == scratch || normalized.starts_with(&scratch) {
+                return Some(scratch);
+            }
+        }
+        Some(normalized)
+    }
+
+    /// No detection, filesystem probe or transport on a typed completion.
+    pub(crate) fn cached_catalogue(&self, params: &AgentOptionsParams) -> AgentOptionsResult {
+        let empty = || AgentOptionsResult {
+            options: Vec::new(),
+            commands: Vec::new(),
+            needs_session: true,
+        };
+        let Some(version) = self.detected_options_version(&params.agent_id) else {
+            return empty();
+        };
+        let cwd = params.cwd.as_deref().map(Path::new);
+        let selected = params.selected.clone().unwrap_or_default();
+        self.home.read_state(|state| {
+            for options in [&selected, &BTreeMap::new()] {
+                if let Ok(key) = option_key(&params.agent_id, Some(&version), cwd, options)
+                    && let Some(cached) = state.options.get(&key)
+                {
+                    return cached.clone();
+                }
+            }
+            empty()
+        })
+    }
+    pub(crate) fn composer_catalogue(
+        &self,
+        params: AgentOptionsParams,
+    ) -> Result<serde_json::Value> {
+        self.check_agent_enabled(&params.agent_id)?;
+        let commands = self.cached_catalogue(&params).commands;
+        let targets = self
+            .detected_options_version(&params.agent_id)
+            .zip(self.target_account(&params.agent_id))
+            .and_then(|(version, account)| {
+                let cache = self.mention_cache.lock().unwrap();
+                cache
+                    .get(&(
+                        params.agent_id,
+                        version,
+                        params.cwd.unwrap_or_default(),
+                        account,
+                    ))
+                    .filter(|(time, _)| time.elapsed().as_secs() < 60)
+                    .map(|(_, items)| items.clone())
+            })
+            .unwrap_or_default();
+        Ok(serde_json::json!({"commands":commands,"targets":targets}))
+    }
+
+    pub(crate) async fn agent_mentions(
+        &self,
+        params: AgentMentionsParams,
+    ) -> Result<AgentMentionsResult> {
+        self.check_agent_enabled(&params.agent_id)?;
+        if !self
+            .agent_info(&params.agent_id)
+            .await?
+            .capabilities
+            .mention_targets
+        {
+            return Ok(AgentMentionsResult::default());
+        }
+        let registry = self.registry();
+        let agent = registry.get(&params.agent_id)?;
+        let cwd = files::directory(Path::new(&params.cwd))?;
+        let targets = self
+            .user_agent_call_on(&registry, agent.id(), || agent.mentions(&cwd))
+            .await?;
+        if let (Some(version), Some(account)) = (
+            self.detected_options_version(&params.agent_id),
+            self.target_account(&params.agent_id),
+        ) {
+            let mut cache = self.mention_cache.lock().unwrap();
+            cache.retain(|_, (time, _)| time.elapsed().as_secs() < 60);
+            if cache.len() >= 16 {
+                cache.pop_first();
+            }
+            cache.insert(
+                (params.agent_id, version, params.cwd, account),
+                (
+                    std::time::Instant::now(),
+                    targets.iter().take(512).cloned().collect(),
+                ),
+            );
+        }
+        Ok(AgentMentionsResult { targets })
+    }
+
+    pub(crate) async fn warm_codex(&self) -> Result<()> {
+        self.check_agent_enabled("codex")?;
+        let registry = self.registry();
+        let agent = registry.get("codex")?;
+        if !agent.needs_runtime_warmup() {
+            return Ok(());
+        }
+        let _guard = registry.enter("codex", true).await?;
+        agent.warm_runtime().await
+    }
+
+    /// Embedded desktop only. This hint carries no message content and never recovers
+    /// authentication, creates a scratch directory, or retries a turn.
+    pub async fn warm_draft(
+        &self,
+        agent_id: &str,
+        cwd: &str,
+        native_id: Option<&str>,
+        options: &BTreeMap<String, String>,
+    ) -> Result<()> {
+        self.check_agent_enabled(agent_id)?;
+        let registry = self.registry();
+        let agent = registry.get(agent_id)?;
+        let dir = if cwd.trim().is_empty() {
+            None
+        } else {
+            let path = PathBuf::from(cwd);
+            Some(
+                tokio::task::spawn_blocking(move || files::directory(&path))
+                    .await
+                    .map_err(internal)??,
+            )
+        };
+        let _guard = registry.enter(agent_id, true).await?;
+        agent.warm_draft(dir.as_deref(), native_id, options).await
+    }
+
+    pub(crate) async fn agent_options(
+        &self,
+        params: AgentOptionsParams,
+    ) -> Result<AgentOptionsResult> {
+        self.check_agent_enabled(&params.agent_id)?;
+        let registry = self.registry();
+        let agent = registry.get(&params.agent_id)?;
+        let cwd = Some(self.options_directory(params.cwd.as_deref())?);
+        let cache_cwd = self.option_cache_cwd(cwd.as_deref());
+        let info = self.agent_info(agent.id()).await?;
+        let selected = params.selected.unwrap_or_default();
+        let version = options_version(info.version.as_deref());
+        let key = option_key(
+            agent.id(),
+            version.as_deref(),
+            cache_cwd.as_deref(),
+            &selected,
+        )?;
+
+        if params.prepare != Some(true) {
+            let lookup = OptionLookup {
+                agent: agent.id(),
+                key: &key,
+                version: version.as_deref(),
+                selected: &selected,
+                auto_prepare: agent.prepare_options_on_cache_miss(),
+                needs_session: agent.options_need_session(),
+            };
+            let independent = if lookup.needs_session {
+                self.user_agent_call_on(&registry, agent.id(), || {
+                    agent.options_without_session(cwd.as_deref())
+                })
+                .await?
+            } else {
+                arco_agent_api::AgentOptions::default()
+            };
+            if let Some(result) = lookup.cached(self, independent) {
+                return Ok(result);
+            }
+        }
+        let options = self
+            .user_agent_call_on(&registry, agent.id(), || async {
+                if agent.options_need_session() {
+                    agent.prepare_options(cwd.as_deref(), &selected).await
+                } else {
+                    agent.options(cwd.as_deref(), &selected).await
+                }
+            })
+            .await?;
+        let mut result = AgentOptionsResult {
+            options: options.options,
+            commands: options.commands,
+            needs_session: false,
+        };
+        normalize_agent_options(agent.id(), &mut result.options);
+        self.home
+            .change_state(|state| cache_options(&mut state.options, key, result.clone()))?;
+        Ok(result)
+    }
+
+    fn options_directory(&self, cwd: Option<&str>) -> Result<PathBuf> {
+        match cwd.map(str::trim).filter(|path| !path.is_empty()) {
+            Some(path) => files::directory(Path::new(path)),
+            None => self.home.scratch_root(),
+        }
+    }
+
+    /// Native configuration can change outside Arco without a new agent version, so an explicit
+    /// refresh of the agents reads their options again.
+    pub(crate) fn forget_cached_options(&self) {
+        if self.home.read_state(|state| state.options.is_empty()) {
+            return;
+        }
+        if let Err(error) = self.home.change_state(|state| state.options.clear()) {
+            self.home
+                .log(&format!("Could not forget cached agent options: {error}"));
+        }
+    }
+
+    pub(crate) fn target_account(&self, id: &str) -> Option<Option<String>> {
+        let detection = self.detection.read().unwrap();
+        let agent = detection.agents.as_ref()?.iter().find(|a| {
+            a.id == id
+                && a.installed
+                && a.error.is_none()
+                && a.auth.state != arco_proto::AuthState::Required
+        })?;
+        Some(agent.auth.account.clone())
+    }
+
+    pub(crate) fn detected_options_version(&self, agent_id: &str) -> Option<String> {
+        let detection = self.detection.read().unwrap();
+        let info = detection
+            .agents
+            .as_ref()?
+            .iter()
+            .find(|info| info.id == agent_id)?;
+        options_version(info.version.as_deref())
+    }
+
+    /// A dormant thread only reuses capabilities certified for the detected adapter version.
+    /// A different model's catalog cannot supply its reasoning efforts or service tiers.
+    /// The second value tells whether the options are the thread's own report.
+    pub(crate) fn cached_thread_options(
+        &self,
+        summary: &ThreadSummary,
+    ) -> (AgentOptionsResult, bool) {
+        let Some(version) = self.detected_options_version(&summary.agent_id) else {
+            return (
+                AgentOptionsResult {
+                    options: Vec::new(),
+                    commands: Vec::new(),
+                    needs_session: false,
+                },
+                false,
+            );
+        };
+        let own = self
+            .store
+            .thread_options(&summary.id)
+            .ok()
+            .flatten()
+            .filter(|stored| stored.version.as_deref() == Some(version.as_str()));
+        self.home.read_state(|state| {
+            let selected = state
+                .threads
+                .get(&summary.id)
+                .map(|overlay| &overlay.options);
+            let entries = Self::option_entries(&state.options, summary, &version);
+            let commands = entries
+                .iter()
+                .filter(|(_, _, value)| !value.commands.is_empty())
+                .max_by_key(|(cwd, choices, _)| (*cwd, choices.is_empty()))
+                .map(|(_, _, value)| value.commands.clone())
+                .unwrap_or_default();
+            if let Some(stored) = own {
+                let result = AgentOptionsResult {
+                    options: stored.options,
+                    commands,
+                    needs_session: false,
+                };
+                return (result, true);
+            }
+            let options = Self::matched_options(&entries, summary, selected);
+            let result = AgentOptionsResult {
+                options,
+                commands,
+                needs_session: false,
+            };
+            (result, false)
+        })
+    }
+
+    fn option_entries<'a>(
+        options: &'a BTreeMap<String, AgentOptionsResult>,
+        summary: &ThreadSummary,
+        version: &str,
+    ) -> Vec<CatalogEntry<'a>> {
+        options
+            .iter()
+            .filter_map(|(key, value)| {
+                let (agent, stored_version, cwd, choices): OptionKey =
+                    serde_json::from_str(key).ok()?;
+                (agent == summary.agent_id && stored_version.as_deref() == Some(version))
+                    .then_some((cwd == summary.cwd, choices, value))
+            })
+            .collect()
+    }
+
+    fn matched_options(
+        entries: &[CatalogEntry<'_>],
+        summary: &ThreadSummary,
+        selected: Option<&BTreeMap<String, String>>,
+    ) -> Vec<arco_proto::ConfigOption> {
+        let chosen = |option: &arco_proto::ConfigOption| {
+            selected
+                .and_then(|selected| selected.get(&option.id))
+                .or_else(|| {
+                    (option.category == ConfigCategory::Model)
+                        .then_some(summary.model.as_ref())
+                        .flatten()
+                })
+                .filter(|value| option.choices.iter().any(|choice| &choice.value == *value))
+        };
+        let best = entries
+            .iter()
+            .filter(|(_, choices, value)| {
+                !value.options.is_empty()
+                    && value
+                        .options
+                        .iter()
+                        .find(|option| option.category == ConfigCategory::Model)
+                        .is_none_or(|model| {
+                            selected
+                                .and_then(|selected| selected.get(&model.id))
+                                .or(summary.model.as_ref())
+                                .is_none_or(|wanted| wanted == &model.current_value)
+                        })
+                    && choices.iter().all(|(id, wanted)| {
+                        value
+                            .options
+                            .iter()
+                            .any(|option| &option.id == id && chosen(option) == Some(wanted))
+                    })
+            })
+            .max_by_key(|(cwd, choices, _)| (*cwd, !choices.is_empty()));
+        let mut options = best
+            .map(|(_, _, value)| value.options.clone())
+            .unwrap_or_default();
+        for option in &mut options {
+            if let Some(value) = chosen(option) {
+                option.current_value.clone_from(value);
+            }
+        }
+        normalize_agent_options(&summary.agent_id, &mut options);
+        options
+    }
+
+    pub(crate) async fn remember_initial_options(
+        &self,
+        agent_id: &str,
+        cwd: &Path,
+        mut options: arco_agent_api::AgentOptions,
+    ) -> Result<()> {
+        let version = options_version(self.agent_info(agent_id).await?.version.as_deref());
+        let cache_cwd = self.option_cache_cwd(Some(cwd));
+        let key = option_key(
+            agent_id,
+            version.as_deref(),
+            cache_cwd.as_deref(),
+            &BTreeMap::new(),
+        )?;
+        normalize_agent_options(agent_id, &mut options.options);
+        self.home.change_state(|state| {
+            cache_options(
+                &mut state.options,
+                key,
+                AgentOptionsResult {
+                    options: options.options,
+                    commands: options.commands,
+                    needs_session: false,
+                },
+            )
+        })?;
+        Ok(())
+    }
+}

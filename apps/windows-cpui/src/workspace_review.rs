@@ -169,13 +169,25 @@ impl Conversation {
         } else {
             crate::review::path(&base, &note.path)
         };
-        let drafts = self.product.reviews.entry(thread.clone()).or_default();
-        if !drafts.iter().any(|draft| draft.note.id == note.id) {
-            drafts.push(crate::review::Draft {
+        self.stage_comment(
+            thread,
+            crate::review::Draft::File {
                 note,
                 agent_path,
                 commit,
-            });
+            },
+        );
+    }
+
+    pub(crate) fn stage_comment(&mut self, thread: String, draft: crate::review::Draft) {
+        let drafts = self
+            .product
+            .composer
+            .reviews
+            .entry(thread.clone())
+            .or_default();
+        if !drafts.iter().any(|existing| existing.id() == draft.id()) {
+            drafts.push(draft);
             self.mark_draft(&thread);
         }
     }
@@ -192,6 +204,41 @@ impl Conversation {
             .selection
             .as_ref()
             .is_some_and(|(s, a, b)| s == side && (*a).min(*b) <= line && line <= (*a).max(*b));
+        let response = Self::gutter_cell(ui, line, width, marked, selected);
+        ui.tooltip(&response, assets::t("review.lineHint"));
+        let last = self
+            .workspace
+            .selection
+            .as_ref()
+            .map(|(s, a, b)| (s.as_str(), (*a).max(*b)));
+        if last == Some((side, line)) {
+            self.workspace.note_anchor = Some(response);
+        }
+        if self.workspace.note_blocked || self.note_pending() {
+            return response;
+        }
+        if response.pressed() && ui.input().pressed {
+            self.select_review(ui, side, line);
+            self.workspace.note_drag = Some(side.into());
+        } else if response.hovered()
+            && (ui.input().down || ui.input().released)
+            && self.workspace.note_drag.as_deref() == Some(side)
+            && let Some((_, _, end)) = &mut self.workspace.selection
+        {
+            *end = line;
+        } else if response.clicked() && self.workspace.note_drag.is_none() {
+            self.select_review(ui, side, line);
+        }
+        response
+    }
+
+    fn gutter_cell(
+        ui: &mut Ui<'_>,
+        line: u32,
+        width: f32,
+        marked: bool,
+        selected: bool,
+    ) -> cpui::Response {
         // Web's gutter: right-aligned mono numbers in a `px-2 rounded-sm` cell, muted with a
         // neutral hover, `bg-info/20` for lines with notes and `bg-info/30` for the selected
         // range; never the primary colour. `width` is the whole cell, padding included.
@@ -199,7 +246,7 @@ impl Conversation {
         let info = assets::color(&palette["info"]);
         let accent = assets::color(&palette["accent"]);
         let note_text = assets::color(&palette["infoForeground"]);
-        let response = ui.row().w(width).children(|ui| {
+        ui.row().w(width).children(|ui| {
             ui.action_row(line, None, |ui, response| {
                 let theme = ui.theme();
                 let (fill, color) = if response.hovered() {
@@ -232,32 +279,7 @@ impl Conversation {
                             .text_color(color);
                     });
             })
-        });
-        ui.tooltip(&response, assets::t("review.lineHint"));
-        let last = self
-            .workspace
-            .selection
-            .as_ref()
-            .map(|(s, a, b)| (s.as_str(), (*a).max(*b)));
-        if last == Some((side, line)) {
-            self.workspace.note_anchor = Some(response);
-        }
-        if self.workspace.note_blocked || self.note_pending() {
-            return response;
-        }
-        if response.pressed() && ui.input().pressed {
-            self.select_review(ui, side, line);
-            self.workspace.note_drag = Some(side.into());
-        } else if response.hovered()
-            && (ui.input().down || ui.input().released)
-            && self.workspace.note_drag.as_deref() == Some(side)
-            && let Some((_, _, end)) = &mut self.workspace.selection
-        {
-            *end = line;
-        } else if response.clicked() && self.workspace.note_drag.is_none() {
-            self.select_review(ui, side, line);
-        }
-        response
+        })
     }
     pub(super) fn note_drag_end(&mut self, ui: &Ui<'_>) {
         if !ui.input().down {
@@ -270,323 +292,6 @@ impl Conversation {
             Detail::File { .. } => Some(&self.workspace.file["review"]),
             _ => None,
         }
-    }
-    /// Web GitReview's stale-snapshot notice and the saved-comment bar that sit above the code.
-    pub(super) fn review_notes_bar(&mut self, ui: &mut Ui<'_>) {
-        let Some(review) = self.note_review() else {
-            return;
-        };
-        let snapshot = review["snapshot"].as_str().unwrap_or("").to_owned();
-        let notes = review["notes"].as_array().cloned().unwrap_or_default();
-        let palette = assets::current_palette();
-        let xs = xs_theme(ui);
-        if self.workspace.note_blocked {
-            // Web: `border-b px-3 py-2 text-xs text-warning-foreground`.
-            let warning = assets::color(&palette["warningForeground"]);
-            ui.row()
-                .w_fill()
-                .px(12)
-                .py(8)
-                .gap(8)
-                .items_center()
-                .children(|ui| {
-                    ui.text(assets::t("review.stale"))
-                        .text_sm()
-                        .text_color(warning)
-                        .w_fill();
-                    if ui.with_theme(xs, |ui| {
-                        ui.button(assets::t("common.retry")).small().clicked()
-                    }) {
-                        self.reload_detail();
-                    }
-                });
-            ui.separator();
-        }
-        if notes.is_empty() {
-            return;
-        }
-        // Web: a `border-b bg-background` bar with an xs ghost count button (`m-1`) and a
-        // `px-3 pb-2 space-y-2` list of `rounded-md border px-2 py-1.5` cards.
-        let theme = ui.theme();
-        let icon = assets::icon_color_at(
-            ui,
-            "message-square-text",
-            false,
-            theme.muted_foreground,
-            14.,
-        );
-        let mut jump = None;
-        let mut stage = None;
-        ui.column()
-            .w_fill()
-            .gap(0)
-            .bg(theme.background)
-            .children(|ui| {
-                ui.row().p(4).children(|ui| {
-                    if ui.with_theme(xs, |ui| {
-                        ui.button(
-                            assets::t("review.count").replace("{n}", &notes.len().to_string()),
-                        )
-                        .icon(&icon)
-                        .icon_size(14.)
-                        .ghost()
-                        .small()
-                        .expanded(self.workspace.notes_open)
-                        .clicked()
-                    }) {
-                        self.workspace.notes_open = !self.workspace.notes_open;
-                    }
-                });
-                if !self.workspace.notes_open {
-                    return;
-                }
-                ui.scroll().w_fill().max_h(160).children(|ui| {
-                    ui.column().w_fill().px(12).pb(8).gap(8).children(|ui| {
-                        for value in &notes {
-                            let Ok(note) = serde_json::from_value::<ReviewNote>(value.clone())
-                            else {
-                                continue;
-                            };
-                            let stale = note.snapshot != snapshot;
-                            ui.key(&note.id, |ui| {
-                                ui.column()
-                                    .w_fill()
-                                    .px(8)
-                                    .py(6)
-                                    .gap(4)
-                                    .rounded(6)
-                                    .border(1, theme.border)
-                                    .children(|ui| {
-                                        ui.row().w_fill().gap(4).items_center().children(|ui| {
-                                            ui.with_theme(xs, |ui| {
-                                                if ui
-                                                    .button(crate::review::describe(&note))
-                                                    .link()
-                                                    .small()
-                                                    .disabled(stale || self.workspace.note_blocked)
-                                                    .clicked()
-                                                {
-                                                    jump = Some(note.clone());
-                                                }
-                                            });
-                                            if stale {
-                                                ui.text(assets::t("review.stale"))
-                                                    .text_sm()
-                                                    .muted();
-                                            }
-                                            ui.spacer();
-                                            let mut muted = xs;
-                                            muted.foreground = muted.muted_foreground;
-                                            ui.with_theme(muted, |ui| {
-                                                if ui
-                                                    .button(assets::t("review.toComposer"))
-                                                    .ghost()
-                                                    .small()
-                                                    .disabled(self.selected.is_empty())
-                                                    .clicked()
-                                                {
-                                                    stage = Some(value.clone());
-                                                }
-                                            });
-                                        });
-                                        ui.text(&note.path)
-                                            .text_sm()
-                                            .mono()
-                                            .muted()
-                                            .truncate()
-                                            .w_fill()
-                                            .tooltip(&note.path);
-                                        ui.text(&note.text).text_sm().w_fill().selectable();
-                                    });
-                            });
-                        }
-                    });
-                });
-            });
-        ui.separator();
-        if let Some(value) = stage {
-            self.stage_review(self.review_stage_target(), &value);
-        }
-        if let Some(note) = jump {
-            self.jump_to_note(note);
-        }
-    }
-    /// The comment form for the selected line range, as the original's popover under the
-    /// range's last line; docked under the code while that line is out of view or has no gutter,
-    /// as in rendered Markdown.
-    pub(super) fn review_composer(&mut self, ui: &mut Ui<'_>) {
-        let anchor = self.workspace.note_anchor.take();
-        if self.note_review().is_none() {
-            return;
-        }
-        if !(self.workspace.selection.as_ref()).is_some_and(|(side, _, _)| side != "context") {
-            return;
-        }
-        // Rendered Markdown and offscreen lines use the docked form. They
-        // must dismiss just like the anchored form, without losing a draft.
-        if !self.note_pending() && ui.take_key(cpui::Key::Escape) {
-            self.dismiss_review_selection(ui);
-            return;
-        }
-        // One key in both places keeps the comment input's focus and caret when scrolling moves
-        // the form between the popover and the dock.
-        const COMPOSER_KEY: &str = "workspace-review-composer";
-        let Some(anchor) = anchor else {
-            ui.global_key(COMPOSER_KEY, |ui| self.review_form(ui));
-            return;
-        };
-        let palette = assets::current_palette();
-        let surface = assets::color(&palette["popover"]);
-        let border = assets::color(&palette["border"]);
-        let radius = ui.theme().radius_lg;
-        let width = ui.window_size().0.min(336. + 16.) - 16.;
-        ui.overlay_for(&anchor, cpui::Place::Below(anchor.rect()))
-            .w(width)
-            .bg(surface)
-            .border(1, border)
-            .rounded(radius)
-            .shadow_md()
-            .children(|ui| ui.global_key(COMPOSER_KEY, |ui| self.review_form(ui)));
-    }
-    fn dismiss_review_selection(&mut self, ui: &mut Ui<'_>) {
-        self.workspace.selection = None;
-        ui.clear_document_selection(("workspace-markdown", self.workspace.detail_revision));
-    }
-    fn review_form(&mut self, ui: &mut Ui<'_>) {
-        let Some((side, start, end)) = self
-            .workspace
-            .selection
-            .clone()
-            .filter(|(side, _, _)| side != "context")
-        else {
-            return;
-        };
-        // Web: `space-y-2 p-3`, a `text-xs font-medium` label after a 14 px muted icon, and xs
-        // buttons at the end.
-        let icon = assets::icon_color_at(
-            ui,
-            "message-square-text",
-            false,
-            ui.theme().muted_foreground,
-            14.,
-        );
-        let xs = xs_theme(ui);
-        ui.column().w_fill().p(12).gap(8).children(|ui| {
-            let side_label = match side.as_str() {
-                "old" => assets::t("review.old"),
-                "new" => assets::t("review.new"),
-                _ => "",
-            };
-            ui.row().w_fill().gap(6).items_center().children(|ui| {
-                ui.image(&icon).size(14, 14);
-                ui.text(format!(
-                    "{} · {} {}–{}",
-                    assets::t("review.add"),
-                    side_label,
-                    start.min(end),
-                    start.max(end)
-                ))
-                .text_sm()
-                .font_medium()
-                .w_fill();
-            });
-            let pending = self.note_pending();
-            let response = ui
-                .text_input(&mut self.workspace.note)
-                .multiline(2)
-                .max_length(4096)
-                .w_fill()
-                .disabled(pending)
-                .placeholder(assets::t("review.add"))
-                .response();
-            let save = response.submitted();
-            let disabled = self.workspace.note.trim().is_empty()
-                || self.workspace.note.trim().len() > 4096
-                || pending
-                || self.workspace.note_blocked;
-            ui.with_theme(xs, |ui| {
-                ui.row().w_fill().gap(8).justify_end().children(|ui| {
-                    if ui
-                        .button(assets::t("common.cancel"))
-                        .ghost()
-                        .small()
-                        .disabled(pending)
-                        .clicked()
-                    {
-                        self.dismiss_review_selection(ui);
-                    }
-                    if ui
-                        .button(assets::t("common.save"))
-                        .primary()
-                        .small()
-                        .disabled(disabled)
-                        .clicked()
-                        || save
-                    {
-                        self.save_note();
-                    }
-                });
-            });
-        });
-    }
-    fn jump_to_note(&mut self, note: ReviewNote) {
-        let side = match note.side {
-            ReviewSide::Source => "source",
-            ReviewSide::Old => "old",
-            ReviewSide::New => "new",
-        };
-        self.workspace.note_jump = Some((side.into(), note.start_line));
-        if side == "source" {
-            self.workspace.preview_history = None;
-            self.workspace.source = true;
-            return;
-        }
-        let field = if side == "old" { "oldLine" } else { "newLine" };
-        let review = &self.workspace.review;
-        if review["rows"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .any(|row| row[field].as_u64() == Some(note.start_line as u64))
-        {
-            return;
-        }
-        if self.workspace.context_pending || self.workspace.context_rows >= 4000 {
-            return;
-        }
-        let gap = self
-            .workspace
-            .gaps
-            .values()
-            .find(|gap| {
-                let first = gap[field].as_u64().unwrap_or(u64::MAX);
-                note.start_line as u64 >= first
-                    && gap["count"]
-                        .as_u64()
-                        .is_none_or(|count| (note.start_line as u64).saturating_sub(first) < count)
-            })
-            .cloned();
-        let Some(gap) = gap else {
-            self.workspace.note_jump = None;
-            return;
-        };
-        let count = gap["count"]
-            .as_u64()
-            .unwrap_or(100)
-            .min(100)
-            .min((4000 - self.workspace.context_rows) as u64) as u32;
-        let offset = (note.start_line as u64)
-            .saturating_sub(gap[field].as_u64().unwrap_or(0))
-            .saturating_sub(count as u64 / 2)
-            .min(
-                gap["count"]
-                    .as_u64()
-                    .map_or(u64::MAX, |total| total.saturating_sub(count as u64)),
-            );
-        let old = gap["oldLine"].as_u64().unwrap_or(0) + offset;
-        let new = gap["newLine"].as_u64().unwrap_or(0) + offset;
-        self.workspace.context_pending = true;
-        self.rpc("workspace.gitReviewContext",json!({"cwd":self.workspace.cwd,"path":self.workspace.path,"oldPath":self.workspace.old_path,"snapshot":review["snapshot"],"oldLine":old,"newLine":new,"count":count}),Pending::Context{generation:self.workspace.detail_revision,snapshot:review["snapshot"].as_str().unwrap_or("").into(),old_line:old as u32,new_line:new as u32,count});
     }
 }
 
@@ -640,3 +345,6 @@ mod markdown_selection_tests {
         assert_eq!(app.workspace.note_jump, Some(("source".into(), 12)));
     }
 }
+
+#[path = "workspace_review/notes.rs"]
+mod notes;

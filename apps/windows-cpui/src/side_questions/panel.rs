@@ -1,0 +1,226 @@
+use super::{Actions, AgentKind, Conversation, Panel, Ui, Words, assets, split_width, words};
+
+impl Conversation {
+    pub(crate) fn side_split(&mut self, ui: &mut Ui<'_>, width: f32) {
+        let before = split_width(width, self.product.side_questions.share);
+        let mut main = before;
+        let labels = words(&self.product.prefs);
+        let (_, divider) = ui
+            .resizable(&mut main)
+            .divider_width(1.)
+            .resize_on_release()
+            .min(320.)
+            .min_rest(320.)
+            .aria_label(labels.resize)
+            .keyboard_step(16.)
+            .first(|ui| self.conversation(ui))
+            .second_with_response(|ui| self.side_ui(ui, true));
+        if divider.double_clicked() {
+            self.product.side_questions.share = None;
+        } else if (main - before).abs() > 0.01 {
+            self.product.side_questions.share = Some(main / (width - 1.));
+        }
+    }
+
+    pub(crate) fn side_ui(&mut self, ui: &mut Ui<'_>, wide: bool) {
+        let support = self.side_agent_kind();
+        let fixed_available = support == Ok(AgentKind::Codex);
+        let supported = support.is_ok();
+        let switching = self.side_switch_pending();
+        let connected = self.product.connected;
+        let mut actions = Actions::default();
+        let Some(mut panel) = self.product.side_questions.panel.take() else {
+            return;
+        };
+        let labels = words(&self.product.prefs);
+        ui.global_key(("side-chat", panel.chat), |ui| {
+            ui.column().fill().gap(0).overflow_hidden().children(|ui| {
+                Self::side_header(ui, wide, labels, &mut actions);
+                Self::context_controls(ui, &panel, labels, fixed_available, &mut actions);
+                self.side_status(ui, &panel, labels, support, switching, &mut actions);
+                let enabled = supported && connected && !switching && !panel.ended;
+                Self::side_results(ui, &mut panel, labels, enabled, &mut actions);
+                self.side_composer(
+                    ui,
+                    &mut panel,
+                    labels,
+                    fixed_available,
+                    enabled,
+                    &mut actions,
+                );
+            });
+        });
+        self.apply_side_actions(ui, panel, actions);
+    }
+
+    fn side_header(ui: &mut Ui<'_>, wide: bool, labels: &Words, actions: &mut Actions) {
+        let icon = assets::icon_color_at(
+            ui,
+            "message-square",
+            false,
+            ui.theme().muted_foreground,
+            16.,
+        );
+        ui.row()
+            .w_fill()
+            .h(48)
+            .pl(16)
+            .pr(if wide {
+                crate::chrome::CAPTION_WIDTH
+            } else {
+                8.
+            })
+            .gap(6)
+            .items_center()
+            .drag_window()
+            .children(|ui| {
+                ui.image(&icon).size(16, 16);
+                ui.text(labels.answers)
+                    .text_size(14.)
+                    .font_semibold()
+                    .truncate()
+                    .w_fill();
+                actions.clear = assets::button(ui, "trash-2", assets::t("side.clear"));
+                actions.close = assets::button(ui, "x", assets::t("common.close"));
+            });
+        ui.separator();
+    }
+    fn context_controls(
+        ui: &mut Ui<'_>,
+        panel: &Panel,
+        labels: &Words,
+        fixed_available: bool,
+        actions: &mut Actions,
+    ) {
+        let mut theme = ui.theme();
+        theme.control_height_sm = 25.;
+        theme.font_size_sm = 12.;
+        theme.radius = 8.;
+        let muted = theme.muted_foreground;
+        let mode = if panel.following {
+            labels.live
+        } else {
+            labels.fixed
+        };
+        ui.row()
+            .w_fill()
+            .px(14)
+            .py(5)
+            .gap(8)
+            .items_center()
+            .children(|ui| {
+                if fixed_available {
+                    let mark = if panel.following { "git-branch" } else { "pin" };
+                    let icon = assets::icon_color_at(ui, mark, false, muted, 13.);
+                    actions.mode = ui.with_theme(theme, |ui| {
+                        ui.button(mode)
+                            .small()
+                            .ghost()
+                            .icon(&icon)
+                            .icon_size(13.)
+                            .tooltip(labels.mode_hint)
+                            .disabled(panel.ended)
+                            .clicked()
+                    });
+                }
+                ui.text(labels.private)
+                    .text_size(12.)
+                    .muted()
+                    .w_fill()
+                    .truncate();
+            });
+        ui.separator();
+    }
+    fn side_status(
+        &self,
+        ui: &mut Ui<'_>,
+        panel: &Panel,
+        labels: &Words,
+        support: Result<AgentKind, &'static str>,
+        switching: bool,
+        actions: &mut Actions,
+    ) {
+        let connected = self.product.connected;
+        let supported = support.is_ok();
+        if panel.ended || !supported || !connected || switching {
+            ui.row().w_fill().px(12).py(6).children(|ui| {
+                ui.text(if panel.ended {
+                    labels.ended
+                } else if let Err(reason) = support {
+                    self.unsupported_side_reason(reason)
+                } else if switching {
+                    labels.finish_switch
+                } else {
+                    labels.offline
+                })
+                .text_sm()
+                .muted()
+                .w_fill();
+            });
+        }
+        if panel.ended {
+            ui.row().w_fill().px(12).pb(6).children(|ui| {
+                actions.restart = ui.button(labels.restart).small().ghost().clicked();
+            });
+        }
+    }
+    fn side_results(
+        ui: &mut Ui<'_>,
+        panel: &mut Panel,
+        labels: &Words,
+        can_retry: bool,
+        actions: &mut Actions,
+    ) {
+        if panel.rows.is_empty() {
+            ui.column().fill().children(|_| {});
+        } else {
+            if panel.entries.last().is_some_and(|entry| entry.archived) {
+                ui.row().w_fill().px(12).py(4).children(|ui| {
+                    ui.text(labels.archive).text_sm().muted().w_fill();
+                });
+            }
+
+            let can_retry = can_retry && !panel.busy();
+            ui.list(panel.rows.len())
+                .estimated_row_height(36.)
+                .fill()
+                .stick_to_end()
+                .show(|ui, index| panel.paint_row(ui, index, labels, can_retry, actions));
+        }
+    }
+
+    fn apply_side_actions(&mut self, ui: &mut Ui<'_>, mut panel: Box<Panel>, actions: Actions) {
+        if actions.mode {
+            panel.following = !panel.following;
+        }
+        let question = actions.ask.then(|| panel.draft.trim().to_owned());
+        self.product.side_questions.panel = Some(panel);
+        if actions.close {
+            self.close_side_chat();
+        } else if actions.clear {
+            self.clear_side_chat();
+        } else if actions.restart {
+            self.restart_side_chat();
+        } else if let Some(question) = question {
+            if self.ask_side(&question, None) {
+                self.product
+                    .side_questions
+                    .panel
+                    .as_mut()
+                    .unwrap()
+                    .draft
+                    .clear();
+            }
+        } else if let Some((id, question)) = actions.retry {
+            self.ask_side(&question, Some(id));
+        } else if let Some(answer) = actions.quote {
+            self.history_action(crate::history_actions::Action::Quote(answer));
+        } else if let Some(link) = actions.link
+            && !self.web_link(ui, &link)
+            && reqwest::Url::parse(&link)
+                .is_ok_and(|url| matches!(url.scheme(), "http" | "https" | "mailto"))
+        {
+            self.open_link_at(&link, String::new());
+        }
+    }
+}

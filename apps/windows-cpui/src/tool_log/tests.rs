@@ -1,0 +1,399 @@
+use super::*;
+use unicode_segmentation::UnicodeSegmentation;
+#[cfg(windows)]
+#[test]
+fn multipart_view_does_not_prepare_the_whole_tool_after_repeated_frames() {
+    struct Page(Tool);
+    impl cpui::App for Page {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            ui.column().w_fill().children(|ui| {
+                self.0.show_content(
+                    ui,
+                    "large tool",
+                    false,
+                    Options {
+                        cwd: "",
+                        wrap: false,
+                        connected: false,
+                        running: false,
+                        surface: Surface::Inline,
+                    },
+                );
+            });
+        }
+    }
+    let mut call: ToolCall = serde_json::from_value(serde_json::json!({
+        "callId":"large","kind":"execute","title":"command","status":"completed",
+        "content":[],"locations":[],"childThreadIds":[]
+    }))
+    .unwrap();
+    call.content.extend((0..1024).map(|i| ToolContent::Text {
+        text: format!("line {i}"),
+    }));
+    let mut d = crate::test_driver::Driver::with_size(Page(Tool::new(call)), 560., 520.);
+    for _ in 0..40 {
+        d.frame();
+    }
+    let views = &d.app.0.view.as_ref().unwrap().content;
+    assert!(views.contains_key(&0));
+    assert!(views.len() < 100, "{} parts were prepared", views.len());
+    d.app.0.append_output(" tail");
+    assert!(
+        matches!(&d.app.0.call.content[1023], ToolContent::Text { text } if text == "line 1023 tail")
+    );
+}
+
+#[test]
+fn opening_many_tool_parts_is_bounded_and_keeps_late_output() {
+    let mut call: ToolCall = serde_json::from_value(serde_json::json!({
+        "callId":"large","kind":"execute","title":"command","status":"completed",
+        "content":[],"locations":[],"childThreadIds":[]
+    }))
+    .unwrap();
+    let output = "line\n".repeat(4000);
+    call.content.push(ToolContent::Terminal {
+        command: None,
+        cwd: None,
+        output: output.clone(),
+        output_deferred: None,
+        exit_code: None,
+    });
+    call.content.push(ToolContent::Diff {
+        path: "a.txt".into(),
+        old_text: None,
+        new_text: Some(output.clone()),
+        unified: None,
+    });
+    call.content.extend((0..30).map(|_| ToolContent::Text {
+        text: "body".into(),
+    }));
+    let mut tool = Tool::new(call);
+    tool.prepare();
+    let views = tool.view.as_mut().unwrap();
+    assert!(views.content.is_empty());
+    let View::Pending(pending) = views.part(0, &mut tool.call.content[0]) else {
+        panic!("large terminal must be deferred")
+    };
+    let prepared = PreparedView::build(&pending.input);
+    assert!(matches!(
+        views.part(1, &mut tool.call.content[1]),
+        View::Pending(_)
+    ));
+    tool.append_output("尾行");
+    let View::Terminal(terminal) = prepared.finish(&tool.call.content[0]) else {
+        panic!()
+    };
+    assert_eq!(terminal.lines.rows, Lines::new(&(output + "尾行")).rows);
+    tool.prepare();
+    let views = tool.view.as_mut().unwrap();
+    assert_eq!(views.content.len(), 2);
+    views.part(31, &mut tool.call.content[31]);
+    assert_eq!(views.content.len(), 3);
+    assert!(!views.content.contains_key(&30));
+}
+#[test]
+fn prepared_tool_views_are_not_admitted_to_the_session_cache_or_modified_by_estimation() {
+    let call: ToolCall = serde_json::from_value(serde_json::json!({"callId":"cache-tool","kind":"execute","title":"Command","status":"completed","content":[{"type":"text","text":"retained output"}],"locations":[],"childThreadIds":[]})).unwrap();
+    let mut tool = Tool::new(call.clone());
+    assert!(tool.cache_bytes(1024 * 1024).is_some());
+    tool.prepare();
+    assert_eq!(tool.cache_bytes(1024 * 1024), None);
+    assert_eq!(tool.call, call);
+    assert!(tool.view.is_some());
+}
+#[test]
+fn persistent_grapheme_state_scans_linear_regional_and_combining_deltas() {
+    for scalar in ["🇨", "\u{301}"] {
+        let mut text = if scalar == "\u{301}" {
+            "e".into()
+        } else {
+            String::new()
+        };
+        let mut lines = Lines::new(&text);
+        for _ in 0..10000 {
+            let before = text.len();
+            text.push_str(scalar);
+            lines.append(&text, before);
+        }
+        for delta in [
+            "A", "🇨", "🇳", "\r", "\n", "क", "्", "क", "👩", "\u{200d}", "💻",
+        ] {
+            let before = text.len();
+            text.push_str(delta);
+            lines.append(&text, before);
+        }
+        assert!(lines.boundary_calls < 30050, "{}", lines.boundary_calls);
+        assert_eq!(lines.cursor.cur_cursor(), text.len());
+        assert_eq!(
+            lines.pending,
+            text.grapheme_indices(true).next_back().unwrap().0
+        );
+        assert_eq!(
+            lines
+                .rows
+                .iter()
+                .map(|r| &text[r.clone()])
+                .collect::<String>(),
+            text.replace('\n', "")
+        );
+    }
+}
+#[test]
+fn newline_at_soft_limit_does_not_create_an_extra_empty_row() {
+    for count in [4095usize, 4096, 4097] {
+        for deltas in [vec!["\n"], vec!["\r\n"], vec!["\r", "\n"]] {
+            let mut text = "a".repeat(count);
+            let mut lines = Lines::new(&text);
+            for delta in deltas {
+                let before = text.len();
+                text.push_str(delta);
+                lines.append(&text, before);
+            }
+            assert_eq!(
+                lines.rows.len(),
+                count.div_ceil(4096) + 1,
+                "{count}: {:?}",
+                lines.rows
+            );
+            assert_eq!(lines.rows.iter().filter(|r| r.is_empty()).count(), 1);
+            assert_eq!(
+                lines.copy(
+                    &text,
+                    cpui::SelectionRange {
+                        start: cpui::SelectionPoint {
+                            order: [0, 0, 0],
+                            byte: 0
+                        },
+                        end: cpui::SelectionPoint {
+                            order: [(lines.rows.len() - 1) as u64, 0, 0],
+                            byte: 100
+                        }
+                    }
+                ),
+                text
+            );
+        }
+    }
+}
+#[test]
+fn complex_text_merges_soft_rows_once_and_changes_the_selection_epoch() {
+    let mut text = "a".repeat(20000);
+    let mut lines = Lines::new(&text);
+    assert!(lines.rows.len() > 1);
+    let before = text.len();
+    text.push_str("\u{202e}אבג");
+    lines.append(&text, before);
+    assert_eq!(lines.rows, vec![0..text.len()]);
+    assert_eq!(lines.epoch, 1);
+    let before = text.len();
+    text.push_str("\u{202c}\nnext");
+    lines.append(&text, before);
+    assert_eq!(lines.epoch, 1);
+    assert_eq!(lines.rows.len(), 2);
+}
+#[test]
+fn partial_copy_crosses_real_and_soft_rows_without_changing_newlines() {
+    let text = format!("head\n{}\r\ntail", "中".repeat(3000));
+    let lines = Lines::new(&text);
+    let range = cpui::SelectionRange {
+        start: cpui::SelectionPoint {
+            order: [0, 0, 0],
+            byte: 1,
+        },
+        end: cpui::SelectionPoint {
+            order: [(lines.rows.len() - 1) as u64, 0, 0],
+            byte: 3,
+        },
+    };
+    assert_eq!(lines.copy(&text, range), &text[1..text.len() - 1]);
+    let range = cpui::SelectionRange {
+        start: cpui::SelectionPoint {
+            order: [1, 0, 0],
+            byte: 1,
+        },
+        end: cpui::SelectionPoint {
+            order: [1, 0, 0],
+            byte: 7,
+        },
+    };
+    assert_eq!(lines.copy(&text, range), "中中");
+}
+#[test]
+fn raw_cursor_windows_keep_launch_metadata_and_stable_retained_keys() {
+    use arco_proto::{RawDirection, rpc::ThreadRawResult};
+    let entries = |range: Range<u32>| {
+        range
+            .map(|n| arco_proto::RawEntry {
+                ts: i64::from(n),
+                direction: if n < 2 {
+                    RawDirection::Spawn
+                } else {
+                    RawDirection::Sent
+                },
+                text: n.to_string(),
+            })
+            .collect()
+    };
+    let mut raw = Raw::default();
+    raw.receive(ThreadRawResult {
+        entries: entries(0..2500),
+        cursor: Some("first".into()),
+        append: Some(false),
+        prefix_len: Some(2),
+        retained: Some(2000),
+    });
+    assert_eq!(raw.entries.len(), 2000);
+    assert_eq!(raw.entries[0].entry.text, "0");
+    assert_eq!(raw.entries[1].entry.ts, 1);
+    assert_eq!(raw.entries[2].entry.text, "502");
+    let prefix = [raw.entries[0].key, raw.entries[1].key];
+    let retained = raw.entries.last().unwrap().key;
+    raw.receive(ThreadRawResult {
+        entries: entries(2500..2520),
+        cursor: Some("next".into()),
+        append: Some(true),
+        prefix_len: None,
+        retained: Some(2000),
+    });
+    assert_eq!(raw.entries.len(), 2000);
+    assert_eq!([raw.entries[0].key, raw.entries[1].key], prefix);
+    assert!(
+        raw.entries
+            .iter()
+            .any(|entry| entry.key == retained && entry.entry.text == "2499")
+    );
+    assert_eq!(raw.entries.last().unwrap().entry.text, "2519");
+    assert_eq!(raw.cursor.as_deref(), Some("next"));
+    raw.filter = Some(RawDirection::Spawn);
+    raw.filter_rows();
+    assert_eq!(raw.shown, [0, 1]);
+    raw.clear();
+    assert!(raw.entries.is_empty() && raw.cursor.is_none() && raw.filter.is_none());
+}
+#[test]
+fn incremental_rows_preserve_utf8_and_all_long_output() {
+    let mut text = String::new();
+    let mut lines = Lines::default();
+    for delta in ["first\r\n", &"中".repeat(5000), "\nlast", " tail\n"] {
+        let before = text.len();
+        text.push_str(delta);
+        lines.append(&text, before);
+    }
+    let spans: Vec<_> = lines
+        .rows
+        .iter()
+        .map(|range| &text[range.clone()])
+        .collect();
+    assert_eq!(spans.concat(), text.replace('\n', ""));
+    assert!(lines.rows.iter().all(|r| r.len() <= 4096));
+    assert_eq!(spans.last(), Some(&""));
+    assert_eq!(spans[0], "first\r");
+}
+#[test]
+fn both_protocol_output_shapes_extend_only_the_current_index() {
+    for content in [
+        vec![serde_json::json!({"type":"terminal","output":"first\n"})],
+        vec![],
+    ] {
+        let call: ToolCall = serde_json::from_value(serde_json::json!({"callId":"tool","kind":"execute","title":"fixture","status":"in_progress","content":content,"locations":[],"childThreadIds":[]})).unwrap();
+        let mut tool = Tool::new(call);
+        tool.append_output("中\n");
+        assert!(tool.view.is_none());
+        tool.prepare();
+        let index = tool.call.content.len() - 1;
+        tool.view
+            .as_mut()
+            .unwrap()
+            .part(index, &mut tool.call.content[index]);
+        tool.append_output("last");
+        let lines = match tool.view.as_ref().unwrap().content.get(&index).unwrap() {
+            View::Text(lines) => lines,
+            View::Terminal(terminal) => &terminal.lines,
+            _ => panic!("text output"),
+        };
+        let text = match tool.call.content.last().unwrap() {
+            ToolContent::Terminal { output, .. } => output,
+            ToolContent::Text { text } => text,
+            _ => unreachable!(),
+        };
+        assert!(text.ends_with("中\nlast"));
+        assert_eq!(&text[lines.rows.last().unwrap().clone()], "last");
+    }
+}
+#[test]
+fn streamed_clusters_keep_their_source_rows_and_crlf_is_not_duplicated() {
+    for (prefix, deltas) in [
+        (
+            format!("{}e", "a".repeat(4095)),
+            vec!["\u{301}", "X\r", "\nlast"],
+        ),
+        (
+            format!("{}👩", "a".repeat(4095)),
+            vec!["\u{200d}", "💻", "\nlast"],
+        ),
+    ] {
+        let mut text = prefix;
+        let mut lines = Lines::new(&text);
+        let old_starts: Vec<_> = lines.rows.iter().map(|r| r.start).collect();
+        for delta in deltas {
+            let before = text.len();
+            text.push_str(delta);
+            lines.append(&text, before);
+            assert!(
+                old_starts
+                    .iter()
+                    .zip(&lines.rows)
+                    .all(|(a, r)| *a == r.start)
+            );
+        }
+        assert_eq!(
+            lines
+                .rows
+                .iter()
+                .map(|r| &text[r.clone()])
+                .collect::<String>(),
+            text.replace('\n', "")
+        );
+        assert!(
+            !lines
+                .rows
+                .iter()
+                .any(|r| text[r.clone()].starts_with('\u{301}')
+                    || text[r.clone()].starts_with('\u{200d}'))
+        );
+        assert_eq!(
+            lines.copy(
+                &text,
+                cpui::SelectionRange {
+                    start: cpui::SelectionPoint {
+                        order: [0, 0, 0],
+                        byte: 0
+                    },
+                    end: cpui::SelectionPoint {
+                        order: [(lines.rows.len() - 1) as u64, 0, 0],
+                        byte: 100
+                    }
+                }
+            ),
+            text
+        );
+    }
+}
+#[test]
+fn a_large_output_builds_only_visible_text_rows() {
+    struct Log(Text);
+    impl cpui::App for Log {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            self.0.show(ui, "fixture-log");
+        }
+    }
+    let mut log = Log(Text::new("fixture output\n".repeat(30_000)));
+    let mut target = cpui::Offscreen::new(600., 400., 1.).unwrap();
+    let mut context = cpui::Context::new(cpui::Theme::light());
+    for _ in 0..4 {
+        context.frame(&mut target, &mut log);
+    }
+    assert_eq!(log.0.lines.rows.len(), 30_001);
+    assert_eq!(log.0.text.len(), 15 * 30_000);
+    assert!(context.accessibility().nodes.len() < 128);
+}

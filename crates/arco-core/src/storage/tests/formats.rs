@@ -1,0 +1,307 @@
+use super::*;
+
+#[test]
+fn current_generation_leaves_legacy_index_and_user_state_untouched() {
+    let root = tempfile::tempdir().unwrap();
+    let names = [
+        "index.db",
+        "index.db-wal",
+        "index.db-shm",
+        "index.db-journal",
+        "config.json",
+        "state.json",
+    ];
+    let snapshots: Vec<_> = names
+        .iter()
+        .map(|name| {
+            let bytes = format!("preserved {name}; not a SQLite database").into_bytes();
+            fs::write(root.path().join(name), &bytes).unwrap();
+            (*name, bytes)
+        })
+        .collect();
+    let index = Index::open(root.path()).unwrap();
+    assert!(root.path().join(INDEX_FILE).is_file());
+    assert!(index.list(&Filter::default(), 10, "{}").unwrap().is_empty());
+    assert!(
+        index
+            .search("preserved", 10, "{}", EVERYTHING, |_| true)
+            .unwrap()
+            .is_empty()
+    );
+    drop(index);
+    for (name, bytes) in snapshots {
+        assert_eq!(fs::read(root.path().join(name)).unwrap(), bytes);
+    }
+}
+
+#[test]
+fn excludes_legacy_codex_web_and_remote_stubs_from_lists_and_search() {
+    let root = tempfile::tempdir().unwrap();
+    let index = Index::open(root.path()).unwrap();
+    let put = |agent: &str, id: &str, source: ThreadSource, origin: Option<&str>| {
+        let summary = legacy_summary(agent, id, source, origin);
+        index.mark(&summary, None, id, &summary.title).unwrap();
+    };
+    put("codex", "local-quick", ThreadSource::Desktop, None);
+    put(
+        "codex-0123456789abcdef",
+        "profile-web",
+        ThreadSource::Cloud,
+        None,
+    );
+    put(
+        "codex-0123456789abcdef",
+        "profile-remote",
+        ThreadSource::Desktop,
+        Some("Codex desktop catalog (remote)"),
+    );
+    put(
+        "codex-0123456789abcdeg",
+        "custom-cloud",
+        ThreadSource::Cloud,
+        None,
+    );
+    put("antigravity", "coding-cloud", ThreadSource::Cloud, None);
+    put(
+        "codex",
+        "local-catalog",
+        ThreadSource::Desktop,
+        Some("Codex desktop catalog (local)"),
+    );
+    put(
+        "codex",
+        "cloud-stub",
+        ThreadSource::Cloud,
+        Some("Codex desktop catalog (cloud)"),
+    );
+    put(
+        "codex",
+        "remote-stub",
+        ThreadSource::Desktop,
+        Some("Codex desktop catalog (remote)"),
+    );
+    put(
+        "codex",
+        "web-thread",
+        ThreadSource::Unknown,
+        Some("chatgpt"),
+    );
+
+    verify_local_sources(&index);
+
+    verify_cloud_sources(index)
+}
+
+fn legacy_summary(
+    agent: &str,
+    id: &str,
+    source: ThreadSource,
+    origin: Option<&str>,
+) -> ThreadSummary {
+    crate::service::summary(
+        agent,
+        arco_agent_api::SessionRecord {
+            native_id: id.into(),
+            title: format!("History {id}"),
+            preview: None,
+            cwd: None,
+            created_at: None,
+            updated_at: 100,
+            source,
+            origin: origin.map(str::to_owned),
+            model: None,
+            resumable: origin.is_none(),
+            parent_native_id: None,
+            internal: false,
+        },
+    )
+}
+
+fn verify_cloud_sources(index: crate::storage::Index) {
+    let cloud_sources = [ThreadSource::Cloud];
+    let cloud_ids: Vec<_> = index
+        .list(
+            &Filter {
+                sources: Some(&cloud_sources),
+                include_internal: true,
+                ..Default::default()
+            },
+            50,
+            "{}",
+        )
+        .unwrap()
+        .into_iter()
+        .map(|t| t.native_id)
+        .collect();
+    assert_eq!(cloud_ids, vec!["coding-cloud", "custom-cloud"]);
+
+    let all_ids: Vec<_> = index
+        .list(
+            &Filter {
+                include_internal: true,
+                ..Default::default()
+            },
+            50,
+            "{}",
+        )
+        .unwrap()
+        .into_iter()
+        .map(|t| t.native_id)
+        .collect();
+    assert_eq!(
+        all_ids,
+        vec![
+            "coding-cloud",
+            "custom-cloud",
+            "local-catalog",
+            "local-quick"
+        ]
+    );
+
+    let mut search_ids: Vec<_> = index
+        .search("History", 50, "{}", EVERYTHING, |_| true)
+        .unwrap()
+        .into_iter()
+        .map(|hit| hit.thread.native_id)
+        .collect();
+    search_ids.sort();
+    assert_eq!(search_ids, all_ids);
+}
+
+fn verify_local_sources(index: &crate::storage::Index) {
+    let default_ids: Vec<_> = index
+        .list(&Filter::default(), 50, "{}")
+        .unwrap()
+        .into_iter()
+        .map(|t| t.native_id)
+        .collect();
+    assert_eq!(
+        default_ids,
+        vec!["coding-cloud", "custom-cloud", "local-quick"]
+    );
+}
+
+#[test]
+fn current_generation_reopens_committed_idle_snapshots_and_item_ids() {
+    let root = tempfile::tempdir().unwrap();
+    let index = Index::open(root.path()).unwrap();
+    let mut thread = crate::service::summary(
+        "codex",
+        arco_agent_api::SessionRecord {
+            native_id: "current".into(),
+            title: "Current conversation".into(),
+            preview: None,
+            cwd: None,
+            created_at: None,
+            updated_at: 42,
+            source: ThreadSource::Cli,
+            origin: None,
+            model: None,
+            resumable: true,
+            parent_native_id: None,
+            internal: false,
+        },
+    );
+    index
+        .index(
+            &thread,
+            Some("current-mark"),
+            &Projection {
+                messages: vec![IndexedMessage {
+                    item_id: "current:item".into(),
+                    text: "retained needle".into(),
+                }],
+                ..Projection::default()
+            },
+            &thread.title,
+        )
+        .unwrap();
+    thread.status = ThreadStatus::Running;
+    thread.live = true;
+    index.attached(&thread, &thread.title).unwrap();
+    assert_eq!(
+        index.get(&thread.id).unwrap().unwrap().status,
+        ThreadStatus::Running
+    );
+    drop(index);
+    let reopened = Index::open(root.path()).unwrap();
+    let loaded = reopened.get(&thread.id).unwrap().unwrap();
+    assert_eq!(loaded.status, ThreadStatus::Idle);
+    assert!(!loaded.live);
+    assert_eq!(
+        reopened.marks("codex").unwrap(),
+        [(thread.id, None, Some("current-mark".into()))]
+    );
+    let hits = reopened
+        .search("needle", 10, "{}", EVERYTHING, |_| true)
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].item_id.as_deref(), Some("current:item"));
+}
+
+#[test]
+fn corrupt_current_generation_is_rebuilt_without_touching_legacy_files() {
+    let root = tempfile::tempdir().unwrap();
+    let legacy = b"preserved legacy index";
+    fs::write(root.path().join("index.db"), legacy).unwrap();
+    fs::write(root.path().join(INDEX_FILE), b"not a SQLite database").unwrap();
+    let index = Index::open(root.path()).unwrap();
+    assert!(index.list(&Filter::default(), 10, "{}").unwrap().is_empty());
+    drop(index);
+    let reopened = Connection::open(root.path().join(INDEX_FILE)).unwrap();
+    assert_eq!(
+        reopened
+            .query_row("PRAGMA integrity_check", [], |row| row.get::<_, String>(0))
+            .unwrap(),
+        "ok"
+    );
+    assert_eq!(fs::read(root.path().join("index.db")).unwrap(), legacy);
+}
+
+#[test]
+fn reopening_current_generation_performs_no_data_reconciliation() {
+    let root = tempfile::tempdir().unwrap();
+    let index = Index::open(root.path()).unwrap();
+    {
+        let conn = index.0.lock().unwrap();
+        conn.execute_batch(
+            "INSERT INTO message_items VALUES (99,'retained-item');
+                 INSERT INTO thread_options VALUES ('orphan','[]');
+                 INSERT INTO thread_usage VALUES ('orphan','{}');
+                 CREATE TRIGGER no_item_reconcile BEFORE DELETE ON message_items BEGIN
+                     SELECT RAISE(ABORT,'startup must not reconcile item mappings'); END;
+                 CREATE TRIGGER no_options_reconcile BEFORE DELETE ON thread_options BEGIN
+                     SELECT RAISE(ABORT,'startup must not reconcile remembered options'); END;
+                 CREATE TRIGGER no_usage_reconcile BEFORE DELETE ON thread_usage BEGIN
+                     SELECT RAISE(ABORT,'startup must not reconcile remembered usage'); END;
+                 CREATE TRIGGER no_marks_reconcile BEFORE UPDATE ON threads BEGIN
+                     SELECT RAISE(ABORT,'startup must not reconcile thread marks'); END;",
+        )
+        .unwrap();
+    }
+    drop(index);
+    let reopened = Index::open(root.path()).unwrap();
+    let conn = reopened.0.lock().unwrap();
+    assert_eq!(conn.total_changes(), 0);
+    assert_eq!(
+        conn.query_row(
+            "SELECT item FROM message_items WHERE row_id=99",
+            [],
+            |row| row.get::<_, String>(0)
+        )
+        .unwrap(),
+        "retained-item"
+    );
+    assert_eq!(
+        conn.query_row("SELECT count(*) FROM thread_options", [], |row| row
+            .get::<_, u32>(0))
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        conn.query_row("SELECT count(*) FROM thread_usage", [], |row| row
+            .get::<_, u32>(0))
+            .unwrap(),
+        1
+    );
+}

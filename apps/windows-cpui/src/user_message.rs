@@ -3,6 +3,8 @@
 use crate::assets;
 use cpui::{FontKind, Ui};
 use std::collections::HashMap;
+#[path = "user_message/code.rs"]
+mod code;
 
 /// Presentation only. History, edits, and agent requests keep the original message.
 #[derive(Clone, Debug, serde::Deserialize)]
@@ -88,37 +90,49 @@ pub(crate) fn answered_card(ui: &mut Ui<'_>, rows: &[Answer], owner: Option<(&st
                     .font_medium()
                     .text_size(label_size)
                     .line_height(label_size * 1.5);
-                for (i, pair) in rows.iter().enumerate() {
-                    ui.column().w_fill().gap(3).children(|ui| {
-                        for (offset, text) in [&pair.question, &pair.answer].into_iter().enumerate()
-                        {
-                            if text.is_empty() {
-                                continue;
-                            }
-                            let draw = |ui: &mut Ui<'_>| {
-                                let px = if offset == 0 { label_size } else { size };
-                                ui.text(text)
-                                    .w_fill()
-                                    .font(font)
-                                    .text_size(px)
-                                    .line_height(px * 1.55)
-                                    .text_color(if offset == 0 { muted } else { theme.foreground })
-                                    .selectable();
-                            };
-                            if let Some((group, ordinal, part)) = owner {
-                                ui.selection_block(
-                                    ("conversation", group),
-                                    [ordinal, part as u64, (2 * i + offset) as u64],
-                                    draw,
-                                );
-                            } else {
-                                draw(ui);
-                            }
-                        }
-                    });
-                }
+                answer_rows(ui, rows, owner, size, font, label_size, muted);
             });
         });
+}
+
+fn answer_rows(
+    ui: &mut Ui<'_>,
+    rows: &[Answer],
+    owner: Option<(&str, u64, usize)>,
+    size: f32,
+    font: FontKind,
+    label_size: f32,
+    muted: cpui::Color,
+) {
+    let theme = ui.theme();
+    for (i, pair) in rows.iter().enumerate() {
+        ui.column().w_fill().gap(3).children(|ui| {
+            for (offset, text) in [&pair.question, &pair.answer].into_iter().enumerate() {
+                if text.is_empty() {
+                    continue;
+                }
+                let draw = |ui: &mut Ui<'_>| {
+                    let px = if offset == 0 { label_size } else { size };
+                    ui.text(text)
+                        .w_fill()
+                        .font(font)
+                        .text_size(px)
+                        .line_height(px * 1.55)
+                        .text_color(if offset == 0 { muted } else { theme.foreground })
+                        .selectable();
+                };
+                if let Some((group, ordinal, part)) = owner {
+                    ui.selection_block(
+                        ("conversation", group),
+                        [ordinal, part as u64, (2 * i + offset) as u64],
+                        draw,
+                    );
+                } else {
+                    draw(ui);
+                }
+            }
+        });
+    }
 }
 
 /// The original folds a message to 176 pixels (`max-h-44`)...
@@ -162,6 +176,15 @@ struct CodePanel {
 }
 
 impl Folds {
+    pub(crate) fn retain_from(&mut self, first: u64) {
+        self.panels.retain(|at, _| *at >= first);
+        self.panels.shrink_to_fit();
+        self.folds.retain(|(at, _), _| *at >= first);
+        self.folds.shrink_to_fit();
+        self.reveal = None;
+        self.code = None;
+    }
+
     pub(crate) fn reveal(&mut self, ordinal: u64) {
         self.reveal = Some(ordinal);
     }
@@ -209,123 +232,6 @@ impl Folds {
             }
         }
     }
-
-    pub(crate) fn unwrapped<R>(
-        &mut self,
-        ui: &mut Ui<'_>,
-        rows: &imbl::Vector<crate::timeline::Row>,
-        at: usize,
-        runs: &[crate::document::Run],
-        size: f32,
-        draw: impl FnOnce(&mut Ui<'_>) -> R,
-    ) -> R {
-        use crate::document::Block;
-        let row = &rows[at];
-        let panels = self.panels.entry(row.ordinal).or_default();
-        // A virtual row may appear before its header. Walk back only through unindexed lines.
-        let previous = panels
-            .range(..=row.part)
-            .next_back()
-            .map(|(&start, p)| (start, p.last));
-        let first = at - row.part;
-        let mut start = row.part;
-        while start > 0 {
-            if let Some((known, last)) = previous
-                && start <= last + 1
-            {
-                start = known;
-                break;
-            }
-            if !matches!(
-                rows[first + start - 1].block.content(),
-                Block::Highlighted(_)
-            ) {
-                break;
-            }
-            start -= 1;
-        }
-        let panel = panels.entry(start).or_default();
-        panel.last = panel.last.max(row.part);
-        let size = ui.theme().text_size(size * 0.9);
-        let metrics = (size.to_bits(), ui.font_system().revision());
-        if panel.metrics != metrics {
-            panel.metrics = metrics;
-            panel.width = 0.;
-            panel.offset = 0.;
-        }
-        let mut natural = ui.local_mut(
-            "code-line-width",
-            || None::<((u32, u64), Vec<String>, f32)>,
-            |old| {
-                old.as_ref()
-                    .filter(|(key, text, _)| {
-                        *key == metrics
-                            && text
-                                .iter()
-                                .map(String::as_str)
-                                .eq(runs.iter().map(|r| r.text.as_str()))
-                    })
-                    .map(|v| v.2)
-            },
-        );
-        if natural.is_none() {
-            let font = cpui::Font::new(FontKind::Mono, size);
-            let width = runs
-                .iter()
-                .map(|run| ui.font_system().measure(font, &run.text))
-                .sum::<f32>()
-                .ceil()
-                + 26.;
-            let text = runs.iter().map(|run| run.text.clone()).collect::<Vec<_>>();
-            ui.local_mut(
-                "code-line-width",
-                || None,
-                |cache| *cache = Some((metrics, text, width)),
-            );
-            natural = Some(width);
-        }
-        let natural = natural.unwrap();
-        if natural > panel.width {
-            panel.width = natural;
-            ui.request_repaint();
-        }
-        let viewport = ui.available_width();
-        let width = panel.width.max(viewport);
-        let last = !rows.get(at + 1).is_some_and(|next| {
-            next.ordinal == row.ordinal && matches!(next.block.content(), Block::Highlighted(_))
-        });
-        let (result, area) = ui
-            .scroll()
-            .flex_row()
-            .w_fill()
-            .gap(0)
-            .scrollbar(if last {
-                cpui::Scrollbar::Hover
-            } else {
-                cpui::Scrollbar::Never
-            })
-            .children_with_response(|ui| ui.column().w(width).children(draw));
-        let observed = ui.local("code-line-pan", || None::<((u32, u64), f32)>);
-        let actual = ui.scroll_offset(&area);
-        if let Some((key, old)) = observed
-            && key == metrics
-            && let Some(layout) = ui.scroll_metrics(&area)
-            && (actual - old.min(layout.max_offset())).abs() > 0.5
-        {
-            panel.offset = actual;
-            ui.request_repaint();
-        }
-        panel.offset = panel.offset.min(width - viewport);
-        if ui.scroll_metrics(&area).is_none() || (actual - panel.offset).abs() > 0.5 {
-            ui.set_scroll_offset(&area, panel.offset);
-        }
-        ui.local_mut(
-            "code-line-pan",
-            || None,
-            |position| *position = Some((metrics, panel.offset)),
-        );
-        result
-    }
 }
 
 pub(crate) struct Span {
@@ -336,13 +242,24 @@ pub(crate) struct Span {
 
 pub(crate) fn spans(text: &str) -> Vec<Span> {
     use pulldown_cmark::{Event, Parser, Tag, TagEnd};
-    if !text.contains(['`', '[', '<', '~']) {
+    if !text.contains(['`', '[', '<', '~']) && !text.contains("://") {
         return Vec::new();
     }
     let mut spans = Vec::new();
-    let mut events = Parser::new(text).into_offset_iter();
+    let mut events = pulldown_cmark::TextMergeWithOffset::new(Parser::new(text).into_offset_iter());
     while let Some((event, range)) = events.next() {
         let (link, mut body) = match event {
+            Event::Text(_) if text[range.clone()].contains("://") => {
+                crate::web_links::for_each_bare(&text[range.clone()], |start, url| {
+                    let start = range.start + start;
+                    spans.push(Span {
+                        range: start..start + url.len(),
+                        link: Some(url.into()),
+                        body: url.into(),
+                    });
+                });
+                continue;
+            }
             Event::Code(code) => (None, code.into_string()),
             Event::Start(tag @ (Tag::Link { .. } | Tag::CodeBlock(_))) => {
                 let link = if let Tag::Link { dest_url, .. } = tag {
@@ -416,19 +333,7 @@ pub(crate) fn bubble(
         ui.theme().text_size(size).to_bits(),
         ui.font_system().revision(),
     );
-    let styled = if let Some((state, key)) = folds.as_mut() {
-        let fold = state.folds.entry(*key).or_default();
-        if fold.bytes != text.len() {
-            fold.spans = None;
-            fold.tall = None;
-            fold.bytes = text.len();
-        }
-        fold.spans
-            .get_or_insert_with(|| std::rc::Rc::new(spans(text)))
-            .clone()
-    } else {
-        std::rc::Rc::new(spans(text))
-    };
+    let styled = message_spans(text, &mut folds);
     let mut clicked = None;
     ui.row().w_fill().justify_end().children(|ui| {
         ui.column()
@@ -444,106 +349,173 @@ pub(crate) fn bubble(
                 // A fit-sized child can otherwise grow back to a path's min-content width.
                 let mut body = |ui: &mut Ui<'_>| {
                     if !styled.is_empty() {
-                        let ink = crate::work_header::token("infoForeground");
                         let code = assets::color(&palette["muted"]);
-                        return ui
-                            .column()
-                            .w_fill()
-                            .gap(0)
-                            .children_with_response(|ui| {
-                                clicked = ui
-                                    .rich_text::<&str>(|rich| {
-                                        let mut start = 0;
-                                        for span in styled.iter() {
-                                            if span.range.start > start {
-                                                rich.text(&text[start..span.range.start]);
-                                            }
-                                            let raw = span.body.as_str();
-                                            if let Some(href) = span.link.as_deref() {
-                                                rich.link(raw, href).text_color(ink);
-                                            } else {
-                                                rich.text(raw)
-                                                    .mono()
-                                                    .text_size(
-                                                        size * crate::typography::INLINE_SCALE,
-                                                    )
-                                                    .bg(code);
-                                            }
-                                            start = span.range.end;
-                                        }
-                                        if start < text.len() {
-                                            rich.text(&text[start..]);
-                                        }
-                                    })
-                                    .font(font)
-                                    .text_size(size)
-                                    .line_height(line)
-                                    .w_fill()
-                                    .selectable()
-                                    .clicked_key()
-                                    .map(str::to_owned);
-                            })
-                            .1
-                            .rect();
+                        return rich_bubble(
+                            ui,
+                            text,
+                            &styled,
+                            code,
+                            (size, font, line),
+                            &mut clicked,
+                        );
                     }
-                    ui.text(text)
-                        .font(font)
-                        .text_size(size)
-                        .line_height(line)
-                        .w_fill()
-                        .selectable()
-                        .response()
-                        .rect()
+                    plain_bubble(ui, text, size, font, line)
                 };
-                let Some((folds, key)) = folds else {
+                if let Some((folds, key)) = folds {
+                    folds.folded_body(ui, key, maximum, metrics, surface, body);
+                } else {
                     body(ui);
-                    return;
-                };
-                if folds.reveal == Some(key.0) {
-                    folds.reveal = None;
-                    folds.folds.entry(key).or_default().expanded = true;
-                }
-                let fold = folds.folds.entry(key).or_default();
-                let tall = fold
-                    .tall
-                    .filter(|(width, key, _)| *key == metrics && (width - maximum).abs() < 0.5)
-                    .map(|(_, _, tall)| tall);
-                // Not measured at this width yet: hold it at the most a message shows unfolded,
-                // as the original does, so a long one does not flash at full height.
-                let clip = match tall {
-                    _ if fold.expanded => None,
-                    Some(true) => Some(FOLDED),
-                    Some(false) => None,
-                    None => Some(FOLDED + SLACK),
-                };
-                let mut area = ui.column().w_fill().gap(0);
-                if let Some(clip) = clip {
-                    area = area.max_h(clip).overflow_hidden();
-                }
-                let rect = area.children(|ui| {
-                    let rect = body(ui);
-                    if clip == Some(FOLDED) {
-                        ui.column()
-                            .absolute()
-                            .inset_x(0)
-                            .bottom(0)
-                            .h(FADE)
-                            .bg_gradient(cpui::Gradient::linear(180., surface.alpha(0.), surface))
-                            .children(|_| {});
-                    }
-                    rect
-                });
-                // The text keeps its own height inside the clip, so last frame's layout is the
-                // measurement.
-                if rect.h > 0. {
-                    fold.tall = Some((maximum, metrics, rect.h > FOLDED + SLACK));
-                }
-                if tall == Some(true) && toggle(ui, fold.expanded) {
-                    fold.expanded = !fold.expanded;
                 }
             });
     });
     clicked
+}
+
+fn message_spans(
+    text: &str,
+    folds: &mut Option<(&mut Folds, (u64, usize))>,
+) -> std::rc::Rc<Vec<Span>> {
+    if let Some((state, key)) = folds.as_mut() {
+        let fold = state.folds.entry(*key).or_default();
+        if fold.bytes != text.len() {
+            fold.spans = None;
+            fold.tall = None;
+            fold.bytes = text.len();
+        }
+        fold.spans
+            .get_or_insert_with(|| std::rc::Rc::new(spans(text)))
+            .clone()
+    } else {
+        std::rc::Rc::new(spans(text))
+    }
+}
+
+fn plain_bubble(ui: &mut Ui<'_>, text: &str, size: f32, font: FontKind, line: f32) -> cpui::Rect {
+    ui.text(text)
+        .font(font)
+        .text_size(size)
+        .line_height(line)
+        .w_fill()
+        .selectable()
+        .response()
+        .rect()
+}
+fn rich_bubble(
+    ui: &mut Ui<'_>,
+    text: &str,
+    styled: &[Span],
+    code: cpui::Color,
+    (size, font, line): (f32, FontKind, f32),
+    clicked: &mut Option<String>,
+) -> cpui::Rect {
+    let mark = styled
+        .iter()
+        .any(|span| span.link.as_deref().is_some_and(crate::rich_text::is_web))
+        .then(|| crate::rich_text::web_mark(ui, size));
+    ui.column()
+        .w_fill()
+        .gap(0)
+        .children_with_response(|ui| {
+            let mut preview = None;
+            *clicked = crate::web_links::target(
+                ui.rich_text::<&str>(|rich| {
+                    let mut start = 0;
+                    for span in styled.iter() {
+                        if span.range.start > start {
+                            rich.text(&text[start..span.range.start]);
+                        }
+                        let raw = span.body.as_str();
+                        if let Some(href) = span.link.as_deref() {
+                            if let Some((icon, side)) = &mark
+                                && crate::rich_text::is_web(href)
+                            {
+                                rich.reference(raw, href, Some((icon, *side)));
+                                if let Some(hit) = rich.last_link_hover() {
+                                    preview = Some((hit, href));
+                                }
+                            } else {
+                                rich.link(raw, href)
+                                    .text_color(crate::work_header::token("infoForeground"));
+                            }
+                        } else {
+                            rich.text(raw)
+                                .mono()
+                                .text_size(size * crate::typography::INLINE_SCALE)
+                                .bg(code);
+                        }
+                        start = span.range.end;
+                    }
+                    if start < text.len() {
+                        rich.text(&text[start..]);
+                    }
+                })
+                .font(font)
+                .text_size(size)
+                .line_height(line)
+                .w_fill()
+                .selectable()
+                .pointer_key(),
+            );
+            if let Some((hit, url)) = preview {
+                crate::rich_text::address_hint(ui, &hit, url);
+            }
+        })
+        .1
+        .rect()
+}
+impl Folds {
+    fn folded_body(
+        &mut self,
+        ui: &mut Ui<'_>,
+        key: (u64, usize),
+        maximum: f32,
+        metrics: (FontKind, u32, u64),
+        surface: cpui::Color,
+        body: impl FnOnce(&mut Ui<'_>) -> cpui::Rect,
+    ) {
+        if self.reveal == Some(key.0) {
+            self.reveal = None;
+            self.folds.entry(key).or_default().expanded = true;
+        }
+        let fold = self.folds.entry(key).or_default();
+        let tall = fold
+            .tall
+            .filter(|(width, key, _)| *key == metrics && (width - maximum).abs() < 0.5)
+            .map(|(_, _, tall)| tall);
+        // Not measured at this width yet: hold it at the most a message shows unfolded,
+        // as the original does, so a long one does not flash at full height.
+        let clip = match tall {
+            _ if fold.expanded => None,
+            Some(true) => Some(FOLDED),
+            Some(false) => None,
+            None => Some(FOLDED + SLACK),
+        };
+        let mut area = ui.column().w_fill().gap(0);
+        if let Some(clip) = clip {
+            area = area.max_h(clip).overflow_hidden();
+        }
+        let rect = area.children(|ui| {
+            let rect = body(ui);
+            if clip == Some(FOLDED) {
+                ui.column()
+                    .absolute()
+                    .inset_x(0)
+                    .bottom(0)
+                    .h(FADE)
+                    .bg_gradient(cpui::Gradient::linear(180., surface.alpha(0.), surface))
+                    .children(|_| {});
+            }
+            rect
+        });
+        // The text keeps its own height inside the clip, so last frame's layout is the
+        // measurement.
+        if rect.h > 0. {
+            fold.tall = Some((maximum, metrics, rect.h > FOLDED + SLACK));
+        }
+        if tall == Some(true) && toggle(ui, fold.expanded) {
+            fold.expanded = !fold.expanded;
+        }
+    }
 }
 
 /// A file attached to the message as the original's chip: a small file icon and the name in

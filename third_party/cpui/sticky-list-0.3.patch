@@ -1,0 +1,32 @@
+diff --git a/crates/cpui/src/ui/list.rs b/crates/cpui/src/ui/list.rs
+index 6c9363e..6d9a8b3 100644
+--- a/crates/cpui/src/ui/list.rs
++++ b/crates/cpui/src/ui/list.rs
+@@ -368,6 +368,14 @@ impl<'a> Ui<'a> {
+         let (RowHeight::Fixed(each) | RowHeight::Estimated(each)) = height;
+         // Dropped if the list no longer needs it.
+         let previous = self.ctx.lists.remove(&id);
++        // A fresh sticky list will be placed at the end by its first layout.
++        // Measure that window immediately while offsets retain subpixel precision.
++        // On long lists, changing the measured prefix can round subsequent anchors
++        // differently. Keep the original order above 1/64 pixel per float step.
++        let first_end = stick_to_end
++            && previous.is_none()
++            && !self.ctx.scroll.contains_key(&id)
++            && count as f32 * each * self.ctx.scale * f32::EPSILON < 1.0 / 64.0;
+         let mut kept = (!fixed || key.is_some()).then(|| previous.unwrap_or_default());
+         if let Some(list) = &mut kept {
+             // At its start, a list stays there and shows what is added before; one that sticks to
+@@ -449,7 +457,11 @@ impl<'a> Ui<'a> {
+                         kept.as_ref().map_or(0, |list| list.top)
+                     }
+                 });
+-                let built = heights.window(offset, viewport, rest);
++                let built = if first_end && target.is_none() {
++                    heights.window((heights.total() - viewport).max(0.0), viewport, count)
++                } else {
++                    heights.window(offset, viewport, rest)
++                };
+                 let above = heights.offset_of(built.start);
+                 let below = heights.total() - heights.offset_of(built.end);
+                 (built, above, below.max(0.0))

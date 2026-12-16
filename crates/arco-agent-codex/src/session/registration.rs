@@ -1,0 +1,288 @@
+use super::*;
+
+impl Live {
+    pub(crate) fn register(
+        app: Arc<App>,
+        id: String,
+        sink: EventSink,
+        catalog: Catalog,
+    ) -> Result<Arc<Self>> {
+        let live = Arc::new(Self {
+            app: Arc::clone(&app),
+            id: id.clone(),
+            sink,
+            flow: Arc::default(),
+            catalog,
+            state: Mutex::default(),
+            operations: AsyncMutex::default(),
+            responses: AsyncMutex::default(),
+            log: app.peer.wire_log().session(&id),
+        });
+        {
+            let mut state = app.state.lock().unwrap();
+            if state.closed {
+                return Err(unavailable("Codex app-server is closed"));
+            }
+            if state.side_threads.contains_key(&id)
+                || state
+                    .threads
+                    .get(&id)
+                    .and_then(std::sync::Weak::upgrade)
+                    .is_some()
+            {
+                return Err(AgentError::new(
+                    ErrorCode::Busy,
+                    "Codex thread is already attached",
+                ));
+            }
+            state.threads.insert(id, Arc::downgrade(&live));
+            if !state.limits.is_empty() {
+                live.limits(&mapping::rate_limits(&state.limits));
+            }
+        }
+        let app = Arc::downgrade(&app);
+        tokio::spawn(async move {
+            if let Some(app) = app.upgrade() {
+                let _ = app.refresh_limits().await;
+            }
+        });
+        Ok(live)
+    }
+
+    pub(crate) fn hydrate(
+        &self,
+        response: &Value,
+        revision: u64,
+        options: &BTreeMap<String, String>,
+    ) {
+        let mut state = self.state.lock().unwrap();
+        if state.closed {
+            return;
+        }
+        let thread = &response["thread"];
+        state.selected.clone_from(options);
+        state.inference.observe(response, "reasoningEffort");
+        if state.inference.model.is_none() {
+            state.inference.model = options.get("model").cloned();
+        }
+        for (id, value) in [
+            ("model", &response["model"]),
+            ("effort", &response["reasoningEffort"]),
+            ("serviceTier", &response["serviceTier"]),
+            ("mode", &response["collaborationMode"]["mode"]),
+        ] {
+            if let Some(value) = value.as_str().filter(|_| !options.contains_key(id)) {
+                state.selected.insert(id.into(), value.into());
+            }
+        }
+        update_access(&mut state.selected, response, "sandbox");
+        if state.revision == revision {
+            let turns = response["initialTurnsPage"]["data"]
+                .as_array()
+                .map_or_else(|| array(&thread["turns"]), Vec::as_slice);
+            state.active = turns
+                .iter()
+                .rev()
+                .find(|turn| turn["status"] == "inProgress")
+                .and_then(|turn| string(turn, "id"));
+            if state.active.is_some() {
+                state.recovery.progress(Instant::now());
+            }
+            self.emit(SessionEvent::Status(status(&state, &thread["status"])));
+        }
+        if let Some(title) = string(thread, "name").filter(|title| !title.is_empty()) {
+            self.emit(SessionEvent::Title(title));
+        }
+        self.emit(SessionEvent::Model(state.selected.get("model").cloned()));
+        self.emit(SessionEvent::Options(self.catalog.options(&state.selected)));
+    }
+
+    pub(crate) async fn start_turn(
+        &self,
+        content: Vec<ContentBlock>,
+        input: Value,
+        extra: Value,
+        mode: Option<&str>,
+        fresh_thread: bool,
+    ) -> Result<()> {
+        arco_agent_api::claim_prompt(self)?;
+        let (collaboration, local_user) = {
+            let mut state = self.state.lock().unwrap();
+            check_open(&state)?;
+            let collaboration = mode
+                .map(|mode| self.catalog.collaboration(mode, &state.selected))
+                .transpose()?;
+            state.begin_output(Instant::now(), fresh_thread);
+            self.emit(SessionEvent::Usage(state.usage.clone()));
+            state.cancelling = false;
+            let user = Self::reserve_local_user(&mut state, content, None)?;
+            state.turn_inference = Some(state.inference.turn(&extra, collaboration.as_ref()));
+            self.emit(SessionEvent::Item(user.clone()));
+            (collaboration, user)
+        };
+        let mut params = extra;
+        params["threadId"] = json!(self.id);
+        params["input"] = input;
+        if let Some(collaboration) = collaboration {
+            params["collaborationMode"] = collaboration;
+        }
+        let live = self.app.live(&self.id).map(|live| Arc::downgrade(&live));
+        let local_user_id = local_user.id.clone();
+        self.app.peer.begin_user_work();
+        arco_agent_api::writing_prompt(None);
+        let response = self
+            .app
+            .call_ordered("turn/start", params, move |reply| {
+                Self::confirm_user_message(reply.as_ref().ok(), live, local_user);
+            })
+            .await;
+        let response = match response {
+            Ok(response) => response,
+            Err(error) => {
+                self.record_turn();
+                self.state
+                    .lock()
+                    .unwrap()
+                    .pending_users
+                    .retain(|id| *id != local_user_id);
+                return Err(error);
+            }
+        };
+        let confirmed_turn = string(&response["turn"], "id")
+            .ok_or_else(|| unavailable("Codex returned a turn without an id"))?;
+        arco_agent_api::writing_prompt(Some(&confirmed_turn));
+        let _ = arco_agent_api::SUBMISSION_REPLY.try_with(|sink| {
+            let _ = sink.send(arco_agent_api::SubmissionReply::Received);
+        });
+        Ok(())
+    }
+
+    fn confirm_user_message(
+        reply: Option<&Value>,
+        live: Option<std::sync::Weak<Live>>,
+        mut local_user: ItemDraft,
+    ) {
+        if let (Some(reply), Some(live)) = (reply, live.and_then(|live| live.upgrade())) {
+            let turn = &reply["turn"];
+            let mut state = live.state.lock().unwrap();
+            if let Some(id) = string(turn, "id") {
+                if !state.closed && state.pending_users.contains(&local_user.id) {
+                    local_user.turn_id = Some(id.clone());
+                    live.emit(SessionEvent::Item(local_user));
+                }
+                if !state.closed
+                    && state.active.is_none()
+                    && state.last_completed.as_deref() != Some(&id)
+                    && turn["status"] == "inProgress"
+                {
+                    // Some servers acknowledge the turn before sending turn/started.
+                    if let Some(timing) = &mut state.output_timing
+                        && timing.id.is_none()
+                    {
+                        timing.id = Some(id.clone());
+                    }
+                    state.recovery.progress(Instant::now());
+                    state.active = Some(id);
+                    live.emit(SessionEvent::Status(status(&state, &Value::Null)));
+                }
+            }
+        }
+    }
+
+    fn record_turn(&self) {
+        {
+            let mut state = self.state.lock().unwrap();
+            if let Some(timing) = &mut state.output_timing {
+                timing.valid = false;
+            }
+            state.usage.output_speed = None;
+            if state.active.is_none() {
+                state.turn_inference = None;
+            }
+            self.emit(SessionEvent::Usage(state.usage.clone()));
+        }
+    }
+
+    pub(super) fn reserve_local_user(
+        state: &mut State,
+        content: Vec<ContentBlock>,
+        turn: Option<&str>,
+    ) -> Result<ItemDraft> {
+        let mut nonce = [0; 16];
+        getrandom::fill(&mut nonce)
+            .map_err(|error| AgentError::new(ErrorCode::Internal, error.to_string()))?;
+        let id = format!("local-user:{:032x}", u128::from_le_bytes(nonce));
+        let user = draft(&id, turn, ItemKind::UserMessage { content });
+        state.pending_users.push_back(id);
+        Ok(user)
+    }
+
+    pub(super) fn emit(&self, event: SessionEvent) {
+        self.flow.send(&self.sink, event);
+    }
+
+    pub(crate) fn limits(&self, limits: &[RateLimit]) {
+        let mut state = self.state.lock().unwrap();
+        if !state.closed && state.usage.rate_limits != limits {
+            state.usage.rate_limits = limits.to_vec();
+            self.emit(SessionEvent::Usage(state.usage.clone()));
+        }
+    }
+
+    pub(crate) fn close(&self, error: Option<String>) {
+        let mut state = self.state.lock().unwrap();
+        if !state.closed {
+            state.closed = true;
+            state.output_timing = None;
+            state.usage.output_speed = None;
+            self.emit(SessionEvent::Usage(state.usage.clone()));
+            state.active = None;
+            state.turn_inference = None;
+            for (_, pending) in state.pending.drain() {
+                self.emit(SessionEvent::Item(
+                    pending.resolved(RequestResolution::Cancelled),
+                ));
+            }
+            state.finish_streams(None, |item| self.emit(SessionEvent::Item(item)));
+            self.emit(SessionEvent::Closed { error });
+        }
+    }
+
+    pub(crate) fn request(&self, id: Id, method: &str, params: &Value) -> bool {
+        let Some(mut pending) = Pending::new(id, method, params) else {
+            return false;
+        };
+        let mut state = self.state.lock().unwrap();
+        if state.closed || self.sink.is_closed() {
+            return false;
+        }
+        if method == "item/commandExecution/requestApproval"
+            && params["command"].is_null()
+            && let ItemKind::Request(request) = &mut pending.item.kind
+        {
+            let item = request
+                .call_id
+                .as_deref()
+                .and_then(|id| state.items.get(id));
+            if let Some(ItemDraft {
+                kind: ItemKind::ToolCall(tool),
+                ..
+            }) = item
+                && let Some(ToolContent::Terminal {
+                    command: Some(command),
+                    ..
+                }) = tool.content.first()
+            {
+                request.detail = Some(match request.detail.take() {
+                    Some(reason) => format!("{reason}\n\n{command}"),
+                    None => command.clone(),
+                });
+            }
+        }
+        state.recovery.progress(Instant::now());
+        self.emit(SessionEvent::Item(pending.item.clone()));
+        state.pending.insert(interaction::key(&pending.id), pending);
+        self.emit(SessionEvent::Status(ThreadStatus::AwaitingInput));
+        true
+    }
+}

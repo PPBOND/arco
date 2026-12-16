@@ -82,12 +82,7 @@ impl Antigravity {
                 Ok(records) => {
                     for (mut record, native_activity) in records {
                         if let Some(acp) = sessions.get(&record.native_id) {
-                            // Both stores may list the same id. An empty CLI placeholder
-                            // must not mask the desktop copy, which can hold the transcript.
-                            if record.internal
-                                && record.source == ThreadSource::Cli
-                                && acp.source == ThreadSource::Desktop
-                            {
+                            if Self::prefer_disk_session(&record, acp) {
                                 continue;
                             }
                             merge_acp_record(&mut record, native_activity, acp);
@@ -116,6 +111,15 @@ impl Antigravity {
             next_cursor: None,
             incomplete,
         })
+    }
+
+    fn prefer_disk_session(
+        record: &arco_agent_api::SessionRecord,
+        acp: &arco_agent_api::SessionRecord,
+    ) -> bool {
+        // Both stores may list the same id. An empty CLI placeholder
+        // must not mask the desktop copy, which can hold the transcript.
+        record.internal && record.source == ThreadSource::Cli && acp.source == ThreadSource::Desktop
     }
 
     async fn read_saved(&self, native_id: &str) -> Result<Option<Transcript>> {

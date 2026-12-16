@@ -21,7 +21,7 @@
   <img src="../images/arco/atlas-light.png" width="100%" alt="Projets, conversation Codex, code Rust et sélecteur de modèle dans Arco">
 </picture>
 
-**Bureau natif**　L’interface Windows et le cœur de gestion des sessions sont écrits en Rust et partagent le même processus. CPUI dessine la fenêtre sans WebView.
+**Bureau natif**　L’interface Windows et le cœur de gestion des sessions sont écrits en Rust et partagent le même processus. CPUI dessine la fenêtre principale. Cliquez sur le globe dans la barre latérale ou appuyez sur `Ctrl+Shift+L` pour ouvrir le navigateur. WebView2 démarre à la première navigation. À la première visite, choisissez le navigateur par défaut ou intégré et mémorisez ce choix par site. Un clic droit permet de le modifier ponctuellement ou de l’oublier.
 
 **Défilement fluide**　Arco affiche les messages récents en premier et charge l’historique à la demande. [Performances](../../README.md#性能实测)
 

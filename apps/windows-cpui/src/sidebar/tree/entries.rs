@@ -1,0 +1,426 @@
+use super::*;
+
+impl Conversation {
+    pub(super) fn sidebar_project(&mut self, ui: &mut Ui<'_>, entry: &Row, hover: cpui::Color) {
+        let Row::Project(path, name, open, count, state) = entry else {
+            return;
+        };
+        ui.row()
+            .w_fill()
+            .pl(12)
+            .pr(18)
+            .h(36)
+            .items_center()
+            .gap(0)
+            .children(|ui| {
+                let icon = assets::icon_color_at(
+                    ui,
+                    if *open {
+                        "chevron-down"
+                    } else {
+                        "chevron-right"
+                    },
+                    false,
+                    ui.theme().muted_foreground,
+                    12.,
+                );
+                let arrow = ui
+                    .image(&icon)
+                    .button(format!("{}: {name}", assets::t("sidebar.projects")))
+                    .size(12, 12)
+                    .response();
+                let state = state.filter(|_| !open);
+                let response = project_button(ui, name, state, hover);
+                if let Some(state) = state {
+                    project_mark(ui, state);
+                }
+                // Keep the targets alive when the pointer leaves the shrinking title
+                // for a button or for the dropdown anchored to it.
+                let rect = response.rect();
+                let over_row = ui.pointer().is_some_and(|(x, y)| {
+                    rect.h > 0.
+                        && (y - rect.y - rect.h / 2.).abs() < 18.
+                        && x >= arrow.rect().x - 12.
+                        && x < arrow.rect().x + ui.available_width() + 18.
+                });
+                let menu_open = ui.local("project-menu", || false);
+                if over_row || menu_open || response.focused() || ui.input().touch {
+                    let open = self.project_quick_actions(ui, path, name);
+                    if open != menu_open {
+                        ui.local_mut("project-menu", || false, |v| *v = open);
+                    }
+                } else if *count > 0 {
+                    ui.text(count).text_sm().tabular_nums(true).muted();
+                }
+                if response.clicked() || arrow.clicked() {
+                    #[cfg(windows)]
+                    self.return_local();
+                    let mut expanded = self.product.prefs["projectExpanded"]
+                        .as_object()
+                        .cloned()
+                        .unwrap_or_default();
+                    expanded.insert(path.clone(), json!(!open));
+                    self.pref("projectExpanded", json!(expanded));
+                    if !open
+                        && (!self.product.catalogue.loaded
+                            || self.product.catalogue.cursor.is_some())
+                    {
+                        self.load_project_group(path);
+                    }
+                }
+                ui.context_menu(&response)
+                    .children(|ui| self.project_context(ui, path, name));
+            });
+    }
+    fn start_project_thread(&mut self, path: &str) {
+        #[cfg(windows)]
+        self.return_local();
+        self.new_thread(Some(path.to_owned()));
+    }
+
+    fn project_quick_actions(&mut self, ui: &mut Ui<'_>, path: &str, name: &str) -> bool {
+        let more = assets::t("thread.more");
+        let icon = assets::icon(ui, "ellipsis", false);
+        let trigger = ui
+            .button(format!("{more} · {name}"))
+            .icon(&icon)
+            .icon_only()
+            .icon_size(15.)
+            .ghost()
+            .small()
+            .tooltip(more)
+            .response();
+        let shown = ui
+            .dropdown_menu(&trigger)
+            .children(|ui| self.project_context(ui, path, name))
+            .is_some();
+        if self
+            .project_by_key(&path_key(path))
+            .is_none_or(|p| p.exists)
+        {
+            let label = assets::t("sidebar.newThreadIn").replace("{name}", name);
+            if assets::button(ui, "plus", label) {
+                self.start_project_thread(path);
+            }
+        }
+        shown
+    }
+
+    fn project_context(&mut self, ui: &mut Ui<'_>, path: &str, name: &str) {
+        use assets::context_action as item;
+        let (pinned, hidden, added) = self
+            .project_by_key(&path_key(path))
+            .map(|project| (project.pinned, project.hidden, project.added))
+            .unwrap_or_default();
+        if item(
+            ui,
+            "square-pen",
+            assets::t("sidebar.newThread"),
+            true,
+            false,
+        ) {
+            self.start_project_thread(path);
+        }
+        if item(ui, "folder-open", assets::t("open.reveal"), true, false) {
+            self.action(
+                "workspace.openExternal",
+                json!({"cwd":path,"target":"folder"}),
+            );
+        }
+        ui.menu_separator();
+        if item(ui, "pencil", assets::t("thread.rename"), true, false) {
+            self.begin_rename(ui, "project", path, name);
+        }
+        if item(
+            ui,
+            "pin",
+            assets::t(if pinned {
+                "sidebar.unpin"
+            } else {
+                "sidebar.pin"
+            }),
+            true,
+            false,
+        ) {
+            self.action("projects.update", json!({"path":path,"pinned":!pinned}));
+        }
+        if item(
+            ui,
+            if hidden { "eye" } else { "panel-left-close" },
+            assets::t(if hidden {
+                "sidebar.unhide"
+            } else {
+                "sidebar.hide"
+            }),
+            true,
+            false,
+        ) {
+            self.action("projects.update", json!({"path":path,"hidden":!hidden}));
+        }
+        self.project_removal(ui, path, added);
+    }
+    fn project_removal(&mut self, ui: &mut Ui<'_>, path: &str, added: bool) {
+        use assets::context_action as item;
+        ui.menu_separator();
+        if item(
+            ui,
+            "archive",
+            assets::t("sidebar.archiveProjectThreads"),
+            true,
+            false,
+        ) {
+            self.product.dialogs.confirm = Some((
+                "projects.archiveThreads",
+                json!({"path":path}),
+                assets::text(&self.product.prefs, "sidebar.archiveProjectTitle"),
+            ));
+        }
+        if added && item(ui, "folder-x", assets::t("sidebar.remove"), true, true) {
+            self.action("projects.remove", json!({"path":path}));
+        }
+    }
+
+    pub(super) fn sidebar_thread(
+        &mut self,
+        ui: &mut Ui<'_>,
+        thread: &ThreadSummary,
+        depth: usize,
+        context: Option<&str>,
+        nested: bool,
+        colors: RowColors,
+    ) {
+        let RowColors {
+            selection,
+            default,
+            item_hover,
+            ..
+        } = colors;
+        let stable = self.product.continuity.logical.root(&thread.id);
+        let root = (stable != thread.id).then(|| stable.to_owned());
+        let stable = root.as_deref().unwrap_or(&thread.id);
+        let active = stable == self.product.continuity.logical.root(&self.selected);
+        #[cfg(windows)]
+        let active = active && !self.remote_active();
+        ui.key(stable, |ui| {
+            let icon = assets::sidebar_agent_icon(ui, &thread.agent_id);
+            let current = self.selected.as_str();
+            #[cfg(windows)]
+            let current = if self.remote_active() { "" } else { current };
+            let mut selected = current;
+            let mut theme = ui.theme();
+            // Project threads use one extra indent. Recent and pinned copies stay flush.
+            theme.radius_sm = 8.;
+            theme.spacing = 9.5;
+            theme.muted = if active { selection } else { item_hover };
+            if active && default {
+                theme.foreground = theme.foreground.mix(theme.accent, 0.52);
+            }
+            let indent = thread_indent(ui, nested, depth);
+            let (response, toggle) = self.thread_content(
+                ui,
+                thread,
+                context,
+                (stable, active),
+                (&icon, theme, indent),
+                &mut selected,
+            );
+            let chose = selected != current;
+            if toggle {
+                self.toggle_children(&thread.id);
+            }
+            if response.clicked() {
+                #[cfg(windows)]
+                self.return_local();
+                self.product.settings_page = None;
+            }
+            if chose {
+                let target = self.product.continuity.logical.active(&thread.id);
+                self.open(target.to_owned());
+            }
+            ui.context_menu(&response)
+                .children(|ui| self.thread_context(ui, thread));
+        });
+    }
+
+    fn thread_content<'a>(
+        &self,
+        ui: &mut Ui<'_>,
+        thread: &'a ThreadSummary,
+        context: Option<&str>,
+        (stable, active): (&str, bool),
+        (icon, theme, indent): (&cpui::Bitmap, cpui::Theme, f32),
+        selected: &mut &'a str,
+    ) -> (cpui::Response, bool) {
+        let mut toggle = false;
+        let response = ui
+            .row()
+            .w_fill()
+            .h(34)
+            .pl(indent)
+            .pr(9)
+            .items_center()
+            .children(|ui| {
+                let mut row = ui.row().w_fill().h(32).rounded(8).items_center().gap(2);
+                if active {
+                    row = row.bg(theme.muted);
+                }
+                let state = model::mark(thread, &self.product.prefs);
+                row.children(|ui| {
+                    ui.with_theme(theme, |ui| {
+                        let title = self
+                            .product
+                            .catalogue
+                            .ids
+                            .get(stable)
+                            .and_then(|&i| self.catalog.get(i))
+                            .map_or(&thread.title, |t| &t.title);
+                        let item = ui
+                            .sidebar_item(selected, thread.id.as_str(), title)
+                            .icon(icon);
+                        let response = match state {
+                            Some(state) => item.aria_description(mark_label(state)),
+                            None => item,
+                        }
+                        .response();
+                        if let Some(context) = context {
+                            ui.text(context).text_size(12.).muted().truncate().w(84);
+                        }
+                        toggle = self.child_toggle(ui, thread);
+                        if let Some(state) = state {
+                            thread_mark(ui, state);
+                        }
+                        response
+                    })
+                })
+            });
+        (response, toggle)
+    }
+
+    fn thread_context(&mut self, ui: &mut Ui<'_>, thread: &ThreadSummary) {
+        use assets::context_action as item;
+        let idle = self.product.connected && !crate::work_projection::running(Some(thread));
+        if item(ui, "pencil", assets::t("thread.rename"), true, false) {
+            self.begin_rename(ui, "thread", &thread.id, &thread.title);
+        }
+        if item(
+            ui,
+            "pin",
+            assets::t(if thread.pinned {
+                "thread.unpin"
+            } else {
+                "thread.pin"
+            }),
+            true,
+            false,
+        ) {
+            self.action(
+                "threads.update",
+                json!({"threadId":thread.id,"pinned":!thread.pinned}),
+            );
+        }
+        if item(
+            ui,
+            if thread.archived {
+                "rotate-ccw"
+            } else {
+                "archive"
+            },
+            assets::t(if thread.archived {
+                "thread.unarchive"
+            } else {
+                "thread.archive"
+            }),
+            true,
+            false,
+        ) {
+            self.action(
+                "threads.update",
+                json!({"threadId":thread.id,"archived":!thread.archived}),
+            );
+        }
+        self.thread_actions(ui, thread, idle);
+    }
+    fn thread_actions(&mut self, ui: &mut Ui<'_>, thread: &ThreadSummary, idle: bool) {
+        use assets::context_action as item;
+        let can_fork = idle
+            && thread.resumable
+            && self
+                .product
+                .agents
+                .iter()
+                .find(|agent| agent.id == thread.agent_id)
+                .is_some_and(|agent| agent.capabilities.fork.whole);
+        ui.menu_separator();
+        if let Some(parent) = &thread.parent
+            && item(
+                ui,
+                "corner-down-left",
+                assets::t("thread.parent"),
+                true,
+                false,
+            )
+        {
+            self.open(parent.thread_id.clone());
+        }
+        if item(
+            ui,
+            "layers",
+            assets::t("drawer.child"),
+            thread.child_count > 0,
+            false,
+        ) {
+            self.toggle_children(&thread.id);
+        }
+        if item(ui, "git-fork", assets::t("thread.fork"), can_fork, false) {
+            self.action("threads.fork", json!({"threadId":thread.id}));
+        }
+        if item(
+            ui,
+            "unplug",
+            assets::t("thread.detach"),
+            idle && thread.live,
+            false,
+        ) {
+            self.action("threads.detach", json!({"threadId":thread.id}));
+        }
+        self.thread_removal(ui, thread);
+    }
+    fn thread_removal(&mut self, ui: &mut Ui<'_>, thread: &ThreadSummary) {
+        use assets::context_action as item;
+        ui.menu_separator();
+        if item(ui, "trash-2", assets::t("thread.delete"), true, true) {
+            self.product.dialogs.confirm = Some((
+                "threads.setDeleted",
+                json!({"threadId":thread.id,"deleted":true}),
+                assets::t("thread.delete").into(),
+            ));
+        }
+    }
+    fn child_toggle(&self, ui: &mut Ui<'_>, thread: &ThreadSummary) -> bool {
+        if thread.child_count > 0 {
+            let open = self.product.sidebar.children_open.contains(&thread.id);
+            let label = assets::text(&self.product.prefs, "sidebar.children")
+                .replace("{n}", &thread.child_count.to_string());
+            if assets::button(
+                ui,
+                if open {
+                    "chevron-down"
+                } else {
+                    "chevron-right"
+                },
+                &label,
+            ) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+fn thread_indent(ui: &mut Ui<'_>, nested: bool, depth: usize) -> f32 {
+    let left = if nested { 25. } else { 9. };
+    if depth == 0 {
+        return left;
+    }
+    (left + depth.min(6) as f32 * 16.).min((ui.available_width() - 128.).max(left))
+}

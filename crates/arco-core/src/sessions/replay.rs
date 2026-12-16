@@ -1,0 +1,340 @@
+use super::{
+    AgentError, Arc, ContentBlock, ErrorCode, HashMap, HashSet, ItemDraft, ItemKind, Result,
+    ThreadEvent, ThreadStatus, ThreadUsage, Timeline, Transcript, VecDeque,
+};
+
+impl Timeline {
+    pub(super) fn clear_items(&mut self) {
+        self.size_cache = None;
+        self.index_source += 1;
+        self.index_pending.reset_items();
+        if let Some(items) = Arc::get_mut(&mut self.items) {
+            items.clear();
+        } else {
+            self.items = Arc::default();
+        }
+        self.by_id.clear();
+        self.pending.clear();
+        self.native_children.clear();
+        self.native_user_ids.clear();
+        self.confirmed_turn_ends.clear();
+        self.usage = ThreadUsage::default();
+        self.status = ThreadStatus::Idle;
+        self.session_items = false;
+    }
+
+    /// A store with its own item IDs has not yet recorded every prompt of the session that just
+    /// ended, or the end of its last turn, so replacing the session's items with it would hide
+    /// the latest turns.
+    pub(super) fn store_behind(&self, transcript: &Transcript) -> bool {
+        /// Prompts, and whether the last one's turn has ended.
+        fn progress<'a>(
+            kinds: impl DoubleEndedIterator<Item = &'a ItemKind> + Clone,
+        ) -> (usize, bool) {
+            let prompts = kinds
+                .clone()
+                .filter(|kind| matches!(kind, ItemKind::UserMessage { .. }))
+                .count();
+            let ended = kinds
+                .rev()
+                .take_while(|kind| !matches!(kind, ItemKind::UserMessage { .. }))
+                .any(|kind| matches!(kind, ItemKind::TurnEnd { .. }));
+            (prompts, ended)
+        }
+        if !transcript.store_ids || !self.session_items {
+            return false;
+        }
+        let (stored, stored_ended) = progress(transcript.items.iter().map(|draft| &draft.kind));
+        let (seen, seen_ended) = progress(self.items.iter().map(|item| &item.kind));
+        stored < seen || (stored == seen && seen_ended && !stored_ended)
+    }
+
+    /// Replaces the timeline with stored history whose IDs cannot be matched to the session's.
+    /// The sequence number it skips makes clients reopen the thread rather than patch it.
+    pub(super) fn rebuild(&mut self, transcript: Transcript) {
+        self.clear_items();
+        self.load_items(transcript.items);
+        self.merge_history_usage(transcript.usage);
+        self.update_status();
+        self.events.clear();
+        self.seq += 1;
+        self.history_since = self.seq;
+    }
+
+    pub(super) fn check_history_seq(&self, snapshot: Option<u64>) -> Result<()> {
+        if snapshot.is_some_and(|seq| seq < self.history_since) {
+            return Err(AgentError::new(
+                ErrorCode::HistoryChanged,
+                "Reopen the thread before paging",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn merge_history_usage(&mut self, usage: ThreadUsage) {
+        if usage.last_turn.is_some() {
+            self.usage.last_turn = usage.last_turn;
+        }
+        if usage.total.is_some() {
+            self.usage.total = usage.total;
+        }
+    }
+
+    pub(super) fn merge_history(&mut self, mut drafts: Vec<ItemDraft>) -> Vec<ThreadEvent> {
+        if drafts.iter().any(|draft| {
+            draft
+                .turn_id
+                .as_deref()
+                .is_some_and(|id| id.starts_with("replay:"))
+        }) {
+            self.align_acp_replay(&mut drafts);
+        }
+        self.reuse_live_user_ids(&mut drafts);
+        self.merge_drafts(drafts)
+    }
+
+    fn merge_drafts(&mut self, drafts: Vec<ItemDraft>) -> Vec<ThreadEvent> {
+        let mut events = Vec::new();
+        for mut draft in drafts {
+            if let Some(existing) = self.by_id.get(&draft.id).map(|&index| &self.items[index]) {
+                draft.ts = draft.ts.or(existing.ts);
+                if self.summary.agent_id == "deepseek"
+                    && let (ItemKind::ToolCall(stored), ItemKind::ToolCall(live)) =
+                        (&mut draft.kind, &existing.kind)
+                {
+                    let mut merged = live.clone();
+                    if !matches!(
+                        live.status,
+                        arco_proto::ToolStatus::Completed | arco_proto::ToolStatus::Failed
+                    ) {
+                        merged.status = stored.status;
+                    }
+                    if merged.input.is_none() {
+                        merged.input = stored.input.take();
+                    }
+                    if merged.output.is_none() {
+                        merged.output = stored.output.take();
+                    }
+                    if merged.content.is_empty() {
+                        std::mem::swap(&mut merged.content, &mut stored.content);
+                    }
+                    *stored = merged;
+                }
+                if let (
+                    ItemKind::TurnEnd {
+                        usage, duration_ms, ..
+                    },
+                    ItemKind::TurnEnd {
+                        usage: old_usage,
+                        duration_ms: old_duration,
+                        ..
+                    },
+                ) = (&mut draft.kind, &existing.kind)
+                {
+                    *usage = usage.take().or_else(|| old_usage.clone());
+                    *duration_ms = duration_ms.or(*old_duration);
+                }
+            }
+            self.decorate(&mut draft.kind);
+            let unchanged = self.by_id.get(&draft.id).is_some_and(|index| {
+                let item = &self.items[*index];
+                item.kind == draft.kind && item.ts == draft.ts && item.turn_id == draft.turn_id
+            });
+            if !unchanged {
+                events.push(self.apply_item(draft, true, true).unwrap());
+            }
+        }
+        events
+    }
+
+    fn reuse_live_user_ids(&self, drafts: &mut [ItemDraft]) {
+        if !self.has_unmatched_user(drafts) {
+            return;
+        }
+
+        let history_ids: HashSet<_> = drafts.iter().map(|draft| draft.id.clone()).collect();
+        let turns: HashSet<_> = drafts
+            .iter()
+            .filter_map(|draft| draft.turn_id.clone())
+            .collect();
+        let mut candidates: HashMap<&[ContentBlock], Matches<'_>> = HashMap::new();
+        for (index, item) in self.items.iter().enumerate() {
+            if let ItemKind::UserMessage { content } = &item.kind {
+                if history_ids.contains(&item.id) {
+                    continue;
+                }
+                let matched = candidates.entry(content).or_default();
+                matched.all.push_back(index);
+                let turn = item.turn_id.as_deref().filter(|id| turns.contains(*id));
+                matched.by_turn.entry(turn).or_default().push_back(index);
+            }
+        }
+        let mut claimed = HashSet::new();
+        let mut new_ids = HashSet::new();
+        for draft in drafts {
+            if self.by_id.contains_key(&draft.id) || new_ids.contains(&draft.id) {
+                continue;
+            }
+            let index = match &draft.kind {
+                ItemKind::UserMessage { content } => {
+                    candidates.get_mut(content.as_slice()).and_then(|matched| {
+                        if let Some(turn) = draft.turn_id.as_deref() {
+                            [None, Some(turn)]
+                                .into_iter()
+                                .filter_map(|key| {
+                                    matched
+                                        .by_turn
+                                        .get_mut(&key)
+                                        .and_then(|items| Self::first_unclaimed(items, &claimed))
+                                })
+                                .min()
+                        } else {
+                            Self::first_unclaimed(&mut matched.all, &claimed)
+                        }
+                    })
+                }
+                _ => None,
+            };
+            if let Some(index) = index {
+                claimed.insert(index);
+                let existing = &self.items[index];
+                draft.id.clone_from(&existing.id);
+                draft.ts = draft.ts.or(existing.ts);
+            } else {
+                new_ids.insert(draft.id.clone());
+            }
+        }
+    }
+
+    fn has_unmatched_user(&self, drafts: &[ItemDraft]) -> bool {
+        drafts.iter().any(|draft| {
+            matches!(draft.kind, ItemKind::UserMessage { .. })
+                && !self.by_id.contains_key(&draft.id)
+        })
+    }
+
+    fn first_unclaimed(items: &mut VecDeque<usize>, claimed: &HashSet<usize>) -> Option<usize> {
+        while items.front().is_some_and(|index| claimed.contains(index)) {
+            items.pop_front();
+        }
+        items.front().copied()
+    }
+
+    fn matches_deepseek_image_message(&self, stored: &ItemKind, live: &ItemKind) -> bool {
+        if self.summary.agent_id != "deepseek" {
+            return false;
+        }
+        let (ItemKind::UserMessage { content: stored }, ItemKind::UserMessage { content: live }) =
+            (stored, live)
+        else {
+            return false;
+        };
+        stored.len() == live.len()
+            && stored.iter().zip(live).all(|(stored, live)| {
+                stored == live
+                    || matches!((stored, live), (
+                ContentBlock::Image { mime_type: stored, data: None, uri: None },
+                ContentBlock::Image { mime_type: live, .. }
+            ) if stored == live)
+            })
+    }
+
+    fn align_acp_replay(&self, drafts: &mut Vec<ItemDraft>) {
+        let mut messages = HashMap::new();
+        let mut turns = HashMap::new();
+        let native_ids: HashSet<_> = drafts.iter().map(|draft| draft.id.as_str()).collect();
+        for (stored, live) in drafts
+            .iter()
+            .filter(|draft| Self::replay_message(&draft.kind))
+            .zip(
+                self.items
+                    .iter()
+                    .filter(|item| Self::replay_message(&item.kind)),
+            )
+        {
+            if !self.replay_matches(stored, live, &native_ids) {
+                break;
+            }
+            messages.insert(stored.id.clone(), live);
+            if let (Some(stored_turn), Some(live_turn)) = (&stored.turn_id, &live.turn_id) {
+                turns.insert(stored_turn.clone(), live_turn);
+            }
+        }
+        let endings: HashMap<_, _> = self
+            .items
+            .iter()
+            .filter(|item| matches!(item.kind, ItemKind::TurnEnd { .. }))
+            .filter_map(|item| Some((item.turn_id.as_ref()?, item)))
+            .collect();
+        let mut represented_endings = HashSet::new();
+        drafts.retain_mut(|draft| {
+            if let Some(live) = messages.get(&draft.id) {
+                draft.id.clone_from(&live.id);
+                draft.ts = draft.ts.or(live.ts);
+                if self.matches_deepseek_image_message(&draft.kind, &live.kind) {
+                    draft.kind = live.kind.clone();
+                }
+            }
+            if let Some(turn) = draft.turn_id.as_ref().and_then(|id| turns.get(id)) {
+                draft.turn_id = Some((*turn).clone());
+                if matches!(draft.kind, ItemKind::TurnEnd { .. }) {
+                    if !represented_endings.insert(*turn) {
+                        return false;
+                    }
+                    if let Some(live) = endings.get(turn) {
+                        Self::merge_turn_end(draft, live);
+                    }
+                }
+            }
+            true
+        });
+    }
+
+    fn merge_turn_end(draft: &mut ItemDraft, live: &arco_proto::Item) {
+        draft.id.clone_from(&live.id);
+        if let (
+            ItemKind::TurnEnd {
+                usage,
+                duration_ms,
+                stop_reason,
+            },
+            ItemKind::TurnEnd {
+                usage: old_usage,
+                duration_ms: old_duration,
+                stop_reason: old_reason,
+            },
+        ) = (&mut draft.kind, &live.kind)
+        {
+            *usage = usage.take().or_else(|| old_usage.clone());
+            *duration_ms = duration_ms.or(*old_duration);
+            *stop_reason = *old_reason;
+        }
+        draft.ts = draft.ts.or(live.ts);
+    }
+
+    fn replay_message(kind: &ItemKind) -> bool {
+        matches!(
+            kind,
+            ItemKind::UserMessage { .. } | ItemKind::AgentMessage { .. }
+        )
+    }
+
+    fn replay_matches(
+        &self,
+        stored: &ItemDraft,
+        live: &arco_proto::Item,
+        native_ids: &HashSet<&str>,
+    ) -> bool {
+        stored.id == live.id
+            || ((stored.kind == live.kind
+                || self.matches_deepseek_image_message(&stored.kind, &live.kind))
+                && !native_ids.contains(live.id.as_str())
+                && !self.by_id.contains_key(&stored.id))
+    }
+}
+
+#[derive(Default)]
+struct Matches<'a> {
+    all: VecDeque<usize>,
+    by_turn: HashMap<Option<&'a str>, VecDeque<usize>>,
+}

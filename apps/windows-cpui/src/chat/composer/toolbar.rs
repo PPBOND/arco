@@ -1,0 +1,295 @@
+fn action_width(
+    voice_width: f32,
+    cancel: bool,
+    running: bool,
+    show_send: bool,
+    steer: bool,
+) -> f32 {
+    // Voice and the send options are 28-pixel small buttons, stop and
+    // send are 32; each after the first follows a 6-pixel gap.
+    voice_width
+        + if cancel { 32. } else { 0. }
+        + if running { 38. } else { 0. }
+        + if show_send {
+            38. + if steer { 34. } else { 0. }
+        } else {
+            0.
+        }
+}
+
+use super::{
+    ComposerFrame, Conversation, ThreadStatus, Ui, assets, composer_style, pick_attachment_files,
+};
+impl Conversation {
+    pub(super) fn composer_toolbar(
+        &mut self,
+        ui: &mut Ui<'_>,
+        frame: &mut ComposerFrame,
+        has_content: bool,
+        side_command: bool,
+    ) {
+        ui.row()
+            .w_fill()
+            .px(12)
+            .pt(4)
+            .pb(10)
+            .gap(6)
+            .items_end()
+            .children(|ui| {
+                let can_steer = self.can_steer();
+                let running = self.composer_running();
+                let show_send = !running || has_content;
+                let chip = self.model_chip_text(&frame.selected);
+                let available = ui.available_width();
+                #[cfg(windows)]
+                let voice_status = available >= 600.;
+                #[cfg(windows)]
+                let voice_width = self.voice_width(ui, voice_status);
+                #[cfg(not(windows))]
+                let voice_width = 28.;
+                let action_buttons = action_width(
+                    voice_width,
+                    frame.can_cancel,
+                    running,
+                    show_send,
+                    can_steer && !side_command,
+                );
+                let chip_width = chip.as_ref().map_or(0., |chip| {
+                    self.model_width(ui, chip, available, action_buttons, frame.switching)
+                });
+                let available = (available - chip_width - action_buttons - 6.).max(28.);
+                // The send button is 32 pixels and the controls 28, so the 2 below
+                // keeps their middles on one line.
+                self.add_controls(ui, frame, available);
+                ui.row().gap(6).items_center().children(|ui| {
+                    if let Some(chip) = &chip {
+                        self.model_chip(ui, chip, chip_width - 6.);
+                    }
+                    if frame.can_cancel {
+                        self.cancel_switch_button(ui, frame);
+                    }
+                    #[cfg(windows)]
+                    ui.with_theme(composer_style::controls(ui), |ui| {
+                        self.voice_controls(ui, frame.can_send, voice_status)
+                    });
+                    if running {
+                        frame.stop =
+                            composer_style::send(ui, assets::t("composer.stop"), true, true);
+                    }
+                    self.send_controls(ui, frame, can_steer, has_content, side_command, show_send);
+                });
+            });
+    }
+
+    fn composer_running(&self) -> bool {
+        self.product.thread.as_ref().is_some_and(|t| {
+            t.status == ThreadStatus::Running || t.status == ThreadStatus::AwaitingInput
+        })
+    }
+
+    fn model_width(
+        &self,
+        ui: &mut Ui<'_>,
+        chip: &super::super::ModelChip,
+        available: f32,
+        actions: f32,
+        switching: bool,
+    ) -> f32 {
+        chip.width(ui, self.model_space(available, actions, switching)) + 6.
+    }
+    fn model_space(&self, available: f32, action_buttons: f32, switching: bool) -> f32 {
+        let mut room = (available * 0.42).clamp(96., 240.);
+        // Keep add, access and planning on one line before expanding the model.
+        let spare = available - action_buttons - 12. - (2. * 30. + composer_style::COMPACT_PLAN);
+        if !switching && spare < room && composer_style::plan(&self.product.options).is_some() {
+            room = room.min(spare.floor().max(96.));
+        }
+        room
+    }
+
+    fn add_controls(&mut self, ui: &mut Ui<'_>, frame: &mut ComposerFrame, available: f32) {
+        ui.row()
+            .w_fill()
+            .pb(2)
+            .gap_x(2)
+            .gap_y(4)
+            .flex_wrap()
+            .items_center()
+            .children(|ui| {
+                // The estimate holds the line before the first layout;
+                // after it, the row's own width is exact.
+                let available = available.min(ui.available_width());
+                let plus =
+                    assets::icon_color_at(ui, "plus", false, ui.theme().muted_foreground, 16.);
+                let add = ui.with_theme(composer_style::controls(ui), |ui| {
+                    ui.button(assets::t("composer.add"))
+                        .icon(&plus)
+                        .icon_size(16.)
+                        .icon_only()
+                        .small()
+                        .ghost()
+                        .tooltip(assets::t("composer.add"))
+                        .response()
+                });
+                ui.dropdown_menu(&add)
+                    .side(cpui::Side::Top)
+                    .children(|ui| self.attachment_menu(ui, frame));
+                if !frame.switching {
+                    self.option_controls(ui, (available - 30.).max(28.));
+                }
+            });
+    }
+    fn attachment_menu(&mut self, ui: &mut Ui<'_>, frame: &mut ComposerFrame) {
+        let icon = assets::icon(ui, "image", false);
+        if ui
+            .menu_item(assets::t("composer.attach"))
+            .icon(&icon)
+            .clicked()
+        {
+            pick_attachment_files(ui, &frame.selected);
+        }
+        let paste = if assets::language(&self.product.prefs).starts_with("zh") {
+            "粘贴图片"
+        } else {
+            "Paste image"
+        };
+        let clipboard = assets::icon(ui, "clipboard", false);
+        if ui.menu_item(paste).icon(&clipboard).clicked() {
+            if let Some(image) = ui.clipboard_image() {
+                self.paste_attachment(&image, frame);
+            } else {
+                #[cfg(windows)]
+                let handled = self.paste_image_files(ui);
+                #[cfg(not(windows))]
+                let handled = false;
+                if !handled {
+                    self.report(assets::t("native.imageUnavailable").to_owned());
+                }
+            }
+        }
+        let cwd = self
+            .product
+            .thread
+            .as_ref()
+            .and_then(|thread| thread.cwd.as_deref())
+            .unwrap_or(&self.product.cwd);
+        let file = assets::icon(ui, "file", false);
+        let terminal = assets::icon(ui, "square-terminal", false);
+        let mention = !cwd.is_empty()
+            && ui
+                .menu_item(assets::t("composer.mentionFile"))
+                .icon(&file)
+                .clicked();
+        let command = !self.product.commands.is_empty()
+            && ui
+                .menu_item(assets::t("composer.slashCommand"))
+                .icon(&terminal)
+                .clicked();
+        if mention || command {
+            let token = if mention { "@" } else { "/" };
+            if let Some(input) = frame.composer_input {
+                let range = ui
+                    .text_selection(&input)
+                    .map(|selection| selection.range())
+                    .unwrap_or(frame.draft.len()..frame.draft.len());
+                ui.replace_text(&input, range, token);
+            } else {
+                frame.draft.push_str(token);
+                frame.draft_changed = true;
+            }
+            self.product.composer.request_focus = true;
+        }
+    }
+    fn cancel_switch_button(&mut self, ui: &mut Ui<'_>, frame: &mut ComposerFrame) {
+        let label = if assets::language(&self.product.prefs).starts_with("zh") {
+            "取消切换"
+        } else {
+            "Cancel switch"
+        };
+        let x = assets::icon_color_at(ui, "x", false, ui.theme().muted_foreground, 13.);
+        if ui
+            .button(label)
+            .icon(&x)
+            .icon_size(13.)
+            .icon_only()
+            .ghost()
+            .small()
+            .tooltip(label)
+            .clicked()
+        {
+            self.product.continuity.routes.remove(&frame.selected);
+            self.mark_draft(&frame.selected);
+            self.product.composer.request_focus = true;
+            frame.send = false;
+        }
+    }
+    fn send_controls(
+        &mut self,
+        ui: &mut Ui<'_>,
+        frame: &mut ComposerFrame,
+        can_steer: bool,
+        has_content: bool,
+        side_command: bool,
+        show_send: bool,
+    ) {
+        let mode = self.default_send_mode();
+        let label = assets::t(if side_command {
+            "side.ask"
+        } else if can_steer && mode == "queue" {
+            "composer.queue"
+        } else if can_steer {
+            "composer.steer"
+        } else {
+            "composer.send"
+        });
+        if frame.creating {
+            composer_style::busy(ui, assets::t("worktree.creating"));
+        } else if show_send && !side_command && self.product.pending_sends.contains(&frame.selected)
+        {
+            composer_style::busy(ui, &format!("{label}…"));
+        } else if show_send
+            && composer_style::send(
+                ui,
+                label,
+                (frame.can_send || side_command) && has_content,
+                false,
+            )
+        {
+            frame.send = true;
+        }
+        if show_send && can_steer && !side_command {
+            self.send_options(ui, frame, has_content);
+        }
+    }
+    fn send_options(&mut self, ui: &mut Ui<'_>, frame: &mut ComposerFrame, has_content: bool) {
+        let icon = assets::icon(ui, "chevron-down", false);
+        let trigger = ui
+            .button(assets::t("composer.sendOptions"))
+            .icon(&icon)
+            .icon_only()
+            .ghost()
+            .small()
+            .tooltip(assets::t("composer.sendOptions"))
+            .disabled(!frame.can_send || !has_content)
+            .response();
+        ui.dropdown_menu(&trigger)
+            .side(cpui::Side::Top)
+            .align(cpui::Align::End)
+            .children(|ui| {
+                for mode in ["queue", "steer"] {
+                    if ui
+                        .menu_item(assets::t(if mode == "queue" {
+                            "composer.queue"
+                        } else {
+                            "composer.steer"
+                        }))
+                        .disabled(!frame.can_send || !has_content)
+                        .clicked()
+                    {
+                        frame.send = true;
+                        frame.send_mode = Some(mode.into());
+                    }
+                }
+            });
+    }
+}

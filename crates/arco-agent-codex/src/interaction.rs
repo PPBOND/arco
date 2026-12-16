@@ -69,72 +69,11 @@ impl Pending {
                 ("Approve file changes", body, response)
             }
             "item/permissions/requestApproval" => {
-                let permissions = params["permissions"].as_object()?;
-                let permissions = Value::Object(
-                    permissions
-                        .iter()
-                        .filter(|(id, value)| {
-                            matches!(id.as_str(), "fileSystem" | "network") && !value.is_null()
-                        })
-                        .map(|(id, value)| (id.clone(), value.clone()))
-                        .collect(),
-                );
-                detail = Some(match detail {
-                    Some(reason) => format!("{reason}\n\n{permissions}"),
-                    None => permissions.to_string(),
-                });
-                let deny = json!({"permissions": {}, "scope": "turn"});
-                let (body, response) = selections(
-                    [
-                        (
-                            "turn",
-                            "Allow for this turn",
-                            PermissionOptionKind::AllowOnce,
-                            json!({"permissions": permissions, "scope": "turn"}),
-                        ),
-                        (
-                            "session",
-                            "Allow for this session",
-                            PermissionOptionKind::AllowAlways,
-                            json!({"permissions": permissions, "scope": "session"}),
-                        ),
-                        (
-                            "decline",
-                            "Decline",
-                            PermissionOptionKind::RejectOnce,
-                            deny.clone(),
-                        ),
-                    ],
-                    deny,
-                );
+                let (body, response) = Self::additional_permissions(params, &mut detail)?;
                 ("Approve additional permissions", body, response)
             }
             "item/tool/requestUserInput" => {
-                let questions: Vec<_> = array(&params["questions"])
-                    .iter()
-                    .map(|raw| {
-                        if raw["isSecret"] == true {
-                            return None;
-                        }
-                        Some(Question {
-                            id: string(raw, "id")?,
-                            header: string(raw, "header"),
-                            text: string(raw, "question")?,
-                            choices: array(&raw["options"])
-                                .iter()
-                                .filter_map(|option| {
-                                    Some(QuestionChoice {
-                                        label: string(option, "label")?,
-                                        description: string(option, "description"),
-                                    })
-                                })
-                                .collect(),
-                            multi_select: false,
-                            allow_free_text: raw["isOther"] == true
-                                || array(&raw["options"]).is_empty(),
-                        })
-                    })
-                    .collect::<Option<_>>()?;
+                let questions = Self::questions(params)?;
                 (
                     "Codex has a question",
                     RequestBody::Questions {
@@ -144,55 +83,145 @@ impl Pending {
                 )
             }
             "mcpServer/elicitation/request" => {
-                detail = string(params, "message");
-                let (body, response) = match params["mode"].as_str()? {
-                    "url" => {
-                        let url = params["url"].as_str()?;
-                        detail = Some(format!(
-                            "{}\n\n{url}",
-                            detail.as_deref().unwrap_or_default()
-                        ));
-                        selections(
-                            [
-                                (
-                                    "accept",
-                                    "Accept",
-                                    PermissionOptionKind::AllowOnce,
-                                    elicitation("accept", Value::Null),
-                                ),
-                                (
-                                    "decline",
-                                    "Decline",
-                                    PermissionOptionKind::RejectOnce,
-                                    elicitation("decline", Value::Null),
-                                ),
-                                (
-                                    "cancel",
-                                    "Cancel",
-                                    PermissionOptionKind::RejectOnce,
-                                    elicitation("cancel", Value::Null),
-                                ),
-                            ],
-                            elicitation("cancel", Value::Null),
-                        )
-                    }
-                    "form" | "openai/form" | "openaiForm" => {
-                        let schema = &params["requestedSchema"];
-                        let questions = form_questions(schema)?;
-                        (
-                            RequestBody::Questions { questions },
-                            Response::Form(schema.clone()),
-                        )
-                    }
-                    _ => return None,
-                };
+                let (body, response) = Self::elicitation_request(params, &mut detail)?;
                 ("MCP server request", body, response)
             }
             _ => return None,
         };
+        Some(Self::pending_request(
+            id, params, title, detail, body, response,
+        ))
+    }
+
+    fn additional_permissions(
+        params: &Value,
+        detail: &mut Option<String>,
+    ) -> Option<(RequestBody, Response)> {
+        let permissions = params["permissions"].as_object()?;
+        let permissions = Value::Object(
+            permissions
+                .iter()
+                .filter(|(id, value)| {
+                    matches!(id.as_str(), "fileSystem" | "network") && !value.is_null()
+                })
+                .map(|(id, value)| (id.clone(), value.clone()))
+                .collect(),
+        );
+        *detail = Some(match detail.take() {
+            Some(reason) => format!("{reason}\n\n{permissions}"),
+            None => permissions.to_string(),
+        });
+        let deny = json!({"permissions": {}, "scope": "turn"});
+        let (body, response) = selections(
+            [
+                (
+                    "turn",
+                    "Allow for this turn",
+                    PermissionOptionKind::AllowOnce,
+                    json!({"permissions": permissions, "scope": "turn"}),
+                ),
+                (
+                    "session",
+                    "Allow for this session",
+                    PermissionOptionKind::AllowAlways,
+                    json!({"permissions": permissions, "scope": "session"}),
+                ),
+                (
+                    "decline",
+                    "Decline",
+                    PermissionOptionKind::RejectOnce,
+                    deny.clone(),
+                ),
+            ],
+            deny,
+        );
+        Some((body, response))
+    }
+    fn questions(params: &Value) -> Option<Vec<Question>> {
+        array(&params["questions"])
+            .iter()
+            .map(|raw| {
+                if raw["isSecret"] == true {
+                    return None;
+                }
+                Some(Question {
+                    id: string(raw, "id")?,
+                    header: string(raw, "header"),
+                    text: string(raw, "question")?,
+                    choices: array(&raw["options"])
+                        .iter()
+                        .filter_map(|option| {
+                            Some(QuestionChoice {
+                                label: string(option, "label")?,
+                                description: string(option, "description"),
+                            })
+                        })
+                        .collect(),
+                    multi_select: false,
+                    allow_free_text: raw["isOther"] == true || array(&raw["options"]).is_empty(),
+                })
+            })
+            .collect::<Option<_>>()
+    }
+    fn elicitation_request(
+        params: &Value,
+        detail: &mut Option<String>,
+    ) -> Option<(RequestBody, Response)> {
+        *detail = string(params, "message");
+        let (body, response) = match params["mode"].as_str()? {
+            "url" => {
+                let url = params["url"].as_str()?;
+                *detail = Some(format!(
+                    "{}\n\n{url}",
+                    detail.as_deref().unwrap_or_default()
+                ));
+                selections(
+                    [
+                        (
+                            "accept",
+                            "Accept",
+                            PermissionOptionKind::AllowOnce,
+                            elicitation("accept", Value::Null),
+                        ),
+                        (
+                            "decline",
+                            "Decline",
+                            PermissionOptionKind::RejectOnce,
+                            elicitation("decline", Value::Null),
+                        ),
+                        (
+                            "cancel",
+                            "Cancel",
+                            PermissionOptionKind::RejectOnce,
+                            elicitation("cancel", Value::Null),
+                        ),
+                    ],
+                    elicitation("cancel", Value::Null),
+                )
+            }
+            "form" | "openai/form" | "openaiForm" => {
+                let schema = &params["requestedSchema"];
+                let questions = form_questions(schema)?;
+                (
+                    RequestBody::Questions { questions },
+                    Response::Form(schema.clone()),
+                )
+            }
+            _ => return None,
+        };
+        Some((body, response))
+    }
+    fn pending_request(
+        id: Id,
+        params: &Value,
+        title: &str,
+        detail: Option<String>,
+        body: RequestBody,
+        response: Response,
+    ) -> Self {
         let request_id = key(&id);
         let turn_id = string(params, "turnId");
-        Some(Self {
+        Self {
             id,
             item: ItemDraft {
                 id: match &turn_id {
@@ -212,7 +241,7 @@ impl Pending {
             },
             response,
             responding: false,
-        })
+        }
     }
 
     pub(crate) fn payload(&self, resolution: &RequestResolution) -> Result<Value> {

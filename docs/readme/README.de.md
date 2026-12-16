@@ -21,7 +21,7 @@
   <img src="../images/arco/atlas-light.png" width="100%" alt="Arco mit Projektliste, Codex-Chat, Rust-Code und Modellauswahl">
 </picture>
 
-**Nativ in Rust**　Windows-Oberfläche und Sitzungskern laufen in einem Prozess. CPUI zeichnet das Fenster direkt, ohne WebView.
+**Nativ in Rust**　Windows-Oberfläche und Sitzungskern laufen in einem Prozess. CPUI zeichnet das Hauptfenster. Der Globus in der Seitenleiste oder `Ctrl+Shift+L` öffnet den Browser. WebView2 startet erst beim Aufruf einer Webseite. Beim ersten Besuch lässt sich der Standardbrowser oder der interne Browser pro Website speichern. Ein Rechtsklick ändert die Wahl einmalig oder löscht sie.
 
 **Flüssiges Scrollen**　Arco lädt die neuesten Nachrichten zuerst und ältere Seiten bei Bedarf. [Messwerte](../../README.md#性能实测)
 

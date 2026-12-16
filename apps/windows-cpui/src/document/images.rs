@@ -1,0 +1,133 @@
+use super::*;
+
+impl Picture {
+    pub(crate) fn memory_usage(&self) -> usize {
+        match self {
+            Self::Encoded { data, .. } => data.capacity(),
+            Self::Still(bitmap) => {
+                let (w, h) = bitmap.size();
+                w as usize * h as usize * 4
+            }
+            Self::Playing(gif, _) => gif.memory_usage(),
+            Self::Loading(pending, previous) => {
+                let previous_bytes = previous.as_ref().map_or(0, |bitmap| {
+                    let (w, h) = bitmap.size();
+                    w as usize * h as usize * 4
+                });
+                pending.memory_usage().saturating_add(previous_bytes)
+            }
+            Self::Invalid => 0,
+        }
+    }
+
+    pub(crate) fn loading(&self) -> bool {
+        matches!(self, Self::Encoded { .. } | Self::Loading(_, None))
+    }
+
+    /// How soon to look at a loading picture again: the decoder wakes the window when it
+    /// finishes, so only a picture it turned away while busy needs to try again.
+    pub(crate) fn retry(&self) -> Option<Duration> {
+        matches!(self, Self::Encoded { .. }).then_some(Duration::from_millis(50))
+    }
+
+    pub fn frame(
+        &mut self,
+        now: Instant,
+        waker: cpui::Waker,
+    ) -> Option<(Bitmap, Option<Duration>)> {
+        if matches!(self, Self::Encoded { .. }) {
+            let Self::Encoded { mime, data } = std::mem::replace(self, Self::Invalid) else {
+                unreachable!()
+            };
+            if data.len() > 32 * 1024 * 1024 {
+                return None;
+            }
+            *self = match image_worker::submit(image_worker::Work::Decode { mime, data }, waker) {
+                Ok(pending) => Self::Loading(pending, None),
+                Err(image_worker::Rejected::Busy(image_worker::Work::Decode { mime, data })) => {
+                    Self::Encoded { mime, data }
+                }
+                _ => Self::Invalid,
+            };
+            return None;
+        }
+        if let Self::Loading(pending, _) = self {
+            match pending.take() {
+                image_worker::Poll::Waiting => {}
+                image_worker::Poll::Ready(image) => {
+                    *self = match image {
+                        Some(image_worker::Decoded::Still(bitmap)) => Self::Still(bitmap),
+                        Some(image_worker::Decoded::Playing(gif)) => {
+                            let next = now + gif.delay().unwrap_or_default();
+                            Self::Playing(gif, next)
+                        }
+                        None => Self::Invalid,
+                    };
+                }
+            }
+        }
+        if matches!(self, Self::Playing(gif, next) if gif.delay().is_some() && now >= *next) {
+            let Self::Playing(gif, next) = std::mem::replace(self, Self::Invalid) else {
+                unreachable!()
+            };
+            let bitmap = gif.bitmap().clone();
+            *self = match image_worker::submit(image_worker::Work::Advance(gif), waker) {
+                Ok(pending) => Self::Loading(pending, Some(bitmap)),
+                Err(image_worker::Rejected::Busy(image_worker::Work::Advance(gif))) => {
+                    Self::Playing(gif, next)
+                }
+                _ => Self::Invalid,
+            };
+        }
+        self.current_frame(now)
+    }
+
+    fn current_frame(&mut self, now: Instant) -> Option<(Bitmap, Option<Duration>)> {
+        match self {
+            Self::Still(bitmap) => Some((bitmap.clone(), None)),
+            Self::Playing(gif, next) => Some((
+                gif.bitmap().clone(),
+                gif.delay().map(|_| {
+                    next.saturating_duration_since(now)
+                        .max(Duration::from_millis(16))
+                }),
+            )),
+            Self::Loading(_, Some(bitmap)) => Some((bitmap.clone(), None)),
+            _ => None,
+        }
+    }
+}
+
+pub fn blocks(kind: ItemKind) -> Vec<Block> {
+    prepare(kind).into_iter().map(localize).collect()
+}
+
+pub(crate) fn localize(block: PreparedBlock) -> Block {
+    match block {
+        Block::Markup { layout, block } => Block::Markup {
+            layout,
+            block: Box::new(localize(*block)),
+        },
+        Block::Image((mime, data)) => {
+            Block::Image(Rc::new(RefCell::new(Picture::Encoded { mime, data })))
+        }
+        Block::Paragraph(runs, size) => Block::Paragraph(runs, size),
+        Block::User(text) => Block::User(text),
+        Block::Answered(rows) => Block::Answered(rows),
+        Block::CodeHeader(language, text) => Block::CodeHeader(language, text),
+        Block::Highlighted(runs) => Block::Highlighted(runs),
+        Block::CodeFold(hidden) => Block::CodeFold(hidden),
+        Block::CodeEnd => Block::CodeEnd,
+        Block::Rule => Block::Rule,
+        Block::TurnEnd => Block::TurnEnd,
+        Block::Thought(text) => Block::Thought(text),
+        Block::Table(cells, header) => Block::Table(cells, header),
+        Block::Formula(text) => Block::Formula(text),
+        Block::InlineImage { path, alt } => Block::InlineImage { path, alt },
+        Block::Tool(text) => Block::Tool(text),
+        Block::Request(text) => Block::Request(text),
+        Block::Note(text) => Block::Note(text),
+        Block::Notice(level, text) => Block::Notice(level, text),
+        Block::Live(text) => Block::Live(text),
+    }
+}

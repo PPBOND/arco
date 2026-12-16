@@ -1,0 +1,259 @@
+use super::{
+    AgentError, Arc, ContentBlock, Core, ErrorCode, Item, ItemDraft, ItemKind, Path, Result,
+    Session, SessionEvent, SlashCommand, StartRequest, Thread, ThreadForkParams, ThreadStartParams,
+    ThreadStatus, ThreadSummary, Timeline, internal, mpsc, new_summary,
+};
+
+impl Core {
+    pub(crate) async fn start(
+        self: &Arc<Self>,
+        params: ThreadStartParams,
+    ) -> Result<(ThreadSummary, Arc<Thread>)> {
+        self.start_with_delivery(params, false).await
+    }
+
+    pub(crate) async fn start_with_delivery(
+        self: &Arc<Self>,
+        params: ThreadStartParams,
+        managed: bool,
+    ) -> Result<(ThreadSummary, Arc<Thread>)> {
+        self.check_agent_enabled(&params.agent_id)?;
+        let registry = self.registry();
+        let agent = registry.get(&params.agent_id)?;
+        let title = Self::initial_title(&params.content, managed);
+        let cwd = if params.cwd.trim().is_empty() {
+            self.home.create_scratch_dir(&title)?
+        } else {
+            crate::files::directory(Path::new(&params.cwd))?
+        };
+        let (sink, events) = mpsc::unbounded_channel();
+        let start = || {
+            agent.start(
+                StartRequest {
+                    cwd: cwd.clone(),
+                    content: params.content.clone(),
+                    options: params.options.clone(),
+                },
+                sink.clone(),
+            )
+        };
+        // Keep the registry lease until the session is visible to the busy check.
+        let _lease = registry.enter(&params.agent_id, true).await?;
+        let session = if managed {
+            self.submit_guarded(&params.agent_id, start).await?
+        } else {
+            self.call_guarded(&registry, &params.agent_id, start)
+                .await?
+        };
+        drop(sink);
+        if session.native_id().is_empty() {
+            session.detach().await;
+            return Err(internal("Agent returned an empty native session id"));
+        }
+        let mut summary = new_summary(
+            &params.agent_id,
+            session.native_id(),
+            title,
+            Some(cwd.to_string_lossy().into_owned()),
+        );
+        summary.live = true;
+        summary.status = ThreadStatus::Running;
+        self.remember_start(params, &summary, &cwd, session.as_ref())
+            .await;
+        let mut state = self.new_timeline(summary, session.as_ref());
+        state.managed = managed;
+        self.register_session(state, session, events).await
+    }
+
+    fn initial_title(content: &[ContentBlock], managed: bool) -> String {
+        let handoff = managed
+            && matches!(content.first(), Some(ContentBlock::Text {text}) if arco_proto::conversation::split_handoff(text).is_some());
+        content
+            .iter()
+            .skip(usize::from(handoff))
+            .find_map(|block| {
+                let ContentBlock::Text { text } = block else {
+                    return None;
+                };
+                text.trim()
+                    .lines()
+                    .next()
+                    .map(|line| line.chars().take(100).collect())
+            })
+            .unwrap_or_else(|| "New thread".into())
+    }
+
+    async fn remember_start(
+        &self,
+        params: ThreadStartParams,
+        summary: &ThreadSummary,
+        cwd: &Path,
+        session: &dyn Session,
+    ) {
+        if let Err(error) = self.home.change_state(|state| {
+            let overlay = state.threads.entry(summary.id.clone()).or_default();
+            overlay.created_here = true;
+            if !params.options.is_empty() {
+                overlay.options = params.options;
+            }
+        }) {
+            self.home
+                .log(&format!("Could not save thread choices: {error}"));
+        }
+        if let Some(options) = session.initial_options()
+            && let Err(error) = self
+                .remember_initial_options(&params.agent_id, cwd, options)
+                .await
+        {
+            self.home
+                .log(&format!("Could not cache new session options: {error}"));
+        }
+    }
+
+    fn new_timeline(&self, summary: ThreadSummary, session: &dyn Session) -> Timeline {
+        let (cached, _) = self.cached_thread_options(&summary);
+        let mut state = Timeline::new(summary);
+        match session.current_options() {
+            Some(options) => state.set_options(&options),
+            None => state.show_options(&cached.options),
+        }
+        state.commands = cached.commands;
+        state
+    }
+
+    async fn register_session(
+        self: &Arc<Self>,
+        mut state: Timeline,
+        session: Arc<dyn Session>,
+        events: mpsc::UnboundedReceiver<SessionEvent>,
+    ) -> Result<(ThreadSummary, Arc<Thread>)> {
+        state.session = Some(session.clone());
+        state.relay.attach(state.active());
+        let summary = state.summary.clone();
+        let candidate = Arc::new(Thread::new(self, state));
+        let thread = self.sessions.insert(candidate.clone());
+        if !Arc::ptr_eq(&thread, &candidate) {
+            session.detach().await;
+            return Err(internal("Agent reused a known native session id"));
+        }
+        self.thread_changed(summary.clone());
+        self.publish_projects();
+        thread.request_index(self);
+        thread.listen(0, events, session.event_consumer());
+        Ok((self.overlay(summary), thread))
+    }
+
+    pub(crate) async fn fork_thread(
+        self: &Arc<Self>,
+        params: ThreadForkParams,
+    ) -> Result<(ThreadSummary, Arc<Thread>)> {
+        let source = self.thread(&params.thread_id).await?;
+        let (source_summary, source_items, source_commands) = Self::fork_source(&source)?;
+        self.check_agent_enabled(&source_summary.agent_id)?;
+        let registry = self.registry();
+        let agent = registry.get(&source_summary.agent_id)?;
+        let (sink, events) = mpsc::unbounded_channel();
+        let _lease = registry.enter(&source_summary.agent_id, true).await?;
+        let session = self
+            .call_guarded(&registry, &source_summary.agent_id, || {
+                agent.fork(
+                    &source_summary.native_id,
+                    source_summary.cwd.as_deref().map(Path::new),
+                    params.turn_id.as_deref(),
+                    sink.clone(),
+                )
+            })
+            .await?;
+        drop(sink);
+        if session.native_id().is_empty() || session.native_id() == source_summary.native_id {
+            session.detach().await;
+            return Err(internal("Agent returned an invalid forked session id"));
+        }
+        let summary = self.fork_summary(&source_summary, session.native_id());
+        let native_items = self
+            .read_history_items(&agent, &summary)
+            .await
+            .map(|transcript| transcript.items)
+            .unwrap_or_default();
+        let mut state = self.new_timeline(summary, session.as_ref());
+        if !source_commands.is_empty() {
+            state.commands = source_commands;
+        }
+        if native_items.is_empty() {
+            Self::restore_fork_prefix(&mut state, &source_items, params.turn_id.as_deref());
+        } else {
+            for draft in native_items {
+                state.item(draft);
+            }
+        }
+        state.update_status();
+        self.register_session(state, session, events).await
+    }
+
+    fn fork_source(source: &Thread) -> Result<(ThreadSummary, Arc<Vec<Item>>, Vec<SlashCommand>)> {
+        let state = source.state.lock().unwrap();
+        if state.active() || !state.pending.is_empty() {
+            return Err(AgentError::new(
+                ErrorCode::Busy,
+                "Wait for the current turn to finish before forking",
+            ));
+        }
+        if !state.summary.resumable {
+            return Err(AgentError::new(
+                ErrorCode::NotResumable,
+                "Thread is read-only",
+            ));
+        }
+        Ok((
+            state.summary.clone(),
+            state.items.clone(),
+            state.commands.clone(),
+        ))
+    }
+
+    fn fork_summary(&self, source_summary: &ThreadSummary, native_id: &str) -> ThreadSummary {
+        let mut summary = new_summary(
+            &source_summary.agent_id,
+            native_id,
+            source_summary.title.clone(),
+            source_summary.cwd.clone(),
+        );
+        summary.model.clone_from(&source_summary.model);
+        summary.live = true;
+        summary.status = ThreadStatus::Idle;
+        if let Err(error) = self.home.change_state(|state| {
+            let parent = state
+                .threads
+                .get(&source_summary.id)
+                .and_then(|t| t.fork_origin.clone())
+                .unwrap_or_else(|| source_summary.id.clone());
+            let overlay = state.threads.entry(summary.id.clone()).or_default();
+            overlay.created_here = true;
+            overlay.fork_origin = Some(parent);
+        }) {
+            // The native fork is already real. Keep it attached, as on the 1.0 path,
+            // and surface that local metadata needs repair instead of creating a second fork.
+            self.home
+                .log(&format!("Could not save native fork metadata: {error}"));
+        }
+        summary
+    }
+
+    fn restore_fork_prefix(state: &mut Timeline, source_items: &[Item], cut: Option<&str>) {
+        for item in source_items.iter() {
+            let stop = cut.is_some_and(|target| {
+                matches!(item.kind, ItemKind::TurnEnd { .. })
+                    && item.turn_id.as_deref() == Some(target)
+            });
+            state.item(ItemDraft {
+                id: item.id.clone(),
+                ts: item.ts,
+                turn_id: item.turn_id.clone(),
+                kind: item.kind.clone(),
+            });
+            if stop {
+                break;
+            }
+        }
+    }
+}

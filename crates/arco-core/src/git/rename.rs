@@ -63,6 +63,15 @@ pub(super) fn source(
         return Ok(None);
     }
     let new_data = repo.find_blob(target).map_err(internal)?.take_data();
+    match_deleted_files(new_data, deleted, repo, name)
+}
+
+fn match_deleted_files(
+    new_data: Vec<u8>,
+    deleted: Vec<(BString, ObjectId, EntryMode)>,
+    repo: &gix::Repository,
+    name: &gix::bstr::BStr,
+) -> Result<Option<BString>> {
     if is_binary(&new_data) {
         return Ok(None);
     }

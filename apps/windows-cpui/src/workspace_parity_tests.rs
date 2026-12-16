@@ -208,28 +208,7 @@ fn workspace_parity_snapshots() {
     let mut w = Window::new(WIDTH, HEIGHT);
     let cwd = w.replies.cwd("fixture/workspace");
     w.app().show_workspace_at("files", cwd.clone());
-    w.settle();
-    w.save("native-files");
-    w.app().read_file("sample.txt".into());
-    w.settle();
-    w.save("native-file-source");
-    let (theme, wrap) = {
-        let prefs = &w.app().product.prefs;
-        (prefs["theme"].clone(), prefs["codeWrap"].clone())
-    };
-    w.app().product.prefs["theme"] = json!("dark");
-    w.settle();
-    w.save("native-file-source-dark");
-    w.app().product.prefs["codeWrap"] = json!(false);
-    w.settle();
-    w.save("native-file-source-nowrap-dark");
-    w.app().product.prefs["theme"] = json!("light");
-    w.settle();
-    w.save("native-file-source-nowrap");
-    w.app().product.prefs["theme"] = theme;
-    w.app().product.prefs["codeWrap"] = wrap;
-    w.settle();
-    w.app().toggle_file_history();
+    capture_file_views(&mut w);
     w.settle();
     w.save("native-file-history");
     w.app().read_file("README.md".into());
@@ -277,6 +256,31 @@ fn workspace_parity_snapshots() {
     w.save("native-git-graph");
 }
 
+fn capture_file_views(w: &mut crate::workspace::parity_tests::Window) {
+    w.settle();
+    w.save("native-files");
+    w.app().read_file("sample.txt".into());
+    w.settle();
+    w.save("native-file-source");
+    let (theme, wrap) = {
+        let prefs = &w.app().product.prefs;
+        (prefs["theme"].clone(), prefs["codeWrap"].clone())
+    };
+    w.app().product.prefs["theme"] = json!("dark");
+    w.settle();
+    w.save("native-file-source-dark");
+    w.app().product.prefs["codeWrap"] = json!(false);
+    w.settle();
+    w.save("native-file-source-nowrap-dark");
+    w.app().product.prefs["theme"] = json!("light");
+    w.settle();
+    w.save("native-file-source-nowrap");
+    w.app().product.prefs["theme"] = theme;
+    w.app().product.prefs["codeWrap"] = wrap;
+    w.settle();
+    w.app().toggle_file_history();
+}
+
 fn stats(values: &mut [f64]) -> Value {
     values.sort_by(f64::total_cmp);
     let at = |p: f64| values[((values.len() - 1) as f64 * p).round() as usize];
@@ -299,112 +303,13 @@ fn workspace_ui_timings() {
             .unwrap()
             .push(json!(ms));
     };
-    let ms = |d: Duration| d.as_secs_f64() * 1000.;
     let mut scrolls: BTreeMap<&str, Vec<f64>> = BTreeMap::new();
     for _ in 0..reps {
         let mut w = Window::new(WIDTH, HEIGHT);
         let big = w.replies.cwd("bigrepo");
-        let start = Instant::now();
-        w.app().show_workspace_at("files", big.clone());
-        let open = start.elapsed() + w.settle();
-        record("open files panel", ms(open));
-        w.click("assets");
-        w.settle();
-        let start = Instant::now();
-        w.click("big");
-        let expand = start.elapsed() + w.settle();
-        record("expand 2000-entry folder", ms(expand));
-        scrolls
-            .entry("scroll file tree")
-            .or_default()
-            .extend(w.scroll((1000., 400.), 240., 30));
-        let start = Instant::now();
-        w.app().read_file("src/big.rs".into());
-        record("open 20k-line file", ms(start.elapsed() + w.settle()));
-        scrolls
-            .entry("scroll highlighted file")
-            .or_default()
-            .extend(w.scroll((800., 400.), 600., 40));
-        let source = &w.app().workspace.code.source;
-        record("rows highlighted while drawing", source.on_demand as f64);
-        record(
-            "ms per row highlighted while drawing",
-            source.on_demand_time.as_secs_f64() * 1000. / source.on_demand.max(1) as f64,
-        );
-        let all = &w.app().workspace.lines;
-        let lines = all[all.len() / 2..]
-            .iter()
-            .take(500)
-            .cloned()
-            .collect::<Vec<_>>();
-        record(
-            "ms per row highlighted in bulk",
-            crate::code_view::SourceRuns::bulk_ms_per_line(&lines, "rust"),
-        );
-        // With every line highlighted, the next scroll reaches rows never drawn, then returns
-        // over drawn ones, telling first-draw cost apart from highlighting.
-        let lines = w.app().workspace.lines.clone();
-        w.app().workspace.code.source.highlight_all(&lines);
-        scrolls
-            .entry("scroll undrawn highlighted rows")
-            .or_default()
-            .extend(w.scroll((800., 400.), 600., 40));
-        scrolls
-            .entry("scroll pre-highlighted file")
-            .or_default()
-            .extend(w.scroll((800., 400.), -600., 40));
-        let start = Instant::now();
-        w.app().open_file_target(FileTarget::File {
-            path: "src/big.rs".into(),
-            blame: true,
-        });
-        record("open blame", ms(start.elapsed() + w.settle()));
-        let start = Instant::now();
-        w.app().show_workspace_at("changes", big.clone());
-        record(
-            "open changes + 1800-line diff",
-            ms(start.elapsed() + w.settle()),
-        );
-        scrolls
-            .entry("scroll diff")
-            .or_default()
-            .extend(w.scroll((800., 400.), 600., 40));
-        let start = Instant::now();
-        w.app().show_workspace_at("graph", big.clone());
-        record("open history graph", ms(start.elapsed() + w.settle()));
-        scrolls
-            .entry("scroll history graph")
-            .or_default()
-            .extend(w.scroll((900., 400.), 600., 40));
-        let head = w.head();
-        let start = Instant::now();
-        w.app().open_commit(head);
-        record("open commit", ms(start.elapsed() + w.settle()));
-        // The baseline replay: close the drawer and open changes again, timed to
-        // the first frame that shows diff rows.
-        w.app().workspace.open = false;
-        w.frame();
-        let start = Instant::now();
-        w.app().show_workspace_at("changes", big.clone());
-        let mut spent = start.elapsed() + w.frame();
-        for _ in 0..12 {
-            if w.app().workspace.review["rows"]
-                .as_array()
-                .is_some_and(|rows| !rows.is_empty())
-            {
-                break;
-            }
-            let (_, reply) = w.answer();
-            spent += reply + w.frame();
-        }
-        record("reopen changes to first diff frame", ms(spent));
-        w.settle();
-        let fix = w.replies.cwd("fixture/workspace");
-        w.app().show_workspace_at("files", fix);
-        w.settle();
-        let start = Instant::now();
-        w.app().read_file("README.md".into());
-        record("open markdown preview", ms(start.elapsed() + w.settle()));
+        time_files(&mut w, &big, &mut record, &mut scrolls);
+        time_history(&mut w, &big, &mut record, &mut scrolls);
+        time_reopen(&mut w, &big, &mut record);
     }
     let mut out = serde_json::Map::new();
     for (name, values) in report {
@@ -424,4 +329,141 @@ fn workspace_ui_timings() {
     if let Some(path) = std::env::var_os("ARCO_PERF_OUT") {
         std::fs::write(path, text).unwrap();
     }
+}
+
+fn milliseconds(d: Duration) -> f64 {
+    d.as_secs_f64() * 1000.
+}
+fn time_files(
+    w: &mut Window,
+    big: &str,
+    record: &mut impl FnMut(&str, f64),
+    scrolls: &mut BTreeMap<&str, Vec<f64>>,
+) {
+    let start = Instant::now();
+    w.app().show_workspace_at("files", big.to_owned());
+    let open = start.elapsed() + w.settle();
+    record("open files panel", milliseconds(open));
+    w.click("assets");
+    w.settle();
+    let start = Instant::now();
+    w.click("big");
+    let expand = start.elapsed() + w.settle();
+    record("expand 2000-entry folder", milliseconds(expand));
+    scrolls
+        .entry("scroll file tree")
+        .or_default()
+        .extend(w.scroll((1000., 400.), 240., 30));
+    let start = Instant::now();
+    w.app().read_file("src/big.rs".into());
+    record(
+        "open 20k-line file",
+        milliseconds(start.elapsed() + w.settle()),
+    );
+    scrolls
+        .entry("scroll highlighted file")
+        .or_default()
+        .extend(w.scroll((800., 400.), 600., 40));
+    highlight_cost(w, record, scrolls);
+    let start = Instant::now();
+    w.app().open_file_target(FileTarget::File {
+        path: "src/big.rs".into(),
+        blame: true,
+    });
+    record("open blame", milliseconds(start.elapsed() + w.settle()));
+}
+fn highlight_cost(
+    w: &mut Window,
+    record: &mut impl FnMut(&str, f64),
+    scrolls: &mut BTreeMap<&str, Vec<f64>>,
+) {
+    let source = &w.app().workspace.code.source;
+    record("rows highlighted while drawing", source.on_demand as f64);
+    record(
+        "ms per row highlighted while drawing",
+        source.on_demand_time.as_secs_f64() * 1000. / source.on_demand.max(1) as f64,
+    );
+    let all = &w.app().workspace.lines;
+    let lines = all[all.len() / 2..]
+        .iter()
+        .take(500)
+        .cloned()
+        .collect::<Vec<_>>();
+    record(
+        "ms per row highlighted in bulk",
+        crate::code_view::SourceRuns::bulk_ms_per_line(&lines, "rust"),
+    );
+    // With every line highlighted, the next scroll reaches rows never drawn, then returns
+    // over drawn ones, telling first-draw cost apart from highlighting.
+    let lines = w.app().workspace.lines.clone();
+    w.app().workspace.code.source.highlight_all(&lines);
+    scrolls
+        .entry("scroll undrawn highlighted rows")
+        .or_default()
+        .extend(w.scroll((800., 400.), 600., 40));
+    scrolls
+        .entry("scroll pre-highlighted file")
+        .or_default()
+        .extend(w.scroll((800., 400.), -600., 40));
+}
+fn time_history(
+    w: &mut Window,
+    big: &str,
+    record: &mut impl FnMut(&str, f64),
+    scrolls: &mut BTreeMap<&str, Vec<f64>>,
+) {
+    let start = Instant::now();
+    w.app().show_workspace_at("changes", big.to_owned());
+    record(
+        "open changes + 1800-line diff",
+        milliseconds(start.elapsed() + w.settle()),
+    );
+    scrolls
+        .entry("scroll diff")
+        .or_default()
+        .extend(w.scroll((800., 400.), 600., 40));
+    let start = Instant::now();
+    w.app().show_workspace_at("graph", big.to_owned());
+    record(
+        "open history graph",
+        milliseconds(start.elapsed() + w.settle()),
+    );
+    scrolls
+        .entry("scroll history graph")
+        .or_default()
+        .extend(w.scroll((900., 400.), 600., 40));
+    let head = w.head();
+    let start = Instant::now();
+    w.app().open_commit(head);
+    record("open commit", milliseconds(start.elapsed() + w.settle()));
+}
+fn time_reopen(w: &mut Window, big: &str, record: &mut impl FnMut(&str, f64)) {
+    // The baseline replay: close the drawer and open changes again, timed to
+    // the first frame that shows diff rows.
+    w.app().workspace.open = false;
+    w.frame();
+    let start = Instant::now();
+    w.app().show_workspace_at("changes", big.to_owned());
+    let mut spent = start.elapsed() + w.frame();
+    for _ in 0..12 {
+        if w.app().workspace.review["rows"]
+            .as_array()
+            .is_some_and(|rows| !rows.is_empty())
+        {
+            break;
+        }
+        let (_, reply) = w.answer();
+        spent += reply + w.frame();
+    }
+    record("reopen changes to first diff frame", milliseconds(spent));
+    w.settle();
+    let fix = w.replies.cwd("fixture/workspace");
+    w.app().show_workspace_at("files", fix);
+    w.settle();
+    let start = Instant::now();
+    w.app().read_file("README.md".into());
+    record(
+        "open markdown preview",
+        milliseconds(start.elapsed() + w.settle()),
+    );
 }

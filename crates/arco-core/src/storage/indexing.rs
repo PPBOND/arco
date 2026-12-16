@@ -1,0 +1,385 @@
+use super::{
+    Changes, HashSet, Index, IndexedHistory, Mark, NativeMark, Projection, Relinks, Result,
+    ThreadParent, ThreadSource, ThreadSummary, Transaction, call_rows, cancellable_transaction,
+    classified, collect, decode, delete_thread_messages, dependents, get, internal, json, params,
+    parent, patch_calls, patch_messages, relink, replace_messages, save, set_title,
+    stored_call_rows, stored_history_usage,
+};
+
+impl Index {
+    pub fn marks(&self, agent: &str) -> Result<Vec<Mark>> {
+        let conn = self.0.lock().unwrap();
+        let mut stmt = conn
+            .prepare_cached("SELECT id, mark, indexed FROM threads WHERE agent=?1")
+            .map_err(internal)?;
+        collect(&mut stmt, [agent], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
+    }
+
+    #[cfg(test)]
+    pub fn mark(
+        &self,
+        thread: &ThreadSummary,
+        hint: Option<&str>,
+        mark: &str,
+        title: &str,
+    ) -> Result<Changes> {
+        self.change(thread, Some((hint, mark)), None, title)
+    }
+
+    /// Records listed metadata for many threads in one transaction; nothing is kept if it fails.
+    pub fn mark_many(&self, marks: &[NativeMark]) -> Result<Changes> {
+        self.batch(|tx| {
+            let mut relinks = Relinks::default();
+            for mark in marks {
+                let native = Some((mark.hint.as_deref(), mark.mark.as_str()));
+                self.write(tx, &mark.thread, native, None, &mark.title, &mut relinks)?;
+            }
+            relinks.finish(tx, self.1)
+        })
+    }
+
+    /// Replaces the indexed transcripts of many threads in one transaction.
+    pub fn index_histories(&self, histories: &[IndexedHistory]) -> Result<Changes> {
+        self.batch(|tx| {
+            let mut relinks = Relinks::default();
+            for history in histories {
+                let usage =
+                    (history.usage != arco_proto::ThreadUsage::default()).then_some(&history.usage);
+                let projection = Some((Some(history.mark.as_str()), &history.projection, usage));
+                let title = &history.title;
+                self.write(tx, &history.thread, None, projection, title, &mut relinks)?;
+            }
+            relinks.finish(tx, self.1)
+        })
+    }
+
+    #[cfg(test)]
+    pub fn index(
+        &self,
+        thread: &ThreadSummary,
+        mark: Option<&str>,
+        projection: &Projection,
+        title: &str,
+    ) -> Result<Changes> {
+        self.change(thread, None, Some((mark, projection, None)), title)
+    }
+
+    pub(crate) fn index_live(
+        &self,
+        thread: &ThreadSummary,
+        delta: &crate::live_index::Delta,
+        title: &str,
+    ) -> Result<Changes> {
+        self.batch(|tx| {
+            let mut relinks = Relinks::default();
+            self.write(tx, thread, None, None, title, &mut relinks)?;
+            let id = &thread.id;
+            patch_messages(tx, id, delta)?;
+            if delta.replace || !delta.call_ids.is_empty() {
+                patch_calls(tx, id, delta, &mut relinks)?;
+            }
+            relinks.finish(tx, self.1)
+        })
+    }
+
+    #[cfg(test)]
+    pub fn index_history(
+        &self,
+        thread: &ThreadSummary,
+        mark: &str,
+        projection: &Projection,
+        usage: &arco_proto::ThreadUsage,
+        title: &str,
+    ) -> Result<Changes> {
+        let usage = (*usage != arco_proto::ThreadUsage::default()).then_some(usage);
+        self.change(thread, None, Some((Some(mark), projection, usage)), title)
+    }
+
+    pub fn history_usage(&self, id: &str) -> Result<Option<arco_proto::ThreadUsage>> {
+        let conn = self.foreground();
+        stored_history_usage(&conn, id)
+    }
+
+    #[cfg(feature = "codex")]
+    pub fn remember_history_usage(
+        &self,
+        id: &str,
+        usage: arco_proto::ThreadUsage,
+    ) -> Result<arco_proto::ThreadUsage> {
+        let conn = self.0.lock().unwrap();
+        conn.execute(
+            "INSERT OR IGNORE INTO thread_usage SELECT id,?2 FROM threads WHERE id=?1",
+            params![id, json(&usage)?],
+        )
+        .map_err(internal)?;
+        Ok(stored_history_usage(&conn, id)?.unwrap_or(usage))
+    }
+
+    pub fn attached(&self, thread: &ThreadSummary, title: &str) -> Result<()> {
+        self.change(thread, None, None, title).map(drop)
+    }
+
+    pub(super) fn change(
+        &self,
+        thread: &ThreadSummary,
+        native: Option<(Option<&str>, &str)>,
+        projection: Option<(Option<&str>, &Projection, Option<&arco_proto::ThreadUsage>)>,
+        title: &str,
+    ) -> Result<Changes> {
+        self.batch(|tx| {
+            let mut relinks = Relinks::default();
+            self.write(tx, thread, native, projection, title, &mut relinks)?;
+            relinks.finish(tx, self.1)
+        })
+    }
+
+    pub(super) fn batch<T>(&self, work: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
+        arco_agent_api::blocking::check()?;
+        let mut conn = self.0.lock().unwrap();
+        arco_agent_api::blocking::check()?;
+        cancellable_transaction(&mut conn, work)
+    }
+
+    pub(super) fn write(
+        &self,
+        tx: &Transaction<'_>,
+        thread: &ThreadSummary,
+        native: Option<(Option<&str>, &str)>,
+        projection: Option<(Option<&str>, &Projection, Option<&arco_proto::ThreadUsage>)>,
+        title: &str,
+        relinks: &mut Relinks,
+    ) -> Result<()> {
+        let old = get(tx, &thread.id)?;
+        if !relinks.written.contains_key(&thread.id) {
+            let link = parent(tx, &thread.id).map_err(internal)?;
+            relinks
+                .written
+                .insert(thread.id.clone(), (old.clone(), link, false));
+        }
+        relinks.pending.insert(thread.id.clone());
+        let chosen = match (&old, native, projection) {
+            (Some(old), Some(_), _) if old.live => old,
+            (Some(old), None, Some(_)) => old,
+            _ => thread,
+        };
+        let deepseek = Self::choose_archive(old.as_ref(), thread, chosen);
+        let chosen = deepseek.as_ref().unwrap_or(chosen);
+        let new_calls = projection
+            .filter(|(mark, _, _)| mark.is_none() || !chosen.live)
+            .map(|(_, projection, _)| call_rows(&projection.calls))
+            .transpose()?;
+        let calls_changed = Self::calls_changed(&new_calls, tx, thread)?;
+        if calls_changed
+            || old
+                .as_ref()
+                .is_none_or(|old| old.created_at != chosen.created_at)
+        {
+            relinks.pending.extend(dependents(tx, &thread.id)?);
+        }
+        let internal_flag = chosen.source != ThreadSource::Arco
+            && (classified(chosen)
+                || (chosen.live && (classified(thread) || old.as_ref().is_some_and(classified))));
+        save(tx, chosen, internal_flag)?;
+        if native.is_none() && projection.is_none() {
+            Self::update_attachment(thread, tx)?;
+        }
+        Self::mark_native(native, tx, thread)?;
+        if let Some((mark, projection, usage)) = projection
+            && (mark.is_none() || !chosen.live)
+        {
+            Self::save_projection(tx, thread, projection, mark, usage)?;
+            if let Some(rows) = new_calls.as_ref().filter(|_| calls_changed) {
+                Self::save_calls(tx, thread, rows)?;
+                relinks.pending.extend(dependents(tx, &thread.id)?);
+            }
+        }
+        if calls_changed {
+            relinks.written.get_mut(&thread.id).unwrap().2 = true;
+        }
+        set_title(tx, &thread.id, title)
+    }
+
+    fn save_calls(
+        tx: &Transaction<'_>,
+        thread: &ThreadSummary,
+        rows: &crate::storage::relationships::CallRows,
+    ) -> Result<()> {
+        tx.execute("DELETE FROM calls WHERE parent=?1", [&thread.id])
+            .map_err(internal)?;
+        tx.execute("DELETE FROM call_sessions WHERE parent=?1", [&thread.id])
+            .map_err(internal)?;
+        for (key, target, evidence) in &rows.calls {
+            arco_agent_api::blocking::check()?;
+            tx.execute(
+                "INSERT INTO calls VALUES (?1,?2,?3,?4)",
+                params![thread.id, key, target, evidence],
+            )
+            .map_err(internal)?;
+        }
+        for (child, key) in &rows.sessions {
+            arco_agent_api::blocking::check()?;
+            tx.execute(
+                "INSERT OR IGNORE INTO call_sessions VALUES (?1,?2,?3)",
+                params![child, thread.id, key],
+            )
+            .map_err(internal)?;
+        }
+        Ok(())
+    }
+
+    fn update_attachment(thread: &ThreadSummary, tx: &Transaction<'_>) -> Result<()> {
+        if thread.live {
+            tx.execute(
+                "INSERT OR REPLACE INTO attached VALUES (?1,?2)",
+                params![thread.id, json(thread)?],
+            )
+            .map_err(internal)?;
+        } else {
+            tx.execute("DELETE FROM attached WHERE id=?1", [&thread.id])
+                .map_err(internal)?;
+        }
+        Ok(())
+    }
+
+    fn save_projection(
+        tx: &Transaction<'_>,
+        thread: &ThreadSummary,
+        projection: &Projection,
+        mark: Option<&str>,
+        usage: Option<&arco_proto::ThreadUsage>,
+    ) -> Result<()> {
+        tx.execute(
+            "UPDATE threads SET prompt=?2, indexed=?3 WHERE id=?1",
+            params![thread.id, projection.prompt, mark],
+        )
+        .map_err(internal)?;
+        replace_messages(tx, &thread.id, &projection.messages)?;
+        if let Some(usage) = usage {
+            tx.execute(
+                "INSERT OR REPLACE INTO thread_usage VALUES (?1,?2)",
+                params![thread.id, json(usage)?],
+            )
+            .map_err(internal)?;
+        }
+        Ok(())
+    }
+
+    fn choose_archive(
+        old: Option<&ThreadSummary>,
+        thread: &ThreadSummary,
+        chosen: &ThreadSummary,
+    ) -> Option<arco_proto::ThreadSummary> {
+        old.filter(|old| thread.agent_id == "deepseek" && old.archived != chosen.archived)
+            .map(|old| {
+                let mut summary = chosen.clone();
+                summary.archived = old.archived;
+                summary
+            })
+    }
+
+    fn mark_native(
+        native: Option<(Option<&str>, &str)>,
+        tx: &Transaction<'_>,
+        thread: &ThreadSummary,
+    ) -> Result<()> {
+        if let Some((hint, mark)) = native {
+            tx.execute(
+                "UPDATE threads SET hint=?2, mark=?3 WHERE id=?1",
+                params![thread.id, hint, mark],
+            )
+            .map_err(internal)?;
+        }
+        Ok(())
+    }
+
+    fn calls_changed(
+        new_calls: &Option<crate::storage::relationships::CallRows>,
+        tx: &Transaction<'_>,
+        thread: &ThreadSummary,
+    ) -> Result<bool> {
+        // Re-projecting an unchanged transcript leaves every link as it was; skipping the relink
+        // keeps bulk reindexing from rescanning all possible children of each parent. A workspace
+        // file a call fed to a child is read again when that child relinks itself; rereading it
+        // for every parent reindex made the rebuild as slow as before.
+        let calls_changed = match new_calls {
+            Some(rows) => *rows != stored_call_rows(tx, &thread.id)?,
+            None => false,
+        };
+        Ok(calls_changed)
+    }
+
+    pub fn remove(&self, ids: Vec<String>) -> Result<Changes> {
+        let mut conn = self.0.lock().unwrap();
+        cancellable_transaction(&mut conn, |tx| {
+            let mut changes = Changes::default();
+            let mut affected = HashSet::new();
+            let mut published = HashSet::new();
+            for id in ids {
+                arco_agent_api::blocking::check()?;
+                if get(tx, &id)?.is_some_and(|summary| summary.live) {
+                    continue;
+                }
+                affected.extend(dependents(tx, &id)?);
+                published.extend(
+                    parent(tx, &id)
+                        .map_err(internal)?
+                        .map(|value| value.thread_id),
+                );
+                delete_thread_messages(tx, &id)?;
+                for sql in [
+                    "DELETE FROM threads WHERE id=?1",
+                    "DELETE FROM calls WHERE parent=?1",
+                    "DELETE FROM call_sessions WHERE parent=?1",
+                    "DELETE FROM links WHERE child=?1 OR parent=?1",
+                    "DELETE FROM thread_options WHERE thread=?1",
+                    "DELETE FROM thread_usage WHERE thread=?1",
+                ] {
+                    tx.execute(sql, [&id]).map_err(internal)?;
+                }
+                changes.removed.push(id);
+            }
+            for id in affected {
+                arco_agent_api::blocking::check()?;
+                relink(tx, &id, &mut published, self.1).map_err(internal)?;
+            }
+            for id in published {
+                arco_agent_api::blocking::check()?;
+                changes.upserted.extend(get(tx, &id)?);
+            }
+            Ok(changes)
+        })
+    }
+
+    pub fn created_in_arco(&self) -> Result<Vec<String>> {
+        let conn = self.0.lock().unwrap();
+        let mut stmt = conn
+            .prepare_cached("SELECT id FROM threads WHERE source='arco'")
+            .map_err(internal)?;
+        collect(&mut stmt, [], |row| row.get(0))
+    }
+
+    pub fn links(&self) -> Result<Vec<(String, ThreadParent)>> {
+        let conn = self.0.lock().unwrap();
+        let mut stmt = conn
+            .prepare_cached("SELECT child, data FROM links ORDER BY child")
+            .map_err(internal)?;
+        collect(&mut stmt, [], |row| Ok((row.get(0)?, decode(row, 1)?)))
+    }
+
+    pub fn rename(&self, id: &str, title: &str) -> Result<()> {
+        let mut conn = self.0.lock().unwrap();
+        let tx = conn.transaction().map_err(internal)?;
+        set_title(&tx, id, title)?;
+        tx.commit().map_err(internal)
+    }
+
+    pub fn children(&self, id: &str) -> Result<Vec<(String, ThreadParent)>> {
+        let conn = self.foreground();
+        let mut stmt = conn
+            .prepare_cached("SELECT child, data FROM links WHERE parent=?1 ORDER BY child")
+            .map_err(internal)?;
+        collect(&mut stmt, [id], |row| Ok((row.get(0)?, decode(row, 1)?)))
+    }
+}

@@ -101,7 +101,7 @@ impl Repo {
     }
 }
 
-fn open_options() -> gix::open::Options {
+pub(crate) fn open_options() -> gix::open::Options {
     use gix::open::permissions::{Attributes, Config, Environment};
     let mut env = Environment::isolated();
     env.home = gix::sec::Permission::Allow;
@@ -127,7 +127,7 @@ fn open_options() -> gix::open::Options {
 /// `core.autocrlf` from Git's system configuration, where Git for Windows sets it. Repositories open
 /// without system configuration because finding it through gitoxide runs git on Windows, so the
 /// file is located from the installation on `PATH` and read directly, once per process.
-fn system_auto_crlf() -> AutoCrlf {
+pub(crate) fn system_auto_crlf() -> AutoCrlf {
     static VALUE: OnceLock<AutoCrlf> = OnceLock::new();
     *VALUE.get_or_init(|| {
         system_config()

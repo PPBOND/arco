@@ -33,6 +33,7 @@ const DRAG_SLOP: f32 = 3.;
 #[derive(Default)]
 pub(crate) struct Viewer {
     picture: Option<Rc<RefCell<Picture>>>,
+    pending_copy: Option<Picture>,
     /// The zoom chosen; `None` fits the image to the window.
     zoom: Option<f32>,
     drag: Option<Drag>,
@@ -70,7 +71,62 @@ struct Geometry {
     view: (f32, f32),
 }
 
+pub(crate) fn copy_bitmap(ui: &mut Ui<'_>, bitmap: &Bitmap) {
+    if let Some(image) = cpui::ClipboardImage::from_bitmap(bitmap) {
+        ui.copy_image(image);
+        ui.toast(assets::t("common.copied")).success();
+    } else {
+        ui.toast(assets::t("native.imageUnavailable")).danger();
+    }
+}
+
+pub(crate) fn copy_label() -> &'static str {
+    if assets::t("common.copy") == "复制" {
+        "复制图片"
+    } else {
+        "Copy image"
+    }
+}
+
+pub(crate) fn image_menu(
+    ui: &mut Ui<'_>,
+    target: &Response,
+    bitmap: &Bitmap,
+    preview: bool,
+) -> bool {
+    let mut open = false;
+    ui.context_menu(target).children(|ui| {
+        if preview {
+            open =
+                assets::context_action(ui, "image", assets::t("native.previewImage"), true, false);
+        }
+        if assets::context_action(ui, "copy", copy_label(), true, false) {
+            copy_bitmap(ui, bitmap);
+        }
+    });
+    open
+}
+
 impl Viewer {
+    pub(crate) fn copy_attachment(&mut self, ui: &mut Ui<'_>, picture: Picture) {
+        self.pending_copy = Some(picture);
+        ui.request_repaint_after(Duration::ZERO);
+    }
+    fn poll_copy(&mut self, ui: &mut Ui<'_>) {
+        let Some(picture) = &mut self.pending_copy else {
+            return;
+        };
+        if let Some((bitmap, _)) = picture.frame(Instant::now(), ui.waker()) {
+            copy_bitmap(ui, &bitmap);
+            self.pending_copy = None;
+        } else if !picture.loading() {
+            ui.toast(assets::t("native.imageUnavailable")).danger();
+            self.pending_copy = None;
+        } else if let Some(delay) = picture.retry() {
+            ui.request_repaint_after(delay)
+        }
+    }
+
     /// Shows `picture` fitted to the window.
     pub(crate) fn open(&mut self, ui: &mut Ui<'_>, picture: Rc<RefCell<Picture>>) {
         *self = Self {
@@ -81,8 +137,11 @@ impl Viewer {
     }
 
     pub(crate) fn show(&mut self, ui: &mut Ui<'_>) {
+        self.poll_copy(ui);
         let Some(picture) = self.picture.clone().filter(|_| ui.is_dialog_open(KEY)) else {
-            *self = Self::default();
+            if self.picture.is_some() {
+                self.picture = None;
+            }
             return;
         };
         let frame = picture.borrow_mut().frame(Instant::now(), ui.waker());
@@ -188,10 +247,9 @@ impl Viewer {
                         action = Some(Action::Toggle(None));
                     }
                     if tool(ui, "copy", assets::t("common.copy"), false)
-                        && let Some(image) = cpui::ClipboardImage::from_bitmap(bitmap)
+                        || ui.shortcut_pressed(Shortcut::command('c'))
                     {
-                        ui.copy_image(image);
-                        ui.toast(assets::t("common.copied")).success();
+                        copy_bitmap(ui, bitmap);
                     }
                 }
                 close = tool(ui, "x", assets::t("common.close"), false);
@@ -227,6 +285,7 @@ impl Viewer {
                             .response()
                     })
             });
+        image_menu(ui, &image, bitmap, false);
         if !std::mem::replace(&mut self.focused, true) {
             ui.focus(&image);
         }
@@ -255,6 +314,22 @@ impl Viewer {
                 CursorIcon::ZoomIn
             });
         }
+        let action = Self::zoom_action(ui, &image, &area, geometry, offset, moved, zoomable);
+        (offset, action)
+    }
+
+    fn zoom_action(
+        ui: &mut Ui<'_>,
+        image: &Response,
+        area: &Response,
+        geometry: Geometry,
+        offset: (f32, f32),
+        moved: bool,
+        zoomable: bool,
+    ) -> Option<Action> {
+        let (image_w, image_h) = geometry.image;
+        let (view_w, view_h) = geometry.view;
+        let pointer = ui.input().pointer;
         // Points from the viewport's top left. The scroll area reports no rect of its own, so its
         // origin comes from the image, which sits centered in it when smaller and scrolls with it.
         let shown = image.rect();
@@ -266,7 +341,7 @@ impl Viewer {
         let local = |(x, y): (f32, f32)| (x - origin.0, y - origin.1);
         // A pinch tells its center from the widget's rect: the image's, or the area's empty one,
         // which leaves it in window coordinates.
-        let pinch = [(&image, shown), (&area, area.rect())].map(|(on, at)| {
+        let pinch = [(image, shown), (area, area.rect())].map(|(on, at)| {
             let pinch = ui.pinch_on(on)?;
             Some((
                 pinch.factor,
@@ -274,7 +349,7 @@ impl Viewer {
             ))
         });
         // The second click of a double click would undo the first.
-        let action = if let Some((factor, at)) = pinch[0].or(pinch[1]) {
+        if let Some((factor, at)) = pinch[0].or(pinch[1]) {
             Some(Action::Pinch(factor, at))
         } else if image.clicked() && image.clicks() <= 1 && !moved && zoomable {
             Some(Action::Toggle(
@@ -282,8 +357,7 @@ impl Viewer {
             ))
         } else {
             None
-        };
-        (offset, action)
+        }
     }
 
     /// Scrolls the viewport with the pointer while a press on the image that can scroll drags.

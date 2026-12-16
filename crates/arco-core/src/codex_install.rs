@@ -142,15 +142,7 @@ pub(super) async fn install(root: PathBuf, version: String) -> Result<PathBuf> {
     let http = client()?;
     let manifest = metadata(&http, &release).await?;
     let url = format!("{REGISTRY}/@openai/codex/-/codex-{release}.tgz");
-    if manifest["version"] != release || manifest["dist"]["tarball"] != url {
-        return Err(error("unexpected archive location"));
-    }
-    let hash = manifest["dist"]["integrity"]
-        .as_str()
-        .and_then(|s| s.strip_prefix("sha512-"))
-        .and_then(|s| STANDARD.decode(s).ok())
-        .filter(|v| v.len() == 64)
-        .ok_or_else(|| error("missing SHA-512 integrity"))?;
+    let hash = archive_digest(&manifest, &release, &url)?;
     std::fs::create_dir_all(&root).map_err(error)?;
     let stage = tempfile::tempdir_in(&root).map_err(error)?;
     let path = stage.path().join("archive");
@@ -193,6 +185,18 @@ pub(super) async fn install(root: PathBuf, version: String) -> Result<PathBuf> {
     })
     .await
     .map_err(error)?
+}
+
+fn archive_digest(manifest: &Value, release: &str, url: &str) -> Result<Vec<u8>> {
+    if manifest["version"] != release || manifest["dist"]["tarball"] != url {
+        return Err(error("unexpected archive location"));
+    }
+    manifest["dist"]["integrity"]
+        .as_str()
+        .and_then(|s| s.strip_prefix("sha512-"))
+        .and_then(|s| STANDARD.decode(s).ok())
+        .filter(|v| v.len() == 64)
+        .ok_or_else(|| error("missing SHA-512 integrity"))
 }
 
 #[cfg(test)]

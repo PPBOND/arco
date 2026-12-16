@@ -1,0 +1,186 @@
+//! The browser shares the right pane with workspace tools. Folding keeps
+//! tabs alive, but a hidden page must never cover the conversation.
+use super::*;
+
+impl Conversation {
+    pub(crate) fn browser_button(&mut self, ui: &mut Ui<'_>) {
+        let label = if assets::language(&self.product.prefs).starts_with("zh") {
+            "浏览器 · Ctrl+Shift+L"
+        } else {
+            "Browser · Ctrl+Shift+L"
+        };
+        let active = self.browser_open();
+        let theme = ui.theme();
+        let icon = assets::icon_color_at(
+            ui,
+            "globe",
+            false,
+            if active {
+                theme.foreground
+            } else {
+                theme.muted_foreground
+            },
+            16.,
+        );
+        if ui
+            .button(label)
+            .small()
+            .icon(&icon)
+            .icon_only()
+            .ghost()
+            .tooltip(label)
+            .clicked()
+        {
+            self.return_local();
+            self.show_browser(ui, None);
+        }
+    }
+
+    pub(crate) fn show_browser(&mut self, ui: &mut Ui<'_>, url: Option<String>) {
+        let zh = assets::language(&self.product.prefs).starts_with("zh");
+        let already_visible = self.browser_open();
+        self.panel_picker = false;
+        if url.is_none() && already_visible {
+            if let Some(browser) = &mut self.browser {
+                browser.expanded = false;
+            }
+        } else {
+            self.close_side_chat();
+            if self.child.visible() {
+                self.close_child();
+            }
+            self.workspace.open = false;
+            self.product.settings_page = None;
+            let browser = self
+                .browser
+                .get_or_insert_with(|| Box::new(Browser::new(zh)));
+            browser.expanded = true;
+            if browser.tabs.is_empty() || url.is_some() {
+                browser.add(url);
+            }
+        }
+        ui.request_repaint();
+    }
+
+    pub(crate) fn browser_open(&self) -> bool {
+        !self.remote_active()
+            && !self.panel_picker
+            && self.browser.as_ref().is_some_and(|b| b.expanded)
+            && self.product.settings_page.is_none()
+            && !self.side_open()
+            && !self.child.visible()
+            && !self.workspace.open
+    }
+
+    pub(crate) fn prepare_browser_pane(&mut self, ui: &mut Ui<'_>) {
+        if let Some(browser) = &mut self.browser
+            && browser.generation != self.generation
+        {
+            browser.generation = self.generation;
+            if let Some(tab) = browser.tabs.get_mut(browser.active) {
+                tab.grant = None;
+                tab.comment.take();
+            }
+        }
+        self.receive_web_comment(ui);
+    }
+
+    pub(crate) fn browser_pane(&mut self, ui: &mut Ui<'_>) {
+        if let Some(b) = self.browser.as_mut() {
+            b.zh = assets::language(&self.product.prefs).starts_with("zh");
+            if !ui.with_theme(chrome_theme(ui.theme()), |ui| b.show(ui)) {
+                self.browser = None;
+                ui.request_repaint();
+            }
+        }
+    }
+
+    // WebView2 is a native child. Apply its bounds only after rendering all
+    // panels and overlays so it never covers a dialog or a different tool.
+    pub(crate) fn sync_browser(&mut self, ui: &mut Ui<'_>) {
+        let open = self.browser_open();
+        let card = self
+            .web_comment
+            .as_ref()
+            .and_then(|form| form.bounds)
+            .or(self.product.composer.reply_bounds);
+        let Some(b) = self.browser.as_mut() else {
+            return;
+        };
+        let Some(tab) = b.tabs.get_mut(b.active) else {
+            return;
+        };
+        let area = b.viewport.take().filter(|r| r.w > 1. && r.h > 1.);
+
+        let Some(area) = area.filter(|_| open && !ui.has_overlay()) else {
+            tab.sync_control(ui, open);
+            tab.hide();
+            if open && area.is_none() {
+                ui.request_repaint_after(std::time::Duration::from_millis(16));
+            }
+            return;
+        };
+        let had_error = tab.error.is_some();
+        if let Err(error) = tab
+            .sync(ui, &mut b.context, area)
+            .and_then(|_| tab.clip_comment(card, ui.scale_factor()))
+        {
+            tab.error = Some(format!("WebView2 · {error}"));
+        }
+        tab.sync_control(ui, open);
+        if had_error != tab.error.is_some() {
+            ui.request_repaint();
+        }
+    }
+
+    pub(crate) fn close_browser(&mut self) {
+        self.browser = None;
+        self.web_comment = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_driver::Driver;
+    use cpui::accesskit::Role;
+    struct Fixture(Conversation);
+    impl cpui::App for Fixture {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            self.0.render(ui);
+        }
+    }
+    #[test]
+    fn browser_splits_the_chat_and_toggling_keeps_tabs() {
+        for (width, height) in [(900., 600.), (1280., 800.)] {
+            let app = crate::render_tests::conversation_fixture();
+            let mut d = Driver::with_size(Fixture(app), width, height);
+            d.frame();
+            d.click(Role::Button, "浏览器 · Ctrl+Shift+L");
+            assert!(d.frame().open_windows.is_empty());
+            d.frame();
+            if width > 1000. {
+                crate::render_tests::save(&d.r, "browser-pane-empty");
+            }
+            let address = d.node(Role::TextInput, "网址");
+            assert!(address.bounds().unwrap().x0 > width as f64 * 0.45);
+            assert!(d.app.0.browser_open());
+            assert!(d.app.0.browser.as_ref().unwrap().context.is_none());
+            d.click(Role::Button, "新建标签页");
+            d.frame();
+            assert_eq!(d.app.0.browser.as_ref().unwrap().tabs.len(), 2);
+            d.click(Role::Button, "收起浏览器");
+            d.frame();
+            assert!(!d.app.0.browser_open());
+            d.click(Role::Button, "浏览器 · Ctrl+Shift+L");
+            d.frame();
+            assert_eq!(d.app.0.browser.as_ref().unwrap().tabs.len(), 2);
+            crate::render_tests::save(&d.r, &format!("browser-tabs-{width}"));
+            for _ in 0..2 {
+                d.click(Role::Button, "关闭标签页");
+                d.frame();
+            }
+            assert!(d.app.0.browser.is_none());
+        }
+    }
+}

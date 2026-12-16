@@ -1,3 +1,5 @@
+#[cfg(test)]
+use crate::application::SettingsRequest;
 use arco_proto::{
     ThreadStatus, ThreadSummary,
     rpc::{BadgeClearMode, BadgeScope, NotificationMode, NotificationSettings},
@@ -204,7 +206,7 @@ impl crate::Conversation {
         }
     }
     fn thread_read(&self, id: &str) -> bool {
-        self.product.visible
+        self.product.host.visible
             && self.product.notices.focused
             && self.product.settings_page.is_none()
             && self.selected == id
@@ -226,12 +228,13 @@ impl crate::Conversation {
         }
     }
     pub(crate) fn notice_transition(&mut self, thread: &ThreadSummary) {
-        if !self.product.catalog_loaded || thread.parent.is_some() {
+        if !self.product.catalogue.loaded || thread.parent.is_some() {
             return;
         }
         let Some(before) = self
             .product
-            .catalog_ids
+            .catalogue
+            .ids
             .get(&thread.id)
             .and_then(|&i| self.catalog.get(i))
         else {
@@ -247,14 +250,14 @@ impl crate::Conversation {
         }
     }
     pub(crate) fn notice_completion(&mut self, thread: ThreadSummary) {
-        if !self.product.catalog_loaded
+        if !self.product.catalogue.loaded
             || thread.parent.is_some()
             || thread.archived
             || crate::sidebar::model::stub(&thread)
         {
             return;
         }
-        let index = self.product.catalog_ids.get(&thread.id).copied();
+        let index = self.product.catalogue.ids.get(&thread.id).copied();
         if index
             .and_then(|i| self.catalog.get(i))
             .is_some_and(|t| t.archived)
@@ -290,19 +293,21 @@ impl crate::Conversation {
             unread.remove(id);
         }
         self.product.notices.edit(id, set);
-        self.product.catalog_clock += 1;
+        self.product.catalogue.clock += 1;
         self.product
-            .catalog_changes
-            .insert(id.into(), self.product.catalog_clock);
+            .catalogue
+            .changes
+            .insert(id.into(), self.product.catalogue.clock);
         if let Some(thread) = self
             .product
-            .catalog_ids
+            .catalogue
+            .ids
             .get(id)
             .and_then(|&i| self.catalog.get(i))
         {
             self.product.notices.observe(thread, &self.product.prefs);
         }
-        self.product.sidebar_dirty = true;
+        self.product.sidebar.dirty = true;
     }
     pub(crate) fn set_unread_map(&mut self, value: Value) {
         let current = self.product.prefs["unreadCompleted"]
@@ -325,8 +330,8 @@ impl crate::Conversation {
             self.clear_unread(&self.selected.clone());
         }
         let count = self.product.notices.count();
-        if self.product.ready || self.product.catalog_loaded {
-            self.product.host_badge = count;
+        if self.product.ready || self.product.catalogue.loaded {
+            self.product.host.badge = count;
         }
         if !self.product.connected || !self.product.ready {
             return;
@@ -417,7 +422,7 @@ mod tests {
     fn history_and_idle_transitions_do_not_infer_a_live_completion() {
         let mut app = crate::Conversation::default();
         app.product.ready = true;
-        app.product.catalog_loaded = true;
+        app.product.catalogue.loaded = true;
         app.product.connected = true;
         app.product
             .notices
@@ -432,7 +437,7 @@ mod tests {
         let pending = app.product.pending.len();
         app.sync_notices();
         assert_eq!(app.product.pending.len(), pending);
-        app.product.visible = true;
+        app.product.host.visible = true;
         app.product.settings_page = Some("general".into());
         app.selected = "a".into();
         app.notice_completion(thread("a", "idle"));
@@ -444,12 +449,12 @@ mod tests {
     #[test]
     fn only_the_focused_window_counts_as_reading_the_selected_thread() {
         let mut app = crate::Conversation::default();
-        app.product.catalog_loaded = true;
+        app.product.catalogue.loaded = true;
         app.product
             .notices
             .configure(&json!({"notifications":{"mode":"off"}}));
         app.upsert(vec![thread("a", "idle")]);
-        app.product.visible = true;
+        app.product.host.visible = true;
         app.selected = "a".into();
         app.product.notices.focus(false);
         app.notice_completion(thread("a", "idle"));
@@ -468,14 +473,14 @@ mod tests {
                 .notices
                 .enabled(Kind::Input, app.thread_read("a"))
         );
-        app.product.visible = false;
+        app.product.host.visible = false;
         app.notice_completion(thread("a", "idle"));
         assert_eq!(app.product.prefs["unreadCompleted"]["a"], true);
     }
     #[test]
     fn archived_child_and_catalog_stub_completions_do_not_mark_unread() {
         let mut app = crate::Conversation::default();
-        app.product.catalog_loaded = true;
+        app.product.catalogue.loaded = true;
         let mut archived = thread("archived", "idle");
         archived.archived = true;
         let mut child = thread("child", "idle");
@@ -496,14 +501,14 @@ mod tests {
     #[test]
     fn metadata_pages_do_not_alert_but_live_transitions_do() {
         let mut app = crate::Conversation::default();
-        app.product.catalog_loaded = true;
+        app.product.catalogue.loaded = true;
         app.merge_summaries(vec![thread("a", "idle")]);
         app.upsert_page(
             vec![thread("a", "awaiting_input")],
-            app.product.catalog_clock,
+            app.product.catalogue.clock,
         );
         assert!(app.product.pending.is_empty());
-        app.reset_catalogue(vec![thread("a", "idle")], app.product.catalog_clock);
+        app.reset_catalogue(vec![thread("a", "idle")], app.product.catalogue.clock);
         app.update_model(crate::backend::Update::event(
             arco_proto::rpc::ServerEvent::ThreadsUpserted {
                 threads: vec![thread("a", "awaiting_input")],
@@ -517,7 +522,7 @@ mod tests {
         let mut app = crate::Conversation::default();
         app.product.ready = true;
         app.product.connected = true;
-        app.product.catalog_loaded = true;
+        app.product.catalogue.loaded = true;
         app.product
             .notices
             .configure(&json!({"notifications":{"mode":"off"}}));
@@ -538,7 +543,11 @@ mod tests {
             .pending
             .iter()
             .find_map(|(&id, p)| {
-                matches!(p, crate::application::Pending::Preferences(_)).then_some(id)
+                matches!(
+                    p,
+                    crate::application::Pending::Settings(SettingsRequest::Preferences(_))
+                )
+                .then_some(id)
             })
             .unwrap();
         app.fetch("prefs.get", json!({}), "prefs");
@@ -553,7 +562,7 @@ mod tests {
         let mut app = crate::Conversation::default();
         app.product.ready = true;
         app.product.connected = true;
-        app.product.catalog_loaded = true;
+        app.product.catalogue.loaded = true;
         app.product
             .notices
             .configure(&json!({"notifications":{"mode":"off"}}));
@@ -561,13 +570,13 @@ mod tests {
             app.notice_completion(thread(id, "idle"));
             app.sync_notices();
         }
-        assert_eq!(app.product.host_badge, 2);
+        assert_eq!(app.product.host.badge, 2);
         app.update_model(crate::backend::Update::Badge(1));
         app.sync_notices();
-        assert_eq!(app.product.host_badge, 2);
+        assert_eq!(app.product.host.badge, 2);
         app.product.connected = false;
         app.update_model(crate::backend::Update::Badge(1));
         app.sync_notices();
-        assert_eq!(app.product.host_badge, 2);
+        assert_eq!(app.product.host.badge, 2);
     }
 }

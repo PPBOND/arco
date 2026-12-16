@@ -1,0 +1,369 @@
+use super::*;
+use crate::application::WorkspaceRequest;
+
+#[test]
+fn markdown_links_start_from_the_file_folder_and_anchors_find_their_heading_row() {
+    assert_eq!(
+        markdown_target("C:/work", "C:/work/docs", "guide.md"),
+        "docs/guide.md"
+    );
+    assert_eq!(
+        markdown_target("C:/work", "c:/work/docs", "../a/b.md"),
+        "a/b.md"
+    );
+    assert_eq!(
+        markdown_target("C:/work", "C:/work/docs", "./../../up.md"),
+        "C:/up.md"
+    );
+    assert_eq!(markdown_target("/repo", "/repo", "x/./y.md"), "x/y.md");
+    assert_eq!(
+        markdown_target("C:/work", "C:/work/docs", "D:/a.md"),
+        "D:/a.md"
+    );
+    let mut workspace = Workspace {
+        cwd: "C:\\work".into(),
+        path: "docs/readme.md".into(),
+        ..Default::default()
+    };
+    assert_eq!(workspace.markdown_base(), "C:/work/docs");
+    workspace.path = "readme.md".into();
+    assert_eq!(workspace.markdown_base(), "C:/work");
+    let text = "# Intro\n\nBody\n\n```\n# not a heading\n```\n\nSet Up Guide\n---\n\n## Intro\n";
+    let (_, ranges) = crate::document::markdown_with_ranges(text);
+    let lines: Vec<String> = text.lines().map(str::to_owned).collect();
+    workspace.markdown_ranges = ranges.clone();
+    workspace.markdown_headings = markdown_headings(&lines, &ranges);
+    let anchors: Vec<&str> = workspace
+        .markdown_headings
+        .iter()
+        .map(|(anchor, _)| anchor.as_str())
+        .collect();
+    assert_eq!(anchors, ["intro", "set-up-guide", "intro-1"]);
+    for (anchor, line) in [("intro", 1), ("Set-Up-Guide", 9), ("intro-1", 12)] {
+        let row = workspace.heading_row(anchor).unwrap();
+        let (start, end) = ranges[row];
+        assert!(start <= line && line <= end, "{anchor}: {:?}", ranges[row]);
+    }
+    assert_eq!(workspace.heading_row("missing"), None);
+}
+
+#[cfg(windows)]
+#[test]
+fn markdown_workspace_images_zoom_without_a_selected_chat_and_links_keep_the_workspace() {
+    struct Page(Conversation);
+    impl cpui::App for Page {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            self.0.source_ui(ui);
+            self.0.image_dialog(ui);
+        }
+    }
+    for zoom in [false, true] {
+        let mut app = Conversation::default();
+        app.product.cwd = "C:/different".into();
+        app.workspace.cwd = "C:/work".into();
+        app.read_file("doc.md".into());
+        app.receive_reply(
+            app.product.next,
+            file(
+                "doc.md",
+                FilePreviewContent::Text {
+                    text: "![art](pic.png) [document](notes%20two.md)".into(),
+                    language: Some("markdown".into()),
+                    truncated: false,
+                },
+            ),
+        );
+        app.inline_images.begin(true);
+        app.inline_images.get("C:/work", "pic.png");
+        let key = app.inline_images.requests().pop().unwrap();
+        app.inline_images.finish(
+            key,
+            Some(FilePreviewContent::Image {
+                mime_type: "image/png".into(),
+                base64: String::new(),
+            }),
+        );
+        let picture = app.inline_images.get("C:/work", "pic.png").unwrap();
+        *picture.borrow_mut() =
+            Picture::Still(cpui::Bitmap::from_rgba(64, 64, vec![255; 64 * 64 * 4]).unwrap());
+        let mut d = crate::test_driver::Driver::with_size(Page(app), 700., 600.);
+        assert!(d.app.0.selected.is_empty());
+        if zoom {
+            d.click(
+                cpui::accesskit::Role::Button,
+                crate::assets::t("native.previewImage"),
+            );
+            assert!(
+                d.nodes()
+                    .iter()
+                    .any(|(_, node)| node.label() == Some("100%"))
+            );
+        } else {
+            d.click(cpui::accesskit::Role::Link, "document");
+            assert_eq!(d.app.0.workspace.cwd, "C:/work");
+            assert_eq!(d.app.0.workspace.path, "notes two.md");
+        }
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn inserting_context_during_a_text_selection_cannot_copy_a_different_row() {
+    let mut app = Conversation::default();
+    app.read_diff("file.rs".into(), None, None);
+    app.receive_reply(
+        app.product.next,
+        json!({"path":"file.rs","snapshot":"file","binary":false,"truncated":false,"notes":[],
+            "gaps":[{"beforeRow":0,"oldLine":1,"newLine":1,"count":1}],
+            "rows":[{"kind":"context","oldLine":2,"newLine":2,"text":"intended selection"}]}),
+    );
+    verify_selection_after_expansion(app)
+}
+
+#[cfg(windows)]
+fn verify_selection_after_expansion(app: Conversation) {
+    let mut d = crate::test_driver::Driver::with_size(SelectionPage(app), 700., 400.);
+    d.click(
+        cpui::accesskit::Role::Button,
+        crate::assets::t("native.expandContext"),
+    );
+    let context = d.app.0.product.next;
+    let bounds = d
+        .nodes()
+        .iter()
+        .find(|(_, node)| {
+            node.label() == Some("intended selection") || node.value() == Some("intended selection")
+        })
+        .unwrap()
+        .1
+        .bounds()
+        .unwrap();
+    d.ctx.input.pointer = Some((bounds.x0 as f32 + 1., (bounds.y0 + bounds.y1) as f32 / 2.));
+    d.ctx.input.pressed = true;
+    d.ctx.input.down = true;
+    d.frame();
+    d.ctx.input.pointer = Some((bounds.x1 as f32 - 1., (bounds.y0 + bounds.y1) as f32 / 2.));
+    d.frame();
+    d.ctx.input.released = true;
+    d.ctx.input.down = false;
+    d.frame();
+    d.ctx.input.keys.push(cpui::Key::Copy);
+    let copy = d.frame().clipboard.or(d.frame().clipboard);
+    assert!(
+        copy.as_deref()
+            .is_some_and(|text| text.contains("intended")),
+        "fixture must establish a real selection: {copy:?}"
+    );
+    d.app.0.receive_reply(
+        context,
+        json!([{"kind":"context","oldLine":1,"newLine":1,"text":"inserted must not be copied"}]),
+    );
+    assert!(d.app.0.workspace.error.is_empty());
+    d.frame();
+    d.ctx.input.keys.push(cpui::Key::Copy);
+    let copy = d.frame().clipboard.or(d.frame().clipboard);
+    assert!(
+        copy.as_deref()
+            .is_none_or(|text| !text.contains("inserted")),
+        "stale selection copied another row: {copy:?}"
+    );
+}
+
+#[cfg(windows)]
+struct SelectionPage(Conversation);
+#[cfg(windows)]
+impl cpui::App for SelectionPage {
+    fn ui(&mut self, ui: &mut Ui<'_>) {
+        self.0.diff_ui(ui);
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn source_and_diff_wrap_short_rows_and_scroll_unwrapped_text_horizontally() {
+    for diff in [false, true] {
+        for text_scale in [1., 1.5] {
+            let mut positions = Vec::new();
+            for wrap in [true, false] {
+                let mut app = Conversation::default();
+                let long = format!("中文 = value; {}", "abcdefghij".repeat(20));
+                app.product.prefs["codeWrap"] = json!(wrap);
+                if diff {
+                    app.read_diff("file.rs".into(), None, None);
+                    app.receive_reply(
+                        app.product.next,
+                        json!({"snapshot":"file","gaps":[],"notes":[],"rows":[
+                            {"kind":"added","oldLine":null,"newLine":1,"text":long},
+                            {"kind":"context","oldLine":1,"newLine":2,"text":"second marker"}
+                        ]}),
+                    );
+                } else {
+                    app.read_file("file.rs".into());
+                    app.receive_reply(
+                        app.product.next,
+                        file(
+                            "file.rs",
+                            FilePreviewContent::Text {
+                                text: format!("{long}\nsecond marker"),
+                                language: Some("rust".into()),
+                                truncated: false,
+                            },
+                        ),
+                    );
+                }
+                let d = crate::test_driver::Driver::with_size(WrappingPage(app, diff), 400., 600.);
+                verify_wrapped_rows(d, text_scale, &mut positions, wrap, long);
+            }
+            assert!(
+                positions[0] > positions[1] + 40.,
+                "wrapping must keep the next row below its text: {positions:?}"
+            );
+        }
+    }
+}
+
+#[cfg(windows)]
+fn verify_wrapped_rows(
+    mut d: crate::test_driver::Driver<WrappingPage>,
+    text_scale: f32,
+    positions: &mut Vec<f64>,
+    wrap: bool,
+    long: String,
+) {
+    d.ctx.set_system_text_scale(text_scale);
+    d.frame();
+    d.frame();
+    let find = |d: &crate::test_driver::Driver<WrappingPage>, text: &str| {
+        d.nodes()
+            .into_iter()
+            .find(|(_, n)| n.value() == Some(text) || n.label() == Some(text))
+            .unwrap()
+            .1
+            .bounds()
+            .unwrap()
+    };
+    let marker = find(&d, "second marker");
+    positions.push(marker.y0);
+    if wrap {
+        let bounds = find(&d, &long);
+        assert!(
+            bounds.x1 <= 400.5,
+            "wrapped line extends outside the preview: {bounds:?}"
+        );
+    } else {
+        assert!(
+            marker.y0 <= f64::from(20. * text_scale + 4.),
+            "unwrapped row must occupy one line: {marker:?}"
+        );
+        let before = marker.x0;
+        d.ctx.input.pointer = Some((300., 100.));
+        d.ctx.input.scroll_x = 200.;
+        d.frame();
+        d.frame();
+        assert!(
+            find(&d, "second marker").x0 < before - 100.,
+            "horizontal scroll must move source text"
+        );
+    }
+}
+
+#[cfg(windows)]
+struct WrappingPage(Conversation, bool);
+#[cfg(windows)]
+impl cpui::App for WrappingPage {
+    fn ui(&mut self, ui: &mut Ui<'_>) {
+        if self.1 {
+            self.0.diff_ui(ui);
+        } else {
+            self.0.source_ui(ui);
+        }
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn source_scrolling_fetches_and_displays_blame_beyond_line_two_thousand() {
+    struct Page(Conversation);
+    impl cpui::App for Page {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            self.0.source_ui(ui);
+        }
+    }
+    let mut app = Conversation::default();
+    app.workspace.detail = Detail::File { blame: true };
+    app.workspace.lines = (0..30000).map(|i| format!("source {i}")).collect();
+    app.workspace.file["review"] = json!({"snapshot":"file"});
+    let mut d = crate::test_driver::Driver::with_size(Page(app), 900., 600.);
+    let response = json!({"path":"file.rs","snapshot":"head","fileSnapshot":"file","lineCount":30000,
+            "ranges":[{"startLine":1,"lineCount":30000,"commit":"full-commit-id","sourceLine":1}],"commits":[]});
+    let first = d.app.0.product.next;
+    d.app.0.receive_reply(first, response.clone());
+    d.frame();
+    d.ctx.input.pointer = Some((450., 300.));
+    d.ctx.input.scroll = 50000.;
+    d.frame();
+    d.frame();
+    let page = d.app.0.product.next;
+    assert!(page > first, "scrolled viewport must request another page");
+    d.app.0.receive_reply(page, response);
+    d.frame();
+    assert!(d.app.0.workspace.blame.line(2500).is_some());
+    assert!(
+        d.nodes().iter().any(
+            |(_, n)| n.role() == cpui::accesskit::Role::Button && n.label() == Some("full-com")
+        )
+    );
+    assert!(d.nodes().len() < 300, "source view must stay virtual");
+}
+
+#[cfg(windows)]
+#[test]
+fn blame_uses_full_commit_ids_and_uncommitted_lines_are_not_commit_buttons() {
+    struct Page(Conversation);
+    impl cpui::App for Page {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            self.0.workspace_ui(ui);
+        }
+    }
+    for commit in [Some("0123456789abcdef0123456789abcdef01234567"), None] {
+        let mut app = Conversation::default();
+        app.workspace.path = "file.rs".into();
+        app.workspace.detail = Detail::File { blame: true };
+        app.workspace.file = text("file.rs");
+        app.workspace.lines = vec!["source".into()];
+        app.workspace.blame.request(0, 1, 1);
+        app.workspace.blame.receive(serde_json::from_value(json!({"path":"file.rs","snapshot":"head","fileSnapshot":"file","lineCount":1,"ranges":[{"startLine":1,"lineCount":1,"commit":commit,"sourceLine":1}],"commits":[]})).unwrap(),Some("file"));
+        let mut d = crate::test_driver::Driver::with_size(Page(app), 900., 600.);
+        if let Some(id) = commit {
+            d.click(cpui::accesskit::Role::Button, "01234567");
+            assert_eq!(d.app.0.workspace.detail, Detail::Commit(id.into()));
+            let request = d.app.0.product.next;
+            d.app.0.receive_reply(
+                request,
+                json!({"id":id,"message":"commit","files":[{"path":"changed.rs"}]}),
+            );
+            d.frame();
+            d.click(cpui::accesskit::Role::Button, "changed.rs");
+            assert_eq!(d.app.0.workspace.detail, Detail::CommitDiff(id.into()));
+            d.app.0.back_detail();
+            assert_eq!(d.app.0.workspace.detail, Detail::Commit(id.into()));
+            d.app.0.back_detail();
+            assert_eq!(d.app.0.workspace.detail, Detail::File { blame: true });
+            let mut preview = text("file.rs");
+            preview["review"] = json!({"snapshot":"file","lastLine":2,"notes":[]});
+            d.app.0.receive_reply(d.app.0.product.next, preview);
+            assert!(matches!(
+                d.app.0.product.pending.get(&d.app.0.product.next),
+                Some(Pending::Workspace(WorkspaceRequest::Blame { .. }))
+            ));
+        } else {
+            assert!(
+                !d.nodes()
+                    .iter()
+                    .any(|(_, n)| n.role() == cpui::accesskit::Role::Button
+                        && n.label() == Some("未提交"))
+            );
+            assert!(d.app.0.product.pending.is_empty());
+        }
+    }
+}
