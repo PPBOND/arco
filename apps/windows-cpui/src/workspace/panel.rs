@@ -85,9 +85,10 @@ impl Conversation {
         } else {
             12.
         };
-        self.workspace.caption = caption;
-        // Web: an open file brings its own header and the tree keeps a short one.
-        if !self.workspace.preview_open() {
+        // Keep the splitter and its resize hit target below the window controls.
+        if self.workspace.preview_open() {
+            self.preview_header(ui, caption);
+        } else {
             if self.workspace.tab == "files" {
                 self.files_header(ui, caption);
             } else {
@@ -419,43 +420,6 @@ impl Conversation {
                 None => column.w_fill(),
             };
             column.children(|ui| self.git_history_ui(ui));
-        } else if self.workspace.preview_open() {
-            // Web FilesPanel beside an open file: the folder header without close.
-            ui.column().w_fill().h_fill().gap(0).children(|ui| {
-                let caption = self.workspace.caption.max(8.);
-                // The title only shows when the window buttons leave room for it.
-                let available = ui.available_width();
-                let pane = self
-                    .workspace
-                    .tree_width
-                    .map_or(available, |w| w.min(available));
-                let titled = pane - 16. - 16. - 8. - caption >= 48.;
-                let show_folder = pane >= caption + 36.;
-                ui.row()
-                    .w_fill()
-                    .h(48)
-                    .pl(16)
-                    .pr(caption.min((pane - 16.).max(0.)))
-                    .gap(8)
-                    .items_center()
-                    .children(|ui| {
-                        if !show_folder {
-                            return;
-                        }
-                        let muted = ui.theme().muted_foreground;
-                        let folder = assets::icon_color_at(ui, "folder", false, muted, 16.);
-                        ui.image(&folder).size(16, 16);
-                        if titled {
-                            ui.text(assets::t("files.title"))
-                                .text_size(14.)
-                                .font_weight(cpui::FontWeight::MEDIUM)
-                                .truncate()
-                                .w_fill();
-                        }
-                    });
-                ui.separator();
-                self.workspace_files_ui(ui);
-            });
         } else {
             self.workspace_files_ui(ui);
         }

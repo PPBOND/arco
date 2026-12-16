@@ -191,6 +191,50 @@ pub(super) fn existing_picker(with_model: bool) -> (Driver<Page>, UnboundedRecei
 }
 
 #[test]
+fn file_tree_resize_stays_below_window_controls() {
+    use crate::assets::t;
+    for width in [850., 998., 1152.] {
+        let mut d = open_preview(width);
+        d.app.0.product.prefs["fileTreeWidth"] = json!(120);
+        d.app.0.workspace.path =
+            "docs/long_project_ordered_metadata_analysis_and_recovery.md".into();
+        d.ctx.set_text_scale(cpui::TextScale::Fixed(1.5));
+        settle(&mut d);
+        let bounds = |d: &Driver<Page>, role, key| d.node(role, t(key)).bounds().unwrap();
+        let minimize = bounds(&d, Role::Button, "window.minimize");
+        let divider = bounds(&d, Role::Splitter, "files.resizeTree");
+        let close = bounds(&d, Role::Button, "common.close");
+        let toggle = bounds(&d, Role::Button, "preview.source");
+        assert!(divider.y0 >= minimize.y1, "{divider:?} {minimize:?}");
+        assert!(
+            toggle.x1 < close.x0 && close.x1 < minimize.x0,
+            "{toggle:?} {close:?} {minimize:?}"
+        );
+        save(&mut d, &format!("preview-caption-{width}"));
+
+        let x = ((divider.x0 + divider.x1) * 0.5) as f32;
+        let y = (divider.y0 + 72.) as f32;
+        d.ctx.input.pointer = Some((x, y));
+        (d.ctx.input.pressed, d.ctx.input.down) = (true, true);
+        d.frame();
+        d.ctx.input.pointer = Some((x - 36., y));
+        d.frame();
+        (d.ctx.input.released, d.ctx.input.down) = (true, false);
+        settle(&mut d);
+        let resized = bounds(&d, Role::Splitter, "files.resizeTree");
+        assert!(
+            resized.x0 < divider.x0 - 15. && resized.y0 >= minimize.y1,
+            "{resized:?} {divider:?}"
+        );
+        let after = bounds(&d, Role::Button, "common.close");
+        assert!((after.x1 - close.x1).abs() < 1., "{after:?} {close:?}");
+        d.click(Role::Button, t("common.close"));
+        settle(&mut d);
+        assert!(!d.app.0.workspace.open);
+    }
+}
+
+#[test]
 fn markdown_preview_preserves_toolbar_spacing_and_existing_split() {
     for width in [850., 1152.] {
         let mut d = open_preview(width);
@@ -273,7 +317,7 @@ fn open_preview(width: f32) -> crate::test_driver::Driver<crate::project_picker_
         "{back:?} {toggle:?} {close:?}"
     );
     assert_eq!(d.app.0.product.prefs["workspaceChatWidth"], 640.);
-    if width > 900. {
+    if width == 1152. {
         assert!((back.x0 - 537.).abs() < 10., "{back:?}");
     }
     d

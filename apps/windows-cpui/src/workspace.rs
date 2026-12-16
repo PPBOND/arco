@@ -80,7 +80,6 @@ pub struct Workspace {
     // Keep base rows only while this view shows extra context.
     unexpanded_rows: Option<(Value, Value)>,
     pub(crate) side_hidden: bool,
-    caption: f32,
     // A split pane reports the whole panel as available, so the tree or history
     // pane sizes its rows from the width the divider gives it.
     tree_width: Option<f32>,

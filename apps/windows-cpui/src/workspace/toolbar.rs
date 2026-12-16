@@ -103,15 +103,11 @@ impl Conversation {
         ui.separator();
     }
     pub(super) fn file_toolbar(&mut self, ui: &mut Ui<'_>) {
-        if self.workspace.detail == Detail::Empty {
+        if self.workspace.detail == Detail::Empty || self.workspace.preview_open() {
             return;
         }
         if self.workspace.detail == Detail::WorktreeReview && self.workspace.tab == "changes" {
             self.diff_file_header(ui);
-            return;
-        }
-        if self.workspace.preview_open() {
-            self.preview_header(ui);
             return;
         }
         let history = matches!(self.workspace.tab.as_str(), "history" | "graph");
@@ -342,16 +338,8 @@ impl Conversation {
         self.workspace.detail == (Detail::File { blame: false })
             && self.workspace.preview_history.as_ref() == Some(&self.workspace.path)
     }
-    // Use the width assigned by the file split. Window controls can extend past
-    // a narrow file tree into the document toolbar.
-    fn preview_header(&mut self, ui: &mut Ui<'_>) {
-        let tree = self.workspace.tree_width.unwrap_or(0.);
-        let caption = (self.workspace.caption - tree).max(0.);
-        let room = self
-            .workspace
-            .preview_width
-            .unwrap_or_else(|| ui.available_width())
-            - caption;
+    pub(super) fn preview_header(&mut self, ui: &mut Ui<'_>, caption: f32) {
+        let room = (ui.available_width() - caption).max(0.);
         let repo = self.workspace.repo_file_path().is_some();
         let text = self.workspace.file["content"]["kind"] == "text";
         let markdown = self.workspace.file["content"]["language"] == "markdown";
@@ -362,12 +350,13 @@ impl Conversation {
         let can_blame = repo && text && self.workspace.file["review"].is_object();
         let (cwd, full, editable) = self.open_target();
         ui.row()
-            .w_fill()
+            .w(room)
             .h(48)
             .pl(8)
-            .pr(6. + caption)
+            .pr(6)
             .gap(4)
             .items_center()
+            .overflow_hidden()
             .children(|ui| {
                 if assets::button(ui, "arrow-left", assets::t("files.back")) {
                     self.back_detail();
