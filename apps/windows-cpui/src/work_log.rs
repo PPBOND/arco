@@ -170,163 +170,184 @@ impl Tools<'_> {
 #[cfg(all(test, windows))]
 mod tests;
 
-/// The original's working row: a spinner and the turn's running time, until the first thought,
-/// tool or answer shows its own progress.
+/// The waiting row disappears as soon as the turn has other visible progress.
 pub(crate) fn working(ui: &mut Ui<'_>, inset: f32, since: std::time::Instant) {
     let elapsed = since.elapsed();
-    let label = assets::t("item.working").replace(
-        "{duration}",
-        &crate::history_actions::format_duration(elapsed.as_millis() as u64),
-    );
-    ui.column()
+    let seconds = elapsed.as_secs();
+    let lang = assets::current_language();
+    let label = ui.local(("working", lang, seconds), || {
+        let duration = crate::history_actions::format_duration(seconds * 1000);
+        Rc::new(if lang == "zh" {
+            format!("·  {duration}")
+        } else {
+            assets::t("item.working").replace("{duration}", &duration)
+        })
+    });
+    let theme = ui.theme();
+    let scale = theme.text_scale;
+    ui.row()
         .w_fill()
         .pl(inset + 20.)
         .pr(inset + 24.)
-        .pt(8)
+        .pt(6)
+        .min_h(32. * scale)
+        .items_center()
+        .gap(7. * scale)
         .children(|ui| {
-            crate::work_header::Header {
-                hint: None,
-                name: &label,
-                shown: &label,
-                icon: "loader-circle",
-                spinning: true,
-                icon_color: crate::work_header::token("iconMuted"),
-                expanded: None,
-                clock: None,
+            crate::work_header::pulse(ui, 16. * scale);
+            if lang == "zh" {
+                ui.text("处理中").font_medium().text_size(13.);
             }
-            .show(
-                ui,
-                |ui| {
-                    ui.text(&label)
-                        .text_size(14.)
-                        .line_height(22.75)
-                        .tabular_nums(true)
-                        .text_color(crate::work_header::token("secondaryLabel"))
-                        .w_fill()
-                        .truncate();
-                },
-                |_| {},
-            );
+            ui.text(label.as_str())
+                .text_size(12.5)
+                .tabular_nums(true)
+                .muted()
+                .w_fill()
+                .truncate();
         });
-    // The label counts whole seconds; wake when the next one starts.
-    let next = 1000 - u64::from(elapsed.subsec_millis());
-    ui.request_repaint_after(std::time::Duration::from_millis(next));
+    ui.request_repaint_after(std::time::Duration::from_millis(
+        1000 - u64::from(elapsed.subsec_millis()),
+    ));
 }
+
 fn counted(n: usize, single: &'static str, multiple: &'static str) -> String {
     assets::t(if n == 1 { single } else { multiple }).replace("{n}", &n.to_string())
 }
+
 pub(crate) fn group(
     ui: &mut Ui<'_>,
     expanded: bool,
     live: bool,
     stats: crate::work_projection::Totals,
 ) -> bool {
-    let parts = summary_parts(live, stats);
-    let label = parts.iter().map(|p| p.0.as_str()).collect::<String>();
+    // Keep the spoken description and the visible counts together. CPUI drops
+    // this row-local cache when the row scrolls out of the virtual window.
+    let key = ("work-summary", assets::current_language(), live, stats);
+    let summary = ui.local(key, || Rc::new(Summary::new(live, stats)));
+    let completed = live && stats.failed == 0;
+    let theme = ui.theme();
     crate::work_header::Header {
         hint: None,
-        name: &label,
-        shown: &label,
-        icon: if stats.commands > 0 {
-            "square-terminal"
-        } else if stats.edits > 0 {
-            "file-pen"
-        } else if stats.web > 0 {
-            "globe"
-        } else {
-            "layers"
-        },
+        name: &summary.label,
+        shown: &summary.title,
+        icon: if completed { "circle-check" } else { "layers" },
         spinning: false,
-        icon_color: crate::work_header::token(if stats.failed > 0 {
-            "error"
+        icon_color: if completed {
+            crate::work_header::token("successForeground")
         } else {
-            "iconMuted"
-        }),
+            theme.muted_foreground
+        },
         expanded: Some(expanded),
         clock: None,
     }
-    .summary(ui, |ui| {
-        ui.rich_text::<()>(|rich| {
-            for (text, color, mono) in &parts {
-                let span = rich.text(text).text_color(*color);
-                if *mono {
-                    span.mono().text_size(12.).tabular_nums(true);
-                }
-            }
-        })
-        .text_size(14.)
-        .line_height(22.75)
-        .w_fill()
-        .truncate();
-    })
+    .activity(ui, |ui| summary.counters(ui))
     .clicked()
 }
 
-type SummaryPart = (String, cpui::Color, bool);
-fn summary_parts(live: bool, stats: crate::work_projection::Totals) -> Vec<SummaryPart> {
-    let muted = crate::work_header::token("secondaryLabel");
-    let error = crate::work_header::token("errorForeground");
-    let mut parts = vec![(
-        if live {
+struct Summary {
+    title: String,
+    label: String,
+    failure: Option<String>,
+    counts: [Option<(&'static str, String)>; 4],
+    changes: Option<(String, String)>,
+}
+
+impl Summary {
+    fn new(live: bool, stats: crate::work_projection::Totals) -> Self {
+        let title = if live {
             counted(stats.items, "group.completedOne", "group.completed")
         } else {
             counted(stats.items, "group.workedOne", "group.worked")
-        },
-        muted,
-        false,
-    )];
-    if stats.failed > 0 {
-        parts.push((
-            format!(
-                " · {}",
-                counted(stats.failed, "group.failedOne", "group.failed")
+        };
+        let mut label = title.clone();
+        let failure =
+            (stats.failed > 0).then(|| counted(stats.failed, "group.failedOne", "group.failed"));
+        if let Some(text) = &failure {
+            label.push_str(" · ");
+            label.push_str(text);
+        }
+        let changes = (!live && stats.edits > 0 && (stats.additions > 0 || stats.deletions > 0))
+            .then(|| {
+                (
+                    format!("+{}", stats.additions),
+                    format!("−{}", stats.deletions),
+                )
+            });
+        let counts = [
+            ("file-text", stats.read, "group.readOne", "group.read"),
+            ("file-pen", stats.edits, "group.editedOne", "group.edited"),
+            (
+                "square-terminal",
+                stats.commands,
+                "group.ranOne",
+                "group.ran",
             ),
-            error,
-            false,
-        ));
-    }
-    if !live {
-        append_details(&mut parts, stats, muted);
-    }
-    parts
-}
-fn append_details(
-    parts: &mut Vec<SummaryPart>,
-    stats: crate::work_projection::Totals,
-    muted: cpui::Color,
-) {
-    if stats.read > 0 {
-        parts.push((
-            format!(" · {}", counted(stats.read, "group.readOne", "group.read")),
-            muted,
-            false,
-        ));
-    }
-    if stats.edits > 0 {
-        parts.push((
-            format!(
-                " · {}",
-                counted(stats.edits, "group.editedOne", "group.edited")
-            ),
-            muted,
-            false,
-        ));
-        if stats.additions + stats.deletions > 0 {
-            let addition = crate::work_header::token("diffAdditionForeground");
-            let deletion = crate::work_header::token("diffDeletionForeground");
-            parts.push((" (".into(), muted, true));
-            parts.push((format!("+{}", stats.additions), addition, true));
-            parts.push((" ".into(), muted, true));
-            parts.push((format!("−{}", stats.deletions), deletion, true));
-            parts.push((")".into(), muted, true));
+            ("globe", stats.web, "group.webOne", "group.web"),
+        ]
+        .map(|(icon, n, single, multiple)| {
+            if live || n == 0 {
+                return None;
+            }
+            label.push_str(" · ");
+            label.push_str(&counted(n, single, multiple));
+            if icon == "file-pen"
+                && let Some((plus, minus)) = &changes
+            {
+                label.push_str(&format!(" ({plus} {minus})"));
+            }
+            Some((icon, n.to_string()))
+        });
+        Self {
+            title,
+            label,
+            failure,
+            counts,
+            changes,
         }
     }
-    for (n, single, multiple) in [
-        (stats.commands, "group.ranOne", "group.ran"),
-        (stats.web, "group.webOne", "group.web"),
-    ] {
-        if n > 0 {
-            parts.push((format!(" · {}", counted(n, single, multiple)), muted, false));
+
+    fn counters(&self, ui: &mut Ui<'_>) {
+        if self.failure.is_none() && self.counts.iter().all(Option::is_none) {
+            return;
         }
+        let theme = ui.theme();
+        let px = 14. * theme.text_scale;
+        let marks = self.counts.each_ref().map(|count| {
+            count.as_ref().map(|(icon, n)| {
+                (
+                    assets::icon_color_at(ui, icon, false, theme.muted_foreground, px),
+                    n,
+                    *icon,
+                )
+            })
+        });
+        ui.rich_text::<()>(|rich| {
+            if let Some(failed) = &self.failure {
+                let ink = crate::work_header::token("errorForeground").mix(theme.foreground, 0.16);
+                rich.text(failed).text_color(ink);
+            }
+            for (glyph, n, icon) in marks.into_iter().flatten() {
+                rich.text("   ");
+                rich.inline_image("\u{2060}", &glyph, px, px, px * 0.8);
+                rich.text(" ");
+                rich.text(n)
+                    .tabular_nums(true)
+                    .text_color(theme.muted_foreground);
+                if icon == "file-pen"
+                    && let Some((plus, minus)) = &self.changes
+                {
+                    rich.text("  ");
+                    rich.text(plus)
+                        .text_color(crate::work_header::token("diffAdditionForeground"));
+                    rich.text(" ");
+                    rich.text(minus)
+                        .text_color(crate::work_header::token("diffDeletionForeground"));
+                }
+            }
+        })
+        .text_size(12.5)
+        .line_height(20.)
+        .w_fill()
+        .truncate();
     }
 }

@@ -19,7 +19,6 @@ pub(crate) struct Header<'a> {
 #[derive(Clone, Copy, PartialEq)]
 enum Style {
     Plain,
-    Summary,
     Tool,
     Command,
 }
@@ -47,8 +46,58 @@ impl Header<'_> {
             if command { Style::Command } else { Style::Tool },
         )
     }
-    pub fn summary(self, ui: &mut Ui<'_>, label: impl FnOnce(&mut Ui<'_>)) -> Response {
-        self.render(ui, label, |_| {}, Style::Summary)
+    /// Keep the toggle beside its title, even on a wide timeline. The entire
+    /// row remains a single keyboard and pointer target.
+    pub fn activity(self, ui: &mut Ui<'_>, detail: impl FnOnce(&mut Ui<'_>)) -> Response {
+        let theme = ui.theme();
+        let scale = theme.text_scale;
+        let response = ui.disclosure_row(self.name, self.expanded, |ui, response| {
+            let hot = self.expanded.is_some() && (response.hovered() || response.focused());
+            let ink = self.icon_color;
+            ui.row()
+                .w_fill()
+                .min_h(30. * scale)
+                .gap(7. * scale)
+                .items_center()
+                .children(|ui| {
+                    let size = 16. * scale;
+                    let icon = assets::icon_color_at(ui, self.icon, false, ink, size);
+                    ui.image(&icon).size(size, size);
+                    ui.text(self.shown)
+                        .text_size(13.)
+                        .font_medium()
+                        .text_color(if hot {
+                            theme.foreground
+                        } else {
+                            theme.foreground.mix(theme.muted_foreground, 0.34)
+                        })
+                        .truncate();
+                    if let Some(open) = self.expanded {
+                        let glyph = if open {
+                            "chevron-down"
+                        } else {
+                            "chevron-right"
+                        };
+                        let color = if hot {
+                            theme.foreground
+                        } else {
+                            theme.muted_foreground.alpha(0.84)
+                        };
+                        let arrow = assets::icon_color_at(ui, glyph, false, color, 12. * scale);
+                        ui.image(&arrow).size(12. * scale, 12. * scale);
+                    }
+                    detail(ui);
+                });
+        });
+        if response.hovered() || response.focused() {
+            let hint = self.hint.unwrap_or(self.name);
+            if let Some(clock) = self.clock {
+                ui.tooltip(&response, format!("{hint} · {clock}"));
+            } else if !hint.is_empty() && hint != self.shown {
+                ui.tooltip(&response, hint);
+            }
+        }
+        response
     }
     fn render(
         self,
@@ -57,7 +106,6 @@ impl Header<'_> {
         trailing: impl FnOnce(&mut Ui<'_>),
         style: Style,
     ) -> Response {
-        let summary = style == Style::Summary;
         let tool = matches!(style, Style::Tool | Style::Command);
         let theme = ui.theme();
         let scale = theme.text_scale;
@@ -83,11 +131,7 @@ impl Header<'_> {
                 .gap(if tool { 8 } else { 6 })
                 .items_center()
                 .children(|ui| {
-                    let disclosure = |ui: &mut Ui<'_>| self.disclosure(ui, scale);
-                    if summary {
-                        disclosure(ui);
-                    }
-                    self.header_icon(ui, summary, scale);
+                    self.header_icon(ui, scale);
                     ui.column().w_fill().children(|ui| {
                         label(ui);
                         if style == Style::Command {
@@ -99,9 +143,7 @@ impl Header<'_> {
                     });
                     trailing(ui);
                     self.show_clock(ui, wide, response.hovered() || response.focused());
-                    if !summary {
-                        disclosure(ui);
-                    }
+                    self.disclosure(ui, scale);
                 });
         });
         self.describe(ui, response, style, wide, label_width)
@@ -130,16 +172,15 @@ impl Header<'_> {
         }
     }
 
-    fn header_icon(&self, ui: &mut Ui<'_>, summary: bool, scale: f32) {
+    fn header_icon(&self, ui: &mut Ui<'_>, scale: f32) {
         ui.column()
             .size(24. * scale, 24. * scale)
-            .when(summary, |box_| box_.rounded(7).border(1, token("border")))
             .center()
             .children(|ui| {
                 if self.spinning {
-                    ui.spinner().size(14. * scale);
+                    pulse(ui, 16. * scale);
                 } else {
-                    let px = if summary { 13. } else { 16. } * scale;
+                    let px = 16. * scale;
                     let icon = assets::icon_color_at(ui, self.icon, false, self.icon_color, px);
                     ui.image(&icon).size(px, px);
                 }
@@ -188,6 +229,37 @@ impl Header<'_> {
         }
         response
     }
+}
+
+/// The mark has eight discrete states. Wake only on a change, never at
+/// monitor refresh rate, and only while a running row is actually visible.
+pub(crate) fn pulse(ui: &mut Ui<'_>, size: f32) {
+    const STEP: u64 = 125;
+    const HEIGHT: [f32; 8] = [5., 8., 12., 14., 12., 8., 5., 4.];
+    let ms = ui.elapsed().as_millis() as u64;
+    let phase = (ms / STEP) as usize;
+    let scale = size / 16.;
+    let ink = activity_color(ui);
+    ui.canvas(size, size).pointer_events_none().paint(|p| {
+        for i in 0..4 {
+            let h = HEIGHT[(phase + 8 - i) % 8];
+            let bar = cpui::Rect::new(
+                (1. + i as f32 * 4.) * scale,
+                (8. - h * 0.5) * scale,
+                2.3 * scale,
+                h * scale,
+            );
+            p.rounded(bar, 1.15 * scale, ink.alpha(0.52 + h * 0.034));
+        }
+    });
+    ui.request_repaint_after(std::time::Duration::from_millis(STEP - ms % STEP));
+}
+
+pub(crate) fn activity_color(ui: &Ui<'_>) -> Color {
+    let theme = ui.theme();
+    theme
+        .accent
+        .mix(theme.foreground, if theme.is_dark() { 0.36 } else { 0.08 })
 }
 
 #[cfg(all(test, windows))]

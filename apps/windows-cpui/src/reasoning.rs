@@ -274,12 +274,27 @@ impl Thought {
         let mut action = None;
         ui.column()
             .w_fill()
-            .pl(28. * scale)
-            .pt(4)
-            .pb(6)
+            .pl(23. * scale)
+            .pr(6. * scale)
+            .pt(6)
+            .pb(12)
             .children(|ui| {
                 let mut theme = ui.theme();
-                theme.foreground = theme.muted_foreground;
+                let rail = if streaming {
+                    crate::work_header::activity_color(ui).alpha(0.32)
+                } else {
+                    theme.muted_foreground.alpha(0.3)
+                };
+                ui.column()
+                    .absolute()
+                    .left(7. * scale)
+                    .top(5)
+                    .bottom(11)
+                    .w(2)
+                    .rounded(1)
+                    .bg(rail)
+                    .children(|_| {});
+                theme.foreground = theme.foreground.mix(theme.muted_foreground, 0.65);
                 ui.with_theme(theme, |ui| {
                     let rows = &content.rows;
                     ui.key(self.disclosure_epoch, |ui| {
@@ -310,39 +325,34 @@ impl Thought {
             "item.thought"
         });
         let label = if self.expanded || !can_expand {
-            caption.to_owned()
+            std::borrow::Cow::Borrowed(caption)
         } else {
-            format!("{caption} {}", self.preview)
+            std::borrow::Cow::Owned(format!("{caption} {}", self.preview))
         };
         let expanded = self.expanded;
         let r = crate::work_header::Header {
             hint: Some(&self.preview),
             name: &label,
-            shown: &label,
-            icon: "lightbulb",
+            shown: caption,
+            icon: "sparkles",
             spinning: false,
-            icon_color: crate::work_header::token("iconMuted"),
+            icon_color: if streaming {
+                crate::work_header::activity_color(ui)
+            } else {
+                ui.theme().muted_foreground
+            },
             expanded: can_expand.then_some(expanded),
             clock: self.clock.as_deref(),
         }
-        .show(
-            ui,
-            |ui| {
-                let foreground = ui.theme().foreground.alpha(0.8);
-                let muted = ui.theme().muted_foreground;
-                ui.rich_text::<()>(|rich| {
-                    rich.text(caption).text_color(foreground);
-                    if !expanded && can_expand {
-                        rich.text(format!(" {}", self.preview)).text_color(muted);
-                    }
-                })
-                .text_size(14.)
-                .line_height(22.75)
-                .w_fill()
-                .truncate();
-            },
-            |_| {},
-        );
+        .activity(ui, |ui| {
+            if !expanded && can_expand {
+                ui.text(&self.preview)
+                    .text_size(12.5)
+                    .muted()
+                    .w_fill()
+                    .truncate();
+            }
+        });
         if r.clicked() && can_expand {
             self.expanded = !self.expanded;
             if self.expanded {

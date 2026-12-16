@@ -68,13 +68,7 @@ fn thread_mark(ui: &mut Ui<'_>, mark: model::Mark) {
         .items_center()
         .justify_center()
         .children(|ui| match mark {
-            model::Mark::Running => {
-                let mut theme = ui.theme();
-                theme.muted_foreground = crate::work_header::token("infoForeground");
-                ui.with_theme(theme, |ui| {
-                    ui.spinner().size(12.);
-                });
-            }
+            model::Mark::Running => crate::work_header::pulse(ui, 12.),
             model::Mark::Error => {
                 let color = crate::work_header::token("errorForeground");
                 let image = assets::icon_color_at(ui, "circle-alert", false, color, 14.);

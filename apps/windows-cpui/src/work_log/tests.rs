@@ -479,3 +479,5 @@ fn long_tool_headers_fit_narrow_columns_without_losing_their_accessible_name() {
         );
     }
 }
+#[path = "tests/activity.rs"]
+mod activity;
