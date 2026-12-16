@@ -10,6 +10,29 @@ impl Timeline {
     }
 
     pub(crate) fn set_live(&mut self, item: Item) {
+        // Some providers repeat the entire growing answer. Reuse the parser
+        // and laid-out prefix only for an exact extension of the live tail.
+        if let ItemKind::AgentMessage {
+            text,
+            streaming: true,
+        } = &item.kind
+            && self
+                .rows
+                .back()
+                .is_some_and(|row| row.ordinal == item.ordinal)
+            && self.streaming.contains_key(&item.id)
+            && !self.final_messages.contains_key(&item.id)
+            && self
+                .projection
+                .same_turn(item.ordinal, item.turn_id.as_deref())
+            && let Some(prefix) = self.actions.streaming_text(item.ordinal, &item.id)
+            && let Some(suffix) = text.strip_prefix(prefix)
+        {
+            if !suffix.is_empty() {
+                self.delta(&item.id, suffix);
+            }
+            return;
+        }
         let defer = match &item.kind {
             ItemKind::AgentMessage {
                 text,
@@ -169,6 +192,9 @@ impl Timeline {
     fn row_range(&self, ordinal: u64) -> (usize, usize) {
         if self.rows.back().is_none_or(|r| r.ordinal < ordinal) {
             return (self.rows.len(), self.rows.len());
+        }
+        if let Some(last) = self.rows.back().filter(|row| row.ordinal == ordinal) {
+            return (self.rows.len() - 1 - last.part, self.rows.len());
         }
         if self.rows.front().is_some_and(|r| r.ordinal > ordinal) {
             return (0, 0);

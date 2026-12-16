@@ -27,6 +27,11 @@ impl Projection {
         let before = self.records.get(ordinal).cloned();
         if let Some(old) = before.as_ref().filter(|old| !old.hidden) {
             record.folded = old.folded;
+            // A text-only replacement is already in the timeline. It cannot
+            // change spans, boundaries or the live marker.
+            if record == *old {
+                return;
+            }
         } else if let Some((_, span)) = self
             .spans
             .floor(ordinal)
@@ -41,6 +46,12 @@ impl Projection {
             self.candidates.remove(&ordinal);
         }
         self.update_folding(record, ordinal, before)
+    }
+
+    pub(crate) fn same_turn(&self, ordinal: u64, turn: Option<&str>) -> bool {
+        self.records
+            .get(ordinal)
+            .is_some_and(|r| r.turn.as_deref() == turn)
     }
 
     fn update_folding(

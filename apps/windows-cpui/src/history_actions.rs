@@ -234,6 +234,11 @@ impl Index {
             self.unsettled.remove(&item.ordinal);
         }
     }
+    pub(crate) fn streaming_text(&self, ordinal: u64, id: &str) -> Option<&str> {
+        let answer = self.answers.get(&ordinal)?;
+        (answer.streaming && answer.id == id).then(|| answer.text.as_str())
+    }
+
     pub fn delta(&mut self, id: &str, text: &str) {
         if let Some(ordinal) = self.answer_ids.get(id)
             && let Some(answer) = self.answers.get_mut(ordinal)

@@ -14,7 +14,7 @@ pub(crate) fn running(thread: Option<&arco_proto::ThreadSummary>) -> bool {
     })
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(crate) struct Metadata {
     stats: Totals,
     turn: Option<String>,

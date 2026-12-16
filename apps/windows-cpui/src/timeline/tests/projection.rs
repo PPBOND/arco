@@ -1,6 +1,85 @@
 use super::*;
 
 #[test]
+fn growing_live_snapshots_preserve_the_prefix_but_replacements_reparse() {
+    let mut timeline = Timeline::default();
+    let first = "第一段 **中文**\n\n```rust\nlet x = ";
+    let more = "42;\n```\n\n结尾";
+    let whole = format!("{first}{more}");
+    timeline.set_live(item(1, true, first));
+    let revision = timeline.actions.answer_revision(1);
+    timeline.set_live(item(1, true, &whole));
+    timeline.set_live(item(1, true, &whole));
+    assert_eq!(timeline.actions.answer_revision(1), revision);
+    assert_eq!(
+        timeline.actions.streaming_text(1, "1"),
+        Some(whole.as_str())
+    );
+    let mut expected = Timeline::default();
+    expected.set(item(1, true, &whole));
+    let signature = |t: &Timeline| {
+        t.rows
+            .iter()
+            .map(|r| structured_signature(&r.block))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(signature(&timeline), signature(&expected));
+    timeline.set_live(item(1, true, "更正"));
+    assert_ne!(timeline.actions.answer_revision(1), revision);
+    let mut changed = item(1, true, "更正之后");
+    changed.turn_id = Some("other".into());
+    timeline.set_live(changed);
+    assert!(timeline.projection.same_turn(1, Some("other")));
+    timeline.delta("1", "。");
+    assert_eq!(timeline.actions.streaming_text(1, "1"), Some("更正之后。"));
+    timeline.set_live(item(1, false, "最终内容"));
+    assert!(timeline.actions.streaming_text(1, "1").is_none());
+    assert_eq!(
+        timeline.selection_text(range([1, 0, 0], 0, [1, 0, 0], usize::MAX)),
+        "最终内容"
+    );
+}
+
+#[test]
+#[ignore = "paired CPU timing for growing provider snapshots"]
+fn perf_growing_snapshots() {
+    let snapshots: Vec<_> = (1..=96)
+        .map(|n| {
+            item(
+                1,
+                true,
+                &"### 小节\n\n- 正文 **加粗** 与 `code`\n\n".repeat(n),
+            )
+        })
+        .collect();
+    for incremental in [false, true, true, false] {
+        let mut t = Timeline::default();
+        let input = snapshots.clone();
+        let start = std::time::Instant::now();
+        for snapshot in input {
+            if incremental {
+                t.set_live(snapshot)
+            } else {
+                t.set(snapshot)
+            }
+        }
+        let elapsed = start.elapsed();
+        assert_eq!(
+            t.actions
+                .streaming_text(1, "1")
+                .unwrap()
+                .matches("小节")
+                .count(),
+            96
+        );
+        println!(
+            "incremental={incremental} elapsed={elapsed:?} rows={}",
+            t.rows.len()
+        );
+    }
+}
+
+#[test]
 fn streamed_blocks_keep_cross_line_markdown_context_before_the_final_snapshot() {
     let mut t = Timeline::default();
     t.set(item(1, true, ""));
