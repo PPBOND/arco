@@ -180,29 +180,41 @@ impl Thread {
         Ok(state.remove_queued(&self.core(), queue_id))
     }
 
-    pub(crate) async fn steer_queued(&self, queue_id: &str, _device: &str) -> Result<()> {
+    pub(crate) async fn steer_queued(&self, queue_id: &str, device: &str) -> Result<()> {
+        let _gate = self
+            .route_gate
+            .try_read()
+            .map_err(|_| crate::conversation::busy())?;
         let _operation = self.operations.lock().await;
         let core = self.core();
-        let agent_id = self.state.lock().unwrap().summary.agent_id.clone();
+        let summary = self.state.lock().unwrap().summary.clone();
+        core.check_thread_visible(&summary.id)?;
         let steer = core
-            .agent_info(&agent_id)
+            .agent_info(&summary.agent_id)
             .await?
             .capabilities
             .mid_turn_input;
-        let (session, content) = {
+        let (session, content, managed) = {
             let mut state = self.state.lock().unwrap();
-            if state.managed {
-                return Err(AgentError::new(
-                    ErrorCode::Busy,
-                    "Managed prompts wait for a separate turn to preserve accounting",
-                ));
-            }
             let Some(entry) = state.queue.iter().find(|item| item.id == queue_id) else {
                 return Ok(());
             };
+            if state.managed
+                && device != "local"
+                && state
+                    .queue_owners
+                    .get(queue_id)
+                    .is_none_or(|owner| owner != device)
+            {
+                return Err(AgentError::new(
+                    ErrorCode::Unauthorized,
+                    "This queue entry belongs to another device",
+                ));
+            }
             let Some(session) = state.session.as_ref().filter(|session| {
                 steer
                     && state.active()
+                    && !state.queue_held
                     && session.can_send_during_turn(&entry.content, !state.pending.is_empty())
             }) else {
                 return Err(AgentError::new(
@@ -210,47 +222,43 @@ impl Thread {
                     "The current turn cannot receive this message. It remains queued.",
                 ));
             };
-            let send = (session.clone(), entry.content.clone());
+            let managed = if state.managed {
+                let seq = *state
+                    .queue_ops
+                    .get(queue_id)
+                    .ok_or_else(crate::conversation::busy)?;
+                let turn = session
+                    .steerable_turn()
+                    .ok_or_else(crate::conversation::busy)?;
+                Some((seq, turn))
+            } else {
+                None
+            };
+            let send = (session.clone(), entry.content.clone(), managed);
             state.steering_queue = Some(queue_id.to_owned());
             send
         };
         let _queued_steer = SteerQueueGuard(self);
-        let seq = self.state.lock().unwrap().queue_ops.get(queue_id).copied();
-        if let Some(seq) = seq {
-            core.queued_transition(seq, Some(self.meter_snapshot(16, false)))
-                .await?;
-        }
-        let result = self
-            .send_now(&core, session, content, false)
-            .await
-            .map(|_| true);
-        self.settle_steering(seq, core, result, queue_id).await
-    }
-
-    async fn settle_steering(
-        &self,
-        seq: Option<i64>,
-        core: Arc<Core>,
-        result: Result<bool>,
-        queue_id: &str,
-    ) -> Result<()> {
-        if let Some(seq) = seq
-            && core
-                .settle_native(seq, &result, false, None, None, None)
+        let result = if let Some((seq, turn)) = managed {
+            let expected = core
+                .queued_transition(seq, Some(self.meter_snapshot(16, false)))
+                .await?
+                .ok_or_else(crate::conversation::busy)?;
+            self.steer_once(seq, expected, session, turn, content, true)
                 .await
-                .is_err()
-        {
-            core.home.log("Steer receipt requires reconciliation");
-        }
-        if let Err(error) = result {
+        } else {
+            self.send_now(&core, session, content, false).await
+        };
+        let unknown = result
+            .as_ref()
+            .is_err_and(|e| e.code == ErrorCode::DeliveryUnknown);
+        if result.is_ok() || unknown {
             let mut state = self.state.lock().unwrap();
-            if state.managed && error.code == ErrorCode::DeliveryUnknown {
-                state.queue_held = true;
-                state.queue_stopped = false;
+            state.remove_queued(&core, queue_id);
+            if unknown && state.managed {
+                state.queue_held = !state.queue.is_empty();
             }
-            return Err(error);
         }
-        self.state.lock().unwrap().remove_queued(&core, queue_id);
-        Ok(())
+        result
     }
 }

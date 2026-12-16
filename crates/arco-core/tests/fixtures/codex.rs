@@ -17,6 +17,11 @@ const THREAD_ID: &str = "codex:01a07c95-7d45-7983-a759-ad414c92947e";
 
 pub async fn exercise() {
     manager().await;
+    exercise_thread(false).await;
+    exercise_thread(true).await;
+}
+
+async fn exercise_thread(managed: bool) {
     let temp = tempfile::tempdir().unwrap();
     let mut spec = SpawnSpec::new(env::current_exe().unwrap());
     spec.env.insert(
@@ -55,7 +60,49 @@ pub async fn exercise() {
     let thread = json!({"threadId": THREAD_ID});
     let opened = verify_rollback_errors(&mut client, &mut observer, &thread).await;
 
-    exercise_steering(&mut client, &mut observer, &thread).await;
+    if managed {
+        client
+            .call(
+                "conversations.setBudget",
+                json!({"threadId":THREAD_ID,"limit":10000000,"reset":false}),
+            )
+            .await;
+    }
+    exercise_steering(&mut client, &mut observer, &thread, managed).await;
+
+    if managed {
+        exercise_lost_steer_reply(&mut client, &thread).await;
+        drop((client, observer));
+        stop.send(()).unwrap();
+        serving.await.unwrap().unwrap();
+        let db =
+            rusqlite::Connection::open(temp.path().join(".arco/conversations.sqlite3")).unwrap();
+        let count = |sql| db.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap();
+        assert_eq!(
+            count(
+                "SELECT count(*) FROM operation WHERE phase='settled' AND estimate=0 AND reserved=0"
+            ),
+            2
+        );
+        assert_eq!(
+            count("SELECT count(*) FROM awaiting JOIN turn_binding USING(seq) WHERE turn='turn-3'"),
+            0
+        );
+        assert_eq!(
+            count("SELECT count(*) FROM custody JOIN operation USING(seq) WHERE phase='unknown'"),
+            1
+        );
+        assert_eq!(
+            count("SELECT count(*) FROM custody JOIN operation USING(seq) WHERE phase='settled'"),
+            0
+        );
+        assert_eq!(
+            count("SELECT count(*) FROM attribution WHERE turn='turn-3'"),
+            1
+        );
+        println!("Managed Codex steering and single turn attribution passed");
+        return;
+    }
 
     let rolled_back = rollback_live_turn(&mut client, &thread, &opened).await;
     verify_rollback_resync(&mut client, &mut observer, thread, &opened, &rolled_back).await;
@@ -65,6 +112,29 @@ pub async fn exercise() {
 
     check_stale_rollout(&temp, registry).await;
     println!("Codex rollback WebSocket fixture passed");
+}
+
+async fn exercise_lost_steer_reply(client: &mut Client, thread: &Value) {
+    for (id, text) in [
+        ("hold-again", "Hold queue fixture turn"),
+        ("lost", "Lose steer reply"),
+    ] {
+        client
+            .call(
+                "threads.send",
+                json!({
+                    "threadId": THREAD_ID, "clientMessageId": id, "mode":"queue",
+                    "content":[{"type":"text","text":text}]
+                }),
+            )
+            .await;
+    }
+    let pending = client.call("threads.open", thread.clone()).await;
+    let request = json!({"threadId":THREAD_ID, "queueId":pending["queue"][0]["id"]});
+    let lost = client.request("threads.steerQueued", request).await;
+    assert_eq!(lost["error"]["code"], "delivery_unknown", "{lost}");
+    let snapshot = client.call("threads.open", thread.clone()).await;
+    assert_eq!(snapshot["queue"], json!([]));
 }
 
 async fn verify_rollback_errors(
@@ -115,8 +185,13 @@ async fn verify_rollback_errors(
     opened
 }
 
-async fn exercise_steering(client: &mut Client, observer: &mut Client, thread: &Value) {
-    let send = |text: &str, mode: &str| json!({"threadId": THREAD_ID, "mode": mode, "content": [{"type":"text","text":text}]});
+async fn exercise_steering(
+    client: &mut Client,
+    observer: &mut Client,
+    thread: &Value,
+    managed: bool,
+) {
+    let send = |text: &str, mode: &str| json!({"threadId": THREAD_ID, "clientMessageId":text.replace(' ', "-"), "mode": mode, "content": [{"type":"text","text":text}]});
     client
         .call("threads.send", send("Hold queue fixture turn", "queue"))
         .await;
@@ -143,6 +218,26 @@ async fn exercise_steering(client: &mut Client, observer: &mut Client, thread: &
             .all(|item| item["content"][0]["text"] != "Reject queued steering")
     );
     client.call("threads.cancelQueued", request).await;
+    if managed {
+        client
+            .call("threads.send", send("Update current turn", "queue"))
+            .await;
+        let queued = client.call("threads.open", thread.clone()).await;
+        let request = json!({"threadId": THREAD_ID, "queueId": queued["queue"][0]["id"]});
+        client.call("threads.steerQueued", request.clone()).await;
+        client.call("threads.steerQueued", request).await;
+        let updated = observer.call("threads.open", thread.clone()).await;
+        assert_eq!(updated["queue"], json!([]));
+        assert_eq!(
+            updated["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|i| i["content"][0]["text"] == "Update current turn")
+                .count(),
+            1
+        );
+    }
     client
         .call("threads.send", send("Finish native queue turn", "steer"))
         .await;
@@ -410,6 +505,7 @@ pub fn fake() {
                 &saved,
                 &mut send,
             ),
+            "turn/steer" if params["input"][0]["text"] == "Lose steer reply" => return,
             "turn/steer" => {
                 let Some(reply) = steer_turn(&message, &mut active, &mut send) else {
                     continue;
@@ -504,10 +600,19 @@ fn steer_turn(
         send(json!({"id": message["id"], "error": {"code": -32602, "message": "Steer rejected"}}));
         return None;
     }
+    let update = params["input"][0]["text"] == "Update current turn";
+    let item_id = if update {
+        "update-in-fixture"
+    } else {
+        "steered-in-fixture"
+    };
     send(
         json!({"method":"item/completed","params":{"threadId":NATIVE_ID,"turnId":turn,
-                    "item":{"type":"userMessage","id":"steered-in-fixture","content":params["input"]}}}),
+                    "item":{"type":"userMessage","id":item_id,"content":params["input"]}}}),
     );
+    if update {
+        return Some(json!({"turnId":turn}));
+    }
     send(
         json!({"method":"turn/completed","params":{"threadId":NATIVE_ID,"turn":{"id":turn,"status":"completed"}}}),
     );

@@ -276,6 +276,67 @@ impl Core {
         Ok(())
     }
 
+    /// A steer has its own receipt but shares the original turn's usage.
+    /// Never let it compete with that turn for the next meter reading.
+    pub(crate) async fn settle_steer(
+        self: &Arc<Self>,
+        seq: i64,
+        turn: String,
+        failure: Option<ErrorCode>,
+        queued: bool,
+    ) -> Result<()> {
+        let phase = match failure {
+            None => "settled",
+            Some(ErrorCode::DeliveryUnknown) => "unknown",
+            Some(_) if queued => "queued",
+            Some(_) => "rejected",
+        };
+        let mut repair = SettlementRepair {
+            core: self.clone(),
+            seq,
+            phase: if phase == "settled" { "unknown" } else { phase },
+            armed: true,
+        };
+        self.ledger(move |db| {
+            let result = retry_record(db, |db| {
+                let tx = db
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(internal)?;
+                let changed = tx
+                    .execute(
+                        "UPDATE operation SET phase=?1,
+                       estimate=CASE WHEN ?1='queued' THEN estimate ELSE 0 END,
+                       reserved=CASE WHEN ?1='queued' THEN reserved ELSE 0 END
+                     WHERE seq=?2 AND phase='dispatching'",
+                        params![phase, seq],
+                    )
+                    .map_err(internal)?;
+                if changed != 1 {
+                    return Err(busy());
+                }
+                if phase != "queued" {
+                    tx.execute("DELETE FROM awaiting WHERE seq=?", [seq])
+                        .map_err(internal)?;
+                }
+                if matches!(phase, "settled" | "unknown") {
+                    tx.execute("INSERT INTO turn_binding VALUES(?,?)", params![seq, turn])
+                        .map_err(internal)?;
+                }
+                if matches!(phase, "settled" | "rejected") {
+                    tx.execute("DELETE FROM custody WHERE seq=?", [seq])
+                        .map_err(internal)?;
+                    tx.execute("DELETE FROM evidence WHERE seq=?", [seq])
+                        .map_err(internal)?;
+                }
+                tx.commit().map_err(internal)
+            });
+            repair.armed = result.is_err();
+            drop(repair);
+            result
+        })
+        .await
+    }
+
     pub(crate) async fn settle_native(
         self: &Arc<Self>,
         seq: i64,

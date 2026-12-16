@@ -51,10 +51,12 @@ impl Conversation {
             return;
         }
         let queue = std::mem::take(&mut self.product.queue);
-        let can_steer = self.product.thread.is_some()
-            && self
-                .composer_agent()
-                .is_some_and(|a| a.capabilities.mid_turn_input);
+        let can_steer = self.can_steer()
+            && !self
+                .timeline
+                .requests
+                .values()
+                .any(|r| r.resolution.is_none());
         let theme = ui.theme();
         // Use the same column as the editor, including in split and wide conversations.
         ui.column()
@@ -94,6 +96,10 @@ impl Conversation {
             matches!(pending, Pending::EditQueue {thread, queue_id, ..}
                 if thread == &self.selected && queue_id == &message.id)
         });
+        let steering = self.product.pending.values().any(|pending| {
+            matches!(pending, Pending::Action { method: "threads.steerQueued", params, .. }
+                if params["threadId"] == self.selected && params["queueId"] == message.id)
+        });
         let theme = ui.theme();
         let compact = ui.available_width() < 480. * theme.text_scale;
         ui.row()
@@ -104,7 +110,15 @@ impl Conversation {
             .gap(8)
             .items_center()
             .children(|ui| {
-                let label = assets::t("composer.queued");
+                let label = if steering {
+                    if assets::language(&self.product.prefs).starts_with("zh") {
+                        "引导中…"
+                    } else {
+                        "Steering…"
+                    }
+                } else {
+                    assets::t("composer.queued")
+                };
                 let icon = assets::icon_color_at(ui, "layers", false, theme.muted_foreground, 15.);
                 ui.image(&icon).size(15, 15).aria_label(label);
                 if !compact {
@@ -129,7 +143,7 @@ impl Conversation {
                 ui.row()
                     .gap(2)
                     .items_center()
-                    .disabled(editing)
+                    .disabled(editing || steering)
                     .children(|ui| {
                         self.queue_actions(ui, message, can_steer, compact);
                     });

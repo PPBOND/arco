@@ -57,6 +57,17 @@ impl Thread {
         let Some((seq, expected)) = receipt else {
             return self.dispatch_content(content, mode, attempt).await;
         };
+        if matches!(mode, Some(ThreadSendMode::Steer))
+            && let Some((session, turn)) = self.managed_steer_target(&content)
+        {
+            let result = self
+                .steer_once(seq, expected, session, turn, content, false)
+                .await;
+            if result.is_ok() {
+                self.state.lock().unwrap().record_send(attempt);
+            }
+            return result.map(|_| true);
+        }
         let trace = Arc::new(arco_agent_api::SubmissionTrace::default());
         let _ = trace.target.set(expected);
         let (result, rx) = self
@@ -200,14 +211,16 @@ impl Thread {
                 && state.session.as_ref().is_some_and(|session| {
                     active && steer && session.can_send_during_turn(&content, awaiting_input)
                 });
-            let jump_queue =
-                !state.managed && can_steer && matches!(mode, Some(ThreadSendMode::Steer));
+            let jump_queue = can_steer && matches!(mode, Some(ThreadSendMode::Steer));
             let behind_queue = !state.queue.is_empty() && !jump_queue;
             if state.session.is_some() && active && (behind_queue || !can_steer) {
                 state.enqueue(&core, content, attempt)?;
                 if state.managed && matches!(mode, Some(ThreadSendMode::Steer)) {
-                    let notice = state.notice_with_level(NoticeLevel::Info,
-                        "Queued for the next turn. Managed conversations cannot steer a running turn.".into());
+                    let notice = state.notice_with_level(
+                        NoticeLevel::Info,
+                        "Queued for the next turn. The current turn cannot accept input right now."
+                            .into(),
+                    );
                     state.emit(&core, notice);
                 }
                 return Ok(true);
@@ -230,6 +243,48 @@ impl Thread {
         Ok(true)
     }
 
+    fn managed_steer_target(&self, content: &[ContentBlock]) -> Option<(Arc<dyn Session>, String)> {
+        let state = self.state.lock().unwrap();
+        let session = state.session.as_ref()?;
+        if !state.active()
+            || !state.pending.is_empty()
+            || !session.can_send_during_turn(content, false)
+        {
+            return None;
+        }
+        Some((session.clone(), session.steerable_turn()?))
+    }
+
+    pub(super) async fn steer_once(
+        &self,
+        seq: i64,
+        expected: arco_agent_api::WriteTarget,
+        session: Arc<dyn Session>,
+        turn: String,
+        content: Vec<ContentBlock>,
+        queued: bool,
+    ) -> Result<()> {
+        let core = self.core();
+        let trace = Arc::new(arco_agent_api::SubmissionTrace::default());
+        let agent = expected.agent.clone();
+        let _ = trace.target.set(expected);
+        let result = arco_agent_api::SUBMISSION_TRACE
+            .scope(trace, async {
+                self.verify_destination(&core, session.as_ref())?;
+                core.submit_once(&core.registry(), &agent, || session.steer(&turn, content))
+                    .await
+            })
+            .await;
+        if core
+            .settle_steer(seq, turn, result.as_ref().err().map(|e| e.code), queued)
+            .await
+            .is_err()
+        {
+            core.home.log("Steer receipt requires reconciliation");
+        }
+        result
+    }
+
     pub(super) async fn send_now(
         &self,
         core: &Core,
@@ -237,7 +292,12 @@ impl Thread {
         content: Vec<ContentBlock>,
         takeover: bool,
     ) -> Result<()> {
-        arco_agent_api::verify_reviewed_access(session.as_ref())?;
+        self.verify_destination(core, session.as_ref())?;
+        self.dispatch_turn(takeover, core, session, content).await
+    }
+
+    fn verify_destination(&self, core: &Core, session: &dyn Session) -> Result<()> {
+        arco_agent_api::verify_reviewed_access(session)?;
         if let Ok(Some(expected)) =
             arco_agent_api::SUBMISSION_TRACE.try_with(|t| t.target.get().cloned())
         {
@@ -253,9 +313,9 @@ impl Thread {
                     "The provider or account changed. Review the destination again.",
                 ));
             }
-            expected.verify(session.as_ref())?;
+            expected.verify(session)?;
         }
-        self.dispatch_turn(takeover, core, session, content).await
+        Ok(())
     }
 
     async fn dispatch_turn(

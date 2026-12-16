@@ -529,6 +529,13 @@ pub trait Session: Send + Sync + 'static {
     fn can_send_during_turn(&self, _content: &[ContentBlock], awaiting_input: bool) -> bool {
         !awaiting_input
     }
+    /// Managed steering must pin an existing provider turn and never start a new one.
+    fn steerable_turn(&self) -> Option<String> {
+        None
+    }
+    async fn steer(&self, _turn: &str, _content: Vec<ContentBlock>) -> Result<()> {
+        Err(AgentError::new(ErrorCode::Busy, "Cannot steer this turn"))
+    }
     async fn send(&self, content: Vec<ContentBlock>) -> Result<()>;
     async fn interrupt(&self) -> Result<()>;
     async fn set_option(&self, option_id: &str, value: &str) -> Result<Vec<ConfigOption>>;

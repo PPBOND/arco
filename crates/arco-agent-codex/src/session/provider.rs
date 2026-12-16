@@ -59,6 +59,33 @@ impl Session for Live {
         !awaiting_input && !self.state.lock().unwrap().recovery.uncertain()
     }
 
+    fn steerable_turn(&self) -> Option<String> {
+        let state = self.state.lock().unwrap();
+        if state.closed
+            || state.cancelling
+            || state.recovery.uncertain()
+            || !state.pending.is_empty()
+        {
+            return None;
+        }
+        state.active.clone()
+    }
+
+    async fn steer(&self, turn: &str, content: Vec<ContentBlock>) -> Result<()> {
+        arco_agent_api::preparing_prompt();
+        let content = mapping::without_file_hints(content);
+        let input = mapping::input(content.clone())?;
+        let _operation = self.operations.lock().await;
+        arco_agent_api::claim_prompt(self)?;
+        if self.steerable_turn().as_deref() != Some(turn) {
+            return Err(AgentError::new(
+                ErrorCode::Busy,
+                "The Codex turn changed or is waiting for input",
+            ));
+        }
+        self.steer_turn(turn, content, input).await
+    }
+
     async fn send(&self, content: Vec<ContentBlock>) -> Result<()> {
         arco_agent_api::preparing_prompt();
         let content = mapping::without_file_hints(content);
@@ -270,43 +297,47 @@ impl Live {
                     "Managed input requires a new Codex turn",
                 ));
             }
-            let local_user = {
-                let mut state = self.state.lock().unwrap();
-                check_open(&state)?;
-                Self::reserve_local_user(&mut state, content, Some(&turn))?
-            };
-            let local_user_id = local_user.id.clone();
-            let live = self.app.live(&self.id).map(|live| Arc::downgrade(&live));
-            arco_agent_api::writing_prompt(Some(&turn));
-            if let Err(error) = self
-                .app
-                .call_ordered(
-                    "turn/steer",
-                    json!({
-                        "threadId": self.id, "expectedTurnId": turn, "input": input,
-                    }),
-                    move |reply| {
-                        if let (Ok(_), Some(live)) = (reply, live.and_then(|live| live.upgrade())) {
-                            let state = live.state.lock().unwrap();
-                            if !state.closed && state.pending_users.contains(&local_user.id) {
-                                live.emit(SessionEvent::Item(local_user));
-                            }
-                        }
-                    },
-                )
-                .await
-            {
-                self.state
-                    .lock()
-                    .unwrap()
-                    .pending_users
-                    .retain(|id| *id != local_user_id);
-                return Err(error);
-            }
-            Ok(())
+            self.steer_turn(&turn, content, input).await
         } else {
             self.start_turn(content, input, json!({}), None, false)
                 .await
         }
+    }
+
+    async fn steer_turn(&self, turn: &str, content: Vec<ContentBlock>, input: Value) -> Result<()> {
+        let local_user = {
+            let mut state = self.state.lock().unwrap();
+            check_open(&state)?;
+            Self::reserve_local_user(&mut state, content, Some(turn))?
+        };
+        let local_user_id = local_user.id.clone();
+        let live = self.app.live(&self.id).map(|live| Arc::downgrade(&live));
+        arco_agent_api::writing_prompt(Some(turn));
+        if let Err(error) = self
+            .app
+            .call_ordered(
+                "turn/steer",
+                json!({
+                    "threadId": self.id, "expectedTurnId": turn, "input": input,
+                }),
+                move |reply| {
+                    if let (Ok(_), Some(live)) = (reply, live.and_then(|live| live.upgrade())) {
+                        let state = live.state.lock().unwrap();
+                        if !state.closed && state.pending_users.contains(&local_user.id) {
+                            live.emit(SessionEvent::Item(local_user));
+                        }
+                    }
+                },
+            )
+            .await
+        {
+            self.state
+                .lock()
+                .unwrap()
+                .pending_users
+                .retain(|id| *id != local_user_id);
+            return Err(error);
+        }
+        Ok(())
     }
 }

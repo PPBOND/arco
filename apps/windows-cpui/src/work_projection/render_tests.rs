@@ -291,11 +291,17 @@ fn queued_messages_and_expanded_commands_fit_the_conversation_column() {
             d.click(Role::Button, button);
             let mut sent = false;
             while let Ok(command) = recorded.try_recv() {
-                if let crate::backend::Command::Rpc(_, name, params) = command
+                if let crate::backend::Command::Rpc(request, name, params) = command
                     && name == method
                 {
                     assert_eq!(params["queueId"], "queue-one");
                     assert_eq!(params["threadId"], d.app.0.selected);
+                    if method == "threads.steerQueued" {
+                        d.frame();
+                        assert!(d.node(Role::Button, "引导").is_disabled());
+                        d.app.0.reject_reply(request, "busy".into(), "busy".into());
+                        d.frame();
+                    }
                     sent = true;
                 }
             }
@@ -314,6 +320,7 @@ impl App for Pane {
 fn queued_fixture(dark: bool, width: f32, commands: &[&str]) -> crate::Conversation {
     use arco_proto::ToolContent;
     let mut app = crate::render_tests::conversation_fixture();
+    app.product.thread.as_mut().unwrap().status = arco_proto::ThreadStatus::Running;
     app.timeline = Default::default();
     app.snapshot_ready = true;
     app.product.connected = true;
