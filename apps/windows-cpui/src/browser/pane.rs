@@ -112,7 +112,9 @@ impl Conversation {
         };
         let area = b.viewport.take().filter(|r| r.w > 1. && r.h > 1.);
 
-        let Some(area) = area.filter(|_| open && !ui.has_overlay()) else {
+        // Hiding a WebView fires visibilitychange. A menu in the chat pane
+        // must not suspend and restore the page beside it.
+        let Some(area) = area.filter(|rect| open && !ui.overlay_covers(*rect)) else {
             tab.sync_control(ui, open);
             tab.hide();
             if open && area.is_none() {
@@ -149,6 +151,69 @@ mod tests {
         fn ui(&mut self, ui: &mut Ui<'_>) {
             self.0.render(ui);
         }
+    }
+    #[test]
+    #[ignore = "requires Windows WebView2"]
+    fn composer_focus_and_menus_keep_the_page_visible() {
+        use std::sync::atomic::Ordering;
+        crate::browser::test_view::with_view(|view, epoch| {
+            let mut app = crate::render_tests::conversation_fixture();
+            let mut browser = Browser::new(true);
+            browser.tabs.push(Tab {
+                view: Some(view),
+                ..Default::default()
+            });
+            app.browser = Some(Box::new(browser));
+            let mut d = Driver::with_size(Fixture(app), 1460., 820.);
+            for _ in 0..4 {
+                d.frame();
+            }
+            let initial = epoch.load(Ordering::Acquire);
+            let evaluate = |d: &Driver<Fixture>, script: &str| {
+                let view = d.app.0.browser.as_ref().unwrap().tabs[0]
+                    .view
+                    .as_ref()
+                    .unwrap();
+                let (tx, rx) = std::sync::mpsc::channel();
+                view.evaluate_script_with_callback(script, move |value| {
+                    let _ = tx.send(value);
+                })
+                .unwrap();
+                let mut result = None;
+                crate::browser::test_view::pump(|| {
+                    result = rx.try_recv().ok();
+                    result.is_some()
+                });
+                result.unwrap()
+            };
+            evaluate(
+                &d,
+                "document.body.style.height='6000px'; scrollTo(0,900); window.kept=42",
+            );
+            let assert_visible = |d: &Driver<Fixture>| {
+                let tab = &d.app.0.browser.as_ref().unwrap().tabs[0];
+                assert!(!tab.hidden);
+                assert!(tab.pending.is_none());
+                assert_eq!(epoch.load(Ordering::Acquire), initial);
+            };
+            for _ in 0..3 {
+                d.click(Role::MultilineTextInput, assets::t("native.messageLabel"));
+                d.frame();
+                assert_visible(&d);
+                d.click(Role::Button, assets::t("composer.add"));
+                d.frame();
+                assert!(d.nodes().iter().any(|(_, n)| n.role() == Role::MenuItem));
+                assert_visible(&d);
+                d.key(cpui::Key::Escape);
+                d.frame();
+                assert_visible(&d);
+            }
+            assert_eq!(
+                evaluate(&d, "window.kept === 42 && scrollY === 900"),
+                "true"
+            );
+            assert_visible(&d);
+        });
     }
     #[test]
     fn browser_splits_the_chat_and_toggling_keeps_tabs() {

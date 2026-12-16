@@ -3,7 +3,7 @@
 Arco uses [CPUI v0.3.0](https://github.com/DEEIX-AI/cpui/releases/tag/v0.3.0), commit
 `6987c46fff839ce23111bcb3754d167e0b4d6978`. Prepare it with
 `node apps/windows-cpui/prepare-sdk.mjs`. The patched Git tree is
-`f56803a0d1944517d689fca58d9e8431f717e2eb`.
+`2ae886be2e58de85cad312dc16d39bf2aa8d71ca`.
 
 1. `upstream-0.3.patch` applies [anchored overlays and scroll limits](https://github.com/DEEIX-AI/cpui/commit/638eed7) and [unchanged Windows frames](https://github.com/DEEIX-AI/cpui/commit/6139787) from upstream, excluding changelog changes. The release already contains [allocation and icon optimizations](https://github.com/DEEIX-AI/cpui/commit/2f02506) and [DPI handling](https://github.com/DEEIX-AI/cpui/commit/28ac22a).
 2. `arco-0.3.patch` carries Arco's document selection, rich text, native window and taskbar behavior, GIF and audio support, controls, wheel onset and diagnostics. Windows application wakes use the frame clock. The watchdog falls back to a timer after repeated near-instant compositor ticks. Occlusion, minimization and visibility are tracked separately.
@@ -14,6 +14,7 @@ Arco uses [CPUI v0.3.0](https://github.com/DEEIX-AI/cpui/releases/tag/v0.3.0), c
 6. `reference-0.3.patch` draws a leading icon and a hover-sensitive underline on a web reference without adding characters to the selection.
 7. `image-paste-0.3.patch` adds opt-in clipboard image handling before text edits, Windows Explorer file lists and bounded bitmap thumbnails.
 8. `format-0.3.patch` aligns the patched code with the workspace rustfmt check.
+9. `overlay-bounds-0.3.patch` lets a native child stay visible under unrelated menus while yielding to overlapping panels and modal dialogs.
 
 The remaining 0.1.4 patches are historical inputs for earlier Arco checkouts.
 The 0.3.0 preparation script preserves a recognized 0.1.4 checkout for rollback.

@@ -1,0 +1,37 @@
+diff --git a/crates/cpui/src/context.rs b/crates/cpui/src/context.rs
+--- a/crates/cpui/src/context.rs
++++ b/crates/cpui/src/context.rs
+@@ -2037,5 +2037,16 @@
+     }
+ 
++    /// Test the same completed layout used for native child placement.
++    pub(crate) fn overlay_hits(&self, area: Rect) -> bool {
++        self.hits.iter().any(|hit| {
++            if hit.layer == 0 {
++                return false;
++            }
++            let overlap = area.intersect(hit.rect);
++            overlap.w > 0.0 && overlap.h > 0.0
++        })
++    }
++
+     /// Full rect after the previous layout.
+     pub(crate) fn full_rect_of(&self, id: Id) -> Option<Rect> {
+         self.rects.get(&id).map(|&(_, full)| full)
+diff --git a/crates/cpui/src/ui.rs b/crates/cpui/src/ui.rs
+--- a/crates/cpui/src/ui.rs
++++ b/crates/cpui/src/ui.rs
+@@ -305,5 +305,13 @@
+     }
+ 
++    /// Whether a native child must yield to a modal or an overlapping popup.
++    pub fn overlay_covers(&self, area: Rect) -> bool {
++        !self.ctx.dialogs.is_empty()
++            || self.ctx.file_dialog.is_some()
++            || ((!self.ctx.menus.is_empty() || !self.ctx.popups.is_empty())
++                && self.ctx.overlay_hits(area))
++    }
++
+     /// Takes one matching key transition; repeated presses are reported explicitly.
+     pub fn take_key_event(&mut self, shortcut: Shortcut, pressed: bool) -> Option<bool> {
+         let at = self
