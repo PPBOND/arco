@@ -218,10 +218,9 @@ pub(crate) struct Selection {
     pub target: arco_proto::conversation::Target,
     pub preview: Option<(Value, arco_proto::conversation::Preview)>,
     pub approved: bool,
-    pub allow_access: bool,
-    pub allow_transfer: bool,
-    pub approved_sources: Vec<String>,
-    pub review_opened: bool,
+    pub notice_shown: bool,
+    pub send_generation: Option<u64>,
+    details: bool,
     pub history_pages: u8,
     pub undo: bool,
     excerpt_page: usize,
@@ -240,10 +239,9 @@ impl Selection {
             target,
             preview: None,
             approved: false,
-            allow_access: false,
-            allow_transfer: false,
-            approved_sources: Vec::new(),
-            review_opened: false,
+            notice_shown: false,
+            send_generation: None,
+            details: false,
             history_pages: 0,
             undo: false,
             excerpt_page: 0,
@@ -255,12 +253,11 @@ impl Selection {
 }
 
 impl Selection {
-    fn dismiss_review(&mut self) {
+    pub(crate) fn dismiss_review(&mut self) {
         self.preview = None;
-        self.review_opened = false;
-        self.allow_access = false;
-        self.allow_transfer = false;
-        self.approved_sources.clear();
+        self.details = false;
+        self.send_generation = None;
+        self.notice_shown = false;
         self.excerpt_page = 0;
         self.approved = false;
     }

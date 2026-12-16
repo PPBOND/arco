@@ -357,6 +357,13 @@ fn earlier_handoff_reloads_only_on_request_and_never_sends_the_user_body() {
             <= 7
     );
     save(&mut d, "long-handoff");
+    assert!(
+        !d.nodes()
+            .iter()
+            .any(|(_, node)| node.role() == Role::Dialog)
+    );
+    d.click(Role::Button, "详情");
+    settle(&mut d);
     d.click(Role::Button, "交接片段 · 下一页");
     settle(&mut d);
     assert!(
@@ -391,14 +398,14 @@ fn selected_target_keeps_the_editor_clean_and_cancellation_restores_the_menu() {
         settle(&mut d);
         save(&mut d, &format!("composer-selected-{width}"));
         assert!(!has(&d, Role::Button, "交接设置"));
-        assert!(has(&d, Role::Button, "取消切换"));
+        assert!(has(&d, Role::Button, "撤销"));
         d.click(Role::Button, "Opus");
         settle(&mut d);
         assert!(has(&d, Role::Button, "撤销 @ 选择"));
         save(&mut d, &format!("composer-change-{width}"));
         d.key(Key::Escape);
         settle(&mut d);
-        d.click(Role::Button, "取消切换");
+        d.click(Role::Button, "撤销");
         settle(&mut d);
         assert!(!d.app.0.product.continuity.routes.contains_key(&id));
         assert_eq!(d.app.0.drafts[&id], "");

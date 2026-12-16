@@ -134,11 +134,12 @@ impl Conversation {
         if let Some(selection) = self.product.continuity.routes.get_mut(&thread)
             && json!(selection.target) == params["target"]
         {
-            selection.allow_access = false;
-            selection.allow_transfer = false;
-            selection.approved_sources.clear();
-            selection.review_opened = false;
+            let send = selection.send_generation == Some(self.generation);
+            selection.dismiss_review();
             selection.preview = serde_json::from_value(value).ok().map(|v| (params, v));
+            if send {
+                self.finish_switch_preview(&thread);
+            }
         }
     }
 

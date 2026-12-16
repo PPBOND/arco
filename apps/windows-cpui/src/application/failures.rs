@@ -64,6 +64,19 @@ impl Conversation {
             }
             Pending::Option(change) => self.option_failure(change, id, &code, message),
             Pending::Action {
+                method: "threads.steerQueued",
+                ..
+            } if assets::language(&self.product.prefs).starts_with("zh") => {
+                self.show_failure(match code.as_str() {
+                    "delivery_unknown" => {
+                        "引导送达情况未知，请先核对会话记录，避免重复发送。".into()
+                    }
+                    "unauthorized" => "只能引导本设备排队的消息。".into(),
+                    "busy" => "当前轮次暂时无法接收引导，消息仍在队列中。".into(),
+                    _ => format!("引导失败，{message}"),
+                });
+            }
+            Pending::Action {
                 method, mut params, ..
             } if code == "background_work"
                 && matches!(method, "threads.detach" | "app.installUpdate") =>
@@ -380,11 +393,7 @@ impl Conversation {
         if method == "conversations.submit"
             && let Some(s) = self.product.continuity.routes.get_mut(&thread)
         {
-            s.preview = None;
-            s.allow_access = false;
-            s.allow_transfer = false;
-            s.approved_sources.clear();
-            s.approved = false;
+            s.dismiss_review();
         }
         self.mark_draft(&thread);
         if method == "conversations.submit" && message == "Review refreshed context before sending"

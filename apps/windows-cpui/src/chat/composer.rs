@@ -69,6 +69,7 @@ impl Conversation {
         let destination = self.product.continuity.routes.get(&selected);
         let switching = destination.is_some();
         let can_cancel = switching
+            && (selected.is_empty() || destination.is_some_and(|route| route.preview.is_some()))
             && !self.product.pending_sends.contains(&selected)
             && !self
                 .product

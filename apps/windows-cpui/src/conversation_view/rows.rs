@@ -1,5 +1,32 @@
 use super::*;
 
+fn handoff_marker(ui: &mut Ui<'_>, inset: f32, agent: &str, name: &str, zh: bool) {
+    let theme = ui.theme();
+    let icon = assets::icon_color_at(ui, agent, true, theme.foreground, 14.);
+    let line = |ui: &mut Ui<'_>| {
+        ui.column().w_fill().h(1).bg(theme.border).children(|_| {});
+    };
+    ui.row()
+        .w_fill()
+        .px(inset)
+        .py(14)
+        .items_center()
+        .gap(10)
+        .children(|ui| {
+            line(ui);
+            ui.image(&icon).size(14, 14);
+            ui.text(if zh {
+                format!("{name} 已接手")
+            } else {
+                format!("{name} took over")
+            })
+            .text_size(12.)
+            .muted()
+            .truncate();
+            line(ui);
+        });
+}
+
 fn thread_directory<'a>(
     thread: &'a Option<arco_proto::ThreadSummary>,
     fallback: &'a str,
@@ -122,7 +149,23 @@ impl RowPainter<'_> {
             })
             .show(|ui, i| {
                 if i < history_rows {
-                    previous |= past.paint(ui, history_rows - 1 - i, inset, zh);
+                    let index = history_rows - 1 - i;
+                    if index == 0 && !past.rows.is_empty() {
+                        let agent = self.view.group.split(':').next().unwrap_or_default();
+                        let name = self
+                            .view
+                            .tools
+                            .agents
+                            .iter()
+                            .find(|a| a.id == agent)
+                            .map_or(agent, |a| a.name.as_str());
+                        ui.column().w_fill().children(|ui| {
+                            previous |= past.paint(ui, index, inset, zh);
+                            handoff_marker(ui, inset, agent, name, zh);
+                        });
+                    } else {
+                        previous |= past.paint(ui, index, inset, zh);
+                    }
                     return;
                 }
                 if i < more {

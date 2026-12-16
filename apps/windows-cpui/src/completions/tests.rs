@@ -2,7 +2,7 @@ use super::*;
 use crate::application::SuggestionsRequest;
 #[cfg(windows)]
 #[test]
-fn cross_tool_preview_requires_both_consents_and_preserves_the_body() {
+fn cross_tool_preview_shows_extra_accounts_inline_and_preserves_the_body() {
     use cpui::{App, accesskit::Role};
     struct Page(Conversation);
     impl App for Page {
@@ -22,20 +22,89 @@ fn cross_tool_preview_requires_both_consents_and_preserves_the_body() {
     for _ in 0..4 {
         driver.frame();
     }
+    crate::render_tests::save(&driver.r, "switch-inline");
+    assert!(!driver.nodes().iter().any(|(_, n)| n.role() == Role::Dialog));
+    assert!(driver.nodes().iter().any(|(_, n)| {
+        n.label()
+            .or(n.value())
+            .is_some_and(|v| v.contains("ACP · Work"))
+    }));
+    driver.click(Role::Button, "Details");
+    driver.frame();
     verify_preview(&driver);
-    driver.frame();
-    assert!(driver.node(Role::Button, "Approve and send").is_disabled());
-    driver.click(Role::CheckBox, "Approve target permissions");
-    assert!(driver.node(Role::Button, "Approve and send").is_disabled());
-    driver.click(Role::CheckBox, "Allow context transfer");
-    driver.frame();
-    assert!(driver.node(Role::Button, "Approve and send").is_disabled());
-    driver.click(Role::CheckBox, "Include · ACP · Work");
-    driver.click(Role::CheckBox, "Allow context transfer");
+    driver.click(Role::Button, "Less");
     driver.frame();
     assert!(!driver.node(Role::Button, "Approve and send").is_disabled());
     driver.click(Role::Button, "Approve and send");
     verify_submission(&driver.app.0, body, &handoff);
+}
+
+#[cfg(windows)]
+#[test]
+fn ordinary_switch_sends_once_only_for_the_original_visible_draft() {
+    use crate::application::Pending;
+    for case in [
+        "normal",
+        "edited",
+        "reopened",
+        "elevated",
+        "extra-account",
+        "unknown",
+        "stale",
+    ] {
+        let mut app = crate::render_tests::conversation_fixture();
+        let (backend, _commands) = crate::backend::Backend::recording();
+        app.backend = Some(backend);
+        app.product.connected = true;
+        let id = app.selected.clone();
+        let target = serde_json::from_value(json!({"agentId":"claude","optionId":"model","model":"opus","label":"Opus","account":"Work","version":"fixture"})).unwrap();
+        let mut route = Selection::new(target, 0, String::new());
+        route.notice_shown = case != "stale";
+        app.product.continuity.routes.insert(id.clone(), route);
+        app.drafts.insert(id.clone(), "Continue".into());
+        app.send_draft();
+        let request = app.product.next;
+        if case == "edited" {
+            app.drafts.insert(id.clone(), "Follow up".into());
+        }
+        if case == "reopened" {
+            app.generation += 1;
+        }
+        let access = match case {
+            "elevated" => vec!["Target · permission=bypass (elevated)"],
+            "unknown" => vec!["Target permissions unknown"],
+            "extra-account" => vec!["Target · mode=default", "Earlier source · Other"],
+            _ => vec!["Target default · mode=default"],
+        };
+        app.receive_reply(
+            request,
+            json!({
+                "source":"codex · User","destination":"claude · Work","digest":"checked",
+                "text":"context", "tokens":4,"available":2000,"spent":0,"warning":false,
+                "truncated":false,"resume":false,"requiresAccess":true,"enrolls":true,
+                "access":access,"omissions":[],"sections":[]
+            }),
+        );
+        let sent = app
+            .product
+            .pending
+            .values()
+            .filter_map(|p| match p {
+                Pending::Sent {
+                    method: "conversations.submit",
+                    params,
+                    ..
+                } => Some(params),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(sent.len(), usize::from(case == "normal"), "{case}");
+        if let Some(params) = sent.first() {
+            assert_eq!(params["approval"], "checked");
+            assert_eq!(params["handoff"], "context");
+            assert_eq!(params["approvedSources"], json!([]));
+        }
+    }
 }
 
 #[cfg(windows)]

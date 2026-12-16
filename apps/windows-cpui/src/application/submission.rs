@@ -345,18 +345,79 @@ impl Conversation {
             && previous == &intent
         {
             intent["approval"] = json!(preview.digest);
-            intent["allowAccessChange"] = json!(selection.allow_access);
-            intent["allowTransfer"] = json!(selection.allow_transfer);
-            intent["approvedSources"] = json!(selection.approved_sources);
+            intent["allowAccessChange"] = json!(preview.requires_access);
+            intent["allowTransfer"] = json!(!preview.text.is_empty());
+            intent["approvedSources"] = json!(
+                preview
+                    .access
+                    .iter()
+                    .filter(|v| !preview.text.is_empty() && v.starts_with("Earlier source · "))
+                    .collect::<Vec<_>>()
+            );
             intent["handoff"] = json!(preview.text);
             intent["clientMessageId"] = json!(receipt);
             Some(("conversations.submit", intent))
         } else {
-            selection.preview = None;
+            let fresh = selection.preview.is_none()
+                && selection.notice_shown
+                && !self
+                    .product
+                    .continuity
+                    .recovered_blocks
+                    .contains_key(thread);
+            selection.dismiss_review();
+            selection.send_generation = fresh.then_some(self.generation);
             let pending = Pending::RoutePreview(thread.to_owned(), intent.clone());
             intent["clientMessageId"] = json!(receipt);
             self.rpc("conversations.preview", intent, pending);
             None
+        }
+    }
+
+    pub(super) fn finish_switch_preview(&mut self, thread: &str) {
+        if self.selected != thread || !self.can_submit_draft(thread) {
+            return;
+        }
+        let content = self.outgoing_draft(thread).content(self, thread);
+        let Some(selection) = self.product.continuity.routes.get_mut(thread) else {
+            return;
+        };
+        let Some((intent, preview)) = &selection.preview else {
+            return;
+        };
+        if intent["content"] != content || preview.warning || preview.tokens > preview.available {
+            return;
+        }
+        // The composer disclosed the selected destination and normal permissions.
+        // Additional accounts and unverified or elevated access need a visible decision.
+        if preview.requires_access {
+            let Some(account) = &selection.target.account else {
+                return;
+            };
+            if preview.destination != format!("{} · {account}", selection.target.agent_id)
+                || !preview
+                    .access
+                    .iter()
+                    .any(|v| v.starts_with("Target · ") || v.starts_with("Target default · "))
+                || preview
+                    .access
+                    .iter()
+                    .any(|v| v.starts_with("Target") && v.contains("(elevated)"))
+            {
+                return;
+            }
+        }
+        if preview
+            .access
+            .iter()
+            .any(|v| v.starts_with("Earlier source · "))
+        {
+            return;
+        }
+        selection.approved = true;
+        self.send_draft();
+        if let Some(selection) = self.product.continuity.routes.get_mut(thread) {
+            selection.approved = false;
         }
     }
     pub(super) fn restore_held_body(
