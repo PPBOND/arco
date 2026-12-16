@@ -55,16 +55,20 @@ pub(crate) fn notification_notice(method: &str, params: &Value) -> Option<ItemKi
                 .unwrap_or("Codex error")
                 .into(),
         ),
-        "hook/started" | "hook/completed" => {
+        "hook/completed" => {
             let run = &params["run"];
+            let status = run["status"].as_str().unwrap_or("completed");
+            // A configured status message describes the hook even when it emitted nothing.
+            if status == "completed"
+                && !array(&run["entries"]).iter().any(|entry| {
+                    entry["text"]
+                        .as_str()
+                        .is_some_and(|text| !text.trim().is_empty())
+                })
+            {
+                return None;
+            }
             let name = run["eventName"].as_str().unwrap_or("hook");
-            let status = run["status"]
-                .as_str()
-                .unwrap_or(if method == "hook/started" {
-                    "started"
-                } else {
-                    "completed"
-                });
             (NoticeLevel::Info, format!("Codex hook {name}: {status}"))
         }
         "model/rerouted" => {

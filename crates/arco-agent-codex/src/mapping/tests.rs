@@ -66,6 +66,32 @@ fn file_hints_stay_in_the_text() {
     );
 }
 #[test]
+fn hook_notices_require_output_or_an_exceptional_status() {
+    let mut params = json!({"run": {
+        "eventName": "preToolUse", "status": "running",
+        "statusMessage": "Checking a policy", "entries": []
+    }});
+    assert!(notification_notice("hook/started", &params).is_none());
+    params["run"]["status"] = json!("completed");
+    assert!(notification_notice("hook/completed", &params).is_none());
+    params["run"]["entries"] = json!([{"kind": "context", "text": "  \n"}]);
+    assert!(notification_notice("hook/completed", &params).is_none());
+
+    for kind in ["context", "feedback", "warning", "error", "stop"] {
+        params["run"]["entries"] = json!([{"kind": kind, "text": "Policy output"}]);
+        assert!(matches!(
+            notification_notice("hook/completed", &params),
+            Some(ItemKind::Notice { detail: Some(detail), .. }) if detail == params
+        ));
+    }
+    params["run"]["entries"] = json!([]);
+    for status in ["failed", "blocked", "stopped"] {
+        params["run"]["status"] = json!(status);
+        assert!(notification_notice("hook/completed", &params).is_some());
+    }
+}
+
+#[test]
 fn downgrades_startup_config_notices_to_info_only() {
     let level =
         |method: &str, text: &str| match notification_notice(method, &json!({ "message": text })) {

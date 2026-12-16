@@ -97,6 +97,22 @@ impl<F: FnMut(Value)> Server<F> {
             "turn/started",
             json!({"threadId": "thread-1", "turn": {"id": "turn-1"}}),
         ));
+        for (method, name, status, entries) in [
+            ("hook/started", "preToolUse", "running", json!([])),
+            ("hook/completed", "preToolUse", "completed", json!([])),
+            (
+                "hook/completed",
+                "userPromptSubmit",
+                "completed",
+                json!([{"kind":"context","text":"Review rules"}]),
+            ),
+        ] {
+            (self.send)(event(
+                method,
+                json!({"threadId":"thread-1", "turnId":"turn-1",
+                    "run":{"eventName":name,"status":status,"entries":entries}}),
+            ));
+        }
         (self.send)(event(
             "item/started",
             json!({"threadId": "thread-1", "turnId": "turn-1", "item":

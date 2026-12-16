@@ -225,10 +225,16 @@ async fn approve_command(
     events: &mut mpsc::UnboundedReceiver<SessionEvent>,
 ) {
     let mut deltas = Vec::new();
+    let mut hook_notices = Vec::new();
     let request = loop {
         match recv(events).await {
             SessionEvent::TextDelta { delta, .. } => deltas.push(delta),
             SessionEvent::Item(item) => {
+                if let ItemKind::Notice { text, .. } = &item.kind
+                    && text.starts_with("Codex hook ")
+                {
+                    hook_notices.push(text.clone());
+                }
                 if let ItemKind::AgentMessage {
                     text,
                     streaming: true,
@@ -244,6 +250,7 @@ async fn approve_command(
             _ => {}
         }
     };
+    assert_eq!(hook_notices, ["Codex hook userPromptSubmit: completed"]);
     assert_eq!(deltas, ["stream", "summary", "\n\nreasoning"]);
     assert_eq!(request.detail.as_deref(), Some("echo approved"));
     assert!(
