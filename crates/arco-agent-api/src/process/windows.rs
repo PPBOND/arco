@@ -241,11 +241,7 @@ pub(super) fn spawn(
         stdin: tokio::fs::File::from_std(File::from(OwnedHandle::from(stdin))),
         stdout: tokio::fs::File::from_std(File::from(OwnedHandle::from(stdout))),
         stderr: tokio::fs::File::from_std(File::from(OwnedHandle::from(stderr))),
-        wait: async move {
-            tokio::task::spawn_blocking(move || wait_for_exit(process))
-                .await
-                .map_err(io::Error::other)?
-        },
+        wait: wait_for_exit(process),
     })
 }
 
@@ -311,13 +307,65 @@ fn create_job() -> io::Result<OwnedHandle> {
     Ok(job)
 }
 
-fn wait_for_exit(process: OwnedHandle) -> io::Result<ExitStatus> {
-    let process = process.as_raw_handle();
-    if unsafe { WaitForSingleObject(process, INFINITE) } != WAIT_OBJECT_0 {
-        return Err(io::Error::last_os_error());
+/// One Windows thread-pool wait per handle. The callback only publishes a permit;
+/// no Tokio blocking worker is occupied for the lifetime of an idle provider.
+struct ExitWait {
+    registration: windows_sys::Win32::System::Threading::PTP_WAIT,
+    ready: Box<tokio::sync::Notify>,
+    process: OwnedHandle,
+}
+
+impl Drop for ExitWait {
+    fn drop(&mut self) {
+        use windows_sys::Win32::System::Threading::{
+            CloseThreadpoolWait, SetThreadpoolWait, WaitForThreadpoolWaitCallbacks,
+        };
+        // Disarm before joining the callback. Both its context and the watched handle
+        // remain live until this completes, including when the async task is cancelled.
+        unsafe {
+            SetThreadpoolWait(self.registration, null_mut(), null());
+            WaitForThreadpoolWaitCallbacks(self.registration, 1);
+            CloseThreadpoolWait(self.registration);
+        }
     }
+}
+
+async fn wait_for_exit(process: OwnedHandle) -> io::Result<ExitStatus> {
+    use windows_sys::Win32::System::Threading::{CreateThreadpoolWait, SetThreadpoolWait};
+    unsafe extern "system" fn wake(_: isize, context: *mut std::ffi::c_void, _: isize, _: u32) {
+        unsafe { &*context.cast::<tokio::sync::Notify>() }.notify_one();
+    }
+    let ready = Box::new(tokio::sync::Notify::new());
+    let registration = unsafe {
+        CreateThreadpoolWait(
+            Some(wake),
+            std::ptr::from_ref(&*ready).cast_mut().cast(),
+            null(),
+        )
+    };
+    if registration == 0 {
+        return tokio::task::spawn_blocking(move || {
+            if unsafe { WaitForSingleObject(process.as_raw_handle(), INFINITE) } != WAIT_OBJECT_0 {
+                return Err(io::Error::last_os_error());
+            }
+            exit_status(&process)
+        })
+        .await
+        .map_err(io::Error::other)?;
+    }
+    let wait = ExitWait {
+        registration,
+        ready,
+        process,
+    };
+    unsafe { SetThreadpoolWait(registration, wait.process.as_raw_handle(), null()) };
+    wait.ready.notified().await;
+    exit_status(&wait.process)
+}
+
+fn exit_status(process: &OwnedHandle) -> io::Result<ExitStatus> {
     let mut code = 0;
-    checked(unsafe { GetExitCodeProcess(process, &mut code) })?;
+    checked(unsafe { GetExitCodeProcess(process.as_raw_handle(), &mut code) })?;
     Ok(ExitStatus::from_raw(code))
 }
 

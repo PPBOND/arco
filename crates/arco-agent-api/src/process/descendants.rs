@@ -63,6 +63,35 @@ impl Tracker {
             if self.count == 0 {
                 return;
             }
+            // Linux exposes children per task (not per process). Walk all threads of each
+            // verified parent, including descendants retained after reparenting. Older kernels
+            // or restricted procfs mounts use the complete process-table walk below.
+            #[cfg(target_os = "linux")]
+            {
+                let mut next = 0;
+                while next < self.count {
+                    let parent = self.processes[next].unwrap();
+                    let ok = visit_children(parent.pid, |pid| {
+                        if pid == self.watchdog || self.count == CAPACITY {
+                            return;
+                        }
+                        if let Some((child, ppid)) = process(pid)
+                            && ppid == parent.pid
+                            && !self.processes[..self.count].contains(&Some(child))
+                            && process(ppid).is_some_and(|(current, _)| current == parent)
+                        {
+                            self.push(child);
+                        }
+                    });
+                    if !ok {
+                        break;
+                    }
+                    next += 1;
+                }
+                if next == self.count {
+                    return;
+                }
+            }
             loop {
                 let previous = self.count;
                 visit_processes(|pid| {
@@ -119,14 +148,7 @@ fn number(bytes: &[u8]) -> Option<u64> {
 unsafe fn process(pid: pid_t) -> Option<(Identity, pid_t)> {
     unsafe {
         let mut digits = [0; 10];
-        let mut value = pid as u32;
-        let mut start = digits.len();
-        while value != 0 {
-            start -= 1;
-            digits[start] = b'0' + (value % 10) as u8;
-            value /= 10;
-        }
-        let digits = &digits[start..];
+        let digits = pid_digits(pid as u32, &mut digits);
         let mut path = *b"/proc/0000000000/stat\0";
         path[6..6 + digits.len()].copy_from_slice(digits);
         path[6 + digits.len()..12 + digits.len()].copy_from_slice(b"/stat\0");
@@ -157,17 +179,26 @@ unsafe fn visit_processes(mut visit: impl FnMut(pid_t)) {
         if fd < 0 {
             return;
         }
+        visit_pid_dir(fd, &mut visit);
+        libc::close(fd);
+    }
+}
+
+// The watchdog runs after fork and before exec. Use fixed buffers and syscalls only.
+#[cfg(target_os = "linux")]
+unsafe fn visit_pid_dir(fd: libc::c_int, mut visit: impl FnMut(pid_t)) -> bool {
+    unsafe {
         let mut buffer = [0u8; 8192];
         loop {
             let read = libc::syscall(libc::SYS_getdents64, fd, buffer.as_mut_ptr(), buffer.len());
             if read <= 0 {
-                break;
+                return read == 0;
             }
             let mut offset = 0;
             while offset + 19 < read as usize {
                 let len = u16::from_ne_bytes([buffer[offset + 16], buffer[offset + 17]]) as usize;
                 if len <= 19 || offset + len > read as usize {
-                    break;
+                    return false;
                 }
                 let name = &buffer[offset + 19..offset + len];
                 if let Some(pid) = name
@@ -181,7 +212,76 @@ unsafe fn visit_processes(mut visit: impl FnMut(pid_t)) {
                 offset += len;
             }
         }
-        libc::close(fd);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn pid_digits(mut pid: u32, buffer: &mut [u8; 10]) -> &[u8] {
+    let mut at = buffer.len();
+    while pid != 0 {
+        at -= 1;
+        buffer[at] = b'0' + (pid % 10) as u8;
+        pid /= 10;
+    }
+    &buffer[at..]
+}
+
+#[cfg(target_os = "linux")]
+unsafe fn visit_children(parent: pid_t, mut visit: impl FnMut(pid_t)) -> bool {
+    unsafe {
+        let mut digits = [0; 10];
+        let pid = pid_digits(parent as u32, &mut digits);
+        let mut path = *b"/proc/0000000000/task\0";
+        path[6..6 + pid.len()].copy_from_slice(pid);
+        path[6 + pid.len()..12 + pid.len()].copy_from_slice(b"/task\0");
+        let tasks = libc::open(
+            path.as_ptr().cast(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        );
+        if tasks < 0 {
+            return false;
+        }
+        let mut complete = true;
+        let listed = visit_pid_dir(tasks, |tid| {
+            let mut digits = [0; 10];
+            let tid = pid_digits(tid as u32, &mut digits);
+            let mut path = *b"0000000000/children\0";
+            path[..tid.len()].copy_from_slice(tid);
+            path[tid.len()..tid.len() + 10].copy_from_slice(b"/children\0");
+            let fd = libc::openat(
+                tasks,
+                path.as_ptr().cast(),
+                libc::O_RDONLY | libc::O_CLOEXEC,
+            );
+            if fd < 0 {
+                complete = false;
+                return;
+            }
+            let mut buffer = [0u8; 1024];
+            let mut pid: pid_t = 0;
+            loop {
+                let n = libc::read(fd, buffer.as_mut_ptr().cast(), buffer.len());
+                if n <= 0 {
+                    if n < 0 {
+                        complete = false;
+                    } else if pid > 0 {
+                        visit(pid);
+                    }
+                    break;
+                }
+                for &b in &buffer[..n as usize] {
+                    if b.is_ascii_digit() {
+                        pid = pid.saturating_mul(10).saturating_add((b - b'0') as pid_t);
+                    } else if pid > 0 {
+                        visit(pid);
+                        pid = 0;
+                    }
+                }
+            }
+            libc::close(fd);
+        });
+        libc::close(tasks);
+        complete && listed
     }
 }
 

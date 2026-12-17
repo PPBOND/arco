@@ -71,14 +71,16 @@ impl Tailscale {
         }
     }
 
-    fn launch(&self, args: &[&str]) -> Result<(Process, arco_agent_api::process::Stdout)> {
+    async fn launch(&self, args: &[&str]) -> Result<(Process, arco_agent_api::process::Stdout)> {
         let mut spec = SpawnSpec::new(&self.0);
         spec.args.extend(args.iter().map(Into::into));
-        Process::spawn(spec, Arc::new(WireLog::new(4096))).map_err(internal)
+        Process::start(spec, Arc::new(WireLog::new(4096)))
+            .await
+            .map_err(internal)
     }
 
     async fn json(&self, args: &[&str]) -> Result<Value> {
-        let (process, mut lines) = self.launch(args)?;
+        let (process, mut lines) = self.launch(args).await?;
         tokio::time::timeout(TIMEOUT, async {
             let mut text = String::new();
             while let Some(line) = lines.recv().await {
@@ -101,7 +103,7 @@ impl Tailscale {
         }
         let target = format!("http://{address}");
         let authority = format!("{dns}:{PORT}");
-        let (process, output) = self.launch(&[FLAGS[0], FLAGS[1], &target])?;
+        let (process, output) = self.launch(&[FLAGS[0], FLAGS[1], &target]).await?;
         drop(output);
         tokio::time::timeout(TIMEOUT, async {
             loop {

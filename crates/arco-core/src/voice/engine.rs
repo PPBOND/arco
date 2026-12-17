@@ -9,12 +9,14 @@ pub(super) fn engine_spec(binary: &Path, runtime: &Runtime) -> SpawnSpec {
 
 pub(super) async fn run_engine(spec: SpawnSpec) -> Result<Arc<WireLog>> {
     let log = Arc::new(WireLog::new(256 * 1024));
-    let (process, mut stdout) = Process::spawn(spec, Arc::clone(&log)).map_err(|error| {
-        AgentError::new(
-            ErrorCode::AgentUnavailable,
-            format!("Could not start voice engine: {error}"),
-        )
-    })?;
+    let (process, mut stdout) = Process::start(spec, Arc::clone(&log))
+        .await
+        .map_err(|error| {
+            AgentError::new(
+                ErrorCode::AgentUnavailable,
+                format!("Could not start voice engine: {error}"),
+            )
+        })?;
     let drain = tokio::spawn(async move { while stdout.recv().await.is_some() {} });
     let waited = tokio::time::timeout(TRANSCRIBE_TIMEOUT, process.wait()).await;
     let status = match waited {
