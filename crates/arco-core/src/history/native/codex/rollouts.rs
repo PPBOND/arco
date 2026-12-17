@@ -35,9 +35,28 @@ pub(super) fn rollout_id(path: &Path) -> Option<&str> {
 }
 
 pub(crate) fn rollout_record(parts: &[PathBuf], id: String) -> Result<Option<SessionRecord>> {
-    let mut record = blank(id, &parts[0], "Codex thread");
+    let Some(mut record) = rollout_header(&parts[0], id)? else {
+        return Ok(None);
+    };
+    let mut latest = record.created_at;
+    let mut modified = record.updated_at;
+    for path in parts {
+        arco_agent_api::blocking::check()?;
+        modified = modified.max(modified_ms(path));
+        for row in json_lines::<RolloutTimestamp>(path)? {
+            arco_agent_api::blocking::check()?;
+            let row = row?;
+            latest = latest.max(row.timestamp.as_deref().and_then(timestamp_text));
+        }
+    }
+    record.updated_at = latest.unwrap_or(modified);
+    Ok(Some(record.classify("codex")))
+}
+
+pub(super) fn rollout_header(path: &Path, id: String) -> Result<Option<SessionRecord>> {
+    let mut record = blank(id, path, "Codex thread");
     record.resumable = true;
-    for row in json_lines::<Value>(&parts[0])?.take(64) {
+    for row in json_lines::<Value>(path)?.take(64) {
         let row = row?;
         let payload = &row["payload"];
         match row["type"].as_str() {
@@ -69,19 +88,7 @@ pub(crate) fn rollout_record(parts: &[PathBuf], id: String) -> Result<Option<Ses
             _ => {}
         }
     }
-    let mut latest = record.created_at;
-    let mut modified = record.updated_at;
-    for path in parts {
-        arco_agent_api::blocking::check()?;
-        modified = modified.max(modified_ms(path));
-        for row in json_lines::<RolloutTimestamp>(path)? {
-            arco_agent_api::blocking::check()?;
-            let row = row?;
-            latest = latest.max(row.timestamp.as_deref().and_then(timestamp_text));
-        }
-    }
-    record.updated_at = latest.unwrap_or(modified);
-    Ok(Some(record.classify("codex")))
+    Ok(Some(record))
 }
 
 pub(super) fn source_kind(source: &Value, origin: Option<&str>) -> ThreadSource {

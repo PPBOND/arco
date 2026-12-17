@@ -113,7 +113,7 @@ impl Core {
             .unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic()));
         if let Ok(Some((next, retired))) = refreshed {
             retired.retire();
-            *self.registry.write().unwrap() = Arc::new(next);
+            self.install_registry(next);
             self.registry_changed.send_replace(());
             tokio::spawn(async move { retired.shutdown().await });
         }

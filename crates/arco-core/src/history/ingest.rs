@@ -11,14 +11,15 @@ enum DrainStep {
 }
 
 #[derive(Default)]
-struct ReadWindow<'a> {
+struct ReadWindow {
     batch: ReadBatch,
-    prefetched: Option<(String, QueuedRead)>,
-    // A read-ahead transcript must be committed under the same guard that protected the read.
-    guard: Option<tokio::sync::RwLockReadGuard<'a, ()>>,
+    prefetched: Option<(String, QueuedRead, Option<u64>)>,
+    /// The history edit generation the batch was read under, for an agent that edits history.
+    /// Transcripts are read without the edit lock, so a rollback never waits for a long read.
+    generation: Option<u64>,
 }
 
-impl ReadWindow<'_> {
+impl ReadWindow {
     fn full(&self) -> bool {
         self.batch.histories.len() >= BATCH_THREADS
             || self.batch.items >= BATCH_ITEMS
@@ -52,19 +53,19 @@ impl Core {
         let mut window = ReadWindow::default();
         while !synced.queue.is_empty() {
             if !first && budget.is_some_and(|budget| started.elapsed() >= budget) {
-                self.write_batch(id, &mut window.batch, synced).await?;
+                self.write_batch(id, &mut window.batch, window.generation, synced)
+                    .await?;
                 self.progress(id, synced.scanned, synced.total, false);
                 return Ok(());
             }
             if synced.protocol && !synced.explicit && !self.presence.snapshot().0 {
-                return self.write_batch(id, &mut window.batch, synced).await;
+                return self
+                    .write_batch(id, &mut window.batch, window.generation, synced)
+                    .await;
             }
             first = false;
-            if guarded {
-                self.refresh_history_guard(id, &mut window, synced).await?;
-            }
             match self
-                .ingest_next(registry, agent, can_purge, &mut window, synced)
+                .ingest_next(registry, agent, can_purge, guarded, &mut window, synced)
                 .await?
             {
                 DrainStep::Skipped => continue,
@@ -77,31 +78,18 @@ impl Core {
             }
             tokio::task::yield_now().await;
         }
-        self.write_batch(id, &mut window.batch, synced).await?;
+        self.write_batch(id, &mut window.batch, window.generation, synced)
+            .await?;
         self.progress(id, synced.total, synced.total, true);
         Ok(())
     }
 
-    async fn refresh_history_guard<'a>(
-        &'a self,
-        id: &str,
-        window: &mut ReadWindow<'a>,
-        synced: &mut Synced,
-    ) -> Result<()> {
-        let kept = window
-            .guard
-            .as_ref()
-            .and_then(|_| self.history_edits.try_read().ok());
-        if let Some(guard) = kept {
-            window.guard = Some(guard);
+    async fn read_generation(&self, guarded: bool) -> Option<u64> {
+        if guarded {
+            Some(self.history_read_generation().await)
         } else {
-            // An edit waits: finish what was read under the current guard, then let it run.
-            self.write_batch(id, &mut window.batch, synced).await?;
-            window.prefetched = None;
-            drop(window.guard.take());
-            window.guard = Some(self.history_edits.read().await);
+            None
         }
-        Ok(())
     }
 
     async fn ingest_next(
@@ -109,7 +97,8 @@ impl Core {
         registry: &Registry,
         agent: &Arc<dyn Agent>,
         can_purge: bool,
-        window: &mut ReadWindow<'_>,
+        guarded: bool,
+        window: &mut ReadWindow,
         synced: &mut Synced,
     ) -> Result<DrainStep> {
         let (thread, mark) = synced.queue.pop().unwrap();
@@ -117,13 +106,42 @@ impl Core {
             synced.scanned += 1;
             return Ok(DrainStep::Skipped);
         }
-        let read = match window.prefetched.take() {
-            Some((read_id, read)) if read_id == thread.id => read,
+        #[cfg(feature = "codex")]
+        if guarded
+            && !synced.protocol
+            && super::is_codex(agent.id())
+            && self
+                .seed_rollout(&thread, &mark, self.history_read_generation().await)
+                .await?
+        {
+            window.prefetched.take();
+            synced.indexed += 1;
+            synced.scanned += 1;
+            return Ok(DrainStep::Recorded);
+        }
+        let (read, generation) = match window.prefetched.take() {
+            Some((read_id, read, generation)) if read_id == thread.id => (read, generation),
             _ => {
-                self.read_queued(registry, agent, &thread, synced.protocol)
-                    .await?
+                let generation = self.read_generation(guarded).await;
+                let read = self
+                    .read_queued(registry, agent, &thread, synced.protocol)
+                    .await?;
+                (read, generation)
             }
         };
+        if let Some(generation) = generation
+            && self.history_read_generation().await != generation
+        {
+            // Retry this read before prefetching the next transcript under a new generation.
+            synced.queue.push((thread, mark));
+            return Ok(DrainStep::Skipped);
+        }
+        if window.generation != generation {
+            // Reads from both sides of an edit never share a batch.
+            self.write_batch(agent.id(), &mut window.batch, window.generation, synced)
+                .await?;
+            window.generation = generation;
+        }
         if !self
             .record_read(agent.id(), thread, mark, read, &mut window.batch, synced)
             .await
@@ -132,7 +150,7 @@ impl Core {
         }
         if window.full() || synced.queue.is_empty() {
             window.prefetched = self
-                .write_and_prefetch(registry, agent, can_purge, &mut window.batch, synced)
+                .write_and_prefetch(registry, agent, can_purge, guarded, window, synced)
                 .await?;
         }
         Ok(DrainStep::Recorded)
@@ -185,10 +203,12 @@ impl Core {
         registry: &Registry,
         agent: &Arc<dyn Agent>,
         can_purge: bool,
-        batch: &mut ReadBatch,
+        guarded: bool,
+        window: &mut ReadWindow,
         synced: &mut Synced,
-    ) -> Result<Option<(String, QueuedRead)>> {
+    ) -> Result<Option<(String, QueuedRead, Option<u64>)>> {
         let id = agent.id();
+        let (batch, generation) = (&mut window.batch, window.generation);
         // Only disk reads are read ahead; a protocol read asks the agent itself. A batch
         // over the byte budget is written first, so it is never held beside another
         // transcript of unknown size.
@@ -201,15 +221,16 @@ impl Core {
             .cloned();
         match next {
             Some(next) => {
+                let next_generation = self.read_generation(guarded).await;
                 let (written, read) = tokio::join!(
-                    self.write_batch(id, batch, synced),
+                    self.write_batch(id, batch, generation, synced),
                     self.read_queued(registry, agent, &next, false),
                 );
                 written?;
-                Ok(Some((next.id, read?)))
+                Ok(Some((next.id, read?, next_generation)))
             }
             None => {
-                self.write_batch(id, batch, synced).await?;
+                self.write_batch(id, batch, generation, synced).await?;
                 Ok(None)
             }
         }
@@ -242,11 +263,14 @@ impl Core {
         .await)
     }
 
-    /// Writes every transcript of the batch in one transaction, then publishes the changes.
+    /// Writes every transcript of the batch in one transaction, then publishes the changes. A
+    /// batch read under `generation` is written only if no history edit began or ended since;
+    /// otherwise its transcripts go back to the queue to be read again.
     async fn write_batch(
         &self,
         id: &str,
         batch: &mut ReadBatch,
+        generation: Option<u64>,
         synced: &mut Synced,
     ) -> Result<()> {
         if batch.histories.is_empty() {
@@ -264,7 +288,7 @@ impl Core {
             })
             .collect();
         let store = self.store.clone();
-        let (changes, refreshed) = blocking(job("index", id, None), move || {
+        let (indexed, refreshed) = blocking(job("project", id, None), move || {
             let mut indexed = Vec::with_capacity(histories.len());
             let mut refreshed = Vec::new();
             for ((thread, mark, transcript), (title, open)) in histories.into_iter().zip(prepared) {
@@ -281,8 +305,24 @@ impl Core {
                     title,
                 });
             }
-            let changes = store.index_histories(&indexed)?;
-            Ok((changes, refreshed))
+            Ok((indexed, refreshed))
+        })
+        .await?;
+        let _edit_guard = match generation {
+            Some(generation) => match self.history_write_guard(generation).await {
+                Some(guard) => Some(guard),
+                None => {
+                    let stale = indexed
+                        .into_iter()
+                        .map(|history| (history.thread, history.mark));
+                    synced.queue.extend(stale);
+                    return Ok(());
+                }
+            },
+            None => None,
+        };
+        let changes = blocking(job("index", id, None), move || {
+            store.index_histories(&indexed)
         })
         .await?;
         for (thread, transcript) in refreshed {

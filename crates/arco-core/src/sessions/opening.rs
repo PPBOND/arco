@@ -210,7 +210,7 @@ impl Core {
             return Ok(None);
         }
         let existing = self.sessions.get(id);
-        let Some(summary) = self.page_summary(id, existing.as_deref())? else {
+        let Some(summary) = self.page_summary(id, existing.as_deref()).await? else {
             return Ok(None);
         };
         let Some(page) = self
@@ -227,13 +227,17 @@ impl Core {
         } else {
             let original = summary.clone();
             let mut state = Timeline::new(summary);
-            state.set_children(self.store.children(id)?);
-            state.usage = self
-                .store
-                .history_usage(id)
-                .ok()
-                .flatten()
-                .unwrap_or_default();
+            let store = self.store.clone();
+            let key = id.to_owned();
+            let (children, usage) = tokio::task::spawn_blocking(move || {
+                let children = store.children(&key)?;
+                let usage = store.history_usage(&key).ok().flatten().unwrap_or_default();
+                Ok::<_, arco_agent_api::AgentError>((children, usage))
+            })
+            .await
+            .map_err(internal)??;
+            state.set_children(children);
+            state.usage = usage;
             let needs_usage = state.usage == ThreadUsage::default();
             state.paged_history = true;
             let candidate = Arc::new(Thread::new(self, state));
@@ -261,7 +265,7 @@ impl Core {
         )))
     }
 
-    fn page_summary(
+    async fn page_summary(
         &self,
         id: &str,
         existing: Option<&Thread>,
@@ -273,7 +277,12 @@ impl Core {
             }
             state.summary.clone()
         } else {
-            let Some(summary) = self.store.get_catalog(id)? else {
+            let key = id.to_owned();
+            let store = self.store.clone();
+            let Some(summary) = tokio::task::spawn_blocking(move || store.get_catalog(&key))
+                .await
+                .map_err(internal)??
+            else {
                 return Ok(None);
             };
             if summary.status != ThreadStatus::Idle
@@ -354,6 +363,15 @@ impl Core {
         Thread::raw_page(self, session, params)
     }
 
+    // Stop and approval only need the live actor, never a transcript reload.
+    pub(crate) async fn control_thread(self: &Arc<Self>, id: &str) -> Result<Arc<Thread>> {
+        if let Some(thread) = self.sessions.get(id) {
+            self.check_thread_visible(id)?;
+            return Ok(thread);
+        }
+        self.thread(id).await
+    }
+
     pub(crate) async fn thread(self: &Arc<Self>, id: &str) -> Result<Arc<Thread>> {
         self.check_thread_visible(id)?;
         if let Some(thread) = self.sessions.get(id) {
@@ -368,8 +386,7 @@ impl Core {
         let agent = registry.get(agent_id)?;
         let store = self.store.clone();
         let key = id.to_owned();
-        // The summary comes from the index writer, which a history pass may hold.
-        let indexed = tokio::task::spawn_blocking(move || store.get(&key))
+        let indexed = tokio::task::spawn_blocking(move || store.get_catalog(&key))
             .await
             .map_err(internal)??;
         let unknown = indexed.is_none();

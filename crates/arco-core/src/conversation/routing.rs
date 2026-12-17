@@ -177,7 +177,7 @@ impl Core {
             .cwd
             .as_deref()
             .ok_or_else(|| bad_request("Missing workspace"))?;
-        if !self.targets(cwd).contains(&intent.target) {
+        if !self.valid_target(cwd, &intent.target) {
             return Err(bad_request("Refresh the model catalogue"));
         }
         Ok(())

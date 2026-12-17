@@ -1,3 +1,4 @@
+mod ordering;
 mod projection;
 mod relay;
 mod replay;
@@ -77,7 +78,7 @@ fn dormant(id: &str, text_bytes: usize, used: Instant) -> Arc<Thread> {
         state: Mutex::new(state),
         core: Weak::new(),
         index_writer: Mutex::new(live_index::Cache::default()),
-        raw_generation: Mutex::new(0),
+        raw_generation: Arc::new(Mutex::new(0)),
     })
 }
 

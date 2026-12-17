@@ -276,6 +276,11 @@ async fn blocked_desktop_requests_keep_control_and_events_live_at_the_concurrenc
     .expect("all 32 real RPC futures start while the updater remains blocked");
     let busy = request(&mut connection, 40, "projects.list", json!({})).await;
     assert_eq!(busy["error"]["code"], "busy");
+    // Even when all normal slots are occupied, control requests reach parameter checks.
+    for (id, method) in [(43, "threads.interrupt"), (44, "threads.respond")] {
+        let reply = request(&mut connection, id, method, json!({})).await;
+        assert_eq!(reply["error"]["code"], "bad_request", "{reply}");
+    }
     let prefs = request(
         &mut connection,
         41,

@@ -35,13 +35,14 @@ fn search_preview_backfills_old_indexes_and_does_not_truncate_full_search() {
 fn search_cache_reuses_only_safe_empty_prefixes() {
     let mut cache = SearchCache::default();
     cache.remember("xyz", 6, EVERYTHING, &[], &[]);
-    assert!(cache.lookup(0, "", "xyzabc", 100, EVERYTHING).is_some());
-    assert!(cache.lookup(0, "", "xy", 6, EVERYTHING).is_none());
-    assert!(cache.lookup(0, "", "xyz-abc", 6, EVERYTHING).is_none());
+    assert!(cache.lookup(0, "", "", "xyzabc", 100, EVERYTHING).is_some());
+    assert!(cache.lookup(0, "", "", "xy", 6, EVERYTHING).is_none());
+    assert!(cache.lookup(0, "", "", "xyz-abc", 6, EVERYTHING).is_none());
     assert!(
         cache
             .lookup(
                 0,
+                "",
                 "",
                 "xyzabc",
                 6,
@@ -52,7 +53,15 @@ fn search_cache_reuses_only_safe_empty_prefixes() {
             )
             .is_none()
     );
-    assert!(cache.lookup(1, "", "xyzabc", 6, EVERYTHING).is_none());
+    assert!(cache.lookup(1, "", "", "xyzabc", 6, EVERYTHING).is_none());
+    // Pages ranked before the list predicate changed are dropped.
+    cache.remember("xyz", 6, EVERYTHING, &[], &[]);
+    assert!(cache.lookup(1, "", "", "xyzabc", 6, EVERYTHING).is_some());
+    assert!(
+        cache
+            .lookup(1, "", "hidden", "xyzabc", 6, EVERYTHING)
+            .is_none()
+    );
 }
 
 #[test]

@@ -68,7 +68,10 @@ impl Core {
             })?;
             tx.commit().map_err(internal)
         })
-        .await
+        .await?;
+        #[cfg(test)]
+        self.ledger_store.reserved.notify_one();
+        Ok(())
     }
 
     async fn await_route_claim(
@@ -78,6 +81,7 @@ impl Core {
     ) -> Result<()> {
         use std::sync::atomic::Ordering;
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(23 * 3600);
+        let signal = owner.route_waiter();
         // Earlier queued prompts keep their native recipient. Approval replies and
         // interrupts remain available while this reservation owns the next send.
         loop {
@@ -97,7 +101,10 @@ impl Core {
                 _=tokio::time::sleep_until(deadline)=>return Err(busy()),
                 _=stop.changed()=>return Err(AgentError::new(
                     ErrorCode::Busy,"Takeover cancelled")),
-                _=tokio::time::sleep(std::time::Duration::from_millis(200))=>{}
+                _=signal.notified()=>{},
+                _guard=owner.operations.lock(), if owner.reservation.load(Ordering::Acquire)==1 && owner.route_ready()=>{
+                    if owner.claim_route_locked(){break;}
+                }
             }
         }
 
@@ -126,5 +133,58 @@ impl Core {
             return Err(busy());
         }
         Ok(preview)
+    }
+}
+#[cfg(test)]
+mod wake_tests {
+    use super::*;
+    use std::{sync::atomic::Ordering, time::Duration};
+    #[tokio::test]
+    async fn route_claim_waits_for_the_operation_and_wakes_on_shutdown() {
+        let folder = tempfile::tempdir().unwrap();
+        let home =
+            crate::home::Home::open(folder.path().join(".arco"), folder.path().into()).unwrap();
+        let registry =
+            crate::registry::Registry::new(Vec::<Arc<dyn arco_agent_api::Agent>>::new()).unwrap();
+        let core = Core::new(home, registry);
+        core.sessions
+            .insert_test_status(&core, "idle", arco_proto::ThreadStatus::Idle);
+        let owner = core.sessions.get("codex:idle").unwrap();
+        owner.reservation.store(1, Ordering::Release);
+        let operation = owner.operations.lock().await;
+        let mut stop = owner.cancel_route.subscribe();
+        let wait = core.await_route_claim(&owner, &mut stop);
+        tokio::pin!(wait);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(5), &mut wait)
+                .await
+                .is_err()
+        );
+        drop(operation);
+        tokio::time::timeout(Duration::from_secs(2), wait)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(owner.reservation.load(Ordering::Acquire), 3);
+
+        core.sessions
+            .insert_test_status(&core, "busy", arco_proto::ThreadStatus::Running);
+        let busy = core.sessions.get("codex:busy").unwrap();
+        busy.reservation.store(1, Ordering::Release);
+        let mut stop = busy.cancel_route.subscribe();
+        let wait = core.await_route_claim(&busy, &mut stop);
+        tokio::pin!(wait);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(5), &mut wait)
+                .await
+                .is_err()
+        );
+        core.shutdown().await;
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), wait)
+                .await
+                .unwrap()
+                .is_err()
+        );
     }
 }

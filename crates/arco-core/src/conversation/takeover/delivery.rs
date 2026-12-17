@@ -98,12 +98,14 @@ impl Core {
         } else if let Some(id) = destination.as_deref() {
             self.resume_target(id, &intent).await
         } else {
+            let mut options = intent.target.inference;
+            options.insert(intent.target.option_id, intent.target.model);
             self.start_with_delivery(
                 ThreadStartParams {
                     agent_id: intent.target.agent_id,
                     cwd: launch_cwd.unwrap_or_default(),
                     content: intent.content,
-                    options: BTreeMap::from([(intent.target.option_id, intent.target.model)]),
+                    options,
                     client_message_id: None,
                     recover_only: None,
                 },

@@ -95,11 +95,37 @@ fn claude_agent(settings: &Settings) -> Arc<dyn Agent> {
     ))
 }
 
+/// The runtime inherits Arco's environment. A primary home chosen over the inherited `CODEX_HOME`
+/// must be passed explicitly, or new sessions would be written to the home Arco does not list.
+#[cfg(feature = "codex")]
+fn pin_displaced_home(
+    spec: &mut arco_agent_api::process::SpawnSpec,
+    roots: &[PathBuf],
+    inherited: Option<&std::ffi::OsStr>,
+) {
+    let Some(primary) = roots.first() else {
+        return;
+    };
+    if inherited.is_none_or(|home| std::path::Path::new(home) == primary) {
+        return;
+    }
+    // Windows ignores case in environment keys. Never let an alias select another home.
+    spec.env
+        .retain(|key, _| !key.eq_ignore_ascii_case("CODEX_HOME"));
+    spec.env
+        .insert("CODEX_HOME".into(), primary.as_os_str().to_owned());
+}
+
 #[cfg(feature = "codex")]
 fn codex_agent(settings: &Settings, id: &str, roots: &[PathBuf]) -> Arc<dyn Agent> {
     let config = settings.agents.get(id);
+    let inherited = std::env::var_os("CODEX_HOME");
     let mut agent = arco_agent_codex::CodexAgent::from_config(binary_override(config), |path| {
-        launch_spec(path, config)
+        let mut spec = launch_spec(path, config);
+        if id == "codex" {
+            pin_displaced_home(&mut spec, roots, inherited.as_deref());
+        }
+        spec
     })
     .with_managed_mcp(managed_args(settings, id));
     if is_codex_profile(id) {
@@ -123,6 +149,31 @@ fn add_codex_agents(
     for (id, home) in profiles {
         agents.push(codex_agent(settings, id, std::slice::from_ref(home)))
     }
+}
+
+#[cfg(all(test, feature = "codex"))]
+#[test]
+fn codex_runtime_receives_a_primary_home_chosen_over_the_inherited_one() {
+    use std::ffi::OsStr;
+    let roots = [PathBuf::from("primary"), PathBuf::from("shared")];
+    let mut spec = arco_agent_api::process::SpawnSpec::new("codex");
+    spec.env.insert("codex_home".into(), "profile".into());
+    spec.env.insert("OTHER".into(), "kept".into());
+    let original = spec.env.clone();
+    for inherited in [None, Some(OsStr::new("primary"))] {
+        pin_displaced_home(&mut spec, &roots, inherited);
+        assert_eq!(spec.env, original);
+    }
+    pin_displaced_home(&mut spec, &[], Some(OsStr::new("profile")));
+    assert_eq!(spec.env, original);
+    pin_displaced_home(&mut spec, &roots, Some(OsStr::new("profile")));
+    assert_eq!(
+        spec.env,
+        BTreeMap::from([
+            ("CODEX_HOME".into(), "primary".into()),
+            ("OTHER".into(), "kept".into()),
+        ])
+    );
 }
 
 impl Registry {

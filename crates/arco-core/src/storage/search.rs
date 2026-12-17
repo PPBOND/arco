@@ -1,11 +1,10 @@
 use super::{
     ARCHIVED_WEIGHT, CATALOG_STUB, CATALOG_SUMMARY, CachedHit, EFFECTIVE_ARCHIVED, Index,
-    RECENCY_MS, Result, SUMMARY, SearchHit, SearchScope, ThreadSummary, VISIBLE_HISTORY, internal,
-    match_expression, params, row_summary, search_snippets, tokenize,
+    RECENCY_MS, Result, SUMMARY, SearchHit, SearchScope, ThreadSummary, internal, match_expression,
+    params, row_summary, search_snippets, tokenize,
 };
 
 use rusqlite::Connection;
-use std::sync::OnceLock;
 
 struct SearchRequest<'a> {
     query: &'a str,
@@ -13,6 +12,8 @@ struct SearchRequest<'a> {
     overlays: &'a str,
     limit: usize,
     scope: SearchScope<'a>,
+    /// The index's list predicate when the search started.
+    history: &'a str,
 }
 
 struct Ranking {
@@ -43,6 +44,7 @@ impl Index {
         // Ranking and excerpts must see the same WAL snapshot, even after the
         // ranking cursor reaches SQLITE_DONE and a writer reuses a row id.
         let conn = guard.unchecked_transaction().map_err(internal)?;
+        let history = self.visible_history();
         let cache = self.search_cache(&conn, reader.is_some(), query, overlays, limit);
         // Rank once for scrolling. Only hydrate the requested prefix.
         let ranked = if scope.interactive && !scope.titles_only && cache.is_some() {
@@ -56,6 +58,7 @@ impl Index {
             overlays,
             limit,
             scope,
+            history: &history,
         };
         if let Some((store, version)) = cache
             && let Some(page) =
@@ -114,8 +117,9 @@ impl SearchRequest<'_> {
             overlays,
             limit,
             scope,
+            history,
         } = *self;
-        if let Some(hits) = results.lookup(version, overlays, query, limit, scope) {
+        if let Some(hits) = results.lookup(version, overlays, history, query, limit, scope) {
             let count = limit.min(hits.len());
             let page = &mut hits[..count];
             if page.iter().all(|h| visible(&h.thread)) {
@@ -152,12 +156,13 @@ impl SearchRequest<'_> {
             overlays,
             limit,
             scope,
+            history,
         } = *self;
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.as_millis() as i64);
         let mut stmt = conn
-            .prepare_cached(Self::ranking_sql(dedicated, scope.titles_only))
+            .prepare_cached(&Self::ranking_sql(dedicated, scope.titles_only, history))
             .map_err(internal)?;
         let rows = stmt
             .query(params![
@@ -245,18 +250,16 @@ impl SearchRequest<'_> {
         }
     }
 
-    fn ranking_sql(dedicated: bool, titles_only: bool) -> &'static str {
-        static QUERIES: [[OnceLock<String>; 2]; 2] = [const { [const { OnceLock::new() }; 2] }; 2];
-        QUERIES[usize::from(dedicated)][usize::from(titles_only)].get_or_init(||{
- let candidates=Self::candidates(titles_only);
-         let summary = if dedicated {
+    fn ranking_sql(dedicated: bool, titles_only: bool, history: &str) -> String {
+        let candidates = Self::candidates(titles_only);
+        let summary = if dedicated {
             // Core overlays the live status after the WAL read completes.
             CATALOG_SUMMARY
         } else {
             SUMMARY
         };
- format!(
-                 "WITH overlay AS MATERIALIZED (SELECT key, value FROM json_each(?2)), {candidates}
+        format!(
+            "WITH overlay AS MATERIALIZED (SELECT key, value FROM json_each(?2)), {candidates}
              SELECT {summary}, coalesce(targets.row_id,best.title_id), targets.item
              FROM best JOIN threads t ON t.rowid=best.owner
              LEFT JOIN message_items targets ON targets.row_id=best.row_id
@@ -265,7 +268,7 @@ impl SearchRequest<'_> {
              LEFT JOIN overlay o ON o.key=t.id
              WHERE (?3 IS NULL OR t.agent=?3) AND (?4 IS NULL OR l.parent=?4)
              AND (?6 OR ((t.internal=0 OR ?4 IS NOT NULL) AND NOT {CATALOG_STUB}))
-             AND {VISIBLE_HISTORY}
+             AND {history}
              AND NOT coalesce(o.value->>'deleted', 0)
              ORDER BY CASE
                 WHEN best.title_id IS NULL THEN 5
@@ -279,7 +282,6 @@ impl SearchRequest<'_> {
                 coalesce(best.title_score,best.body_score) * (1.0 + {RECENCY_MS}.0 / ({RECENCY_MS}.0 + max(0, ?5 - t.updated)))
                  * (CASE WHEN {EFFECTIVE_ARCHIVED} THEN {ARCHIVED_WEIGHT} ELSE 1.0 END),
                  t.updated DESC, t.id LIMIT ?8"
- )
- })
+        )
     }
 }

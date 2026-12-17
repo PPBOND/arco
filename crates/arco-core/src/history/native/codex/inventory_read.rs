@@ -127,7 +127,7 @@ pub(super) fn read_state(
     Ok(())
 }
 
-fn summary_record(
+pub(super) fn summary_record(
     row: &rusqlite::Row<'_>,
     src: Value,
     id: &str,

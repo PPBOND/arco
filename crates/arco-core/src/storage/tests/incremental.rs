@@ -259,6 +259,198 @@ fn allow_call_deletion(index: &Index) {
 }
 
 #[test]
+fn reindexing_a_grown_transcript_rewrites_only_changed_and_new_rows() {
+    let index = Index::temporary();
+    let thread = batch_thread(0);
+    let message = |item: &str, text: &str| IndexedMessage {
+        item_id: item.into(),
+        text: text.into(),
+    };
+    // Projections list the newest message first.
+    let write = |messages: Vec<IndexedMessage>| {
+        let projection = Projection {
+            messages,
+            ..Projection::default()
+        };
+        index
+            .index_history(
+                &thread,
+                "mark",
+                &projection,
+                &Default::default(),
+                &thread.title,
+            )
+            .unwrap();
+    };
+    let rows = || -> HashMap<String, i64> {
+        let conn = index.0.lock().unwrap();
+        let mut statement = conn
+            .prepare("SELECT item, row_id FROM message_items")
+            .unwrap();
+        statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .map(|row| row.unwrap())
+            .collect()
+    };
+    let count = |table: &str| -> i64 {
+        let sql = format!("SELECT count(*) FROM {table}");
+        index
+            .0
+            .lock()
+            .unwrap()
+            .query_row(&sql, [], |row| row.get(0))
+            .unwrap()
+    };
+    let found = |word: &str| {
+        search_rows(&index, word)
+            .into_iter()
+            .map(|row| row.1)
+            .collect::<Vec<_>>()
+    };
+    write(vec![
+        message("c", "orange"),
+        message("b", "banana"),
+        message("a", "apple"),
+    ]);
+    let before = rows();
+    write(vec![
+        message("d", "durian"),
+        message("c", "purple"),
+        message("b", "banana"),
+        message("a", "apple"),
+    ]);
+    let after = rows();
+    assert_eq!(
+        (after["a"], after["b"]),
+        (before["a"], before["b"]),
+        "unchanged rows stay"
+    );
+    assert_ne!(after["c"], before["c"]);
+    assert_eq!(after.len(), 4);
+    assert_eq!(found("purple"), [Some("c".to_owned())]);
+    assert_eq!(found("durian"), [Some("d".to_owned())]);
+    assert!(found("orange").is_empty());
+    assert_eq!(found("apple"), [Some("a".to_owned())]);
+    // An unchanged projection writes nothing.
+    write(vec![
+        message("d", "durian"),
+        message("c", "purple"),
+        message("b", "banana"),
+        message("a", "apple"),
+    ]);
+    assert_eq!(rows(), after);
+    // When most rows change, the thread is replaced and packed into one range again.
+    write(vec![
+        message("y", "yam"),
+        message("x", "xigua"),
+        message("a", "apple"),
+    ]);
+    let conn = index.0.lock().unwrap();
+    assert_eq!(range_rows(&conn, &thread.id), 3);
+    drop(conn);
+    assert_eq!((count("live_messages"), count("message_items")), (0, 3));
+    assert!(found("durian").is_empty());
+    assert_eq!(found("xigua"), [Some("x".to_owned())]);
+}
+
+/// Reindexing compares item digests remembered from the last write only while no other writer
+/// touched the thread's rows; a live patch or a row rewritten under the same mark is read back.
+#[test]
+fn remembered_item_digests_yield_to_rows_written_elsewhere() {
+    use crate::live_index::Delta;
+    let index = Index::temporary();
+    let thread = batch_thread(0);
+    let message = |item: &str, text: &str| IndexedMessage {
+        item_id: item.into(),
+        text: text.into(),
+    };
+    let fruits = |extra: Option<(&str, &str)>| {
+        extra
+            .into_iter()
+            .chain([
+                ("e", "elderberry"),
+                ("d", "date"),
+                ("c", "cherry"),
+                ("b", "banana"),
+                ("a", "apple"),
+            ])
+            .map(|(item, text)| message(item, text))
+            .collect::<Vec<_>>()
+    };
+    let write = |mark: &str, messages: Vec<IndexedMessage>| {
+        let projection = Projection {
+            messages,
+            ..Projection::default()
+        };
+        index
+            .index_history(
+                &thread,
+                mark,
+                &projection,
+                &Default::default(),
+                &thread.title,
+            )
+            .unwrap();
+    };
+    let found = |word: &str| {
+        search_rows(&index, word)
+            .into_iter()
+            .map(|row| row.1)
+            .collect::<Vec<_>>()
+    };
+    write("one", fruits(None));
+    // A live patch rewrites one row and clears the indexed mark.
+    let delta = Delta {
+        partial: true,
+        messages: vec![message("a", "avocado")],
+        ..Default::default()
+    };
+    index.index_live(&thread, &delta, &thread.title).unwrap();
+    assert_eq!(found("avocado"), [Some("a".to_owned())]);
+    write("two", fruits(Some(("f", "fig"))));
+    assert!(found("avocado").is_empty());
+    assert_eq!(found("apple"), [Some("a".to_owned())]);
+    assert_eq!(found("fig"), [Some("f".to_owned())]);
+
+    // Another writer that kept the mark still gave its rewritten row a new ID.
+    {
+        let conn = index.0.lock().unwrap();
+        let row: i64 = conn
+            .query_row(
+                "SELECT row_id FROM message_items WHERE item='b'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let next = row + 1000;
+        for (sql, row) in [
+            ("DELETE FROM messages WHERE rowid=?1", row),
+            ("DELETE FROM message_items WHERE row_id=?1", row),
+            ("DELETE FROM live_messages WHERE row_id=?1", row),
+            (
+                "INSERT INTO messages(rowid,thread,body) VALUES (?1,?2,'blueberry')",
+                next,
+            ),
+            ("INSERT INTO message_items VALUES (?1,'b')", next),
+            ("INSERT INTO live_messages VALUES (?1,?2,'b')", next),
+        ] {
+            let mut statement = conn.prepare(sql).unwrap();
+            if statement.parameter_count() == 2 {
+                statement.execute(params![row, thread.id]).unwrap();
+            } else {
+                statement.execute([row]).unwrap();
+            }
+        }
+    }
+    assert_eq!(found("blueberry"), [Some("b".to_owned())]);
+    write("two", fruits(Some(("f", "fig"))));
+    assert!(found("blueberry").is_empty());
+    assert_eq!(found("banana"), [Some("b".to_owned())]);
+    assert_eq!(found("cherry"), [Some("c".to_owned())]);
+}
+
+#[test]
 fn live_search_updates_only_touched_rows_across_native_reindex_and_delete() {
     let index = Index::temporary();
     let thread = batch_thread(0);
@@ -334,4 +526,94 @@ fn verify_live_rows(
     assert_eq!(search_rows(index, "滚动").len(), 1);
     assert!(search_rows(index, "revisedtail").is_empty());
     write(false, "");
+}
+
+#[cfg(feature = "codex")]
+#[test]
+fn rollout_checkpoint_and_search_rows_survive_restart_and_fail_as_one_transaction() {
+    use crate::history::tail::TailBatch;
+    let root = tempfile::tempdir().unwrap();
+    let thread = batch_thread(1);
+    let batch = |mark: &str, text: &str, replace| TailBatch {
+        cursor: format!("cursor-{mark}"),
+        mark: mark.into(),
+        replace,
+        more: false,
+        summary: thread.clone(),
+        hint: None,
+        usage: Default::default(),
+        projection: Projection {
+            messages: vec![IndexedMessage {
+                item_id: "message-id".into(),
+                text: text.into(),
+            }],
+            ..Default::default()
+        },
+    };
+    let index = Index::open(root.path()).unwrap();
+    index.mark(&thread, None, "one", &thread.title).unwrap();
+    index
+        .index(&thread, Some("one"), &Projection::default(), &thread.title)
+        .unwrap();
+    index
+        .commit_rollout("one", batch("two", "older", true), &thread.title, false)
+        .unwrap()
+        .unwrap();
+    drop(index);
+    let index = Index::open(root.path()).unwrap();
+    assert_eq!(
+        index.rollout_cursor(&thread.id).unwrap(),
+        Some(("two".into(), Some("cursor-two".into())))
+    );
+    index.0.lock().unwrap().execute_batch("CREATE TEMP TRIGGER reject_cursor BEFORE INSERT ON rollout_cursors BEGIN SELECT RAISE(ABORT,'reject checkpoint'); END;").unwrap();
+    assert!(
+        index
+            .commit_rollout("two", batch("three", "newer", false), &thread.title, false)
+            .is_err()
+    );
+    assert_eq!(search_rows(&index, "older").len(), 1);
+    assert!(search_rows(&index, "newer").is_empty());
+    assert_eq!(index.rollout_cursor(&thread.id).unwrap().unwrap().0, "two");
+    index
+        .0
+        .lock()
+        .unwrap()
+        .execute_batch("DROP TRIGGER reject_cursor")
+        .unwrap();
+    index
+        .commit_rollout("two", batch("three", "newer", false), &thread.title, false)
+        .unwrap()
+        .unwrap();
+    assert!(
+        index
+            .commit_rollout("two", batch("three", "newer", false), &thread.title, false)
+            .unwrap()
+            .is_none()
+    );
+    assert!(search_rows(&index, "older").is_empty());
+    assert_eq!(search_rows(&index, "newer").len(), 1);
+}
+
+#[test]
+fn foreground_catalogue_reads_proceed_while_index_writer_is_held() {
+    let root = tempfile::tempdir().unwrap();
+    let index = std::sync::Arc::new(Index::open(root.path()).unwrap());
+    let thread = batch_thread(0);
+    index.mark(&thread, None, "seed", &thread.title).unwrap();
+    let writer = index.0.lock().unwrap();
+    let (done, result) = std::sync::mpsc::channel();
+    let reader = index.clone();
+    let job = std::thread::spawn(move || {
+        let list = reader.list(&Filter::default(), 10, "{}").unwrap();
+        reader.projects("{}").unwrap();
+        assert_eq!(
+            reader.get_catalog(&thread.id).unwrap().unwrap().id,
+            thread.id
+        );
+        done.send(list.len()).ok();
+    });
+    let count = result.recv_timeout(std::time::Duration::from_secs(3));
+    drop(writer);
+    job.join().unwrap();
+    assert_eq!(count.unwrap(), 1);
 }

@@ -3,7 +3,16 @@ use super::{
     Registry, Step, Synced, WatchInput, WatchState, Watcher, file_name, mpsc, relevant, time,
 };
 
+#[derive(Default)]
+struct DirtyPaths {
+    scan: bool,
+    paths: HashSet<std::path::PathBuf>,
+}
+
 struct HistoryWatcher {
+    #[cfg(feature = "codex")]
+    wake: mpsc::Sender<()>,
+    pending: Arc<std::sync::Mutex<DirtyPaths>>,
     paths: Vec<std::path::PathBuf>,
     watcher: Option<notify::RecommendedWatcher>,
     watched: HashSet<std::path::PathBuf>,
@@ -33,25 +42,55 @@ impl HistoryWatcher {
         let (wake, changed) = mpsc::channel(1);
         let agent_id = id.to_owned();
         let session_file = sessions.as_ref().map(|watch| watch.relevant);
-        let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-            if event.is_err()
-                || event.is_ok_and(|event| {
-                    !matches!(event.kind, EventKind::Access(_))
-                        && event.paths.iter().any(|path| {
-                            (disk_store && relevant(&agent_id, path))
-                                || session_file.is_some_and(|relevant| {
-                                    file_name(path).is_some_and(|name| {
-                                        !name.ends_with("-shm") && relevant(name)
-                                    })
-                                })
-                        })
-                })
-            {
-                let _ = wake.try_send(());
+        let pending = Arc::new(std::sync::Mutex::new(DirtyPaths::default()));
+        let dirty = pending.clone();
+        let notify = wake.clone();
+        let callback = move |event: notify::Result<notify::Event>| {
+            let mut pending = dirty.lock().unwrap();
+            match event {
+                Ok(event) if !event.need_rescan() && !event.paths.is_empty() => {
+                    if matches!(event.kind, EventKind::Access(_)) {
+                        return;
+                    }
+                    for path in event.paths {
+                        if !(disk_store && relevant(&agent_id, &path))
+                            && !session_file.is_some_and(|check| {
+                                file_name(&path)
+                                    .is_some_and(|name| !name.ends_with("-shm") && check(name))
+                            })
+                        {
+                            continue;
+                        }
+                        if matches!(
+                            event.kind,
+                            EventKind::Modify(
+                                notify::event::ModifyKind::Data(_) | notify::event::ModifyKind::Any
+                            )
+                        ) && super::is_codex(&agent_id)
+                            && path.extension().is_some_and(|ext| ext == "jsonl")
+                            && pending.paths.len() < 256
+                        {
+                            pending.paths.insert(path);
+                        } else {
+                            pending.scan = true;
+                        }
+                    }
+                }
+                _ => pending.scan = true,
             }
-        })
-        .ok();
+            if pending.scan || !pending.paths.is_empty() {
+                let _ = notify.try_send(());
+            }
+        };
+        let watcher = if watch_paths.is_empty() {
+            None
+        } else {
+            notify::recommended_watcher(callback).ok()
+        };
         Self {
+            #[cfg(feature = "codex")]
+            wake,
+            pending,
             paths: watch_paths,
             watcher,
             watched: HashSet::new(),
@@ -103,14 +142,40 @@ impl Core {
         }
     }
 
-    async fn watch_agent(&self, registry: &Registry, agent: Arc<dyn Agent>) {
+    async fn watch_agent(&self, registry: &Arc<Registry>, agent: Arc<dyn Agent>) {
         let id = agent.id();
-        let mut watcher = HistoryWatcher::new(registry, agent.as_ref());
+        let setup_registry = registry.clone();
+        let setup_agent = agent.clone();
+        let Ok(mut watcher) = tokio::task::spawn_blocking(move || {
+            HistoryWatcher::new(&setup_registry, setup_agent.as_ref())
+        })
+        .await
+        else {
+            return;
+        };
+        let mut probe_at = Instant::now();
         let mut state = WatchState::default();
         let mut installed = agent.snapshot().is_none_or(|info| info.installed);
         let mut requested = true;
         loop {
-            watcher.refresh();
+            let refresh_requested = self.history_requested.notified();
+            if watcher.watcher.is_some() && Instant::now() >= probe_at {
+                let Ok(registered) = tokio::task::spawn_blocking(move || {
+                    watcher.refresh();
+                    watcher
+                })
+                .await
+                else {
+                    return;
+                };
+                watcher = registered;
+                probe_at = Instant::now()
+                    + if watcher.watched.len() == watcher.paths.len() {
+                        super::FALLBACK_SCAN
+                    } else {
+                        Duration::from_secs(3)
+                    };
+            }
             let epoch = self.history_epoch.load(Ordering::Acquire);
             let explicit = epoch != state.epoch;
             if explicit {
@@ -147,21 +212,70 @@ impl Core {
                             .await;
                     }
                 }
+                // While hidden only the fallback inventory is due. A returning client or an
+                // explicit refresh wakes this worker directly, including during a scan.
+                if !visible && state.queue.is_empty() {
+                    interval = if watcher.disk_store {
+                        state.last_scan.map_or(super::FALLBACK_SCAN, |last| {
+                            (last + super::FALLBACK_SCAN).saturating_duration_since(Instant::now())
+                        })
+                    } else {
+                        super::FALLBACK_SCAN
+                    };
+                    if watcher.watcher.is_some() {
+                        interval = interval.min(probe_at.saturating_duration_since(Instant::now()));
+                    }
+                }
                 if worked && !state.queue.is_empty() {
                     interval = Duration::from_millis(250);
+                } else if requested
+                    && let Some(wait) = state
+                        .change_ready_at()
+                        .and_then(|ready| ready.checked_duration_since(Instant::now()))
+                        .filter(|wait| !wait.is_zero())
+                {
+                    // Wake for a paced change when its wait ends, not at the next poll. A wait
+                    // already over means another condition holds the scan, such as a hidden window.
+                    interval = interval.min(wait);
                 }
             }
             tokio::select! {
                 _ = time::sleep(interval) => {},
-                _ = self.history_requested.notified() => {},
+                _ = refresh_requested => {},
                 Some(()) = watcher.changed.recv() => {
                     time::sleep(Duration::from_millis(350)).await;
                     while watcher.changed.try_recv().is_ok() {}
-                    requested = true;
+                    let rescan = self.process_changes(id, &watcher).await;
+                    if rescan {
+                        // Recheck native registrations on the next reconciliation.
+                        probe_at = probe_at.min(Instant::now() + Duration::from_secs(3));
+                    }
+                    requested |= rescan;
                     state.session_change = Some(Instant::now());
                 },
             }
         }
+    }
+
+    async fn process_changes(&self, id: &str, watcher: &HistoryWatcher) -> bool {
+        let dirty = std::mem::take(&mut *watcher.pending.lock().unwrap());
+        #[cfg(feature = "codex")]
+        if !dirty.scan && self.check_agent_enabled(id).is_ok() && self.presence.snapshot().0 {
+            let mut rescan = false;
+            for path in dirty.paths {
+                match self.index_changed_rollout(id, path.clone()).await {
+                    Ok(Some(false)) => {}
+                    Ok(Some(true)) => {
+                        watcher.pending.lock().unwrap().paths.insert(path);
+                        let _ = watcher.wake.try_send(());
+                    }
+                    _ => rescan = true,
+                }
+            }
+            return rescan;
+        }
+        let _ = (dirty, id);
+        true
     }
 
     async fn scan_watched(
@@ -206,6 +320,7 @@ impl Core {
             }
             Err(error) => Err(error),
         };
+        state.last_cost = started.elapsed();
         match result {
             Ok(()) => state.succeeded(protocol),
             Err(error) => {

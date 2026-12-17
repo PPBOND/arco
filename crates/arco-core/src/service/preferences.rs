@@ -1,4 +1,4 @@
-use super::{AgentError, Arc, Core, Detection, ErrorCode, Result, Settings, SettingsUpdateParams};
+use super::{AgentError, Core, Detection, ErrorCode, Result, Settings, SettingsUpdateParams};
 use serde_json::Value;
 
 fn busy() -> AgentError {
@@ -45,9 +45,9 @@ impl Core {
             crate::registry::validate_change(&snapshot, &updated)?;
             #[cfg(feature = "codex")]
             for (id, cfg) in &updated.agents {
-                let previous = snapshot.agents.get(id);
-                if Some(cfg) != previous {
-                    crate::mcp::check_native(self.home.user_home(), id, previous, cfg).await?;
+                if Some(cfg) != snapshot.agents.get(id) {
+                    crate::mcp::check_native(self.home.user_home(), id, &snapshot, &updated)
+                        .await?;
                 }
             }
             let (next, retired) = match target.as_deref() {
@@ -77,7 +77,7 @@ impl Core {
         self.home.commit_settings(&snapshot, &updated)?;
         if let Some((next, retired, leases)) = replacement {
             retired.retire();
-            *self.registry.write().unwrap() = Arc::new(next);
+            self.install_registry(next);
             drop(leases);
             tokio::spawn(async move { retired.shutdown().await });
             if let Some(id) = target.as_deref() {

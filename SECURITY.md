@@ -64,11 +64,18 @@ The 1.1 candidate restricts `conversations.*` to desktop callers. A cross-tool h
 Before a new takeover starts, Core persists a provisional visibility restriction. While the native ID is unknown this can temporarily hide other sessions of the destination agent from paired clients. Once known, the candidate is excluded from paired thread lists, active listings, search results, direct thread requests, approval responses and native event delivery. Confirmation, settlement or explicit desktop reconciliation can release it. The local desktop can still handle native approvals. Counts and timestamps for project activity are aggregate metadata. This is an Arco access check, not isolation from another application that can read native provider storage. A managed queue's desktop owner can manage all entries. For entries with recorded owners, a paired caller can edit its own entries. It may also discard another device's entry while the queue's stopped flag is set. This check does not test whether Stop is the only hold reason. A paired device cannot open the desktop Usage recovery panel. Managed sends require a client message ID. The local ledger also retains a bounded, redacted projection of non-Codex member history for cold reads after a switch. Its scope includes the thread, workspace, provider and account label. An integrity digest covers its revision, rows and omission notes. Automatic transfer skips an unknown account or a mismatched scope. Two sign-ins with an identical reported label can remain indistinguishable. Review source approvals on every transfer. It can contain sensitive user or assistant text. The private local ledger can contain unencrypted prompt bodies, approved handoffs and attachments while delivery is unconfirmed or recovery is available. Only the desktop recovery method can copy a held body back to a draft. The copy stays held until explicit discard. Bodies larger than 32 KiB are kept in the private conversations.custody directory under content digests, with the reference in SQLite. Digests check integrity and do not encrypt content. The limits are 64 MiB of serialized recovery bodies per logical conversation and 256 MiB globally. The ledger, staged bodies, SQLite side files and recovery archives must stay private. Stale files are collected after reference removal or during recovery. A command cache miss requires explicit discovery before starting a provider. After a native send, failure to persist the receipt can leave a pending binding in state.json. Treat that file as private. Open Usage to reconcile before retrying. If both stores fail, inspect the provider's native history before sending again. A ledger reset archives the local database and removes its active receipt and budget protection.
 
 - **Allowed**: list/search/open/fork/rollback/rewind threads, send/steer/queue
-  or interrupt turns, answer approvals/questions, inspect raw logs, view
-  read-only Git status/diff/worktrees and file previews (capped at 256 KiB text /
-  4 MiB raster image) **only inside known project roots**, save that device's
-  own UI preferences, and revoke its own pairing.
-- **Desktop-only (blocked remotely)**: browsing or reading outside known
+  or interrupt turns, ask side questions, answer approvals/questions, inspect raw logs, view
+  read-only Git status/diff/worktrees **only inside known project roots**, preview files
+  (capped at 256 KiB text / 4 MiB raster image) by relative path inside a known project or
+  by absolute path anywhere on the host as the desktop does, save that device's own UI
+  preferences, and revoke its own pairing. Previews never read Arco's own state
+  (`~/.arco` or `ARCO_HOME`), agent sign-ins (Codex `auth.json`, Claude Code
+  `.credentials.json` and `.claude.json`, Gemini `oauth_creds.json`) or `~/.ssh`. The host
+  checks the file it actually opened, so links do not reach them. Previewed pages also load
+  their assets (`workspace.readAsset`) under these rules, only from inside the page's folder,
+  never from hidden files or folders and only as common web file types, and the desktop gets
+  the same refusals because the page's scripts receive the bytes.
+- **Desktop-only (blocked remotely)**: browsing outside known
   project roots, `projects.add` / `projects.remove`, `settings.update`,
   `agents.authenticate`, `workspace.openExternal`, `voice.install` /
   `voice.uninstall`, `remote.set` / `remote.createPairing`, `app.notify`, and

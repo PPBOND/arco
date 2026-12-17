@@ -59,6 +59,8 @@ pub struct Core {
     pub(crate) ledger_store: crate::conversation::Ledger,
     mention_cache: std::sync::Mutex<MentionCache>,
     pub(crate) history_edits: tokio::sync::RwLock<()>,
+    /// Odd while an edit holds `history_edits` for writing, and changed again when it ends.
+    history_edit_generation: AtomicU64,
     #[cfg(feature = "codex")]
     pub(crate) history_reads: Arc<tokio::sync::Semaphore>,
     #[cfg(feature = "codex")]
@@ -120,6 +122,18 @@ async fn snapshots(
     snapshots
 }
 
+/// A history edit in progress. Dropping it advances the generation before releasing the lock.
+pub(crate) struct HistoryEdit<'a> {
+    _guard: tokio::sync::RwLockWriteGuard<'a, ()>,
+    generation: &'a AtomicU64,
+}
+
+impl Drop for HistoryEdit<'_> {
+    fn drop(&mut self) {
+        self.generation.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
 mod agents;
 mod catalogue;
 mod maintenance;
@@ -138,6 +152,7 @@ impl Core {
         let language = watch::channel(window_language(&local_prefs)).0;
         let badge = watch::channel(0).0;
         Self::restore_thread_origins(&store, &home);
+        store.list_codex_profiles(registry.all().map(|agent| agent.id()));
         let external_rate_limits = rate_limits::load(home.root()).unwrap_or_default();
         let core = Arc::new(Self {
             #[cfg(feature = "codex")]
@@ -154,6 +169,7 @@ impl Core {
             store: Arc::new(store),
             sessions: Sessions::default(),
             history_edits: tokio::sync::RwLock::default(),
+            history_edit_generation: AtomicU64::new(0),
             #[cfg(feature = "codex")]
             history_reads: Arc::new(tokio::sync::Semaphore::new(2)),
             #[cfg(feature = "codex")]
@@ -356,6 +372,52 @@ impl Core {
         self.registry.read().unwrap().clone()
     }
 
+    /// Edits a conversation's native history (rollback or purge). Background indexing reads
+    /// transcripts without the lock, so the generation tells it whether an edit began or ended
+    /// during a read.
+    pub(crate) async fn begin_history_edit(&self) -> HistoryEdit<'_> {
+        let guard = self.history_edits.write().await;
+        self.history_edit_generation.fetch_add(1, Ordering::AcqRel);
+        HistoryEdit {
+            _guard: guard,
+            generation: &self.history_edit_generation,
+        }
+    }
+
+    /// The generation a lock-free transcript read starts under. An edit in progress is waited
+    /// out first, since its native files may be half rewritten.
+    pub(crate) async fn history_read_generation(&self) -> u64 {
+        loop {
+            let generation = self.history_edit_generation.load(Ordering::Acquire);
+            if generation % 2 == 0 {
+                return generation;
+            }
+            drop(self.history_edits.read().await);
+        }
+    }
+
+    /// Holds `history_edits` for reading while a batch read at `generation` is written. Returns
+    /// `None` when an edit began or ended since, so the batch would store stale history.
+    pub(crate) async fn history_write_guard(
+        &self,
+        generation: u64,
+    ) -> Option<tokio::sync::RwLockReadGuard<'_, ()>> {
+        let guard = self.history_edits.read().await;
+        (self.history_edit_generation.load(Ordering::Acquire) == generation).then_some(guard)
+    }
+
+    /// Lists follow the new registry's Codex profiles, since a missing profile's sessions cannot
+    /// be opened. Clients reload their lists when that set changes.
+    pub(crate) fn install_registry(&self, next: Registry) {
+        let changed = self
+            .store
+            .list_codex_profiles(next.all().map(|agent| agent.id()));
+        *self.registry.write().unwrap() = Arc::new(next);
+        if changed {
+            self.publish(ServerEvent::AppResync {});
+        }
+    }
+
     /// Threads some device still shows as finished but not yet seen.
     pub(crate) fn unread_completed(&self) -> std::collections::HashSet<String> {
         self.home.read_state(|state| {
@@ -383,9 +445,7 @@ impl Core {
             if let Ok(mut finder) = self.file_finder.try_lock() {
                 finder.expire();
             }
-            self.sessions
-                .maintenance(idle, &self.unread_completed())
-                .await;
+            self.sessions.maintenance(idle, &self).await;
             self.registry()
                 .release_idle(|id| self.sessions.has_live(id), idle)
                 .await;
@@ -424,6 +484,9 @@ impl Core {
 
     pub async fn shutdown(&self) {
         self.shutting_down.store(true, Ordering::Release);
+        for actor in self.sessions.snapshot() {
+            actor.wake_route_waiter();
+        }
         self.prepare_for_update().await;
         self.finish_ledger().await;
     }
@@ -524,9 +587,15 @@ pub(crate) fn in_project(path: &Path, projects: &[Project]) -> bool {
     let Ok(path) = std::fs::canonicalize(path) else {
         return false;
     };
-    projects.iter().any(|project| {
-        std::fs::canonicalize(&project.path).is_ok_and(|root| path.starts_with(root))
-    })
+    // A request usually names a project root itself. A root spelled exactly like the resolved
+    // path resolves to it as well, so only a miss resolves every root.
+    let shown = files::display_path(path.clone());
+    projects
+        .iter()
+        .any(|project| Path::new(&project.path) == shown)
+        || projects.iter().any(|project| {
+            std::fs::canonicalize(&project.path).is_ok_and(|root| path.starts_with(root))
+        })
 }
 
 pub(crate) fn check_project_path(path: &Path, projects: &[Project]) -> Result<()> {

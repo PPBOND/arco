@@ -253,11 +253,50 @@ pub(crate) const ACP_BUILTINS: &[AcpBuiltin] = &[
     },
 ];
 
+/// The default Codex agent's home: Arco's own setting, then an inherited `CODEX_HOME`, then
+/// `~/.codex`. An agent session passes its `CODEX_HOME` to the programs it starts. When Arco is
+/// started from one, the variable must not displace an account the user added as a separate
+/// profile. That profile would vanish and its listed sessions would fail to open.
+#[cfg(feature = "codex")]
+pub(crate) fn default_codex_home(settings: &Settings, user_home: &std::path::Path) -> PathBuf {
+    primary_codex_home(
+        settings,
+        std::env::var_os("CODEX_HOME").map(PathBuf::from),
+        user_home.join(".codex"),
+    )
+}
+
+#[cfg(feature = "codex")]
+fn primary_codex_home(
+    settings: &Settings,
+    inherited: Option<PathBuf>,
+    fallback: PathBuf,
+) -> PathBuf {
+    if let Some(home) = settings
+        .agents
+        .get("codex")
+        .and_then(|config| config.env.get("CODEX_HOME"))
+    {
+        return PathBuf::from(home);
+    }
+    let Some(inherited) = inherited else {
+        return fallback;
+    };
+    // When `~/.codex` is a profile too, one of the two is displaced anyway. Keep the inherited.
+    if codex_profiles::claims_home(settings, &inherited)
+        && !codex_profiles::claims_home(settings, &fallback)
+    {
+        return fallback;
+    }
+    inherited
+}
+
 #[cfg(feature = "codex")]
 fn codex_homes(settings: &Settings) -> Vec<PathBuf> {
-    let Some(primary) = agent_path(settings, "codex", "CODEX_HOME", ".codex") else {
+    let Some(user_home) = std::env::home_dir() else {
         return Vec::new();
     };
+    let primary = default_codex_home(settings, &user_home);
     if settings.agents.get("codex").is_some_and(|agent| {
         agent
             .env
@@ -373,7 +412,7 @@ fn claude_projects(settings: &Settings) -> PathBuf {
         .join("projects")
 }
 
-#[cfg(any(feature = "claude", feature = "codex", feature = "acp"))]
+#[cfg(any(feature = "claude", feature = "acp"))]
 fn agent_path(settings: &Settings, id: &str, variable: &str, default: &str) -> Option<PathBuf> {
     settings
         .agents
@@ -382,6 +421,37 @@ fn agent_path(settings: &Settings, id: &str, variable: &str, default: &str) -> O
         .map(PathBuf::from)
         .or_else(|| std::env::var_os(variable).map(PathBuf::from))
         .or_else(|| std::env::home_dir().map(|home| home.join(default)))
+}
+
+/// Agent sign-ins that never leave this computer, whatever a paired device may preview:
+/// Codex's `auth.json` in each of its homes, Claude Code's credentials and account file, and
+/// Gemini's OAuth tokens. The caller drops paths that do not exist.
+pub(crate) fn sign_in_files(settings: &Settings) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = std::env::home_dir()
+        .into_iter()
+        .flat_map(|home| {
+            [
+                home.join(".claude.json"),
+                home.join(".gemini").join("oauth_creds.json"),
+            ]
+        })
+        .collect();
+    #[cfg(feature = "codex")]
+    files.extend(
+        codex_homes(settings)
+            .into_iter()
+            .map(|root| root.join("auth.json")),
+    );
+    #[cfg(feature = "claude")]
+    if let Some(config) = agent_path(settings, "claude", "CLAUDE_CONFIG_DIR", ".claude") {
+        files.extend([
+            config.join(".credentials.json"),
+            config.join(".claude.json"),
+        ]);
+    }
+    #[cfg(not(any(feature = "codex", feature = "claude")))]
+    let _ = settings;
+    files
 }
 
 #[cfg(any(feature = "claude", feature = "codex", feature = "acp"))]

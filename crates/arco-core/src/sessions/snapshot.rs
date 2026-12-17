@@ -20,7 +20,7 @@ impl Thread {
             state: Mutex::new(state),
             core: Arc::downgrade(core),
             index_writer: Mutex::new(live_index::Cache::default()),
-            raw_generation: Mutex::new(0),
+            raw_generation: Arc::new(Mutex::new(0)),
         }
     }
 

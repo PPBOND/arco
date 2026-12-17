@@ -353,8 +353,9 @@ impl Core {
             .env
             .get("CODEX_HOME")
             .map(PathBuf::from)
-            .or_else(|| std::env::var_os("CODEX_HOME").map(PathBuf::from))
-            .unwrap_or_else(|| self.home.user_home().join(".codex"));
+            .unwrap_or_else(|| {
+                crate::registry::default_codex_home(&settings, self.home.user_home())
+            });
         let snapshot = Snapshot {
             current,
             version,
@@ -495,7 +496,7 @@ impl Core {
                 .log(&format!("Could not invalidate CLI options: {e}"));
         }
         retired.retire();
-        *self.registry.write().unwrap() = Arc::new(next);
+        self.install_registry(next);
         {
             let mut detection = self.detection.write().unwrap();
             if let Some(agents) = &mut detection.agents {

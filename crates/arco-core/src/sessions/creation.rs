@@ -21,11 +21,18 @@ impl Core {
         let registry = self.registry();
         let agent = registry.get(&params.agent_id)?;
         let title = Self::initial_title(&params.content, managed);
-        let cwd = if params.cwd.trim().is_empty() {
-            self.home.create_scratch_dir(&title)?
-        } else {
-            crate::files::directory(Path::new(&params.cwd))?
-        };
+        let path = params.cwd.clone();
+        let scratch_title = title.clone();
+        let core = self.clone();
+        let cwd = tokio::task::spawn_blocking(move || {
+            if path.trim().is_empty() {
+                core.home.create_scratch_dir(&scratch_title)
+            } else {
+                crate::files::directory(Path::new(&path))
+            }
+        })
+        .await
+        .map_err(internal)??;
         let (sink, events) = mpsc::unbounded_channel();
         let start = || {
             agent.start(
@@ -137,7 +144,7 @@ impl Core {
             return Err(internal("Agent reused a known native session id"));
         }
         self.thread_changed(summary.clone());
-        self.publish_projects();
+        self.request_project_refresh();
         thread.request_index(self);
         thread.listen(0, events, session.event_consumer());
         Ok((self.overlay(summary), thread))

@@ -100,6 +100,17 @@ fn run_fixture_process() -> bool {
         claude::fake();
         return true;
     }
+    #[cfg(feature = "claude")]
+    if std::env::args().nth(1).as_deref() == Some("--claude-steer-fixture") {
+        let root = tempfile::tempdir().unwrap();
+        configure_home(root.path());
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(claude::managed_steer());
+        return true;
+    }
     if let Some(port) = std::env::var_os("ARCO_TEST_TAILSCALE_PORT") {
         fake_tailscale(port.to_str().unwrap());
         return true;

@@ -2,7 +2,7 @@ use std::{
     collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, MutexGuard, OnceLock},
+    sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock},
     time::{Duration, Instant},
 };
 
@@ -82,11 +82,18 @@ const CATALOG_SUMMARY: &str =
 const JOIN: &str = "threads t LEFT JOIN links l ON l.child=t.id";
 // Keep the suffix check in sync with registry::is_codex_profile. Unrelated custom
 // agents can also have a name starting with "codex-".
-const VISIBLE_HISTORY: &str = "NOT ((t.agent='codex' OR
-    (t.agent GLOB 'codex-????????????????' AND substr(t.agent,7) NOT GLOB '*[^0-9a-f]*'))
-    AND (t.source='cloud'
+macro_rules! codex_profile_sql {
+    () => {
+        "(t.agent GLOB 'codex-????????????????' AND substr(t.agent,7) NOT GLOB '*[^0-9a-f]*')"
+    };
+}
+const VISIBLE_HISTORY: &str = concat!(
+    "NOT ((t.agent='codex' OR ",
+    codex_profile_sql!(),
+    ") AND (t.source='cloud'
     OR coalesce(t.summary->>'origin','') IN
-        ('chatgpt','Codex desktop catalog (cloud)','Codex desktop catalog (remote)')))";
+        ('chatgpt','Codex desktop catalog (cloud)','Codex desktop catalog (remote)')))"
+);
 /// A Codex desktop catalog entry with no transcript of its own; listed with automated sessions.
 const CATALOG_STUB: &str = "coalesce(t.summary->>'origin','') = 'Codex desktop catalog (local)'";
 const EFFECTIVE_ARCHIVED: &str = "CASE
@@ -183,7 +190,15 @@ pub(crate) struct SearchScope<'a> {
     pub post_filter: bool,
 }
 
-pub(crate) struct Index(Mutex<Connection>, bool, Option<IndexReaders>);
+/// The fourth field is the list predicate, `VISIBLE_HISTORY` narrowed to the registered
+/// profiles; the last remembers the message rows of recently indexed threads.
+pub(crate) struct Index(
+    Mutex<Connection>,
+    bool,
+    Option<IndexReaders>,
+    RwLock<Arc<str>>,
+    MessageDigests,
+);
 
 struct IndexReaders {
     foreground: ReadConnection,
@@ -195,6 +210,8 @@ struct IndexReaders {
 struct SearchCache {
     version: i64,
     overlays: String,
+    /// The list predicate the cached pages were ranked under.
+    history: String,
     recent: std::collections::VecDeque<CachedSearch>,
 }
 struct CachedSearch {
@@ -227,14 +244,16 @@ impl SearchCache {
         &mut self,
         version: i64,
         overlays: &str,
+        history: &str,
         query: &str,
         limit: usize,
         scope: SearchScope<'_>,
     ) -> Option<&mut [CachedHit]> {
-        if self.version != version || self.overlays != overlays {
+        if self.version != version || self.overlays != overlays || self.history != history {
             self.recent.clear();
             self.version = version;
             self.overlays = overlays.to_owned();
+            self.history = history.to_owned();
         }
         self.recent
             .retain(|entry| entry.at.elapsed() < Duration::from_secs(15));
@@ -386,7 +405,13 @@ impl Index {
         conn.execute_batch(SCHEMA)
             .expect("initialize temporary index");
         initialize_search(&mut conn).expect("initialize title index");
-        Self(Mutex::new(conn), true, None)
+        Self(
+            Mutex::new(conn),
+            true,
+            None,
+            RwLock::new(VISIBLE_HISTORY.into()),
+            MessageDigests::default(),
+        )
     }
 
     #[cfg(all(
@@ -456,7 +481,39 @@ impl Index {
                 search: ReadConnection::new(path),
                 results: Mutex::default(),
             }),
+            RwLock::new(VISIBLE_HISTORY.into()),
+            MessageDigests::default(),
         ))
+    }
+
+    /// Hide the sessions of Codex profiles missing from `registered`. A profile leaves the
+    /// registry when its home is removed, retargeted or becomes the default agent's home, and its
+    /// sessions can no longer be opened. The rows stay for its return. Returns whether lists
+    /// changed. Every inlined ID passes `is_codex_profile`, so it holds only hex digits.
+    pub(crate) fn list_codex_profiles<'a>(
+        &self,
+        registered: impl IntoIterator<Item = &'a str>,
+    ) -> bool {
+        let ids: Vec<String> = registered
+            .into_iter()
+            .filter(|id| crate::registry::is_codex_profile(id))
+            .map(|id| format!("'{id}'"))
+            .collect();
+        let visible = format!(
+            "{VISIBLE_HISTORY} AND NOT ({} AND t.agent NOT IN ({}))",
+            codex_profile_sql!(),
+            ids.join(",")
+        );
+        let mut current = self.3.write().unwrap();
+        if **current == *visible {
+            return false;
+        }
+        *current = visible.into();
+        true
+    }
+
+    fn visible_history(&self) -> Arc<str> {
+        self.3.read().unwrap().clone()
     }
 
     fn foreground(&self) -> MutexGuard<'_, Connection> {
@@ -521,7 +578,9 @@ mod relationships;
 use relationships::{call_rows, dependents, patch_calls, relink, stored_call_rows};
 
 mod messages;
-use messages::{delete_thread_messages, patch_messages, replace_messages, set_title};
+use messages::{
+    MessageDigests, delete_thread_messages, patch_messages, set_title, update_messages,
+};
 
 const RECENCY_MS: i64 = 14 * 24 * 60 * 60 * 1000;
 const ARCHIVED_WEIGHT: &str = "0.5";

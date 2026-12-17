@@ -1,11 +1,87 @@
 use super::*;
 
+/// The refusal a paired device gets for what stays on the host. Clients match its start.
+pub(crate) const PRIVATE_FILE: &str = "This file stays private to the host";
+
 pub(crate) fn read_file(
     cwd: Option<&Path>,
     raw: &str,
     remote: bool,
 ) -> Result<WorkspaceFileResult> {
-    let relative = if remote {
+    if remote && cwd.is_none() {
+        return Err(bad_request("File preview requires a workspace directory"));
+    }
+    preview(cwd, raw, remote, None)
+}
+
+/// A preview for a paired device, which reads like the desktop: a path relative to `cwd`, or
+/// any absolute path when there is none. `private` is checked against the file actually
+/// opened, before reading it, so no link or other spelling of its path reaches it.
+pub(crate) fn read_shared(
+    cwd: Option<&Path>,
+    raw: &str,
+    private: &Private,
+) -> Result<WorkspaceFileResult> {
+    preview(cwd, raw, cwd.is_some(), Some(private))
+}
+
+/// What a paired device never reads, although it may preview anything else on the host:
+/// Arco's own state, which holds the desktop's token, and the sign-ins of agents and SSH.
+pub(crate) struct Private {
+    dirs: Vec<PathBuf>,
+    files: Vec<PathBuf>,
+}
+
+impl Private {
+    /// Resolves each path once per request. A path that does not exist protects nothing.
+    pub(crate) fn new(dirs: Vec<PathBuf>, sign_ins: Vec<PathBuf>) -> Self {
+        let resolve = |paths: Vec<PathBuf>| -> Vec<PathBuf> {
+            paths
+                .into_iter()
+                .filter_map(|path| fs::canonicalize(path).ok().map(files::display_path))
+                .collect()
+        };
+        Self {
+            dirs: resolve(dirs),
+            files: resolve(sign_ins),
+        }
+    }
+
+    pub(super) fn check(&self, resolved: &Path) -> Result<()> {
+        if self.dirs.iter().any(|dir| resolved.starts_with(dir))
+            || self.files.iter().any(|file| file == resolved)
+        {
+            return Err(arco_agent_api::AgentError::new(
+                arco_proto::rpc::ErrorCode::Unauthorized,
+                PRIVATE_FILE,
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Whether `raw` names where a file is, such as `D:\report\index.html` or `~/notes.md`,
+/// rather than a path inside the workspace.
+pub(crate) fn names_location(raw: &str) -> bool {
+    expand_tilde(raw).is_ok_and(|path| path.is_absolute())
+}
+
+/// The path of the file `raw` names relative to `cwd`, when it is inside by resolved location.
+pub(crate) fn inside(cwd: &Path, raw: &str) -> Option<String> {
+    let resolved = fs::canonicalize(expand_tilde(raw).ok()?)
+        .ok()
+        .map(files::display_path)?;
+    let relative = resolved.strip_prefix(cwd).ok()?;
+    (!relative.as_os_str().is_empty()).then(|| preview_relative(relative))
+}
+
+fn preview(
+    cwd: Option<&Path>,
+    raw: &str,
+    relative: bool,
+    private: Option<&Private>,
+) -> Result<WorkspaceFileResult> {
+    let relative = if relative {
         Some(relative_path(raw)?)
     } else {
         None
@@ -19,10 +95,13 @@ pub(crate) fn read_file(
     }
     let target = match cwd {
         Some(cwd) => cwd.join(path),
-        None if !remote && path.is_absolute() => path,
+        None if path.is_absolute() => path,
         None => return Err(bad_request("File preview requires a workspace directory")),
     };
     let (file, metadata, resolved) = open_preview_file(&target, cwd)?;
+    if let Some(private) = private {
+        private.check(&resolved)?;
+    }
 
     let extension = file_extension(&target);
     let image = image_format(&extension);

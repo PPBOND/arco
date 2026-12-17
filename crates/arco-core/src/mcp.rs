@@ -122,29 +122,21 @@ pub(crate) fn launch_args(servers: &[McpServer], claude: bool) -> Vec<String> {
 pub(crate) async fn check_native(
     home: &std::path::Path,
     id: &str,
-    previous: Option<&arco_proto::rpc::AgentSettings>,
-    next: &arco_proto::rpc::AgentSettings,
+    previous: &arco_proto::rpc::Settings,
+    current: &arco_proto::rpc::Settings,
 ) -> arco_agent_api::Result<()> {
+    let Some(next) = current.agents.get(id) else {
+        return Ok(());
+    };
     let Some(servers) = next.mcp_servers.as_deref() else {
         return Ok(());
     };
     let claude = id == "claude";
-    let key = if claude {
-        "CLAUDE_CONFIG_DIR"
-    } else {
-        "CODEX_HOME"
-    };
-    let path_for = |cfg: &arco_proto::rpc::AgentSettings| {
-        let dir = cfg
-            .env
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(key))
-            .map(|(_, v)| v.as_str());
-        native_path(home, claude, dir)
-    };
-    let path = path_for(next);
+    let path = native_path(home, id, current);
     let old = previous
-        .filter(|p| p.enabled == next.enabled && path_for(p) == path)
+        .agents
+        .get(id)
+        .filter(|p| p.enabled == next.enabled && native_path(home, id, previous) == path)
         .and_then(|p| p.mcp_servers.as_deref())
         .unwrap_or_default();
     let changed: Vec<_> = servers
@@ -170,26 +162,33 @@ pub(crate) async fn check_native(
     Ok(())
 }
 
+/// The agent's own configuration file, whose server names Arco must not reuse. The default Codex
+/// agent's home follows the registry, so a profile named by an inherited `CODEX_HOME` is not
+/// checked in its place.
 #[cfg(feature = "codex")]
 pub fn native_path(
     home: &std::path::Path,
-    claude: bool,
-    configured: Option<&str>,
+    id: &str,
+    settings: &arco_proto::rpc::Settings,
 ) -> std::path::PathBuf {
+    let claude = id == "claude";
     let key = if claude {
         "CLAUDE_CONFIG_DIR"
     } else {
         "CODEX_HOME"
     };
-    let dir = configured
-        .map(std::path::PathBuf::from)
-        .or_else(|| std::env::var_os(key).map(std::path::PathBuf::from));
+    let configured = settings
+        .agents
+        .get(id)
+        .and_then(|config| config.env.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)))
+        .map(|(_, v)| std::path::PathBuf::from(v));
     if claude {
-        dir.as_deref().unwrap_or(home).join(".claude.json")
-    } else {
-        dir.unwrap_or_else(|| home.join(".codex"))
-            .join("config.toml")
+        let dir = configured.or_else(|| std::env::var_os(key).map(std::path::PathBuf::from));
+        return dir.as_deref().unwrap_or(home).join(".claude.json");
     }
+    configured
+        .unwrap_or_else(|| crate::registry::default_codex_home(settings, home))
+        .join("config.toml")
 }
 
 #[cfg(feature = "codex")]
@@ -260,5 +259,35 @@ mod tests {
         assert!(validate(&[s.clone(), s.clone()]).is_err());
         s.name = "x.y".into();
         assert!(validate(&[s]).is_err());
+    }
+
+    #[cfg(feature = "codex")]
+    #[test]
+    fn native_names_come_from_the_home_each_agent_uses() {
+        use arco_proto::rpc::{AgentSettings, Settings};
+        use std::path::Path;
+        let with = |key: &str, dir: &str| AgentSettings {
+            env: std::collections::BTreeMap::from([(key.to_owned(), dir.to_owned())]),
+            ..Default::default()
+        };
+        let mut settings = Settings::default();
+        settings.agents.insert(
+            "codex-0123456789abcdef".into(),
+            with("codex_home", "profile"),
+        );
+        settings
+            .agents
+            .insert("codex".into(), with("CODEX_HOME", "primary"));
+        settings
+            .agents
+            .insert("claude".into(), with("CLAUDE_CONFIG_DIR", "claude"));
+        let home = Path::new("home");
+        let path = |id| native_path(home, id, &settings);
+        assert_eq!(
+            path("codex-0123456789abcdef"),
+            Path::new("profile").join("config.toml")
+        );
+        assert_eq!(path("codex"), Path::new("primary").join("config.toml"));
+        assert_eq!(path("claude"), Path::new("claude").join(".claude.json"));
     }
 }

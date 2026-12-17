@@ -112,6 +112,10 @@ pub(crate) struct Ledger {
     path: std::path::PathBuf,
     damaged: std::sync::atomic::AtomicBool,
     challenge: std::sync::Mutex<Option<(String, std::time::Instant)>>,
+    /// Tests wait on this instead of polling the ledger: a waiting send notifies it once its
+    /// reservation is saved.
+    #[cfg(test)]
+    reserved: tokio::sync::Notify,
 }
 
 // Publish both gates even on thread creation failure or unwind. A failed
@@ -161,6 +165,8 @@ impl Ledger {
             })),
             damaged: needs_open.into(),
             challenge: Default::default(),
+            #[cfg(test)]
+            reserved: Default::default(),
         }
     }
     pub(crate) fn open(home: &crate::home::Home) -> Self {
@@ -207,6 +213,8 @@ impl Ledger {
             ready: tokio::sync::watch::channel(true).0,
             indexed: tokio::sync::watch::channel(true).0,
             challenge: Default::default(),
+            #[cfg(test)]
+            reserved: Default::default(),
             path,
             connection: Arc::new(std::sync::Mutex::new(connection)),
             slots: Arc::new(tokio::sync::Semaphore::new(1)),

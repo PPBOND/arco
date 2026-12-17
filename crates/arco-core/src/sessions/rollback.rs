@@ -26,7 +26,7 @@ impl Thread {
         if !agent.history_edit_capabilities().rollback_conversation {
             return Err(bad_request("Agent does not support conversation rollback"));
         }
-        let _history_guard = core.history_edits.write().await;
+        let _history_guard = core.begin_history_edit().await;
         self.release(false, Some(Duration::ZERO)).await?;
         let last_seen_native_id = self.rollback_target(last_seen_user_message_id)?;
         if managed {
@@ -92,7 +92,7 @@ impl Thread {
             state.summary.clone()
         };
         let core = self.core();
-        let _history_guard = core.history_edits.write().await;
+        let _history_guard = core.begin_history_edit().await;
         self.reload_after_rollback(&summary).await
     }
 

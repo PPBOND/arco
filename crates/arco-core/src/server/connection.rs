@@ -154,14 +154,20 @@ async fn send_frame(
     let sent = tokio::time::timeout(Duration::from_secs(seconds), socket.send(frame)).await;
     let failure = match sent {
         Ok(Ok(())) => return true,
-        Ok(Err(_)) => "send failed",
-        Err(_) => "send timed out",
+        Ok(Err(error)) => format!("send failed: {}", diagnostic(&error)),
+        Err(_) => format!("send timed out after {seconds} s"),
     };
     state
         .core
         .home
         .log(&format!("{transport} WebSocket {failure}"));
     false
+}
+
+/// Why a link ended, for `core.log`: a relay close, a missed heartbeat or an I/O error read
+/// differently. Link errors carry no credentials or paths; the length is still bounded.
+fn diagnostic(error: &str) -> String {
+    error.chars().take(200).collect()
 }
 
 impl<'a> SocketSession<'a> {
@@ -190,11 +196,11 @@ impl<'a> SocketSession<'a> {
     ) -> bool {
         let message = match incoming {
             Some(Ok(message)) => message,
-            Some(Err(_)) => {
-                self.state
-                    .core
-                    .home
-                    .log(&format!("{transport} WebSocket receive failed"));
+            Some(Err(error)) => {
+                self.state.core.home.log(&format!(
+                    "{transport} WebSocket receive failed: {}",
+                    diagnostic(&error)
+                ));
                 return false;
             }
             None => return false,
@@ -253,7 +259,9 @@ impl<'a> SocketSession<'a> {
                 rpc::dispatch(self.state, self.client, &mut self.connection, request).await;
             self.revoked = self_revoke && response.error.is_none();
             self.outgoing.push(DesktopFrame::reply(response));
-        } else if self.active_requests.len() >= MAX_REQUESTS {
+        } else if self.active_requests.len()
+            >= MAX_REQUESTS + usize::from(matches!(method, "threads.interrupt" | "threads.respond"))
+        {
             self.outgoing.push(DesktopFrame::busy(
                 request.id,
                 "Too many concurrent requests",
@@ -293,8 +301,11 @@ impl<'a> SocketSession<'a> {
             && request.params["interactive"] == true)
             .then(|| self.interactive_search.replace());
         let side_chat = (request.method == "threads.sideChat").then(|| {
-            self.connection
-                .prepare_side_chat(&client, std::mem::take(&mut request.params))
+            self.connection.prepare_side_chat(
+                &self.state.core,
+                &client,
+                std::mem::take(&mut request.params),
+            )
         });
         let task = self.requests.spawn(async move {
             let _permit = permit;

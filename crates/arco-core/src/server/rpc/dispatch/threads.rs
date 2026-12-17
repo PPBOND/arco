@@ -35,7 +35,7 @@ impl RpcCall<'_> {
             "threads.update" => self.thread_update().await,
             "threads.acknowledgeFailure" => self.thread_acknowledge_failure().await,
             "threads.detach" => self.thread_detach().await,
-            "threads.raw" => self.thread_raw(),
+            "threads.raw" => self.thread_raw().await,
             _ => unknown(self.method),
         }
     }
@@ -86,8 +86,9 @@ impl RpcCall<'_> {
             }
             let core = core.clone();
             tokio::spawn(async move {
-                let summary = core
-                    .indexed_thread(&params.thread_id)?
+                let id = params.thread_id.clone();
+                let summary = off_runtime(&core, move |core| core.indexed_thread(&id))
+                    .await?
                     .ok_or_else(|| crate::not_found("Unknown thread"))?;
                 let agent = core.registry().get(&summary.agent_id)?;
                 if agent.history_edit_capabilities().delete_conversation != Some(true) {
@@ -172,7 +173,7 @@ impl RpcCall<'_> {
         let recover_only = params.recover_only.unwrap_or_default();
         let key = client_message_key(client, params.client_message_id.take(), recover_only)?;
         if !recover_only && client.remote() && !params.cwd.trim().is_empty() {
-            params.cwd = checked_cwd(state, &params.cwd)?;
+            params.cwd = checked_cwd(state, &params.cwd).await?;
         }
         let (summary, thread) = if let Some(key) = key {
             let (mut receipt, sender) = state.starts.reserve(key, recover_only)?;
@@ -235,15 +236,12 @@ impl RpcCall<'_> {
         output(snapshot)
     }
 
+    /// Closes only this connection's own handle, for the desktop and paired devices alike.
     fn thread_close_side_chat(self) -> Result<Box<RawValue>> {
         let Self {
-            client,
-            connection,
-            params,
-            ..
+            connection, params, ..
         } = self;
 
-        client.desktop()?;
         connection.side_chat.close(&parse::<SideChatId>(params)?);
         empty()
     }
@@ -348,7 +346,7 @@ impl RpcCall<'_> {
             let params: RelayInterruptParams = parse(self.params)?;
             self.state
                 .core
-                .thread(&params.thread_id)
+                .control_thread(&params.thread_id)
                 .await?
                 .interrupt_relay(params)
                 .await?;
@@ -358,7 +356,10 @@ impl RpcCall<'_> {
         let core = &state.core;
 
         let params: ThreadIdParams = parse(params)?;
-        core.thread(&params.thread_id).await?.interrupt().await?;
+        core.control_thread(&params.thread_id)
+            .await?
+            .interrupt()
+            .await?;
         empty()
     }
 
@@ -386,7 +387,7 @@ impl RpcCall<'_> {
         } else {
             (parse::<ThreadRespondParams>(self.params)?, None)
         };
-        let thread = self.state.core.thread(&params.thread_id).await?;
+        let thread = self.state.core.control_thread(&params.thread_id).await?;
         thread
             .dispatch_response(params, guard)
             .await
@@ -428,12 +429,12 @@ impl RpcCall<'_> {
         empty()
     }
 
-    fn thread_raw(self) -> Result<Box<RawValue>> {
+    async fn thread_raw(self) -> Result<Box<RawValue>> {
         let Self { state, params, .. } = self;
         let core = &state.core;
 
         let params: ThreadRawParams = parse(params)?;
-        output(core.thread_raw(params)?)
+        output(off_runtime(core, move |core| core.thread_raw(params)).await?)
     }
 
     async fn thread_open(self) -> Result<Box<RawValue>> {

@@ -106,6 +106,36 @@ pub struct WorkspaceFileParams {
     pub path: String,
 }
 
+/// `workspace.readAsset`: a file that a previewed HTML page loads, such as the page itself or
+/// its styles, scripts, images, fonts and data, read in chunks.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct WorkspaceAssetParams {
+    /// Absolute folder of the previewed page.
+    pub root: String,
+    /// Percent-decoded, `/`-separated path relative to `root`.
+    pub path: String,
+    /// First byte to return. Defaults to 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub offset: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct WorkspaceAssetResult {
+    /// The content type of the path's extension.
+    pub mime_type: String,
+    /// Up to 2 MiB from `offset`; empty at or past the end.
+    pub base64: String,
+    /// The file's size when read. Ask again from `offset` plus the decoded length until it is
+    /// reached.
+    #[ts(type = "number")]
+    pub size_bytes: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(
     tag = "kind",

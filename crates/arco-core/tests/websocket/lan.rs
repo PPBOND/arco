@@ -49,6 +49,21 @@ pub(super) async fn exercise_lan(
         phone.request("remote.set", json!({"enabled": false})).await["error"]["code"],
         "unauthorized"
     );
+    // A paired device asks side questions like the desktop. The thread checks still apply.
+    let side = phone
+        .request(
+            "threads.sideChat",
+            json!({"threadId": "missing", "chatId": 1, "question": "Why?", "follow": true}),
+        )
+        .await;
+    assert_eq!(side["error"]["code"], "busy", "{side}");
+    let close = phone
+        .request(
+            "threads.closeSideChat",
+            json!({"threadId": "missing", "chatId": 1}),
+        )
+        .await;
+    assert!(close["error"].is_null(), "{close}");
     assert_eq!(saved()["lanAddress"], "127.0.0.1");
 
     assert_failed_switch(desktop, &mut phone, marker_port, &origin, &remembered).await;

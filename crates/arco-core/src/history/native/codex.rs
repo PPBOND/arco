@@ -83,7 +83,7 @@ struct UsagePayload {
 
 // Both history readers already walk the same events. Track one turn alongside
 // that pass so reopening a thread never needs a second scan or a wall clock.
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 struct RolloutMeter {
     usage: ThreadUsage,
     previous: Option<u64>,
@@ -116,6 +116,7 @@ pub(in crate::history) use rollouts::usage;
 use rollouts::*;
 #[path = "codex/projection.rs"]
 mod projection;
+pub(in crate::history) use projection::read_tail;
 use projection::*;
 #[path = "codex/items.rs"]
 mod items;

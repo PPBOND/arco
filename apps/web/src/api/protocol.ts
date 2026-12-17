@@ -87,6 +87,8 @@ import type { VoiceCleanupResult } from "./bindings/VoiceCleanupResult";
 import type { VoiceStatus } from "./bindings/VoiceStatus";
 import type { VoiceTranscribeParams } from "./bindings/VoiceTranscribeParams";
 import type { VoiceTranscribeResult } from "./bindings/VoiceTranscribeResult";
+import type { WorkspaceAssetParams } from "./bindings/WorkspaceAssetParams";
+import type { WorkspaceAssetResult } from "./bindings/WorkspaceAssetResult";
 import type { WorkspaceFileParams } from "./bindings/WorkspaceFileParams";
 import type { WorkspaceFileResult } from "./bindings/WorkspaceFileResult";
 import type { FilePreviewContent } from "./bindings/FilePreviewContent";
@@ -148,6 +150,7 @@ export interface Methods {
   "workspace.listFiles": [WorkspaceFileParams, FsEntry[]];
   "workspace.saveReview": [ReviewSaveParams, ReviewNote];
   "workspace.readFile": [WorkspaceFileParams, WorkspaceFileResult];
+  "workspace.readAsset": [WorkspaceAssetParams, WorkspaceAssetResult];
   "workspace.inlineImage": [WorkspaceFileParams, FilePreviewContent];
   "workspace.worktrees": [WorkspacePathParams, WorktreesResult];
   "workspace.gitBranches": [WorkspacePathParams, GitBranchesResult];

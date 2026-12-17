@@ -11,7 +11,8 @@ use arco_proto::rpc::{
     GitBranchesResult, GitCommitDiffParams, GitCommitDiffResult, GitCommitParams, GitCommitResult,
     GitDiffResult, GitLogParams, GitLogResult, GitReviewContextParams, GitReviewParams,
     GitReviewResult, GitReviewRow, GitStatusResult, OpenExternalParams, ReviewNote,
-    ReviewSaveParams, ReviewSide, WorkspaceFileParams, WorkspaceFileResult, WorktreesResult,
+    ReviewSaveParams, ReviewSide, WorkspaceAssetParams, WorkspaceAssetResult, WorkspaceFileParams,
+    WorkspaceFileResult, WorktreesResult,
 };
 use std::collections::BTreeSet;
 use std::{
@@ -132,45 +133,77 @@ impl Core {
         Ok(result)
     }
 
+    /// What a paired device never reads: Arco's own state, which holds the desktop's token, and
+    /// the sign-ins of agents and SSH.
+    fn private_files(&self) -> workspace::Private {
+        let mut dirs = vec![self.home.root().to_owned()];
+        dirs.extend(std::env::home_dir().map(|home| home.join(".ssh")));
+        let sign_ins = crate::registry::sign_in_files(&self.home.settings_snapshot());
+        workspace::Private::new(dirs, sign_ins)
+    }
+
     async fn workspace_file(
-        &self,
+        self: &Arc<Self>,
         params: WorkspaceFileParams,
         remote: bool,
     ) -> Result<(WorkspaceFileResult, String, Option<String>, String)> {
-        let projects = (remote || params.cwd.trim().is_empty())
-            .then(|| self.projects())
-            .transpose()?;
+        let core = self.clone();
+        // Projects are listed off the async runtime, and only for a request that needs them:
+        // reading a file inside the desktop's workspace never does.
         tokio::task::spawn_blocking(move || {
             let raw_cwd = params.cwd.trim();
-            let cwd = if remote {
+            let located = workspace::names_location(&params.path);
+            let mut projects = None;
+            let scope = if located {
+                // An absolute path opens where it points, on the desktop and on paired devices
+                // alike. The workspace only names and notes a file inside it.
+                (!raw_cwd.is_empty())
+                    .then(|| files::directory(Path::new(raw_cwd)).ok())
+                    .flatten()
+            } else if remote {
                 let path = files::directory(Path::new(raw_cwd)).map_err(|_| {
                     AgentError::new(
                         ErrorCode::Unauthorized,
                         "Path is outside known project roots",
                     )
                 })?;
-                check_project_path(&path, projects.as_deref().unwrap_or_default())?;
+                let known = core.projects()?;
+                check_project_path(&path, &known)?;
+                projects = Some(known);
                 Some(path)
             } else if raw_cwd.is_empty() {
                 None
             } else {
                 Some(files::directory(Path::new(raw_cwd))?)
             };
-            let result = workspace::read_file(cwd.as_deref(), &params.path, remote)?;
-            let resolved = Path::new(&result.resolved_path);
-            let absolute = if remote {
-                cwd.as_ref()
-                    .expect("Remote preview requires a project")
-                    .join(resolved)
-            } else {
-                resolved.to_owned()
+            // A file inside the workspace reads as its relative path would, so a paired device
+            // gets the same result and review notes either way.
+            let (cwd, request) = match scope {
+                Some(cwd) if located => match workspace::inside(&cwd, &params.path) {
+                    Some(relative) if remote => (Some(cwd), relative),
+                    Some(_) => (Some(cwd), params.path),
+                    None => (None, params.path),
+                },
+                scope => (scope, params.path),
             };
+            let result = if remote {
+                workspace::read_shared(cwd.as_deref(), &request, &core.private_files())?
+            } else {
+                workspace::read_file(cwd.as_deref(), &request, false)?
+            };
+            let resolved = Path::new(&result.resolved_path);
+            let absolute = cwd
+                .as_deref()
+                .map_or_else(|| resolved.to_owned(), |cwd| cwd.join(resolved));
             let parent = absolute
                 .parent()
                 .ok_or_else(|| bad_request("Expected a file path"))?;
             let basename = absolute
                 .file_name()
                 .ok_or_else(|| bad_request("Expected a file name"))?;
+            if cwd.is_none() && projects.is_none() {
+                projects = Some(core.projects()?);
+            }
             let inferred = Self::infer_project(&cwd, &projects, parent);
             let root = cwd.as_deref().or(inferred.as_deref()).unwrap_or(parent);
             let relative = absolute.strip_prefix(root).map_err(internal)?;
@@ -201,6 +234,25 @@ impl Core {
         } else {
             None
         }
+    }
+
+    /// One chunk of a file that a previewed page loads, for the desktop and paired devices
+    /// alike. The page's own scripts receive the bytes, so no caller reads what stays private.
+    pub(crate) async fn read_workspace_asset(
+        self: &Arc<Self>,
+        params: WorkspaceAssetParams,
+    ) -> Result<WorkspaceAssetResult> {
+        let core = self.clone();
+        tokio::task::spawn_blocking(move || {
+            workspace::read_asset(
+                Path::new(&params.root),
+                &params.path,
+                params.offset.unwrap_or_default(),
+                &core.private_files(),
+            )
+        })
+        .await
+        .map_err(internal)?
     }
 
     pub(crate) async fn git_review(

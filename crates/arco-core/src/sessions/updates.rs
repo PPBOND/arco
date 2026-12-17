@@ -165,6 +165,7 @@ impl Timeline {
     }
 
     pub(super) fn emit_queue(&mut self, core: &Core) {
+        self.wake_route_if_ready();
         let messages = self.queue.iter().cloned().collect();
         self.emit(core, ThreadEvent::Queue { messages });
     }
@@ -234,7 +235,16 @@ impl Timeline {
         }
     }
 
+    pub(super) fn wake_route_if_ready(&self) {
+        if let Some(waiter) = self.route_waiter.upgrade()
+            && (!self.has_work() || self.queue_held)
+        {
+            waiter.notify_one();
+        }
+    }
+
     pub(super) fn update_status(&mut self) {
+        self.wake_route_if_ready();
         if self.status != ThreadStatus::Error {
             self.summary.unseen_failure_id = None;
         }

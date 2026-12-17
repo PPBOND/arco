@@ -330,7 +330,7 @@ impl Core {
         result
     }
 
-    fn history_rolled_back(&self, summary: &ThreadSummary) -> bool {
+    pub(super) fn history_rolled_back(&self, summary: &ThreadSummary) -> bool {
         self.home.read_state(|state| {
             state
                 .threads

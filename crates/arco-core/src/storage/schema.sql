@@ -36,10 +36,12 @@ CREATE INDEX IF NOT EXISTS call_sessions_parent_key ON call_sessions(parent,call
 CREATE TABLE IF NOT EXISTS links (child TEXT PRIMARY KEY, parent TEXT NOT NULL, data TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS links_parent ON links(parent);
 -- Title rows are -threads.rowid. Native history uses a contiguous range of
--- positive rows. Live edits use per-item mappings instead of moving that range.
+-- positive rows. Live edits, and reindexing that changes only some items, use
+-- per-item mappings instead of moving that range.
 CREATE VIRTUAL TABLE IF NOT EXISTS messages USING fts5(thread UNINDEXED, title, body);
 CREATE TABLE IF NOT EXISTS message_items (row_id INTEGER PRIMARY KEY, item TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS live_messages (row_id INTEGER PRIMARY KEY, thread TEXT NOT NULL, item TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS live_message_item ON live_messages(thread,item);
 CREATE TABLE IF NOT EXISTS thread_options (thread TEXT PRIMARY KEY, options TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS rollout_cursors (thread TEXT PRIMARY KEY, mark TEXT NOT NULL, cursor TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS thread_usage (thread TEXT PRIMARY KEY, usage TEXT NOT NULL);

@@ -15,6 +15,7 @@ impl RpcCall<'_> {
             "workspace.listFiles" => self.workspace_list_files().await,
             "workspace.saveReview" => self.workspace_save_review().await,
             "workspace.readFile" => self.workspace_read_file().await,
+            "workspace.readAsset" => self.workspace_read_asset().await,
             "workspace.inlineImage" => self.workspace_inline_image().await,
             "workspace.worktrees" => self.workspace_worktrees().await,
             "workspace.gitBranches" => self.workspace_git_branches().await,
@@ -37,25 +38,24 @@ impl RpcCall<'_> {
             .path
             .map(PathBuf::from)
             .unwrap_or_else(|| core.home.user_home().to_owned());
-        if client.remote() {
-            let path = remote_path(state, &path)?;
-            let roots = core.projects()?;
-            let mut result = tokio::task::spawn_blocking(move || files::list(&path))
-                .await
-                .map_err(internal)??;
-            if result
-                .parent
-                .as_ref()
-                .is_some_and(|parent| !in_project(Path::new(parent), &roots))
-            {
-                result.parent = None;
-            }
-            return output(result);
-        }
+        let remote = client.remote();
         output(
-            tokio::task::spawn_blocking(move || files::list(&path))
-                .await
-                .map_err(internal)??,
+            off_runtime(core, move |core| {
+                if !remote {
+                    return files::list(&path);
+                }
+                let (path, roots) = authorized_directory(core, &path)?;
+                let mut result = files::list(&path)?;
+                if result
+                    .parent
+                    .as_ref()
+                    .is_some_and(|parent| !in_project(Path::new(parent), &roots))
+                {
+                    result.parent = None;
+                }
+                Ok(result)
+            })
+            .await?,
         )
     }
 
@@ -70,7 +70,8 @@ impl RpcCall<'_> {
 
         let mut params: FsFindParams = parse(params)?;
         if client.remote() {
-            params.cwd = remote_path(state, Path::new(&params.cwd))?
+            params.cwd = remote_path(state, Path::new(&params.cwd))
+                .await?
                 .to_string_lossy()
                 .into_owned();
         }
@@ -93,7 +94,7 @@ impl RpcCall<'_> {
         let core = &state.core;
 
         let params: WorkspacePathParams = parse(params)?;
-        let cwd = workspace_cwd(state, client, &params.cwd)?;
+        let cwd = workspace_cwd(state, client, &params.cwd).await?;
         output(core.git_status(&cwd, client.remote()).await?)
     }
 
@@ -107,7 +108,7 @@ impl RpcCall<'_> {
         let core = &state.core;
 
         let params: GitDiffParams = parse(params)?;
-        let cwd = workspace_cwd(state, client, &params.cwd)?;
+        let cwd = workspace_cwd(state, client, &params.cwd).await?;
         output(core.git_diff(&cwd, &params.path, client.remote()).await?)
     }
 
@@ -121,7 +122,7 @@ impl RpcCall<'_> {
         let core = &state.core;
 
         let params: GitReviewParams = parse(params)?;
-        let cwd = workspace_cwd(state, client, &params.cwd)?;
+        let cwd = workspace_cwd(state, client, &params.cwd).await?;
         output(core.git_review(&cwd, &params, client.remote()).await?)
     }
 
@@ -135,7 +136,7 @@ impl RpcCall<'_> {
         let core = &state.core;
 
         let params: GitReviewContextParams = parse(params)?;
-        let cwd = workspace_cwd(state, client, &params.cwd)?;
+        let cwd = workspace_cwd(state, client, &params.cwd).await?;
         output(
             core.git_review_context(&cwd, &params, client.remote())
                 .await?,
@@ -152,7 +153,7 @@ impl RpcCall<'_> {
         let core = &state.core;
 
         let params: GitLogParams = parse(params)?;
-        let cwd = workspace_cwd(state, client, &params.cwd)?;
+        let cwd = workspace_cwd(state, client, &params.cwd).await?;
         output(core.git_log(&cwd, params, client.remote()).await?)
     }
 
@@ -166,7 +167,7 @@ impl RpcCall<'_> {
         let core = &state.core;
 
         let params: GitCommitParams = parse(params)?;
-        let cwd = workspace_cwd(state, client, &params.cwd)?;
+        let cwd = workspace_cwd(state, client, &params.cwd).await?;
         output(core.git_commit(&cwd, params, client.remote()).await?)
     }
 
@@ -180,7 +181,7 @@ impl RpcCall<'_> {
         let core = &state.core;
 
         let params: GitCommitDiffParams = parse(params)?;
-        let cwd = workspace_cwd(state, client, &params.cwd)?;
+        let cwd = workspace_cwd(state, client, &params.cwd).await?;
         output(core.git_commit_diff(&cwd, params, client.remote()).await?)
     }
 
@@ -194,7 +195,7 @@ impl RpcCall<'_> {
         let core = &state.core;
 
         let params: GitBlameParams = parse(params)?;
-        let cwd = workspace_cwd(state, client, &params.cwd)?;
+        let cwd = workspace_cwd(state, client, &params.cwd).await?;
         output(core.git_blame(&cwd, params, client.remote()).await?)
     }
 
@@ -207,7 +208,7 @@ impl RpcCall<'_> {
         } = self;
 
         let params: WorkspaceFileParams = parse(params)?;
-        let cwd = workspace_cwd(state, client, &params.cwd)?;
+        let cwd = workspace_cwd(state, client, &params.cwd).await?;
         output(
             tokio::task::spawn_blocking(move || {
                 files::workspace_entries(&files::directory(&cwd)?, &params.path)
@@ -227,9 +228,11 @@ impl RpcCall<'_> {
         let core = &state.core;
 
         let params: ReviewSaveParams = parse(params)?;
-        let cwd = (params.side != ReviewSide::Source)
-            .then(|| workspace_cwd(state, client, &params.cwd))
-            .transpose()?;
+        let cwd = if params.side != ReviewSide::Source {
+            Some(workspace_cwd(state, client, &params.cwd).await?)
+        } else {
+            None
+        };
         output(core.save_review(cwd, params, client.remote()).await?)
     }
 
@@ -245,6 +248,13 @@ impl RpcCall<'_> {
             core.read_workspace_file(parse(params)?, client.remote())
                 .await?,
         )
+    }
+
+    /// The desktop and paired devices alike: the core holds both to the page's folder and its
+    /// private-file guard, since the page's own scripts receive the bytes.
+    async fn workspace_read_asset(self) -> Result<Box<RawValue>> {
+        let Self { state, params, .. } = self;
+        output(state.core.read_workspace_asset(parse(params)?).await?)
     }
 
     async fn workspace_inline_image(self) -> Result<Box<RawValue>> {
@@ -271,7 +281,7 @@ impl RpcCall<'_> {
         let core = &state.core;
 
         let params: WorkspacePathParams = parse(params)?;
-        let cwd = workspace_cwd(state, client, &params.cwd)?;
+        let cwd = workspace_cwd(state, client, &params.cwd).await?;
         output(core.worktrees(&cwd, client.remote()).await?)
     }
 
@@ -285,7 +295,7 @@ impl RpcCall<'_> {
         let core = &state.core;
 
         let params: WorkspacePathParams = parse(params)?;
-        let cwd = workspace_cwd(state, client, &params.cwd)?;
+        let cwd = workspace_cwd(state, client, &params.cwd).await?;
         output(core.git_branches(&cwd, client.remote()).await?)
     }
 

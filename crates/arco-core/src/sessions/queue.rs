@@ -89,6 +89,7 @@ impl Thread {
             state.queue_owners.remove(&queued.id);
         }
         state.queue_held = !state.queue.is_empty();
+        state.wake_route_if_ready();
     }
 
     async fn record_queued_delivery(
@@ -257,6 +258,7 @@ impl Thread {
             state.remove_queued(&core, queue_id);
             if unknown && state.managed {
                 state.queue_held = !state.queue.is_empty();
+                state.wake_route_if_ready();
             }
         }
         result

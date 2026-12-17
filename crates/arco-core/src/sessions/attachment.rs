@@ -159,7 +159,8 @@ impl Thread {
         {
             let mut state = self.state.lock().unwrap();
             state.summary.resumable = false;
-            state.changed(&core);
+            // Finding out that a session cannot resume is not activity in it.
+            state.changed_without_bump(&core);
         }
         let session = result?;
         let requested_options =
@@ -287,12 +288,16 @@ impl Thread {
             state.summary.live = true;
             state.last_activity = Instant::now();
             state.raw_saved_at = None;
-            state.changed(core);
+            // Opening a conversation attaches its session, which is not activity in it. Lists
+            // order conversations by what happened in them, so selecting an old one leaves it
+            // where it was.
+            state.changed_without_bump(core);
             self.listen(state.generation, events, session.event_consumer());
             (previous, previous_generation)
         };
         if let Some(previous) = previous {
-            self.persist_log(core, id, &previous, previous_generation);
+            self.persist_log(core, id, previous.clone(), previous_generation, false)
+                .await;
             previous.detach().await;
         }
         self.request_index(core);

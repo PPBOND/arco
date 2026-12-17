@@ -23,7 +23,7 @@ impl Thread {
             state.summary.clone()
         };
         self.release(false, Some(Duration::ZERO)).await?;
-        let _history = core.history_edits.write().await;
+        let _history = core.begin_history_edit().await;
         // A spontaneous Closed event may still have an attached row in SQLite.
         // Retire it before the native deletion becomes irreversible.
         let actor = Arc::clone(self);
@@ -120,7 +120,8 @@ impl Thread {
             "Released {id} ({reason}); {background} background process(es) were running"
         ));
         session.detach().await;
-        self.persist_log(&core, &id, &session, generation);
+        self.persist_log(&core, &id, session, generation, false)
+            .await;
         registry.request_release(&agent_id);
         Self::flush_detached(&core, &id, force).await
     }
@@ -227,7 +228,9 @@ impl Thread {
                 })
         };
         if let Some((session, id, generation, activity)) = log
-            && self.persist_log(&self.core(), &id, &session, generation)
+            && self
+                .persist_log(&self.core(), &id, session, generation, true)
+                .await
         {
             let mut state = self.state.lock().unwrap();
             if state.generation == generation {

@@ -92,6 +92,56 @@ fn excludes_legacy_codex_web_and_remote_stubs_from_lists_and_search() {
     verify_cloud_sources(index)
 }
 
+#[test]
+fn lists_hide_unregistered_codex_profiles_until_they_return() {
+    let root = tempfile::tempdir().unwrap();
+    let index = Index::open(root.path()).unwrap();
+    let (kept, orphan) = ("codex-0123456789abcdef", "codex-fedcba9876543210");
+    for (agent, id) in [
+        ("codex", "default"),
+        (kept, "kept"),
+        (orphan, "orphan"),
+        ("codex-0123456789abcdeg", "custom"),
+    ] {
+        let mut summary = legacy_summary(agent, id, ThreadSource::Cli, None);
+        summary.cwd = Some("/project".into());
+        index.mark(&summary, None, id, &summary.title).unwrap();
+    }
+    let visible = |index: &Index| {
+        let mut listed: Vec<_> = index
+            .list(&Filter::default(), 50, "{}")
+            .unwrap()
+            .into_iter()
+            .map(|t| t.native_id)
+            .collect();
+        listed.sort();
+        let mut found: Vec<_> = index
+            .search("History", 50, "{}", EVERYTHING, |_| true)
+            .unwrap()
+            .into_iter()
+            .map(|hit| hit.thread.native_id)
+            .collect();
+        found.sort();
+        let counted = index.projects("{}").unwrap()[0].thread_count;
+        let looked_up = index
+            .lookup_catalog(&[format!("{kept}:kept"), format!("{orphan}:orphan")])
+            .unwrap()
+            .len();
+        (listed, found, counted, looked_up)
+    };
+    // An index no core has configured lists everything.
+    assert_eq!(visible(&index).0, ["custom", "default", "kept", "orphan"]);
+    assert!(index.list_codex_profiles(["codex", kept, "claude"]));
+    assert!(!index.list_codex_profiles(["claude", kept, "codex"]));
+    let shown = ["custom", "default", "kept"].map(String::from).to_vec();
+    assert_eq!(visible(&index), (shown.clone(), shown, 3, 1));
+    // Opening reports the missing agent instead of an unknown thread.
+    assert!(index.get(&format!("{orphan}:orphan")).unwrap().is_some());
+    assert!(index.list_codex_profiles([orphan]));
+    let shown = ["custom", "default", "orphan"].map(String::from).to_vec();
+    assert_eq!(visible(&index), (shown.clone(), shown, 3, 1));
+}
+
 fn legacy_summary(
     agent: &str,
     id: &str,

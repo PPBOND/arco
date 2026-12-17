@@ -1,6 +1,6 @@
 //! Separate Codex accounts selected by the desktop user. Discovery never launches a runtime.
 use super::{codex_homes, is_codex_profile};
-use arco_proto::rpc::Settings;
+use arco_proto::rpc::{AgentSettings, Settings};
 use std::{
     collections::{BTreeMap, HashSet},
     path::{Path, PathBuf},
@@ -99,28 +99,40 @@ fn candidates(home: &Path, roots: &[PathBuf], settings: &Settings) -> Vec<PathBu
     paths
 }
 
+/// The canonical home of a profile entry. Missing, conflicting or retargeted homes have none,
+/// so they never fall back to the default account.
+fn profile_home(id: &str, config: &AgentSettings) -> Option<PathBuf> {
+    let mut homes = config
+        .env
+        .iter()
+        .filter(|(key, _)| key.eq_ignore_ascii_case("CODEX_HOME"));
+    let (_, home) = homes.next()?;
+    let path = canonical_home(Path::new(home))?;
+    (homes.next().is_none() && profile_id(&path) == id).then_some(path)
+}
+
+/// Whether Arco's settings add this directory as a separate account, enabled or not.
+pub(super) fn claims_home(settings: &Settings, home: &Path) -> bool {
+    codex_profile_id(home).is_some_and(|id| {
+        settings
+            .agents
+            .get(&id)
+            .is_some_and(|config| profile_home(&id, config).is_some())
+    })
+}
+
 pub(super) fn configured(settings: &Settings, roots: &[PathBuf]) -> BTreeMap<String, PathBuf> {
     let mut profiles = BTreeMap::new();
     for (id, config) in &settings.agents {
         if !is_codex_profile(id) {
             continue;
         }
-        // Missing, conflicting or retargeted homes must never fall back to the default account.
-        let mut homes = config
-            .env
+        let Some(path) = profile_home(id, config) else {
+            continue;
+        };
+        if roots
             .iter()
-            .filter(|(key, _)| key.eq_ignore_ascii_case("CODEX_HOME"));
-        let Some((_, home)) = homes.next() else {
-            continue;
-        };
-        let Some(path) = canonical_home(Path::new(home)) else {
-            continue;
-        };
-        if homes.next().is_some()
-            || profile_id(&path) != *id
-            || roots
-                .iter()
-                .any(|root| codex_profile_id(root).as_ref() == Some(id))
+            .any(|root| codex_profile_id(root).as_ref() == Some(id))
         {
             continue;
         }
@@ -178,6 +190,42 @@ mod tests {
         assert_eq!(candidates(temp.path(), &roots, &settings), [other]);
         assert!(!codex_profile_candidate(&settings, &added));
         assert!(configured(&settings, &[primary, added]).is_empty());
+    }
+
+    #[test]
+    fn an_inherited_codex_home_does_not_displace_a_configured_profile() {
+        let temp = tempfile::tempdir().unwrap();
+        let primary = temp.path().join(".codex");
+        let added = temp.path().join("codex~work");
+        let other = temp.path().join("other");
+        for dir in [&primary, &added, &other] {
+            fs::create_dir(dir).unwrap();
+        }
+        let id = codex_profile_id(&added).unwrap();
+        let mut settings = Settings::default();
+        let mut disabled = profile(&added);
+        disabled.enabled = false;
+        settings.agents.insert(id.clone(), disabled);
+        let resolve = |settings: &Settings, inherited: Option<&Path>| {
+            super::super::primary_codex_home(
+                settings,
+                inherited.map(Path::to_owned),
+                primary.clone(),
+            )
+        };
+        // An alias of the profile's directory names the same account.
+        assert_eq!(resolve(&settings, Some(&added.join("."))), primary);
+        let profiles = configured(&settings, &[primary.clone()]);
+        assert_eq!(profiles.keys().collect::<Vec<_>>(), [&id]);
+        assert_eq!(resolve(&settings, Some(&other)), other);
+        assert_eq!(resolve(&settings, None), primary);
+        // Without a free fallback the inherited home keeps its precedence.
+        let fallback = codex_profile_id(&primary).unwrap();
+        settings.agents.insert(fallback, profile(&primary));
+        assert_eq!(resolve(&settings, Some(&added)), added);
+        // Arco's own setting still wins.
+        settings.agents.insert("codex".into(), profile(&other));
+        assert_eq!(resolve(&settings, Some(&added)), other);
     }
 
     #[test]

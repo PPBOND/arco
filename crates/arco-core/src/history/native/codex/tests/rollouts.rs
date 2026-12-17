@@ -242,3 +242,63 @@ fn reads_latest_token_count_with_rollout_or_projection_items() {
     assert_eq!(projected.items[0].id, "projected");
     assert_eq!(projected.usage, transcript.usage);
 }
+
+#[test]
+fn rollout_cursor_restarts_at_last_complete_line_and_rebuilds_on_truncate() {
+    use std::io::Write;
+    let root = tempfile::tempdir().unwrap();
+    let id = "01a07c95-7d45-7983-a759-ad414c92947e";
+    let dir = root.path().join("sessions");
+    fs::create_dir(&dir).unwrap();
+    let path = dir.join(format!("rollout-2026-09-07T00-00-00-{id}.jsonl"));
+    let header = json!({"type":"session_meta","payload":{"id":id,"source":"cli"}});
+    let line = |text| json!({"type":"event_msg","payload":{"type":"agent_message","message":text}});
+    fs::write(
+        &path,
+        format!("{header}\n{}\n{}", line("first"), line("second")),
+    )
+    .unwrap();
+    let summary =
+        crate::service::summary("codex", rollout_header(&path, id.into()).unwrap().unwrap());
+    let read = |cursor| {
+        read_tail(root.path(), &path, &summary, cursor)
+            .unwrap()
+            .unwrap()
+    };
+    let first = read(None);
+    assert!(first.replace);
+    assert_eq!(first.projection.messages.len(), 1);
+    let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+    writeln!(file).unwrap();
+    drop(file);
+    let next = read(Some(first.cursor));
+    assert!(!next.replace);
+    assert_eq!(next.projection.messages.len(), 1);
+    assert_eq!(next.projection.messages[0].text, "second");
+    assert_eq!(
+        read_rollouts(std::slice::from_ref(&path), id, true)
+            .unwrap()
+            .items[1]
+            .id,
+        next.projection.messages[0].item_id
+    );
+    // An in-place, same-length rewrite can leave the bytes at the cursor unchanged.
+    // Keep a longer unchanged suffix than the continuity anchor.
+    let suffix = "z".repeat(400);
+    let body = format!("{header}\n{}\n{}\n", line("old"), line(&suffix));
+    fs::write(&path, &body).unwrap();
+    let original = read(None);
+    fs::write(&path, body.replace("old", "NEW")).unwrap();
+    let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+    file.set_modified(std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(123456))
+        .unwrap();
+    drop(file);
+    let rewrite = read(Some(original.cursor));
+    assert!(rewrite.replace);
+    assert!(rewrite.projection.messages.iter().any(|m| m.text == "NEW"));
+    fs::write(&path, format!("{header}\n{}\n", line("new"))).unwrap();
+    let replaced = read(Some(next.cursor));
+    assert!(replaced.replace);
+    assert_eq!(replaced.projection.messages.len(), 1);
+    assert_eq!(replaced.projection.messages[0].text, "new");
+}

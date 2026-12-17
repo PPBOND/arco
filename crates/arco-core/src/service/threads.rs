@@ -214,7 +214,7 @@ impl Core {
             cwd: Some(&cwd),
             ..Filter::default()
         };
-        let indexed = self.store.list(
+        let indexed = self.store.list_attached(
             &filter,
             usize::try_from(i64::MAX).unwrap_or(usize::MAX),
             &self.overlay_json()?,

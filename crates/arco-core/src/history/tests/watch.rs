@@ -194,6 +194,46 @@ fn scans_follow_changes_and_fall_back_slowly() {
     check_partial_inventory(&mut state, watched, &at);
 }
 
+#[test]
+fn change_scans_wait_a_multiple_of_the_last_scan_cost() {
+    let start = Instant::now();
+    let at = |ms: u64| start + Duration::from_millis(ms);
+    let mut state = WatchState {
+        last_scan: Some(start),
+        last_cost: Duration::from_millis(1500),
+        ..WatchState::default()
+    };
+    let changed = WatchInput {
+        disk_store: true,
+        requested: true,
+        visible: true,
+        ..input()
+    };
+    assert_eq!(state.step(&changed, at(7_499)), Step::Idle);
+    assert_eq!(
+        state.step(&changed, at(7_500)),
+        Step::Scan { protocol: false }
+    );
+    // A refresh the user asked for is never held back.
+    let refreshed = WatchInput {
+        explicit: true,
+        ..changed
+    };
+    assert_eq!(state.step(&refreshed, at(1)), Step::Scan { protocol: true });
+    state.last_cost = Duration::from_millis(10);
+    assert_eq!(state.step(&changed, at(1_999)), Step::Idle);
+    assert_eq!(
+        state.step(&changed, at(2_000)),
+        Step::Scan { protocol: false }
+    );
+    state.last_cost = Duration::from_secs(60);
+    assert_eq!(state.step(&changed, at(29_999)), Step::Idle);
+    assert_eq!(
+        state.step(&changed, at(30_000)),
+        Step::Scan { protocol: false }
+    );
+}
+
 fn check_initial_scan(
     state: &WatchState,
     protocol_only: &WatchInput,
@@ -275,8 +315,10 @@ fn check_partial_inventory(
         ..watched
     };
     state.queue.clear();
+    // A change waits at least two seconds after the last scan began.
+    assert_eq!(state.step(&disk_changed, at(1)), Step::Idle);
     assert_eq!(
-        state.step(&disk_changed, at(1)),
+        state.step(&disk_changed, at(2)),
         Step::Scan { protocol: false },
         "read from disk until the files turn out not to list everything"
     );
@@ -297,8 +339,9 @@ fn check_partial_inventory(
         "nobody looks"
     );
     state.offline = Some(true);
+    assert_eq!(state.step(&disk_changed, at(1)), Step::Idle);
     assert_eq!(
-        state.step(&disk_changed, at(1)),
+        state.step(&disk_changed, at(2)),
         Step::Scan { protocol: false }
     );
 }

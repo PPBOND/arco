@@ -30,6 +30,8 @@ use crate::{
 
 mod native;
 #[cfg(feature = "codex")]
+pub(crate) mod tail;
+#[cfg(feature = "codex")]
 pub(crate) use native::{ProjectionCache, thread_home};
 
 #[cfg(all(
@@ -102,6 +104,13 @@ const PROTOCOL_ON_RETURN: Duration = Duration::from_secs(2 * 60);
 const PROTOCOL_GAP: Duration = Duration::from_secs(60);
 const RETRY_FIRST: Duration = Duration::from_secs(60);
 const RETRY_MAX: Duration = Duration::from_secs(30 * 60);
+/// A session that keeps writing its transcript would otherwise start a scan every 350 ms, each
+/// re-reading the whole transcript. A file change waits five times the last scan's cost from its
+/// start, so change-driven scans take at most a fifth of one core per agent. The last change is
+/// still picked up once its wait ends.
+const CHANGE_GAP_FACTOR: u32 = 5;
+const CHANGE_GAP_MIN: Duration = Duration::from_secs(2);
+const CHANGE_GAP_MAX: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
 struct Synced {
@@ -128,6 +137,8 @@ struct WatchState {
     /// Transcripts that failed to index at this content mark; retried after it changes.
     failed: HashMap<String, String>,
     last_scan: Option<Instant>,
+    /// How long the last scan took, including the indexing it drained.
+    last_cost: Duration,
     last_protocol: Option<Instant>,
     session_change: Option<Instant>,
     retry_at: Option<Instant>,
@@ -182,13 +193,20 @@ impl WatchState {
         };
         let fallback_due = input.disk_store && self.last_scan.is_none_or(|at| now - at >= fallback);
         // Nobody sees the sidebar or search, so the fallback scan picks up changes soon enough.
-        let change_due =
-            input.requested && (self.last_scan.is_none() || (input.disk_store && input.visible));
+        let change_due = input.requested
+            && (self.last_scan.is_none() || (input.disk_store && input.visible))
+            && self.change_ready_at().is_none_or(|ready| now >= ready);
         if change_due || protocol || fallback_due {
             Step::Scan { protocol }
         } else {
             Step::Idle
         }
+    }
+
+    /// The earliest time a file change may start the next scan.
+    fn change_ready_at(&self) -> Option<Instant> {
+        let gap = (self.last_cost * CHANGE_GAP_FACTOR).clamp(CHANGE_GAP_MIN, CHANGE_GAP_MAX);
+        self.last_scan.map(|last| last + gap)
     }
 
     /// Whether this round may ask the agent itself (and so possibly launch it).

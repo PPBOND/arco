@@ -159,6 +159,10 @@ pub(crate) use preview::preview_relative;
 pub(crate) use preview::read_file;
 pub(crate) use preview::read_inline_image;
 use preview::*;
+pub(crate) use preview::{Private, inside, names_location, read_shared};
+#[path = "workspace/asset.rs"]
+mod asset;
+pub(crate) use asset::read_asset;
 #[path = "workspace/diff.rs"]
 mod diff;
 pub(crate) use diff::text_snapshot;

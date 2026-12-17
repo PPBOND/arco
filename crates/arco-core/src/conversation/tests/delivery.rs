@@ -88,13 +88,15 @@ async fn reservation_wait_is_cancellable_and_releases_the_saved_body() {
         })
         .map_err(internal)
     };
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        while core.ledger(count).await.unwrap() == 0 {
-            tokio::task::yield_now().await;
-        }
-    })
+    // The waiting send says when its reservation is saved, so nothing polls or assumes how fast
+    // the disk commits. The deadline only stops a broken build from hanging.
+    tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        core.ledger_store.reserved.notified(),
+    )
     .await
     .unwrap();
+    assert_eq!(core.ledger(count).await.unwrap(), 1);
     assert!(!waiting.is_finished());
     let mut other = owner.cancel_route.subscribe();
     let conflict = core

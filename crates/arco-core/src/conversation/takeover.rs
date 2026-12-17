@@ -1,6 +1,6 @@
 use super::{
-    AgentError, Arc, AuthState, BTreeMap, ContentBlock, Core, ErrorCode, Intent, Reservation,
-    Result, ThreadStartParams, ThreadSummary, TransactionBehavior, access, align_segments,
+    AgentError, Arc, AuthState, ContentBlock, Core, ErrorCode, Intent, Reservation, Result,
+    ThreadStartParams, ThreadSummary, TransactionBehavior, access, align_segments,
     approved_anchors, bad_request, bind_source, blocks, body_bytes, busy, check_model,
     check_pending_delivery, command, digest, ensure_idle, estimate, handoff_capacity, internal,
     latch_dispatch_warning, occupancy, params, promote_target, proven_rejection, redact,
@@ -153,9 +153,10 @@ impl Core {
         } = transfer;
         ensure_idle(current)?;
         if current.thread.cwd != source.thread.cwd
-            || !self
-                .targets(current.thread.cwd.as_deref().unwrap_or_default())
-                .contains(&intent.target)
+            || !self.valid_target(
+                current.thread.cwd.as_deref().unwrap_or_default(),
+                &intent.target,
+            )
         {
             return Err(busy());
         }

@@ -1,7 +1,8 @@
 use super::{
-    CATALOG_STUB, CATALOG_SUMMARY, EFFECTIVE_ARCHIVED, Filter, Index, JOIN, OptionalExtension,
-    ProjectActivity, Result, SUMMARY, StoredThreadOptions, StoredThreadOptionsValue, ThreadSummary,
-    VISIBLE_HISTORY, collect, get, get_summary, internal, json, params, row_summary,
+    CATALOG_STUB, CATALOG_SUMMARY, Connection, EFFECTIVE_ARCHIVED, Filter, Index, JOIN,
+    OptionalExtension, ProjectActivity, Result, SUMMARY, StoredThreadOptions,
+    StoredThreadOptionsValue, ThreadSummary, collect, get, get_summary, internal, json, params,
+    row_summary,
 };
 
 #[cfg(feature = "acp")]
@@ -18,11 +19,12 @@ impl Index {
     }
 
     pub fn lookup_catalog(&self, ids: &[String]) -> Result<Vec<ThreadSummary>> {
+        let visible = self.visible_history();
         let conn = self.foreground();
         let mut stmt = conn
             .prepare_cached(&format!(
                 "SELECT {CATALOG_SUMMARY} FROM {JOIN}
-             WHERE t.id IN (SELECT value FROM json_each(?1)) AND {VISIBLE_HISTORY}
+             WHERE t.id IN (SELECT value FROM json_each(?1)) AND {visible}
              ORDER BY t.updated DESC, t.id"
             ))
             .map_err(internal)?;
@@ -109,12 +111,13 @@ impl Index {
         overlays: &str,
         members: &std::collections::HashSet<String>,
     ) -> Result<(u64, u64)> {
+        let visible = self.visible_history();
         let conn = self.foreground();
         let mut query = conn
             .prepare_cached(&format!(
                 "WITH overlay AS MATERIALIZED (SELECT key,value FROM json_each(?1))
              SELECT t.id FROM {JOIN} LEFT JOIN overlay o ON o.key=t.id
-             WHERE l.parent IS NULL AND t.internal=0 AND {VISIBLE_HISTORY}
+             WHERE l.parent IS NULL AND t.internal=0 AND {visible}
                AND NOT ({CATALOG_STUB}) AND NOT ({EFFECTIVE_ARCHIVED})
                AND NOT coalesce(o.value->>'deleted',0)"
             ))
@@ -131,7 +134,8 @@ impl Index {
     }
 
     pub fn projects(&self, overlays: &str) -> Result<Vec<ProjectActivity>> {
-        let conn = self.0.lock().unwrap();
+        let visible = self.visible_history();
+        let conn = self.foreground();
         let mut stmt = conn
             .prepare_cached(&format!(
                 "WITH overlay AS MATERIALIZED (SELECT key, value FROM json_each(?1)),
@@ -140,7 +144,7 @@ impl Index {
                     AND NOT ({EFFECTIVE_ARCHIVED}) AS root
                 FROM threads t LEFT JOIN links l ON l.child=t.id
                 LEFT JOIN overlay o ON o.key=t.id
-                WHERE t.cwd IS NOT NULL AND {VISIBLE_HISTORY}
+                WHERE t.cwd IS NOT NULL AND {visible}
                   AND NOT coalesce(o.value->>'deleted', 0)
             )
             SELECT cwd, count(*), max(updated), count(*) FILTER (WHERE root),
@@ -158,23 +162,50 @@ impl Index {
         })
     }
 
+    /// Lists stored summaries from the foreground reader, so a page never waits for indexing.
+    /// The reader cannot see this run's `attached` states; callers overlay live actors instead.
     pub fn list(
         &self,
         filter: &Filter<'_>,
         limit: usize,
         overlays: &str,
     ) -> Result<Vec<ThreadSummary>> {
+        let conn = self.foreground();
+        self.list_with(&conn, CATALOG_SUMMARY, filter, limit, overlays)
+    }
+
+    /// Like [`Self::list`], with the live, running and failure states recorded in this run's
+    /// `attached` table. A bulk change such as archiving a project must skip sessions that are
+    /// still working even when no actor is resident, so it reads them on the writer.
+    pub fn list_attached(
+        &self,
+        filter: &Filter<'_>,
+        limit: usize,
+        overlays: &str,
+    ) -> Result<Vec<ThreadSummary>> {
         let conn = self.0.lock().unwrap();
+        self.list_with(&conn, SUMMARY, filter, limit, overlays)
+    }
+
+    fn list_with(
+        &self,
+        conn: &Connection,
+        summary: &str,
+        filter: &Filter<'_>,
+        limit: usize,
+        overlays: &str,
+    ) -> Result<Vec<ThreadSummary>> {
+        let visible = self.visible_history();
         let mut stmt = conn.prepare_cached(&format!(
             "WITH f AS (SELECT ?1 AS v), overlay AS MATERIALIZED (SELECT key, value FROM json_each(?2))
-             SELECT {SUMMARY} FROM {JOIN} CROSS JOIN f LEFT JOIN overlay o ON o.key=t.id
+             SELECT {summary} FROM {JOIN} CROSS JOIN f LEFT JOIN overlay o ON o.key=t.id
              WHERE (f.v->>'archived' OR NOT ({EFFECTIVE_ARCHIVED}))
                AND (f.v->>'cwd' IS NULL OR t.cwd=f.v->>'cwd')
                AND (f.v->>'agents' IS NULL OR t.agent IN (SELECT value FROM json_each(f.v,'$.agents')))
                AND (f.v->>'sources' IS NULL OR t.source IN (SELECT value FROM json_each(f.v,'$.sources')))
                AND (t.internal=0 OR f.v->>'include_internal' OR f.v->>'parent' IS NOT NULL
                     OR 'exec' IN (SELECT value FROM json_each(f.v,'$.sources')))
-               AND {VISIBLE_HISTORY}
+               AND {visible}
                AND NOT coalesce(o.value->>'deleted', 0)
                AND (NOT {CATALOG_STUB} OR f.v->>'include_internal')
                AND (CASE WHEN f.v->>'parent' IS NOT NULL THEN l.parent=f.v->>'parent'

@@ -35,7 +35,7 @@ impl RpcCall<'_> {
 
         client.desktop()?;
         core.ledger_ready().await;
-        output(core.conversation_health())
+        output(off_runtime(core, |core| Ok(core.conversation_health())).await?)
     }
 
     async fn conversation_recover(self) -> Result<Box<RawValue>> {
@@ -55,7 +55,7 @@ impl RpcCall<'_> {
             .as_str()
             .ok_or_else(|| bad_request("Missing recovery challenge"))?;
         core.recover_ledger(challenge.to_owned()).await?;
-        output(core.conversation_health())
+        output(off_runtime(core, |core| Ok(core.conversation_health())).await?)
     }
 
     async fn conversation_close_estimate(self) -> Result<Box<RawValue>> {

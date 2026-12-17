@@ -1,8 +1,13 @@
 use std::{
     collections::HashMap,
-    fs::{self, File},
-    io::{BufRead, BufReader},
+    fs,
     path::{Path, PathBuf},
+};
+// The Codex reader takes these through `use super::*`.
+#[cfg(feature = "codex")]
+use std::{
+    fs::File,
+    io::{BufRead, BufReader},
 };
 
 use arco_agent_api::{Result, SessionRecord};
@@ -12,6 +17,7 @@ use serde_json::Value;
 use super::{Fingerprint, file_mark, modified_ms};
 use crate::internal;
 
+mod claude;
 #[cfg(feature = "acp")]
 pub(super) mod deepseek;
 
@@ -233,6 +239,7 @@ pub(super) fn file_record(
     Ok(None)
 }
 
+#[cfg(feature = "acp")]
 fn blank(id: String, path: &Path, title: &str) -> SessionRecord {
     blank_at(id, modified_ms(path), title)
 }
@@ -300,52 +307,7 @@ fn latest_timestamp(line: &[u8]) -> Option<i64> {
 }
 
 fn claude_record(path: &Path, id: String) -> Result<Option<SessionRecord>> {
-    let file = match File::open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(internal(error)),
-    };
-    let mut record = blank(id, path, "Claude session");
-    let mut title = None;
-    let mut generated = None;
-    let mut fallback = None;
-    let mut last_activity = None;
-    for line in BufReader::new(arco_agent_api::blocking::Reader(file)).split(b'\n') {
-        arco_agent_api::blocking::check()?;
-        let Ok(line) = line else { break };
-        last_activity = last_activity.max(latest_timestamp(&line));
-        if skip_record(&line) {
-            continue;
-        }
-        let Ok(row) = serde_json::from_slice::<Value>(&line) else {
-            continue;
-        };
-        if row["isSidechain"] == true {
-            continue;
-        }
-        match row["type"].as_str() {
-            Some("custom-title") => title = string(&row, "customTitle").or(title),
-            Some("ai-title") => generated = string(&row, "aiTitle").or(generated),
-            Some("summary") => generated = string(&row, "summary").or(generated),
-            Some("last-prompt") if fallback.is_none() => fallback = string(&row, "lastPrompt"),
-            Some("relocated") => {
-                record.cwd = string(&row, "relocatedCwd")
-                    .map(PathBuf::from)
-                    .or(record.cwd)
-            }
-            Some("user" | "assistant") => {
-                update_metadata(&mut record, &row);
-            }
-            _ => {}
-        }
-    }
-    arco_agent_api::blocking::check()?;
-    record.resumable = record.cwd.is_some();
-    record.preview = record.preview.or(fallback);
-    if let Some(last_activity) = last_activity {
-        record.updated_at = last_activity;
-    }
-    finish_summary(record, title, generated)
+    claude::record(path, id)
 }
 
 fn update_metadata(record: &mut arco_agent_api::SessionRecord, row: &Value) {
@@ -433,7 +395,7 @@ fn skip_record(line: &[u8]) -> bool {
 #[cfg(feature = "codex")]
 pub(crate) use codex::ProjectionCache;
 #[cfg(feature = "codex")]
-pub(super) use codex::{fallback as codex_fallback, usage as codex_usage};
+pub(super) use codex::{fallback as codex_fallback, read_tail, usage as codex_usage};
 
 #[cfg(feature = "codex")]
 mod codex;

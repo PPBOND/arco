@@ -372,3 +372,7 @@ pub(super) fn rollout_usage(info: &Value) -> Option<ThreadUsage> {
         ..ThreadUsage::default()
     })
 }
+
+#[path = "tail.rs"]
+mod tail;
+pub(in crate::history) use tail::read_tail;

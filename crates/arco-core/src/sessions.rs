@@ -93,18 +93,21 @@ pub(crate) struct Thread {
     state: Mutex<Timeline>,
     core: Weak<Core>,
     index_writer: Mutex<live_index::Cache>,
-    raw_generation: Mutex<u64>,
+    raw_generation: Arc<Mutex<u64>>,
 }
 
 struct SteerQueueGuard<'a>(&'a Thread);
 
 impl Drop for SteerQueueGuard<'_> {
     fn drop(&mut self) {
-        self.0.state.lock().unwrap().steering_queue = None;
+        let mut state = self.0.state.lock().unwrap();
+        state.steering_queue = None;
+        state.wake_route_if_ready();
     }
 }
 
 struct Timeline {
+    route_waiter: Weak<tokio::sync::Notify>,
     relay: relay_actions::Guards,
     summary: ThreadSummary,
     session: Option<Arc<dyn Session>>,
@@ -172,7 +175,9 @@ impl Sessions {
         let id = thread.state.lock().unwrap().summary.id.clone();
         let mut threads = self.0.lock().unwrap();
         let thread = threads.entry(id).or_insert(thread).clone();
-        Self::trim(&mut threads, Instant::now(), &unread);
+        let evicted = Self::trim(&mut threads, Instant::now(), &unread);
+        drop(threads);
+        drop(evicted);
         thread
     }
 
@@ -181,7 +186,12 @@ impl Sessions {
     /// is dormant when it has no session, nobody else holds it, nothing of it is only in memory
     /// and no device still shows its finished turn as unread. Runs at least every 5 seconds from
     /// `maintenance`.
-    fn trim(threads: &mut HashMap<String, Arc<Thread>>, now: Instant, unread: &HashSet<String>) {
+    fn trim(
+        threads: &mut HashMap<String, Arc<Thread>>,
+        now: Instant,
+        unread: &HashSet<String>,
+    ) -> Vec<Arc<Thread>> {
+        let mut evicted = Vec::new();
         let mut dormant = Vec::new();
         for (id, thread) in threads.iter() {
             let mut state = thread.state.lock().unwrap();
@@ -213,23 +223,29 @@ impl Sessions {
                     kept = DORMANT_THREADS;
                 }
             }
-            threads.remove(&id);
+            evicted.extend(threads.remove(&id));
         }
+        evicted
     }
 
-    pub(crate) async fn maintenance(&self, idle: Option<Duration>, unread: &HashSet<String>) {
+    pub(crate) async fn maintenance(&self, idle: Option<Duration>, core: &Core) {
+        let actors = self.snapshot();
+        if actors.is_empty() {
+            return;
+        }
         let mut tasks = tokio::task::JoinSet::new();
-        for thread in self
-            .snapshot()
-            .into_iter()
-            .filter(|thread| thread.is_live())
-        {
+        for thread in actors.into_iter().filter(|thread| thread.is_live()) {
             tasks.spawn(async move {
                 let _ = tokio::time::timeout(Duration::from_secs(5), thread.maintain(idle)).await;
             });
         }
         while tasks.join_next().await.is_some() {}
-        Self::trim(&mut self.0.lock().unwrap(), Instant::now(), unread);
+        let unread = core.unread_completed();
+        let evicted = {
+            let mut threads = self.0.lock().unwrap();
+            Self::trim(&mut threads, Instant::now(), &unread)
+        };
+        drop(evicted);
     }
 
     pub(crate) fn snapshot(&self) -> Vec<Arc<Thread>> {
@@ -310,9 +326,10 @@ impl Sessions {
     }
 
     pub(crate) fn has_live(&self, agent_id: &str) -> bool {
-        self.0.lock().unwrap().values().any(|thread| {
-            let state = thread.state.lock().unwrap();
-            state.summary.agent_id == agent_id && state.session.is_some()
+        self.0.lock().unwrap().iter().any(|(id, thread)| {
+            id.split_once(':')
+                .is_some_and(|(agent, _)| agent == agent_id)
+                && thread.state.lock().unwrap().session.is_some()
         })
     }
 
@@ -358,9 +375,11 @@ impl Sessions {
     }
 
     pub(crate) fn has_open(&self, agent_id: &str) -> bool {
-        self.0.lock().unwrap().values().any(|thread| {
+        self.0.lock().unwrap().iter().any(|(id, thread)| {
             Arc::strong_count(thread) > 1
-                && thread.state.lock().unwrap().summary.agent_id == agent_id
+                && id
+                    .split_once(':')
+                    .is_some_and(|(agent, _)| agent == agent_id)
         })
     }
 }
@@ -374,6 +393,7 @@ impl Drop for SideQuestion<'_> {
     fn drop(&mut self) {
         let mut state = self.0.state.lock().unwrap();
         state.side_questions -= 1;
+        state.wake_route_if_ready();
         state.last_activity = Instant::now();
     }
 }

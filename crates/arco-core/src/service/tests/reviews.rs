@@ -280,3 +280,132 @@ async fn verify_legacy_notes(
         relative
     );
 }
+
+#[tokio::test]
+async fn links_outside_the_workspace_open_on_the_desktop_and_paired_devices() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = files::normalize(temp.path());
+    let workspace = root.join("workspace");
+    let reports = root.join("reports");
+    for dir in [&workspace, &reports] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    std::fs::write(workspace.join("main.rs"), "fn main() {}\n").unwrap();
+    std::fs::write(reports.join("index.html"), "<p>248 B</p>\n").unwrap();
+    let home_path = root.join(".arco");
+    let core = Core::new(
+        Home::open(home_path.clone(), root.clone()).unwrap(),
+        Registry::default(),
+    );
+    let workspace_path = workspace.to_string_lossy().into_owned();
+    core.add_project(ProjectAddParams {
+        path: workspace_path.clone(),
+    })
+    .unwrap();
+    let params = |cwd: &str, path: &Path| WorkspaceFileParams {
+        cwd: cwd.into(),
+        path: path.to_string_lossy().into_owned(),
+    };
+
+    // A link the agent wrote opens where it points, from the thread's workspace or from none.
+    let report = reports.join("index.html");
+    for remote in [false, true] {
+        for cwd in [workspace_path.as_str(), ""] {
+            let file = core
+                .read_workspace_file(params(cwd, &report), remote)
+                .await
+                .unwrap();
+            assert_eq!(file.resolved_path, report.to_string_lossy(), "{cwd:?}");
+            assert_eq!(file.review.unwrap().last_line, 1);
+        }
+    }
+    // A paired device names a file inside the workspace relatively, however it asked for it.
+    let inside = core
+        .read_workspace_file(params(&workspace_path, &workspace.join("main.rs")), true)
+        .await
+        .unwrap();
+    assert_eq!(
+        (inside.path.as_str(), inside.resolved_path.as_str()),
+        ("main.rs", "main.rs")
+    );
+    // Arco's own state stays on the host; the desktop still reads it.
+    let state = home_path.join("probe.json");
+    std::fs::write(&state, "{}").unwrap();
+    assert_eq!(
+        core.read_workspace_file(params("", &state), true)
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::Unauthorized
+    );
+    assert!(
+        core.read_workspace_file(params("", &state), false)
+            .await
+            .is_ok()
+    );
+}
+
+#[tokio::test]
+async fn page_assets_load_for_the_desktop_and_paired_devices_alike() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = files::normalize(temp.path());
+    let page = root.join("report");
+    std::fs::create_dir_all(page.join("assets")).unwrap();
+    std::fs::write(page.join("index.html"), "<p>report</p>").unwrap();
+    std::fs::write(page.join("assets/app.js"), "app()").unwrap();
+    let home_path = root.join(".arco");
+    let core = Core::new(
+        Home::open(home_path.clone(), root.clone()).unwrap(),
+        Registry::default(),
+    );
+    let params = |folder: &Path, path: &str, offset| WorkspaceAssetParams {
+        root: folder.to_string_lossy().into_owned(),
+        path: path.into(),
+        offset,
+    };
+
+    // Both callers send this same request and the core has no caller to tell apart. The page
+    // need not be in a known project, and the offset starts at the first byte.
+    assert_eq!(
+        core.read_workspace_asset(params(&page, "assets/app.js", None))
+            .await
+            .unwrap(),
+        WorkspaceAssetResult {
+            mime_type: "text/javascript; charset=utf-8".into(),
+            base64: STANDARD.encode("app()"),
+            size_bytes: 5,
+        }
+    );
+    let rest = core
+        .read_workspace_asset(params(&page, "assets/app.js", Some(3)))
+        .await
+        .unwrap();
+    assert_eq!((rest.base64, rest.size_bytes), (STANDARD.encode("()"), 5));
+    // Arco's own state stays on the host even for the desktop: the page's scripts get the bytes.
+    std::fs::write(home_path.join("probe.json"), "{}").unwrap();
+    assert_eq!(
+        core.read_workspace_asset(params(&home_path, "probe.json", None))
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::Unauthorized
+    );
+    for (folder, path) in [
+        (Path::new("report"), "index.html"),
+        (page.as_path(), "../report/index.html"),
+        (page.as_path(), "missing.html"),
+        (page.as_path(), ".hidden.html"),
+        (page.as_path(), "assets/app.rs"),
+    ] {
+        assert_eq!(
+            core.read_workspace_asset(params(folder, path, None))
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::BadRequest,
+            "{folder:?} {path}"
+        );
+    }
+}

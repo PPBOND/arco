@@ -51,6 +51,7 @@ impl Timeline {
 
     pub(super) fn new(summary: ThreadSummary) -> Self {
         Self {
+            route_waiter: Default::default(),
             status: summary.status,
             summary,
             session: None,

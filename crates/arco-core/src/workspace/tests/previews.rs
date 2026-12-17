@@ -181,3 +181,377 @@ fn check_preview_access(outside: PathBuf, cwd: PathBuf) {
         );
     }
 }
+
+#[test]
+fn paired_previews_read_anywhere_except_what_stays_on_the_host() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = files::normalize(temp.path());
+    let cwd = root.join("project");
+    let state = root.join(".arco");
+    let agent = root.join("agent");
+    for dir in [&cwd, &state, &agent] {
+        fs::create_dir(dir).unwrap();
+    }
+    fs::write(cwd.join("notes.md"), "inside").unwrap();
+    fs::write(root.join("report.html"), "<p>report</p>").unwrap();
+    fs::write(state.join("state.json"), "{}").unwrap();
+    fs::write(agent.join("auth.json"), "{}").unwrap();
+    let private = Private::new(
+        vec![state.clone(), root.join("missing")],
+        vec![agent.join("auth.json"), root.join("missing.json")],
+    );
+
+    // Anywhere else reads as it does on the desktop, by its absolute path.
+    let report = root.join("report.html");
+    let report = report.to_str().unwrap();
+    let shared = read_shared(None, report, &private).unwrap();
+    assert_eq!(shared.resolved_path, report);
+    assert_eq!(
+        shared.content,
+        read_file(None, report, false).unwrap().content
+    );
+    assert!(names_location(report) && names_location("~/report.html"));
+    assert!(!names_location("notes.md"));
+    // A file inside the workspace keeps the relative name a paired device always used.
+    let notes = cwd.join("notes.md");
+    assert_eq!(
+        inside(&cwd, notes.to_str().unwrap()).as_deref(),
+        Some("notes.md")
+    );
+    assert_eq!(inside(&cwd, report), None);
+    assert_eq!(
+        read_shared(Some(&cwd), "notes.md", &private)
+            .unwrap()
+            .resolved_path,
+        "notes.md"
+    );
+
+    for path in [state.join("state.json"), agent.join("auth.json")] {
+        let path = path.to_str().unwrap();
+        assert_eq!(
+            read_shared(None, path, &private).unwrap_err().code,
+            ErrorCode::Unauthorized
+        );
+        assert!(
+            read_file(None, path, false).is_ok(),
+            "the desktop reads {path}"
+        );
+    }
+    // However a request names it: relative to a workspace that contains it, or through a link.
+    assert_eq!(
+        read_shared(Some(&root), ".arco/state.json", &private)
+            .unwrap_err()
+            .code,
+        ErrorCode::Unauthorized
+    );
+    let link = root.join("linked");
+    #[cfg(unix)]
+    let linked = std::os::unix::fs::symlink(&state, &link);
+    #[cfg(windows)]
+    let linked = std::os::windows::fs::symlink_dir(&state, &link);
+    #[cfg(unix)]
+    linked.as_ref().unwrap();
+    if linked.is_ok() {
+        let through = link.join("state.json");
+        assert_eq!(
+            read_shared(None, through.to_str().unwrap(), &private)
+                .unwrap_err()
+                .code,
+            ErrorCode::Unauthorized
+        );
+    }
+}
+
+/// A page folder that nothing on the host keeps private.
+fn page_folder() -> (tempfile::TempDir, PathBuf, Private) {
+    let temp = tempfile::tempdir().unwrap();
+    let root = files::normalize(temp.path());
+    (temp, root, Private::new(Vec::new(), Vec::new()))
+}
+
+fn decoded(base64: &str) -> Vec<u8> {
+    STANDARD.decode(base64).unwrap()
+}
+
+#[test]
+fn page_assets_load_in_chunks_up_to_their_size() {
+    let (_temp, root, private) = page_folder();
+    let size = asset::ASSET_CHUNK + 5;
+    let data: Vec<u8> = (0..size).map(|index| (index % 251) as u8).collect();
+    fs::create_dir(root.join("assets")).unwrap();
+    fs::write(root.join("assets/app.js"), &data).unwrap();
+    let read = |offset| read_asset(&root, "assets/app.js", offset, &private).unwrap();
+
+    // The client asks again from where the last chunk ended until it reaches the size.
+    let mut loaded = Vec::new();
+    let mut chunks = Vec::new();
+    loop {
+        let chunk = read(loaded.len() as u64);
+        assert_eq!(
+            (chunk.mime_type.as_str(), chunk.size_bytes),
+            ("text/javascript; charset=utf-8", size)
+        );
+        let bytes = decoded(&chunk.base64);
+        chunks.push(bytes.len() as u64);
+        loaded.extend(bytes);
+        if loaded.len() as u64 >= chunk.size_bytes {
+            break;
+        }
+    }
+    assert_eq!(chunks, [asset::ASSET_CHUNK, 5]);
+    assert!(loaded == data, "the chunks join into the file");
+    let from = asset::ASSET_CHUNK - 2;
+    assert!(decoded(&read(from).base64) == data[from as usize..]);
+    for offset in [size, size + 1, u64::MAX] {
+        let end = read(offset);
+        assert_eq!((end.base64.as_str(), end.size_bytes), ("", size));
+    }
+}
+
+#[test]
+fn page_assets_are_common_web_files_of_known_types() {
+    let (_temp, root, private) = page_folder();
+    for (extension, mime_type) in [
+        ("html", "text/html; charset=utf-8"),
+        ("htm", "text/html; charset=utf-8"),
+        ("css", "text/css; charset=utf-8"),
+        ("js", "text/javascript; charset=utf-8"),
+        ("mjs", "text/javascript; charset=utf-8"),
+        ("cjs", "text/javascript; charset=utf-8"),
+        ("json", "application/json"),
+        ("map", "application/json"),
+        ("txt", "text/plain; charset=utf-8"),
+        ("log", "text/plain; charset=utf-8"),
+        ("md", "text/plain; charset=utf-8"),
+        ("csv", "text/csv; charset=utf-8"),
+        ("tsv", "text/tab-separated-values; charset=utf-8"),
+        ("xml", "application/xml"),
+        ("svg", "image/svg+xml"),
+        ("png", "image/png"),
+        ("jpg", "image/jpeg"),
+        ("jpeg", "image/jpeg"),
+        ("gif", "image/gif"),
+        ("webp", "image/webp"),
+        ("avif", "image/avif"),
+        ("bmp", "image/bmp"),
+        ("ico", "image/x-icon"),
+        ("woff", "font/woff"),
+        ("woff2", "font/woff2"),
+        ("ttf", "font/ttf"),
+        ("otf", "font/otf"),
+        ("wasm", "application/wasm"),
+        ("mp4", "video/mp4"),
+        ("webm", "video/webm"),
+        ("mp3", "audio/mpeg"),
+        ("wav", "audio/wav"),
+        ("ogg", "audio/ogg"),
+        ("pdf", "application/pdf"),
+    ] {
+        // An extension matches in any case.
+        for name in [
+            format!("asset.{extension}"),
+            format!("UPPER.{}", extension.to_ascii_uppercase()),
+        ] {
+            fs::write(root.join(&name), extension).unwrap();
+            let asset = read_asset(&root, &name, 0, &private).unwrap();
+            assert_eq!(asset.mime_type, mime_type, "{name}");
+            assert_eq!(decoded(&asset.base64), extension.as_bytes());
+        }
+    }
+    for name in [
+        "main.rs",
+        "key.pem",
+        "config.yaml",
+        "Makefile",
+        "bundle.zip",
+        "setup.ps1",
+        "page.html.bak",
+    ] {
+        fs::write(root.join(name), "data").unwrap();
+        assert_eq!(
+            read_asset(&root, name, 0, &private).unwrap_err().code,
+            ErrorCode::BadRequest,
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn page_assets_stay_in_the_visible_part_of_the_page_folder() {
+    let (_temp, base, private) = page_folder();
+    let root = base.join("page");
+    for dir in ["assets", ".hidden", "folder.js"] {
+        fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    for (path, text) in [
+        ("index.html", "<p>page</p>"),
+        ("assets/app.js", "app()"),
+        (".hidden/data.json", "{}"),
+        (".env.json", "{}"),
+        ("notes.rs", "fn main() {}"),
+    ] {
+        fs::write(root.join(path), text).unwrap();
+    }
+    fs::write(base.join("outside.html"), "outside").unwrap();
+    let read = |root: &Path, path: &str| read_asset(root, path, 0, &private);
+    let loaded = |path: &str| decoded(&read(&root, path).unwrap().base64);
+    assert_eq!(loaded("assets/app.js"), b"app()");
+
+    let absolute = root.join("index.html");
+    for path in [
+        "",
+        "/",
+        "../outside.html",
+        "assets/../index.html",
+        "./index.html",
+        "assets/./app.js",
+        ".hidden/data.json",
+        ".env.json",
+        ".git/config.json",
+        "missing.html",
+        "folder.js",
+        "index.html\0",
+        absolute.to_str().unwrap(),
+    ] {
+        assert_eq!(
+            read(&root, path).unwrap_err().code,
+            ErrorCode::BadRequest,
+            "{path:?}"
+        );
+    }
+    // The page's folder is an existing absolute folder.
+    for folder in [
+        Path::new("page"),
+        base.join("missing").as_path(),
+        absolute.as_path(),
+    ] {
+        assert_eq!(
+            read(folder, "index.html").unwrap_err().code,
+            ErrorCode::BadRequest,
+            "{folder:?}"
+        );
+    }
+    #[cfg(windows)]
+    for path in [
+        "index.html:stream",
+        r"assets\..\index.html",
+        r".hidden\data.json",
+        "NUL.html",
+        "index.html.",
+    ] {
+        assert_eq!(
+            read(&root, path).unwrap_err().code,
+            ErrorCode::BadRequest,
+            "{path:?}"
+        );
+    }
+
+    // A link may lead to a visible asset inside the folder, and nowhere else.
+    let app = root.join("assets/app.js");
+    let outside = base.join("outside.html");
+    let secret = root.join(".hidden/data.json");
+    let source = root.join("notes.rs");
+    for (name, target, request, text) in [
+        ("alias.js", &app, "alias.js", Some("app()")),
+        ("escape.html", &outside, "escape.html", None),
+        ("outer", &base, "outer/outside.html", None),
+        ("shown.json", &secret, "shown.json", None),
+        ("renamed.js", &source, "renamed.js", None),
+    ] {
+        let link = root.join(name);
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(target, &link);
+        #[cfg(windows)]
+        let linked = if target.is_dir() {
+            std::os::windows::fs::symlink_dir(target, &link)
+        } else {
+            std::os::windows::fs::symlink_file(target, &link)
+        };
+        #[cfg(unix)]
+        linked.as_ref().unwrap();
+        if linked.is_err() {
+            continue;
+        }
+        match text {
+            Some(text) => assert_eq!(loaded(request), text.as_bytes()),
+            None => assert_eq!(
+                read(&root, request).unwrap_err().code,
+                ErrorCode::BadRequest,
+                "{request}"
+            ),
+        }
+    }
+}
+
+#[test]
+fn page_assets_never_read_what_stays_on_the_host() {
+    let (_temp, root, _) = page_folder();
+    let state = root.join("state");
+    let agent = root.join("agent");
+    for dir in [&state, &agent] {
+        fs::create_dir(dir).unwrap();
+    }
+    for path in ["state/state.json", "agent/auth.json", "agent/notes.json"] {
+        fs::write(root.join(path), "{}").unwrap();
+    }
+    fs::File::create(state.join("large.json"))
+        .unwrap()
+        .set_len(asset::ASSET_LIMIT + 1)
+        .unwrap();
+    let private = Private::new(vec![state.clone()], vec![agent.join("auth.json")]);
+
+    // Whichever folder holds the page, and before the size or any byte of the file counts.
+    // The desktop passes the same guard: the page's own scripts receive the bytes.
+    for (folder, path) in [
+        (&root, "state/state.json"),
+        (&state, "state.json"),
+        (&state, "large.json"),
+        (&agent, "auth.json"),
+        (&root, "agent/auth.json"),
+    ] {
+        let error = read_asset(folder, path, 0, &private).unwrap_err();
+        assert_eq!(error.code, ErrorCode::Unauthorized, "{path}");
+        assert!(error.message.starts_with(PRIVATE_FILE));
+    }
+    let notes = read_asset(&agent, "notes.json", 0, &private).unwrap();
+    assert_eq!(decoded(&notes.base64), b"{}");
+    let link = root.join("linked.json");
+    #[cfg(unix)]
+    let linked = std::os::unix::fs::symlink(state.join("state.json"), &link);
+    #[cfg(windows)]
+    let linked = std::os::windows::fs::symlink_file(state.join("state.json"), &link);
+    #[cfg(unix)]
+    linked.as_ref().unwrap();
+    if linked.is_ok() {
+        assert_eq!(
+            read_asset(&root, "linked.json", 0, &private)
+                .unwrap_err()
+                .code,
+            ErrorCode::Unauthorized
+        );
+    }
+}
+
+#[test]
+fn page_assets_over_64_mib_are_refused() {
+    let (_temp, root, private) = page_folder();
+    // A sparse file: the test writes no data.
+    let video = fs::File::create(root.join("video.mp4")).unwrap();
+    video.set_len(asset::ASSET_LIMIT).unwrap();
+    let tail = read_asset(&root, "video.mp4", asset::ASSET_LIMIT - 3, &private).unwrap();
+    assert_eq!(
+        (
+            tail.mime_type.as_str(),
+            decoded(&tail.base64),
+            tail.size_bytes
+        ),
+        ("video/mp4", vec![0; 3], asset::ASSET_LIMIT)
+    );
+    video.set_len(asset::ASSET_LIMIT + 1).unwrap();
+    assert_eq!(
+        read_asset(&root, "video.mp4", 0, &private)
+            .unwrap_err()
+            .code,
+        ErrorCode::BadRequest
+    );
+}

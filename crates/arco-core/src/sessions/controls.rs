@@ -59,6 +59,7 @@ impl Thread {
                 if !state.queue.is_empty() && !state.queue_held {
                     state.queue_stopped = true;
                     state.queue_held = true;
+                    state.wake_route_if_ready();
                     let notice = state.notice_with_level(
                         NoticeLevel::Warning,
                         "Stopped. Resume or discard held messages before sending again.".into(),

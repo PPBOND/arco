@@ -182,7 +182,7 @@ async fn budget_stops_after_a_batch_and_keeps_the_transcript_read_ahead_queued()
 }
 
 #[tokio::test]
-async fn waiting_history_edit_discards_the_read_ahead_and_runs_before_it_is_written() {
+async fn history_edit_runs_during_a_read_and_the_stale_read_is_read_again() {
     let (_root, core, agent, mut reads, synced) = offline_drain(true);
     let (release, held) = tokio::sync::oneshot::channel();
     *agent.held.lock().unwrap() = Some(("second".into(), held));
@@ -200,40 +200,29 @@ async fn waiting_history_edit_discards_the_read_ahead_and_runs_before_it_is_writ
     // "first" is written while "second" is read ahead and held.
     assert_eq!(reads.recv().await.as_deref(), Some("first"));
     assert_eq!(reads.recv().await.as_deref(), Some("second"));
-    let edit = {
-        let core = core.clone();
-        tokio::spawn(async move {
-            let _edit = core.history_edits.write().await;
-            core.store.marks("kiro").unwrap()
-        })
-    };
     time::timeout(Duration::from_secs(5), async {
-        while core.history_edits.try_read().is_ok() {
+        while indexed_mark(&core.store.marks("kiro").unwrap(), "first").is_none() {
             tokio::task::yield_now().await;
         }
     })
     .await
     .unwrap();
+    // The edit no longer waits for the held read.
+    let during_edit = time::timeout(Duration::from_secs(5), async {
+        let _edit = core.begin_history_edit().await;
+        core.store.marks("kiro").unwrap()
+    })
+    .await
+    .unwrap();
+    assert_eq!(indexed_mark(&during_edit, "second"), None);
     release.send(()).unwrap();
-    let during_edit = time::timeout(Duration::from_secs(5), edit)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        indexed_mark(&during_edit, "first").as_deref(),
-        Some("listed")
-    );
-    assert_eq!(
-        indexed_mark(&during_edit, "second"),
-        None,
-        "a read-ahead is not written once an edit waits"
-    );
     let synced = time::timeout(Duration::from_secs(5), drain)
         .await
         .unwrap()
         .unwrap()
         .unwrap();
     assert_eq!((synced.indexed, synced.scanned), (3, 3));
+    // The read that spanned the edit is discarded and read again.
     assert_eq!(agent.reads(), ["first", "second", "second", "third"]);
     let marks = core.store.marks("kiro").unwrap();
     for native in ["first", "second", "third"] {

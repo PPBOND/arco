@@ -1,9 +1,9 @@
 use super::{
-    Changes, HashSet, Index, IndexedHistory, Mark, NativeMark, Projection, Relinks, Result,
-    ThreadParent, ThreadSource, ThreadSummary, Transaction, call_rows, cancellable_transaction,
-    classified, collect, decode, delete_thread_messages, dependents, get, internal, json, params,
-    parent, patch_calls, patch_messages, relink, replace_messages, save, set_title,
-    stored_call_rows, stored_history_usage,
+    Changes, HashSet, Index, IndexedHistory, Mark, NativeMark, OptionalExtension, Projection,
+    Relinks, Result, ThreadParent, ThreadSource, ThreadSummary, Transaction, call_rows,
+    cancellable_transaction, classified, collect, decode, delete_thread_messages, dependents, get,
+    internal, json, params, parent, patch_calls, patch_messages, relink, save, set_title,
+    stored_call_rows, stored_history_usage, update_messages,
 };
 
 impl Index {
@@ -189,7 +189,7 @@ impl Index {
         if let Some((mark, projection, usage)) = projection
             && (mark.is_none() || !chosen.live)
         {
-            Self::save_projection(tx, thread, projection, mark, usage)?;
+            self.save_projection(tx, thread, projection, mark, usage)?;
             if let Some(rows) = new_calls.as_ref().filter(|_| calls_changed) {
                 Self::save_calls(tx, thread, rows)?;
                 relinks.pending.extend(dependents(tx, &thread.id)?);
@@ -244,18 +244,36 @@ impl Index {
     }
 
     fn save_projection(
+        &self,
         tx: &Transaction<'_>,
         thread: &ThreadSummary,
         projection: &Projection,
         mark: Option<&str>,
         usage: Option<&arco_proto::ThreadUsage>,
     ) -> Result<()> {
+        let previous: Option<String> = tx
+            .query_row(
+                "SELECT indexed FROM threads WHERE id=?1",
+                [&thread.id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(internal)?
+            .flatten();
         tx.execute(
             "UPDATE threads SET prompt=?2, indexed=?3 WHERE id=?1",
             params![thread.id, projection.prompt, mark],
         )
         .map_err(internal)?;
-        replace_messages(tx, &thread.id, &projection.messages)?;
+        tx.execute("DELETE FROM rollout_cursors WHERE thread=?1", [&thread.id])
+            .map_err(internal)?;
+        update_messages(
+            tx,
+            &thread.id,
+            &projection.messages,
+            (previous.as_deref(), mark),
+            &self.4,
+        )?;
         if let Some(usage) = usage {
             tx.execute(
                 "INSERT OR REPLACE INTO thread_usage VALUES (?1,?2)",
@@ -329,6 +347,7 @@ impl Index {
                 );
                 delete_thread_messages(tx, &id)?;
                 for sql in [
+                    "DELETE FROM rollout_cursors WHERE thread=?1",
                     "DELETE FROM threads WHERE id=?1",
                     "DELETE FROM calls WHERE parent=?1",
                     "DELETE FROM call_sessions WHERE parent=?1",
@@ -381,5 +400,73 @@ impl Index {
             .prepare_cached("SELECT child, data FROM links WHERE parent=?1 ORDER BY child")
             .map_err(internal)?;
         collect(&mut stmt, [id], |row| Ok((row.get(0)?, decode(row, 1)?)))
+    }
+}
+#[cfg(feature = "codex")]
+impl Index {
+    pub(crate) fn rollout_cursor(&self, id: &str) -> Result<Option<(String, Option<String>)>> {
+        use rusqlite::OptionalExtension;
+        self.foreground().query_row("SELECT t.indexed,c.cursor FROM threads t LEFT JOIN rollout_cursors c ON c.thread=t.id AND c.mark=t.indexed WHERE t.id=?1 AND t.mark=t.indexed",[id],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(internal)
+    }
+
+    pub(crate) fn commit_rollout(
+        &self,
+        expected: &str,
+        batch: crate::history::tail::TailBatch,
+        title: &str,
+        seed: bool,
+    ) -> Result<Option<Changes>> {
+        self.batch(|tx| {
+            let thread = &batch.summary;
+            let id = &thread.id;
+            let valid = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM threads WHERE id=?1 AND mark=?2 AND (indexed IS ?2) != ?3
+                 AND NOT EXISTS(SELECT 1 FROM attached WHERE id=?1))",
+                    params![id, expected, seed],
+                    |r| r.get::<_, bool>(0),
+                )
+                .map_err(internal)?;
+            if !valid {
+                return Ok(None);
+            }
+            let mut links = Relinks::default();
+            let native = Some((batch.hint.as_deref(), batch.mark.as_str()));
+            if batch.replace {
+                let projection = Some((
+                    Some(batch.mark.as_str()),
+                    &batch.projection,
+                    Some(&batch.usage),
+                ));
+                self.write(tx, thread, native, projection, title, &mut links)?;
+            } else {
+                self.write(tx, thread, native, None, title, &mut links)?;
+                let delta = crate::live_index::Delta {
+                    partial: true,
+                    messages: batch.projection.messages,
+                    prompt: batch.projection.prompt.map(Some),
+                    ..Default::default()
+                };
+                if !delta.messages.is_empty() {
+                    patch_messages(tx, id, &delta)?;
+                }
+                tx.execute(
+                    "INSERT OR REPLACE INTO thread_usage VALUES (?1,?2)",
+                    params![id, json(&batch.usage)?],
+                )
+                .map_err(internal)?;
+                tx.execute(
+                    "UPDATE threads SET indexed=?2 WHERE id=?1",
+                    params![id, batch.mark],
+                )
+                .map_err(internal)?;
+            }
+            tx.execute(
+                "INSERT OR REPLACE INTO rollout_cursors VALUES (?1,?2,?3)",
+                params![id, batch.mark, batch.cursor],
+            )
+            .map_err(internal)?;
+            Ok(Some(links.finish(tx, self.1)?))
+        })
     }
 }

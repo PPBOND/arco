@@ -78,15 +78,18 @@ pub(super) async fn review_snapshots(
         remote.request("workspace.saveReview", invalid_range).await["error"]["code"],
         "bad_request"
     );
+    // An absolute path inside the workspace reads as its relative path does, notes included.
+    let absolute = remote
+        .call(
+            "workspace.readFile",
+            json!({"cwd": cwd, "path": cwd.join("file.rs")}),
+        )
+        .await;
     assert_eq!(
-        remote
-            .request(
-                "workspace.readFile",
-                json!({"cwd": cwd, "path": cwd.join("file.rs")})
-            )
-            .await["error"]["code"],
-        "bad_request"
+        (&absolute["path"], &absolute["resolvedPath"]),
+        (&json!("file.rs"), &json!("file.rs"))
     );
+    assert_eq!(absolute["review"]["notes"], json!([note]));
     assert_eq!(
         remote
             .call("workspace.worktrees", json!({"cwd": cwd}))

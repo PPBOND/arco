@@ -11,6 +11,30 @@ pub struct Target {
     pub model: String,
     pub label: String,
     pub version: String,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub inference: std::collections::BTreeMap<String, String>,
+}
+
+/// Display metadata is not part of a saved selection or its approval digest.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ModelTarget {
+    #[serde(flatten)]
+    pub target: Target,
+    pub description: Option<String>,
+    pub settings: Option<Vec<crate::ConfigOption>>,
+    #[serde(default)]
+    pub active: bool,
+}
+
+impl Target {
+    pub fn same_model(&self, other: &Self) -> bool {
+        self.agent_id == other.agent_id
+            && self.account == other.account
+            && self.version == other.version
+            && self.option_id == other.option_id
+            && self.model == other.model
+            && self.label == other.label
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

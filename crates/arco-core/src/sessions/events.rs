@@ -64,6 +64,12 @@ impl Thread {
                             core.set_agent_auth(&id, AuthState::Required).await;
                         }
                     }
+                    closed @ SessionEvent::Closed { .. } => {
+                        let _ =
+                            tokio::task::spawn_blocking(move || thread.handle(generation, closed))
+                                .await;
+                        return;
+                    }
                     event => {
                         if !thread.dispatch_event(generation, event, &mut breakdown) {
                             return;
@@ -72,7 +78,10 @@ impl Thread {
                 }
             }
             if let Some(thread) = thread.upgrade() {
-                thread.handle(generation, SessionEvent::Closed { error: None });
+                let _ = tokio::task::spawn_blocking(move || {
+                    thread.handle(generation, SessionEvent::Closed { error: None })
+                })
+                .await;
             }
         });
     }
@@ -192,7 +201,13 @@ impl Thread {
             tokio::task::spawn_blocking(move || core.home.log(&message));
         }
         if let Some((id, session)) = closed_log {
-            self.persist_log(&core, &id, &session, generation);
+            Self::write_log(
+                &core,
+                &id,
+                &session,
+                generation,
+                &mut self.raw_generation.lock().unwrap(),
+            );
         }
         delivery
     }
@@ -255,6 +270,21 @@ impl Timeline {
         event: SessionEvent,
         effects: &mut EventEffects,
     ) -> Option<ThreadEvent> {
+        // A session reports its model, title, options, commands, usage and idle status when it
+        // attaches. Those reports are not activity and must not move an old conversation to the
+        // top of the list; a turn starting, its items and a closing connection still do.
+        effects.keep_timestamp = matches!(
+            event,
+            SessionEvent::Model(_)
+                | SessionEvent::Title(_)
+                | SessionEvent::Options(_)
+                | SessionEvent::Commands(_)
+                | SessionEvent::Usage(_)
+                | SessionEvent::UserMessageAlias { .. }
+                | SessionEvent::AuthRequired
+                | SessionEvent::TurnBreakdown { .. }
+                | SessionEvent::Status(ThreadStatus::Idle)
+        );
         match event {
             SessionEvent::Item(draft) => Some(self.receive_item(core, draft, effects)),
             SessionEvent::UserMessageAlias { item_id, native_id } => {

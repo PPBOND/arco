@@ -79,7 +79,7 @@ impl RpcCall<'_> {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                Some(cwd) => Some(checked_cwd(state, cwd)?),
+                Some(cwd) => Some(checked_cwd(state, cwd).await?),
                 None => None,
             };
         }
@@ -97,7 +97,7 @@ impl RpcCall<'_> {
 
         let mut params: AgentMentionsParams = parse(params)?;
         if client.remote() {
-            params.cwd = checked_cwd(state, &params.cwd)?;
+            params.cwd = checked_cwd(state, &params.cwd).await?;
         }
         output(core.agent_mentions(params).await?)
     }

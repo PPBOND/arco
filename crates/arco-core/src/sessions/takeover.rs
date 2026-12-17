@@ -94,6 +94,7 @@ impl Thread {
         self.reservation
             .compare_exchange(2, 1, Ordering::AcqRel, Ordering::Acquire)
             .map_err(|_| crate::conversation::busy())?;
+        self.wake_route_waiter();
         Ok(())
     }
 
@@ -131,11 +132,28 @@ impl Thread {
         let Ok(_operation) = self.operations.try_lock() else {
             return false;
         };
+        self.claim_route_locked()
+    }
+
+    pub(crate) fn claim_route_locked(&self) -> bool {
         self.route_ready()
             && self
                 .reservation
                 .compare_exchange(1, 3, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
+    }
+
+    pub(crate) fn route_waiter(&self) -> Arc<tokio::sync::Notify> {
+        let mut state = self.state.lock().unwrap();
+        let signal = state.route_waiter.upgrade().unwrap_or_default();
+        state.route_waiter = Arc::downgrade(&signal);
+        signal
+    }
+
+    pub(crate) fn wake_route_waiter(&self) {
+        if let Some(signal) = self.state.lock().unwrap().route_waiter.upgrade() {
+            signal.notify_one();
+        }
     }
 
     pub(crate) fn route_ready(&self) -> bool {

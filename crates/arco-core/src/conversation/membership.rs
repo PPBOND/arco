@@ -1,12 +1,62 @@
 use super::{CacheKey, ConfigCategory, Connection, Core, Target, ThreadSummary};
+use arco_proto::{ConfigOption, conversation::ModelTarget};
+
+pub(super) fn inference_option(o: &ConfigOption) -> bool {
+    (o.category == ConfigCategory::ThoughtLevel
+        || (o.category == ConfigCategory::Other
+            && matches!(
+                o.id.as_str(),
+                "speed" | "serviceTier" | "ultracode" | "fast"
+            )))
+        && !o.choices.is_empty()
+        && o.choices.iter().all(|c| !c.danger)
+}
+
+fn accepts(row: &ModelTarget, target: &Target) -> bool {
+    row.target.same_model(target)
+        && target.inference.iter().all(|(id, value)| {
+            id != &target.option_id
+                && row.settings.iter().flatten().any(|o| {
+                    &o.id == id
+                        && inference_option(o)
+                        && o.choices.iter().any(|c| &c.value == value)
+                })
+        })
+}
+
+#[test]
+fn picker_target_binds_safe_choices_to_one_model() {
+    let row: ModelTarget = serde_json::from_value(serde_json::json!({
+        "agentId":"claude","account":null,"optionId":"model","model":"fable","label":"Fable","version":"fixture",
+        "settings":[{"id":"effort","name":"Effort","category":"thought_level","currentValue":"high","choices":[{"value":"high","name":"High"}]},
+                    {"id":"mode","name":"Mode","category":"mode","currentValue":"plan","choices":[{"value":"plan","name":"Plan"}]}]
+    })).unwrap();
+    let mut target = row.target.clone();
+    assert!(accepts(&row, &target));
+    target.inference.insert("effort".into(), "high".into());
+    assert!(accepts(&row, &target));
+    target.inference.insert("mode".into(), "plan".into());
+    assert!(!accepts(&row, &target));
+    target.inference.remove("mode");
+    target.inference.insert("effort".into(), "max".into());
+    assert!(!accepts(&row, &target));
+    target.inference.clear();
+    target.model = "opus".into();
+    assert!(!accepts(&row, &target));
+}
 
 impl Core {
-    pub(crate) fn targets(&self, cwd: &str) -> Vec<Target> {
+    pub(super) fn valid_target(&self, cwd: &str, target: &Target) -> bool {
+        self.targets(cwd).iter().any(|row| accepts(row, target))
+    }
+
+    pub(crate) fn targets(&self, cwd: &str) -> Vec<ModelTarget> {
         let mut targets = Vec::new();
         let settings = self.home.settings_snapshot();
         self.home.read_state(|state| {
             for (key, entry) in &state.options {
-                let Ok((agent_id, Some(version), path, _)) = serde_json::from_str::<CacheKey>(key)
+                let Ok((agent_id, Some(version), path, selected)) =
+                    serde_json::from_str::<CacheKey>(key)
                 else {
                     continue;
                 };
@@ -28,13 +78,30 @@ impl Core {
                     }
                     for choice in &option.choices {
                         if !choice.danger && !choice.value.is_empty() {
-                            targets.push(Target {
-                                agent_id: agent_id.clone(),
-                                account: account.clone(),
-                                option_id: option.id.clone(),
-                                model: choice.value.clone(),
-                                label: choice.name.clone(),
-                                version: version.clone(),
+                            let current = option.current_value == choice.value;
+                            targets.push(ModelTarget {
+                                description: choice
+                                    .description
+                                    .clone()
+                                    .or_else(|| choice.group.clone()),
+                                active: current && selected.is_empty(),
+                                settings: current.then(|| {
+                                    entry
+                                        .options
+                                        .iter()
+                                        .filter(|o| inference_option(o))
+                                        .cloned()
+                                        .collect()
+                                }),
+                                target: Target {
+                                    inference: Default::default(),
+                                    agent_id: agent_id.clone(),
+                                    account: account.clone(),
+                                    option_id: option.id.clone(),
+                                    model: choice.value.clone(),
+                                    label: choice.name.clone(),
+                                    version: version.clone(),
+                                },
                             });
                         }
                     }
@@ -42,9 +109,24 @@ impl Core {
             }
         });
         targets.sort_by(|a, b| {
-            (&a.agent_id, &a.option_id, &a.model).cmp(&(&b.agent_id, &b.option_id, &b.model))
+            let (x, y) = (&a.target, &b.target);
+            (
+                &x.agent_id,
+                &x.option_id,
+                &x.model,
+                !a.active,
+                a.settings.is_none(),
+            )
+                .cmp(&(
+                    &y.agent_id,
+                    &y.option_id,
+                    &y.model,
+                    !b.active,
+                    b.settings.is_none(),
+                ))
         });
         targets.dedup_by(|a, b| {
+            let (a, b) = (&a.target, &b.target);
             a.agent_id == b.agent_id && a.model == b.model && a.option_id == b.option_id
         });
         targets

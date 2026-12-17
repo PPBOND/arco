@@ -197,13 +197,21 @@ async fn compact_unreadable_native_marks_retry_only_after_source_change() {
     let registry = core.registry();
     let thread_id = format!("deepseek:{id}");
     core.remember_created_here(&thread_id);
+    // `history_mark` exists only with Codex support. Read the same column through the agent's marks.
+    let stored_mark = |core: &Core| {
+        let marks = core.store.marks("deepseek").unwrap();
+        marks
+            .into_iter()
+            .find(|(id, ..)| *id == thread_id)
+            .and_then(|(_, mark, _)| mark)
+    };
     let broken = core
         .scan(&registry, &agent, true, true, &HashMap::new())
         .await
         .unwrap();
     assert_eq!(broken.failed, 1);
     assert!(broken.queue.is_empty());
-    let first = core.store.history_mark(&thread_id).unwrap().unwrap();
+    let first = stored_mark(&core).unwrap();
     assert_eq!(
         first
             .strip_prefix("unreadable:")
@@ -219,7 +227,7 @@ async fn compact_unreadable_native_marks_retry_only_after_source_change() {
         .unwrap();
     assert_eq!(same.failed, 0);
     assert!(same.queue.is_empty());
-    assert_eq!(core.store.history_mark(&thread_id).unwrap().unwrap(), first);
+    assert_eq!(stored_mark(&core).unwrap(), first);
     let header = json!({"type":"session","version":4,"id":id,"cwd":root.path(),"createdAt":999});
     fs::write(
         &log,

@@ -99,8 +99,17 @@ fn client_message_key(
 }
 
 impl Connection {
-    pub(super) fn prepare_side_chat(&mut self, client: &Client, params: Value) -> Result<Question> {
-        client.desktop()?;
+    /// A paired device may ask side questions like the desktop, as it may send a turn. It gets
+    /// the same remote visibility check as other thread requests before a handle is reserved.
+    pub(super) fn prepare_side_chat(
+        &mut self,
+        core: &crate::Core,
+        client: &Client,
+        params: Value,
+    ) -> Result<Question> {
+        if client.remote() && restricted(core, &params) {
+            return Err(crate::not_found("Unknown thread"));
+        }
         self.side_chat.prepare(parse(params)?)
     }
 
@@ -290,31 +299,43 @@ async fn off_runtime<T: Send + 'static>(
         .map_err(internal)?
 }
 
-fn checked_cwd(state: &HttpState, cwd: &str) -> Result<String> {
-    Ok(remote_path(state, Path::new(cwd))?
+async fn checked_cwd(state: &HttpState, cwd: &str) -> Result<String> {
+    Ok(remote_path(state, Path::new(cwd))
+        .await?
         .to_string_lossy()
         .into_owned())
 }
 
-fn workspace_cwd(state: &HttpState, client: &Client, cwd: &str) -> Result<PathBuf> {
+async fn workspace_cwd(state: &HttpState, client: &Client, cwd: &str) -> Result<PathBuf> {
     let path = Path::new(cwd);
     if client.remote() {
-        remote_path(state, path)
+        remote_path(state, path).await
     } else {
         Ok(path.to_owned())
     }
 }
 
-fn remote_path(state: &HttpState, path: &Path) -> Result<PathBuf> {
-    let forbidden = || {
+fn authorized_directory(
+    core: &crate::Core,
+    path: &Path,
+) -> Result<(PathBuf, Vec<arco_proto::Project>)> {
+    let path = files::directory(path).map_err(|_| {
         AgentError::new(
             ErrorCode::Unauthorized,
             "Path is outside known project roots",
         )
-    };
-    let path = files::directory(path).map_err(|_| forbidden())?;
-    check_project_path(&path, &state.core.projects()?)?;
-    Ok(path)
+    })?;
+    let roots = core.projects()?;
+    check_project_path(&path, &roots)?;
+    Ok((path, roots))
+}
+
+async fn remote_path(state: &HttpState, path: &Path) -> Result<PathBuf> {
+    let path = path.to_owned();
+    off_runtime(&state.core, move |core| {
+        authorized_directory(core, &path).map(|(path, _)| path)
+    })
+    .await
 }
 
 fn parse<T: DeserializeOwned>(params: Value) -> Result<T> {
