@@ -91,3 +91,25 @@ async fn close_releases_reader_and_no_commands_cross_generations() {
             .is_none()
     );
 }
+
+#[tokio::test]
+async fn paired_connections_read_cards_and_refuse_pending_ones_before_dialing() {
+    let vault = Memory::default();
+    let missing = Uuid::new_v4().to_string();
+    assert!(matches!(
+        connect_paired(&vault, &missing).await,
+        Err(Failure::Locked)
+    ));
+    let mut pending = card();
+    pending.device = None;
+    pending.save(&vault).unwrap();
+    let stored = vault.load(pending.id.clone()).unwrap();
+    // A pending card has no confirmed device. Refuse it without opening a socket and without
+    // rewriting the card that its controller still owns.
+    vault.1.store(true, Ordering::Relaxed);
+    assert!(matches!(
+        connect_paired(&vault, &pending.id).await,
+        Err(Failure::Locked)
+    ));
+    assert_eq!(vault.load(pending.id.clone()).unwrap(), stored);
+}

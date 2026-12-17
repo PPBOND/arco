@@ -44,6 +44,7 @@ pub(in crate::server) async fn supervise(state: Arc<HttpState>) {
                 failures = 0;
             }
             active.online = false;
+            active.registration_ms = None;
             active.generation = Arc::new(());
             active.pending = None;
             active.claimed = None;
@@ -63,7 +64,7 @@ pub(in crate::server) async fn supervise(state: Arc<HttpState>) {
     }
 }
 async fn registered(state: &Arc<HttpState>, profile: &Profile, generation: &Arc<()>) -> Result<()> {
-    let mut control = Link::register(
+    let (mut control, elapsed) = Link::register_timed(
         &profile.target,
         profile.slot.clone(),
         profile.secret.clone(),
@@ -71,7 +72,9 @@ async fn registered(state: &Arc<HttpState>, profile: &Profile, generation: &Arc<
     .await?;
     {
         let mut guard = state.auth.relay.active.lock().unwrap();
-        current(&mut guard, generation)?.online = true;
+        let active = current(&mut guard, generation)?;
+        active.online = true;
+        active.registration_ms = Some(elapsed.as_millis().clamp(1, u32::MAX as u128) as u32);
     }
     publish(state);
     let main = Arc::new(Semaphore::new(4));

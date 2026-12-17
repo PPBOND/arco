@@ -6,6 +6,7 @@ uniffi::setup_scaffolding!();
 mod session;
 mod vault;
 mod view;
+pub use arco_relay_client::Connection;
 pub use vault::Vault;
 pub use view::{Approval, ConfirmedDraft, Entry, Prompt, View};
 
@@ -185,6 +186,35 @@ impl Drop for Controller {
     fn drop(&mut self) {
         self.disconnect()
     }
+}
+
+/// A verified relay circuit to a paired host for a client that speaks Arco RPC itself, such as
+/// the Windows window that shows the host with its full native interface.
+pub struct Paired {
+    /// The local label of the card.
+    pub name: String,
+    pub connection: Connection,
+}
+
+/// Connects with a paired card without starting a [`Controller`]. The card is only read, so the
+/// controller that paired it stays its single writer. A pending card has no confirmed device and
+/// cannot connect until its pairing finishes.
+pub async fn connect_paired(vault: &dyn Vault, id: &str) -> std::result::Result<Paired, Failure> {
+    let card = vault::Card::load(vault, id)?;
+    let device = card.device.as_deref().ok_or(Failure::Locked)?;
+    let connection = arco_relay_client::connect(&card.target, &card.key, Some(device))
+        .await
+        .map_err(|error| {
+            if error.is::<arco_relay_client::Untrusted>() {
+                Failure::UntrustedKey
+            } else {
+                Failure::HostUnavailable
+            }
+        })?;
+    Ok(Paired {
+        name: card.name.clone(),
+        connection,
+    })
 }
 
 #[cfg(test)]

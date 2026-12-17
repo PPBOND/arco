@@ -129,6 +129,17 @@ impl Link {
         Ok(())
     }
     pub async fn register(target: &Target, slot: String, secret: String) -> Result<Self> {
+        Self::register_timed(target, slot, secret)
+            .await
+            .map(|(link, _)| link)
+    }
+
+    /// Measure the existing Register / Registered exchange, after TLS and WebSocket setup.
+    pub async fn register_timed(
+        target: &Target,
+        slot: String,
+        secret: String,
+    ) -> Result<(Self, Duration)> {
         target.validate()?;
         timeout(STALL, async {
             let mut link = Self::dial(
@@ -141,11 +152,14 @@ impl Link {
                 },
             )
             .await?;
+            // dial sets the inactivity clock immediately before sending Register.
+            let sent = link.1;
             ensure!(
                 matches!(link.control().await?, Control::Registered { .. }),
                 "registration rejected"
             );
-            Ok(link)
+            let elapsed = sent.elapsed();
+            Ok((link, elapsed))
         })
         .await?
     }

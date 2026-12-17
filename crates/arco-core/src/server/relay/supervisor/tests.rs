@@ -24,6 +24,7 @@ async fn fixture() -> Result<(tempfile::TempDir, Server, Arc<()>, Target)> {
         let mut guard = relay.active.lock().unwrap();
         let active = guard.as_mut().unwrap();
         active.online = true;
+        active.registration_ms = Some(68);
         (active.generation.clone(), active.profile.target.clone())
     };
     Ok((dir, server, generation, target))
@@ -82,10 +83,19 @@ async fn relay_saved_settings_and_rotation_preserve_identity() -> Result<()> {
     assert!(relay.check(invalid.clone()).await.is_err());
     assert!(relay.configure(state, invalid).is_err());
     assert!(auth::status(state, Some(&local)).relay_online);
+    assert_eq!(
+        auth::status(state, Some(&local)).relay_registration_ms,
+        Some(68)
+    );
+    assert_eq!(auth::status(state, None).relay_registration_ms, None);
     assert!(Profile::load(state.core.home.root(), "fixture")?.secret == params.secret);
     params.slot = random::<16>()?;
     params.secret = random::<32>()?;
     relay.configure(state, params.clone())?;
+    assert_eq!(
+        auth::status(state, Some(&local)).relay_registration_ms,
+        None
+    );
     let updated = Profile::load(state.core.home.root(), "fixture")?;
     assert!(updated.target == target && updated.key == profile.key);
     assert!(updated.slot == params.slot && updated.secret == params.secret);

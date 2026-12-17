@@ -43,6 +43,7 @@ struct Active {
     profile: Profile,
     generation: Arc<()>,
     online: bool,
+    registration_ms: Option<u32>,
     invitation: Option<(Invitation, Instant)>,
     claimed: Option<String>,
     pending: Option<Pending>,
@@ -125,6 +126,7 @@ impl Relay {
             profile,
             generation: Arc::new(()),
             online: false,
+            registration_ms: None,
             invitation: None,
             claimed: None,
             pending: None,
@@ -158,6 +160,7 @@ impl Relay {
             a.profile = profile.clone();
             a.generation = Arc::new(());
             a.online = false;
+            a.registration_ms = None;
             a.invitation = None;
             a.claimed = None;
             a.pending = None;
@@ -174,10 +177,10 @@ impl Relay {
         &self,
         client: Option<&auth::Client>,
         devices: &mut Vec<RemoteDevice>,
-    ) -> (Option<String>, Option<RelayPairing>, bool) {
+    ) -> (Option<String>, Option<RelayPairing>, bool, Option<u32>) {
         let guard = self.active.lock().unwrap();
         let Some(a) = guard.as_ref() else {
-            return (None, None, false);
+            return (None, None, false, None);
         };
         let local = client.is_some_and(|c| !c.remote());
         for grant in &a.profile.grants {
@@ -192,7 +195,12 @@ impl Relay {
             .as_ref()
             .filter(|p| local && !p.result.is_closed() && p.deadline > Instant::now())
             .map(|p| p.request.clone());
-        (local.then(|| a.profile.id.clone()), pending, a.online)
+        (
+            local.then(|| a.profile.id.clone()),
+            pending,
+            a.online,
+            a.registration_ms.filter(|_| local && a.online),
+        )
     }
     pub fn valid(&self, p: &Principal) -> bool {
         self.active.lock().unwrap().as_ref().is_some_and(|a| {

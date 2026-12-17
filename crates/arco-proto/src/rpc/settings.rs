@@ -382,6 +382,9 @@ pub struct RemoteStatus {
     pub relay_pairing: Option<RelayPairing>,
     #[serde(default)]
     pub relay_online: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub relay_registration_ms: Option<u32>,
     /// Paired devices may connect. The server listens on loopback, plus this computer's
     /// local network address while LAN access is on.
     pub enabled: bool,

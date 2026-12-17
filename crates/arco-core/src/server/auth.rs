@@ -362,7 +362,7 @@ pub(super) fn status(state: &HttpState, client: Option<&Client>) -> RemoteStatus
             })
             .collect()
     });
-    let (relay_profile_id, relay_pairing, relay_online) =
+    let (relay_profile_id, relay_pairing, relay_online, relay_registration_ms) =
         state.auth.relay.status(client, &mut devices);
     let saved = client.filter(|c| !c.remote()).and_then(|_| {
         let id = relay_profile_id.clone().or_else(|| {
@@ -387,6 +387,7 @@ pub(super) fn status(state: &HttpState, client: Option<&Client>) -> RemoteStatus
         relay_origin,
         relay_pairing,
         relay_online,
+        relay_registration_ms,
         port: state.address.port(),
         tailscale: remote.tailscale.clone(),
         external_url: remote.external.as_ref().map(|origin| origin.url.clone()),
