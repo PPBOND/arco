@@ -408,6 +408,17 @@ impl Setup {
                                 ui.row().gap(6).items_center().children(|ui| {
                                     ui.row().w(6).h(6).rounded(3).bg(color).children(|_| {});
                                     ui.text(state).muted().text_size(12.).line_height(16);
+                                    if online
+                                        && let Some(ms) = status["relayRegistrationMs"].as_u64()
+                                    {
+                                        ui.text(format_args!("· {ms} ms"))
+                                            .text_size(12.)
+                                            .muted()
+                                            .tooltip(tr(
+                                                "本机到中继的注册往返耗时",
+                                                "Registration round trip to the relay",
+                                            ));
+                                    }
                                 });
                             } else if !input {
                                 ui.text("ark_••••••••")
@@ -813,7 +824,7 @@ impl Panel {
     }
 
     pub(crate) fn sample_invitation(&mut self, profile: &str) {
-        use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64};
         let expires = now() + 600_000;
         let envelope = json!({
             "v":1, "origin":"https://relay.example.org", "route":B64.encode([1;24]),

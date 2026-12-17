@@ -11,11 +11,14 @@ impl Conversation {
         {
             return;
         }
+        let Some(runtime) = self.core_runtime.as_ref() else {
+            return;
+        };
         let now = std::time::Instant::now();
         let due = *self.product.updates.due.get_or_insert_with(|| {
             let delay = std::time::Duration::from_millis(4500);
-            std::thread::spawn(move || {
-                std::thread::sleep(delay);
+            runtime.spawn(async move {
+                tokio::time::sleep(delay).await;
                 waker.wake();
             });
             now + delay
@@ -125,6 +128,13 @@ impl Conversation {
         let Some((path, line)) = crate::document::local_file(link) else {
             return;
         };
+        // An HTML page opens rendered, as a browser shows it. A line number asks for its source.
+        #[cfg(windows)]
+        if line.is_none()
+            && self.open_page(&cwd, &path, link.split_once('#').map(|(_, anchor)| anchor))
+        {
+            return;
+        }
         self.show_workspace_at("files", cwd);
         self.read_file(path);
         self.workspace.note_jump = line.map(|line| ("source".into(), line));

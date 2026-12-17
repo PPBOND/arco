@@ -1,6 +1,6 @@
 [package]
 name = "arco-windows-cpui"
-version = "1.1.5"
+version = "1.1.7"
 edition = "2024"
 rust-version = "1.100"
 publish = false
@@ -20,8 +20,9 @@ linkify = "0.10"
 minisign-verify = "=0.3.0"
 pulldown-cmark = { version = "=0.13.6", default-features = false }
 reqwest = { version = "0.13", default-features = false, features = ["json"] }
-# Bundled SVGs use paths and filters. The one PNG badge is decoded by tiny-skia.
-resvg = { version = "0.45.1", default-features = false }
+# Bundled SVGs use paths and filters. The one PNG badge is decoded by tiny-skia. Mermaid
+# diagrams in replies need text, shaped with a few system fonts on a worker thread.
+resvg = { version = "0.45.1", default-features = false, features = ["memmap-fonts", "text"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 syntect = { version = "5.3", default-features = false, features = ["default-syntaxes", "regex-onig"] }
@@ -33,12 +34,14 @@ arco-agent-api = { path = "../../crates/arco-agent-api" }
 arco-core = { path = "../../crates/arco-core", features = ["acp", "claude", "codex", "antigravity-store"] }
 arco-proto = { path = "../../crates/arco-proto" }
 rtrb = "0.4.1"
+mermaid-svg = "=0.8.0"
 
 [target.'cfg(windows)'.dependencies]
 arco-mobile = { path = "../../crates/arco-mobile" }
 stellar-agent-windows-identity = "=0.2.0-alpha.2"
 qrcodegen = "1.8"
 tempfile = "3"
+notify = "8.2"
 auto-launch = "0.6"
 cpui-notify = { version = "0.3.0", path = "../../.orchestra/cpui-sdk/crates/cpui-notify" }
 psl = "2"

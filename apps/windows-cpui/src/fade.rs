@@ -51,6 +51,16 @@ impl Arrivals {
         }
     }
 
+    /// Shows `ordinal` at full opacity at once, as when it replaces what was already shown.
+    pub(crate) fn settle(&mut self, ordinal: u64) {
+        self.0.retain(|(known, _)| *known != ordinal);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fading(&self, ordinal: u64) -> bool {
+        self.0.iter().any(|(known, _)| *known == ordinal)
+    }
+
     pub(crate) fn clear(&mut self) {
         self.0.clear();
     }

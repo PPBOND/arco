@@ -29,12 +29,15 @@ struct ComposerFrame {
 }
 
 mod layout;
+const STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+
 impl Conversation {
     pub(crate) fn composer(&mut self, ui: &mut Ui<'_>, inset: f32) {
         if self.read_only_thread().is_some() {
             self.read_only_footer(ui, inset);
             return;
         }
+        self.preload_models(ui);
         let owner = (
             self.generation,
             self.selected.as_str(),
@@ -202,7 +205,6 @@ impl Conversation {
             send_mode,
             stop,
             creating,
-            switching,
             ..
         } = frame;
         draft_changed |= remove_review.is_some() || remove_attachment.is_some();
@@ -225,11 +227,12 @@ impl Conversation {
         );
         if draft_changed
             && !send
+            && !stop
             && !creating
             && !draft.trim().is_empty()
             && !draft.trim_start().starts_with(['/', '@'])
             && !self.product.completions.completing()
-            && !switching
+            && (!selected.is_empty() || !frame.switching)
             && selected == self.selected
         {
             self.warm_typed_draft();
@@ -242,7 +245,20 @@ impl Conversation {
         if draft_changed {
             self.mark_draft(&selected);
         }
+        if stop {
+            ui.request_repaint_after(std::time::Duration::ZERO);
+        }
         self.composer_actions(&selected, send, send_mode, stop);
+    }
+
+    pub(crate) fn stopping(&self) -> bool {
+        // Some providers acknowledge cancel before the final turn event.
+        self.product.composer.stopping.as_ref().is_some_and(|stop| {
+            stop.generation == self.generation
+                && stop.after == self.timeline.last_end
+                && (self.product.pending.contains_key(&stop.request)
+                    || stop.started.elapsed() < STOP_GRACE)
+        })
     }
 
     fn composer_actions(
@@ -253,7 +269,20 @@ impl Conversation {
         stop: bool,
     ) {
         // Dispatch only after the draft and attachments have returned to their owner.
-        if selected == self.selected
+        if stop && self.product.connected && selected == self.selected && !self.stopping() {
+            self.product.composer.stopping = Some(crate::application::StopRequest {
+                generation: self.generation,
+                after: self.timeline.last_end,
+                request: self.product.next + 1,
+                started: std::time::Instant::now(),
+            });
+            self.action("threads.interrupt", json!({"threadId":selected}));
+            #[cfg(windows)]
+            if let Some(backend) = &mut self.backend {
+                backend.resume_foreground();
+            }
+        } else if !stop
+            && selected == self.selected
             && (send
                 || self
                     .product
@@ -266,9 +295,6 @@ impl Conversation {
         }
         if let Some(route) = self.product.continuity.routes.get_mut(selected) {
             route.approved = false;
-        }
-        if stop {
-            self.action("threads.interrupt", json!({"threadId":self.selected}));
         }
     }
 }

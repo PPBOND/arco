@@ -310,6 +310,45 @@ fn changing_bypass_scope_reloads_the_draft_without_stale_danger_flags() {
 }
 
 #[test]
+fn warm_model_switch_uses_no_rpc_and_rejects_late_results() {
+    for agent_id in ["claude", "antigravity", "codex", "custom"] {
+        let mut app = Conversation::default();
+        app.product.agent = agent_id.into();
+        app.product.agents = vec![agent(agent_id)];
+        let result = |name: &str, level: &str| {
+            json!({"options":[
+            {"id":"model","name":"Model","category":"model","currentValue":name,
+             "choices":[{"value":"a","name":"A"},{"value":"b","name":"B"},{"value":"c","name":"C"}]},
+            {"id":"effort","name":"Effort","category":"thought_level","currentValue":level,
+             "choices":[{"value":level,"name":level}]}
+        ],"commands":[]})
+        };
+        app.load_options(false);
+        app.receive_reply(app.product.next, result("a", "low"));
+        app.change_option("model", "b");
+        app.receive_reply(app.product.next, result("b", "high"));
+        app.change_option("model", "c");
+        let pending = app.product.next;
+        let revision = app.product.revisions["options"];
+        app.change_option("model", "a");
+        assert_eq!(app.product.revisions["options"], revision + 1);
+        assert!(!app.product.new_options.fetching());
+        assert_eq!(app.product.options[1].current_value, "low");
+        app.receive_reply(pending, result("c", "max"));
+        assert_eq!(app.product.options[0].current_value, "a");
+        app.change_option("model", "b");
+        assert!(!app.product.new_options.fetching());
+        assert_eq!(app.product.options[1].current_value, "high");
+        assert!(
+            !app.product
+                .pending
+                .values()
+                .any(|p| matches!(p, Pending::Data("options", ..)))
+        );
+    }
+}
+
+#[test]
 fn late_option_results_cannot_replace_a_newer_model_selection() {
     let mut app = Conversation::default();
     app.fetch("agents.options", json!({}), "options");
@@ -457,4 +496,88 @@ fn stopping_the_core_preserves_an_unconfirmed_queue_edit() {
     app.update_model(crate::backend::Update::Stopped("Core stopped".into()));
     assert_eq!(app.drafts["chat"], "kept");
     assert!(app.product.pending.is_empty());
+}
+
+/// A receipt query the desktop refuses before it leaves keeps the recovery it replaces, so
+/// the original send still needs its check.
+#[test]
+fn a_receipt_query_refused_at_once_keeps_its_recovery() {
+    let mut app = Conversation::default();
+    app.product.connected = true;
+    let (backend, _commands) = crate::backend::Backend::recording();
+    app.backend = Some(backend);
+    app.shutdown = crate::Shutdown::Failed("closing".into());
+    let params = json!({"threadId":"chat","clientMessageId":"original","content":[{"type":"text","text":"kept"}]});
+    app.product
+        .recovery
+        .insert("chat".into(), ("threads.send", params.clone()));
+    app.product
+        .composer
+        .review_receipts
+        .insert("original".into(), ("kept".into(), Vec::new(), Vec::new()));
+    assert!(app.recover_send("chat".into(), "threads.send", params));
+    assert!(app.product.pending.is_empty());
+    assert_eq!(
+        app.product.recovery["chat"].1["clientMessageId"],
+        "original"
+    );
+    assert!(
+        app.product
+            .composer
+            .review_receipts
+            .contains_key("original")
+    );
+}
+
+/// A start whose query returns the original failure is settled: the recovery ends rather
+/// than asking again.
+#[test]
+fn a_receipt_query_that_returns_a_failed_start_ends_its_recovery() {
+    let mut app = Conversation::default();
+    app.product.connected = true;
+    let (backend, _commands) = crate::backend::Backend::recording();
+    app.backend = Some(backend);
+    let params = json!({"agentId":"missing","cwd":"C:/work","clientMessageId":"start","content":[{"type":"text","text":"kept"}]});
+    app.product
+        .recovery
+        .insert(String::new(), ("threads.start", params.clone()));
+    assert!(app.recover_send(String::new(), "threads.start", params));
+    let id = app.product.next;
+    app.reject_reply(
+        id,
+        "agent_unavailable".into(),
+        "Agent unavailable: missing".into(),
+    );
+    assert!(!app.product.recovery.contains_key(""));
+}
+
+/// A receipt query the client or the core refuses as busy never ran, so the original send keeps
+/// its recovery and receipt text.
+#[test]
+fn a_receipt_query_refused_as_busy_keeps_its_recovery() {
+    let mut app = Conversation::default();
+    app.product.connected = true;
+    let (backend, _commands) = crate::backend::Backend::recording();
+    app.backend = Some(backend);
+    let params = json!({"threadId":"chat","clientMessageId":"original","content":[{"type":"text","text":"kept"}]});
+    app.product
+        .recovery
+        .insert("chat".into(), ("threads.send", params.clone()));
+    app.product
+        .composer
+        .review_receipts
+        .insert("original".into(), ("kept".into(), Vec::new(), Vec::new()));
+    assert!(app.recover_send("chat".into(), "threads.send", params));
+    let id = app.product.next;
+    app.reject_reply(id, "busy".into(), "Too many requests".into());
+    assert_eq!(
+        app.product.recovery["chat"].1["clientMessageId"],
+        "original"
+    );
+    assert!(
+        app.product
+            .composer
+            .review_receipts
+            .contains_key("original")
+    );
 }

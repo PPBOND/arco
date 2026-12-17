@@ -2,6 +2,20 @@ use super::model_catalog::MoreRow;
 use super::*;
 
 #[test]
+fn switch_warmup_carries_only_model_settings() {
+    let target = serde_json::from_value(json!({
+        "agentId":"claude","optionId":"model","model":"fable","label":"Fable","version":"fixture",
+        "inference":{"model":"wrong","mode":"bypassPermissions","effort":"high","speed":"fast","ultracode":"true"}
+    })).unwrap();
+    assert_eq!(
+        json!(switch_warmup_options(&target)),
+        json!({
+            "model":"fable","effort":"high","speed":"fast","ultracode":"true"
+        })
+    );
+}
+
+#[test]
 fn resumable_session_keeps_a_model_trigger_during_option_discovery_and_retry() {
     let mut app = Conversation::default();
     app.selected = "antigravity:id".into();
@@ -82,6 +96,27 @@ fn composer_labels_drop_what_the_menu_and_tooltip_already_say() {
 }
 
 #[test]
+fn picker_distinguishes_agy_models_with_the_same_short_name() {
+    let mut app = Conversation::default();
+    app.product.agent = "antigravity".into();
+    app.product.options = serde_json::from_value(json!([
+        {"id":"model","name":"Model","category":"model","currentValue":"neon","choices":[
+            {"value":"neon","name":"Orchestrator (Neon)"},{"value":"carbon","name":"Orchestrator (Carbon)"}
+        ]},
+        {"id":"thought_level","name":"Thinking","category":"thought_level","currentValue":"xhigh","choices":[{"value":"xhigh","name":"Extra"}]}
+    ])).unwrap();
+    assert_eq!(
+        app.model_chip_text("").unwrap().label(),
+        "Orchestrator (Neon) Extra"
+    );
+    app.product.options[0].current_value = "carbon".into();
+    assert_eq!(
+        app.model_chip_text("").unwrap().label(),
+        "Orchestrator (Carbon) Extra"
+    );
+}
+
+#[test]
 fn model_catalog_caches_queries_and_resets_on_equal_length_replacement() {
     let mut option = arco_proto::ConfigOption {
         id: "model".into(),
@@ -112,6 +147,7 @@ fn model_catalog_caches_queries_and_resets_on_equal_length_replacement() {
     assert_eq!(catalog.neighbor(None, true), Some(1));
     assert_eq!(catalog.neighbor(Some(1), false), Some(1));
     option.choices[1999].name = "Renamed".into();
+    option.choices[1999].description = Some("Fable 5.2 · Hard tasks".into());
     app.product.replace_options(vec![option.clone()]);
     let catalog = &mut app.product.model_catalog;
     catalog.prepare(&option);
@@ -119,6 +155,10 @@ fn model_catalog_caches_queries_and_resets_on_equal_length_replacement() {
     assert_eq!(catalog.neighbor(None, true), None);
     catalog.filter(&option, "renamed");
     assert_eq!(catalog.neighbor(None, false), Some(1));
+    for query in ["5.2", "1999", "group 3"] {
+        catalog.filter(&option, query);
+        assert!(catalog.rows.contains(&MoreRow::Model(1999)));
+    }
 }
 #[test]
 fn the_model_picker_lists_four_models_and_keeps_the_current_one_in_view() {

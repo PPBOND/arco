@@ -1,4 +1,5 @@
 use super::*;
+use crate::instance::ScopedKey;
 
 #[path = "conversation_view/header.rs"]
 mod header;
@@ -34,7 +35,7 @@ impl Conversation {
         // The pane owns its width. A new thread resets focus and scroll state
         // but must not fall back to the whole window for its first layout.
         let width = ui.available_width();
-        ui.global_key(("primary-conversation", self.generation), |ui| {
+        ui.scoped_key(("primary-conversation", self.generation), |ui| {
             self.conversation_inner(ui, width)
         });
     }

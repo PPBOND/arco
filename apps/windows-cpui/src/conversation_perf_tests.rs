@@ -115,6 +115,68 @@ fn perf_reading_long_replies() {
     emit("reading_long_replies", json!(results));
 }
 
+/// One answer with two dozen Mermaid flowcharts, against the same fences shown as code. The fast
+/// pass scrolls up while the diagrams are still being drawn on their thread; the slow pass lets
+/// each one on screen finish; the warm passes scroll over drawn bitmaps.
+#[test]
+#[ignore]
+fn perf_reading_diagrams() {
+    use std::fmt::Write;
+    let mut results = Vec::new();
+    for language in ["text", "mermaid"] {
+        let mut text = String::new();
+        for i in 0..24 {
+            writeln!(
+                text,
+                "{}\n\n```{language}\nflowchart LR\n  A[请求 {i}] --> B{{检查}}\n  B -->|通过| C[写入索引]\n  B -->|失败| D[重试 {i}]\n  D --> A\n```\n",
+                prose(i, 2)
+            )
+            .unwrap();
+        }
+        let mut bench = Bench::new(
+            loaded(&[item(
+                1,
+                1,
+                ItemKind::AgentMessage {
+                    text,
+                    streaming: false,
+                },
+            )]),
+            false,
+        );
+        bench.reopen();
+        let first = bench.frame().0.as_secs_f64() * 1000.;
+        bench.settle(16, None);
+        let mut fast = Samples::default();
+        bench.wheel(-36., 200, &mut fast);
+        let mut slow = Samples::default();
+        let mut waits = Vec::new();
+        for _ in 0..200 {
+            bench.wheel(36., 1, &mut slow);
+            let started = Instant::now();
+            while crate::diagrams::census().0 > 0 && started.elapsed() < Duration::from_secs(3) {
+                std::thread::sleep(Duration::from_millis(1));
+                bench.frame();
+            }
+            waits.push(started.elapsed().as_secs_f64() * 1000.);
+        }
+        bench.settle(30, None);
+        bench.snapshot(&format!("diagrams-{language}"));
+        let mut warm = Samples::default();
+        for _ in 0..RUNS {
+            bench.wheel(-36., 100, &mut warm);
+            bench.wheel(36., 100, &mut warm);
+        }
+        let (pending, bytes) = crate::diagrams::census();
+        results.push(json!({
+            "language": language, "first_ms": first, "fast": report(&fast), "slow": report(&slow),
+            "wait_ms": stats(&waits), "warm": report(&warm), "pending": pending,
+            "diagram_mib": bytes as f64 / 1048576.,
+        }));
+    }
+    emit("reading_diagrams", json!(results));
+}
+
 fn code(seed: usize, lines: usize) -> String {
     let mut text = String::from("```rust\n");
     for n in 0..lines {

@@ -1,4 +1,5 @@
 use super::*;
+use crate::instance::ScopedKey;
 
 impl Conversation {
     pub(crate) fn conversation_height(&self, ui: &Ui<'_>) -> f32 {
@@ -173,6 +174,12 @@ impl Conversation {
 
     pub(super) fn desktop_panels(&mut self, ui: &mut Ui<'_>) {
         #[cfg(windows)]
+        if self.product.settings_page.is_none() && self.computer_pending() {
+            self.ssh.focused = false;
+            self.computer_status(ui);
+            return;
+        }
+        #[cfg(windows)]
         if self.product.settings_page.is_none() && self.remote_active() {
             self.ssh.focused = false;
             self.relay.computers.as_mut().unwrap().content(ui);
@@ -208,10 +215,10 @@ impl Conversation {
                     self.split_terminal(ui);
                 } else {
                     self.ssh.focused = false;
-                    ui.global_key("desktop-content", |ui| self.desktop_content(ui));
+                    ui.scoped_key("desktop-content", |ui| self.desktop_content(ui));
                 }
                 #[cfg(not(windows))]
-                ui.global_key("desktop-content", |ui| self.desktop_content(ui));
+                ui.scoped_key("desktop-content", |ui| self.desktop_content(ui));
             });
             #[cfg(windows)]
             self.ssh_footer(ui);
@@ -237,7 +244,7 @@ impl Conversation {
             .min_rest(min_rest)
             .first_with_size(|ui, shown| {
                 self.ssh.shown_height = shown;
-                ui.global_key("desktop-content", |ui| self.desktop_content(ui))
+                ui.scoped_key("desktop-content", |ui| self.desktop_content(ui))
             })
             .second_with_response(|ui| self.ssh_ui(ui));
         let next = if divider.double_clicked() {
@@ -260,8 +267,6 @@ impl Conversation {
         self.voice_tick(ui);
         self.inline_images.begin(self.product.connected);
         self.configure_frame(ui);
-        #[cfg(windows)]
-        self.poll_computers(ui);
         let collapsed = self.sidebar_collapsed(ui);
         self.navigation_panels(ui, collapsed);
         self.desktop_overlays(ui);
@@ -300,10 +305,17 @@ impl Conversation {
     }
 
     pub(super) fn configure_frame(&mut self, ui: &mut Ui<'_>) {
-        if let Some(text) = assets::badge_text(self.product.host.badge) {
-            ui.set_badge(text);
-        } else {
-            ui.clear_badge();
+        // The local view owns the window's badge, which counts every opened computer.
+        #[cfg(windows)]
+        let badge = self.guest.is_none();
+        #[cfg(not(windows))]
+        let badge = true;
+        if badge {
+            if let Some(text) = assets::badge_text(self.product.host.badge) {
+                ui.set_badge(text);
+            } else {
+                ui.clear_badge();
+            }
         }
         let prefs = self
             .product

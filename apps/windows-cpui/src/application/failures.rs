@@ -3,6 +3,15 @@ use crate::application::{CatalogueRequest, SettingsRequest, SuggestionsRequest, 
 
 impl Conversation {
     pub(crate) fn reject_reply(&mut self, id: u64, code: String, message: String) {
+        if self
+            .product
+            .composer
+            .stopping
+            .as_ref()
+            .is_some_and(|stop| stop.request == id)
+        {
+            self.product.composer.stopping = None;
+        }
         self.discard_draft_rpc(id);
         if self.product.updates.auto_request == Some(id) {
             self.product.updates.auto_request = None;
@@ -139,6 +148,12 @@ impl Conversation {
     }
 
     fn composer_failure(&mut self, pending: &Pending, id: u64, message: &mut String) -> bool {
+        if matches!(
+            pending,
+            Pending::Suggestions(SuggestionsRequest::Preload(_))
+        ) {
+            return true;
+        }
         if let Pending::Suggestions(SuggestionsRequest::SwitchTargets(request))
         | Pending::Suggestions(SuggestionsRequest::PrepareSwitch(request)) = pending
         {
@@ -295,6 +310,9 @@ impl Conversation {
             }) => {
                 self.reject_catalogue_page(scope, revision, message);
             }
+            // The page shows the failure. It never reaches the conversation's status.
+            #[cfg(windows)]
+            Pending::Asset(job) => self.asset_reply(job, Err((code, message))),
             _ => self.show_failure(message),
         }
     }
@@ -350,6 +368,12 @@ impl Conversation {
                         self.workspace.find_pending = false;
                         self.workspace.find_error = message;
                     }
+                    // A paired host keeps its own state and sign-ins to itself.
+                    _ if message.starts_with("This file stays private to the host")
+                        && assets::language(&self.product.prefs).starts_with("zh") =>
+                    {
+                        self.workspace.error = "这个文件只能在那台电脑上查看。".into();
+                    }
                     _ => self.workspace.error = message,
                 }
             }
@@ -400,10 +424,13 @@ impl Conversation {
         {
             self.refresh_preview(&thread, &params);
         }
+        // A receipt query that never ran, unsent or refused as busy by the client or the core,
+        // leaves the original send as uncertain as before. Any other error is the core's answer
+        // about the original, such as a failed start.
+        let query = params["recoverOnly"] == true;
         if code == "delivery_unknown"
-            || (method == "conversations.submit"
-                && params["recoverOnly"] == true
-                && code != "rejected")
+            || (query && matches!(code, "not_sent" | "busy"))
+            || (query && method == "conversations.submit" && code != "rejected")
         {
             self.product.recovery.insert(thread, (method, params));
         } else if let Some(receipt) = params["clientMessageId"].as_str() {
@@ -432,6 +459,19 @@ impl Conversation {
     }
 
     fn show_failure(&mut self, message: String) {
+        // A paired computer keeps host actions, such as opening an editor or changing its
+        // settings, to its own desktop. Say where to do them instead of naming the check.
+        #[cfg(windows)]
+        let message =
+            if self.guest.is_some() && message.starts_with("Local authentication required") {
+                if assets::language(&self.product.prefs).starts_with("zh") {
+                    "这项操作只能在那台电脑上进行。".into()
+                } else {
+                    "Do this on that computer.".into()
+                }
+            } else {
+                message
+            };
         self.status = if assets::language(&self.product.prefs).starts_with("zh") {
             match message.as_str() {
                 s if s.starts_with("Inactive conversation member") => {
@@ -450,6 +490,21 @@ impl Conversation {
                     "原生消息可能已送达，回执保存失败。请先核对历史，切勿重复发送。".into()
                 }
                 s if s.starts_with("A managed delivery") => "正在等待上一条消息的回执。".into(),
+                // A paired computer accepts answers and Stop only for what it still waits on.
+                s if s.starts_with(crate::backend::STALE_REQUEST)
+                    || s.starts_with("Stale or uncertain approval") =>
+                {
+                    "这条请求已不再等待回答，请查看会话的最新状态。".into()
+                }
+                s if s.starts_with(crate::backend::STALE_TURN)
+                    || s.starts_with("Turn ended")
+                    || s.starts_with("Stale turn") =>
+                {
+                    "这一轮已经结束。".into()
+                }
+                s if s.starts_with("Session replaced") => {
+                    "那台电脑上的会话已重新连接，请查看最新的请求后再回答。".into()
+                }
                 _ => message,
             }
         } else {

@@ -89,6 +89,7 @@ fn signature(timeline: &Timeline) -> Vec<(u64, usize, String)> {
                         .join("/")
                 ),
                 Block::Formula(text) => format!("math:{text}"),
+                Block::Diagram(source) => format!("diagram:{source}"),
                 Block::InlineImage { path, alt } => format!("image:{path}:{alt}"),
                 Block::Live(text) => format!("live:{text}"),
                 Block::User(text) => format!("user:{text}"),

@@ -314,34 +314,60 @@ impl Conversation {
     }
 
     #[cfg(windows)]
-    pub(super) fn import_theme_file(&mut self) {
-        if let Some(path) = rfd::FileDialog::new()
-            .add_filter("Theme", &["json"])
-            .pick_file()
-        {
-            use std::io::Read;
-            let result = (|| {
-                let mut text = String::new();
-                std::fs::File::open(path)
-                    .map_err(|e| e.to_string())?
-                    .take(256 * 1024 + 1)
-                    .read_to_string(&mut text)
-                    .map_err(|e| e.to_string())?;
-                crate::colors::import(&text)
-            })();
-            match result {
-                Ok(theme) => {
-                    let id = theme["id"].clone();
-                    let mut themes = self.product.prefs["customThemes"]
-                        .as_array()
-                        .cloned()
-                        .unwrap_or_default();
-                    themes.push(theme);
-                    self.pref("customThemes", json!(themes));
-                    self.pref("themeId", id);
+    pub(super) fn import_theme_file(&mut self, waker: cpui::Waker) {
+        if self.theme_import.is_some() {
+            return;
+        }
+        let (send, receive) = std::sync::mpsc::channel();
+        match std::thread::Builder::new()
+            .name("arco-theme-import".into())
+            .spawn(move || {
+                use std::io::Read;
+                let selected = rfd::FileDialog::new()
+                    .add_filter("Theme", &["json"])
+                    .pick_file();
+                let result = selected.map(|path| {
+                    let mut text = String::new();
+                    std::fs::File::open(path)
+                        .map_err(|e| e.to_string())?
+                        .take(256 * 1024 + 1)
+                        .read_to_string(&mut text)
+                        .map_err(|e| e.to_string())?;
+                    crate::colors::import(&text)
+                });
+                if send.send(result).is_ok() {
+                    waker.wake();
                 }
-                Err(error) => self.report(error),
+            }) {
+            Ok(_) => self.theme_import = Some(receive),
+            Err(error) => self.report(error.to_string()),
+        }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn finish_theme_import(&mut self) {
+        let Some(receiver) = &self.theme_import else {
+            return;
+        };
+        let result = match receiver.try_recv() {
+            Ok(result) => result,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => None,
+        };
+        self.theme_import = None;
+        match result {
+            Some(Ok(theme)) => {
+                let id = theme["id"].clone();
+                let mut themes = self.product.prefs["customThemes"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
+                themes.push(theme);
+                self.pref("customThemes", json!(themes));
+                self.pref("themeId", id);
             }
+            Some(Err(error)) => self.report(error),
+            None => {}
         }
     }
 

@@ -1,0 +1,365 @@
+use super::*;
+use arco_proto::{
+    InteractionRequest, RequestBody,
+    rpc::{RelayActions, RelayPendingAction},
+};
+
+fn guards(turn: Option<&str>, request: Option<&str>, uncertain: bool) -> Value {
+    let pending_actions = request
+        .map(|id| RelayPendingAction {
+            action_id: format!("action-{id}"),
+            request_id: id.into(),
+            request: InteractionRequest {
+                request_id: id.into(),
+                call_id: None,
+                title: "Run the tests?".into(),
+                detail: None,
+                body: RequestBody::Permission { options: vec![] },
+                resolution: None,
+            },
+            uncertain,
+        })
+        .into_iter()
+        .collect();
+    serde_json::to_value(RelayActions {
+        incarnation: Some("incarnation-7".into()),
+        turn_id: turn.map(str::to_owned),
+        pending_actions,
+    })
+    .unwrap()
+}
+
+async fn rejected(driver: &ChannelDriver) -> (u64, String, String) {
+    match driver.update().await {
+        Update::Rejected(id, code, message) => (id, code, message),
+        _ => panic!("expected a rejected action"),
+    }
+}
+
+#[tokio::test]
+async fn relay_answers_carry_the_guard_of_the_pending_occurrence() {
+    let mut driver = ChannelDriver::relay();
+    let answer = json!({
+        "threadId": "thread-1", "requestId": "request-1",
+        "resolution": {"type": "selected", "optionId": "allow"}
+    });
+    driver
+        .commands
+        .send(Command::Rpc(41, "threads.respond", answer.clone()))
+        .unwrap();
+    let read = driver.request().await;
+    assert_eq!(read["method"], "threads.relayActions");
+    assert_eq!(read["params"], json!({"threadId": "thread-1"}));
+    driver.reply(
+        read["id"].as_u64().unwrap(),
+        guards(None, Some("request-1"), false),
+    );
+    let sent = driver.request().await;
+    assert_eq!(sent["method"], "threads.respond");
+    let mut expected = answer;
+    expected["incarnation"] = json!("incarnation-7");
+    expected["actionId"] = json!("action-request-1");
+    assert_eq!(sent["params"], expected);
+    driver.reply(sent["id"].as_u64().unwrap(), json!({}));
+    assert!(matches!(driver.update().await, Update::Reply(41, _)));
+    driver.finish().await;
+}
+
+#[tokio::test]
+async fn relay_stop_binds_the_running_turn_and_refuses_an_ended_one() {
+    let mut driver = ChannelDriver::relay();
+    let stop = json!({"threadId": "thread-1"});
+    driver
+        .commands
+        .send(Command::Rpc(51, "threads.interrupt", stop.clone()))
+        .unwrap();
+    let read = driver.request().await;
+    driver.reply(
+        read["id"].as_u64().unwrap(),
+        guards(Some("turn-3"), None, false),
+    );
+    let sent = driver.request().await;
+    assert_eq!(sent["method"], "threads.interrupt");
+    assert_eq!(
+        sent["params"],
+        json!({"threadId": "thread-1", "incarnation": "incarnation-7", "turnId": "turn-3"})
+    );
+    driver.reply(sent["id"].as_u64().unwrap(), json!({}));
+    assert!(matches!(driver.update().await, Update::Reply(51, _)));
+
+    driver
+        .commands
+        .send(Command::Rpc(52, "threads.interrupt", stop))
+        .unwrap();
+    let read = driver.request().await;
+    driver.reply(read["id"].as_u64().unwrap(), guards(None, None, false));
+    let (id, code, message) = rejected(&driver).await;
+    assert_eq!((id, code.as_str()), (52, "stale_view"));
+    assert_eq!(message, STALE_TURN);
+    driver.finish().await;
+}
+
+#[tokio::test]
+async fn relay_never_answers_a_replaced_or_possibly_applied_request() {
+    let mut driver = ChannelDriver::relay();
+    for (id, pending, uncertain) in [
+        (61, Some("another-request"), false),
+        (62, Some("request-1"), true),
+        (63, None, false),
+    ] {
+        driver
+            .commands
+            .send(Command::Rpc(
+                id,
+                "threads.respond",
+                json!({"threadId": "thread-1", "requestId": "request-1", "resolution": {"type": "cancelled"}}),
+            ))
+            .unwrap();
+        let read = driver.request().await;
+        assert_eq!(read["method"], "threads.relayActions");
+        driver.reply(
+            read["id"].as_u64().unwrap(),
+            guards(None, pending, uncertain),
+        );
+        let (rejected_id, code, message) = rejected(&driver).await;
+        assert_eq!((rejected_id, code.as_str()), (id, "stale_view"));
+        assert_eq!(message, STALE_REQUEST);
+    }
+    // A guard read the host refuses fails the answer with the host's reason.
+    driver
+        .commands
+        .send(Command::Rpc(
+            64,
+            "threads.respond",
+            json!({"threadId": "private", "requestId": "request-1", "resolution": {"type": "cancelled"}}),
+        ))
+        .unwrap();
+    let read = driver.request().await;
+    driver
+        .replies
+        .send(Message::Text(
+            json!({"id": read["id"], "error": {"code": "not_found", "message": "Unknown thread"}})
+                .to_string()
+                .into(),
+        ))
+        .unwrap();
+    let (id, code, _) = rejected(&driver).await;
+    assert_eq!((id, code.as_str()), (64, "not_found"));
+    driver.finish().await;
+}
+
+#[tokio::test]
+async fn relay_self_revocation_names_the_authenticated_device() {
+    let mut driver = ChannelDriver::relay();
+    driver
+        .commands
+        .send(Command::Rpc(71, "remote.revokeDevice", json!({})))
+        .unwrap();
+    let sent = driver.request().await;
+    assert_eq!(sent["method"], "remote.revokeDevice");
+    assert_eq!(sent["params"], json!({"deviceId": "device-1"}));
+    driver.reply(sent["id"].as_u64().unwrap(), json!({}));
+    assert!(matches!(driver.update().await, Update::Reply(71, _)));
+    driver.finish().await;
+}
+
+#[tokio::test]
+async fn direct_transports_send_answers_and_stop_unchanged() {
+    let mut driver = ChannelDriver::new();
+    let answer = json!({
+        "threadId": "thread-1", "requestId": "request-1", "resolution": {"type": "cancelled"}
+    });
+    driver
+        .commands
+        .send(Command::Rpc(81, "threads.respond", answer.clone()))
+        .unwrap();
+    let sent = driver.request().await;
+    assert_eq!(sent["method"], "threads.respond");
+    assert_eq!(sent["params"], answer);
+    driver
+        .commands
+        .send(Command::Rpc(82, "remote.revokeDevice", json!({})))
+        .unwrap();
+    let sent = driver.request().await;
+    assert_eq!(sent["params"], json!({}));
+    driver.finish().await;
+}
+
+fn thread_event(thread: &str, seq: u64, event: arco_proto::ThreadEvent) -> Message {
+    let event = ServerEvent::Thread {
+        thread_id: thread.into(),
+        seq,
+        event,
+    };
+    Message::Text(serde_json::to_string(&event).unwrap().into())
+}
+
+fn approval(id: &str) -> arco_proto::ThreadEvent {
+    arco_proto::ThreadEvent::ItemAdded {
+        item: arco_proto::Item {
+            id: format!("item-{id}"),
+            ordinal: 9,
+            ts: None,
+            turn_id: None,
+            kind: arco_proto::ItemKind::Request(InteractionRequest {
+                request_id: id.into(),
+                call_id: None,
+                title: "Run the tests?".into(),
+                detail: None,
+                body: RequestBody::Permission { options: vec![] },
+                resolution: None,
+            }),
+        },
+    }
+}
+
+fn summary(status: &str) -> arco_proto::ThreadEvent {
+    let mut thread = open_snapshot("thread-1")["thread"].clone();
+    thread["status"] = json!(status);
+    arco_proto::ThreadEvent::Summary {
+        thread: serde_json::from_value(thread).unwrap(),
+    }
+}
+
+async fn replied(driver: &ChannelDriver, expected: u64) {
+    loop {
+        match driver.update().await {
+            Update::Reply(id, _) if id == expected => return,
+            Update::Event(_) => {}
+            _ => panic!("expected the reply to {expected}"),
+        }
+    }
+}
+
+fn with_incarnation(mut guards: Value, incarnation: &str) -> Value {
+    guards["incarnation"] = json!(incarnation);
+    guards
+}
+
+#[tokio::test]
+async fn relay_answers_leave_in_one_round_trip_once_the_approval_is_read_ahead() {
+    let mut driver = ChannelDriver::relay();
+    driver
+        .replies
+        .send(thread_event("thread-1", 3, approval("request-1")))
+        .unwrap();
+    let ahead = driver.request().await;
+    assert_eq!(ahead["method"], "threads.relayActions");
+    driver.reply(
+        ahead["id"].as_u64().unwrap(),
+        guards(None, Some("request-1"), false),
+    );
+    // The read ahead's reply reaches no view.
+    driver
+        .commands
+        .send(Command::Rpc(1, "app.ping", json!({})))
+        .unwrap();
+    let ping = driver.request().await;
+    assert_eq!(ping["method"], "app.ping");
+    driver.reply(ping["id"].as_u64().unwrap(), json!({}));
+    replied(&driver, 1).await;
+    let answer = json!({
+        "threadId": "thread-1", "requestId": "request-1",
+        "resolution": {"type": "selected", "optionId": "allow"}
+    });
+    driver
+        .commands
+        .send(Command::Rpc(42, "threads.respond", answer.clone()))
+        .unwrap();
+    let sent = driver.request().await;
+    assert_eq!(sent["method"], "threads.respond");
+    let mut expected = answer;
+    expected["incarnation"] = json!("incarnation-7");
+    expected["actionId"] = json!("action-request-1");
+    assert_eq!(sent["params"], expected);
+    driver.reply(sent["id"].as_u64().unwrap(), json!({}));
+    replied(&driver, 42).await;
+    driver.finish().await;
+}
+
+#[tokio::test]
+async fn relay_reads_a_refused_known_guard_once_and_sends_again() {
+    let mut driver = ChannelDriver::relay();
+    driver
+        .replies
+        .send(thread_event("thread-1", 3, summary("running")))
+        .unwrap();
+    let ahead = driver.request().await;
+    driver.reply(
+        ahead["id"].as_u64().unwrap(),
+        with_incarnation(guards(Some("turn-1"), None, false), "replaced"),
+    );
+    driver
+        .commands
+        .send(Command::Rpc(1, "app.ping", json!({})))
+        .unwrap();
+    let ping = driver.request().await;
+    driver.reply(ping["id"].as_u64().unwrap(), json!({}));
+    replied(&driver, 1).await;
+    driver
+        .commands
+        .send(Command::Rpc(
+            52,
+            "threads.interrupt",
+            json!({"threadId": "thread-1"}),
+        ))
+        .unwrap();
+    let first = driver.request().await;
+    assert_eq!(first["method"], "threads.interrupt");
+    assert_eq!(first["params"]["incarnation"], "replaced");
+    driver
+        .replies
+        .send(Message::Text(
+            json!({"id": first["id"], "error": {"code": "bad_request", "message": "Stale turn"}})
+                .to_string()
+                .into(),
+        ))
+        .unwrap();
+    let read = driver.request().await;
+    assert_eq!(read["method"], "threads.relayActions");
+    driver.reply(
+        read["id"].as_u64().unwrap(),
+        guards(Some("turn-2"), None, false),
+    );
+    let again = driver.request().await;
+    assert_eq!(
+        again["params"],
+        json!({"threadId": "thread-1", "incarnation": "incarnation-7", "turnId": "turn-2"})
+    );
+    driver.reply(again["id"].as_u64().unwrap(), json!({}));
+    replied(&driver, 52).await;
+    driver.finish().await;
+}
+
+#[tokio::test]
+async fn relay_reads_guards_ahead_only_when_a_turn_starts_or_ends() {
+    let mut driver = ChannelDriver::relay();
+    driver
+        .replies
+        .send(thread_event("thread-1", 3, summary("running")))
+        .unwrap();
+    let ahead = driver.request().await;
+    assert_eq!(ahead["method"], "threads.relayActions");
+    driver.reply(
+        ahead["id"].as_u64().unwrap(),
+        guards(Some("turn-1"), None, false),
+    );
+    // A new timestamp or title with the same status reads nothing.
+    for seq in 4..7 {
+        driver
+            .replies
+            .send(thread_event("thread-1", seq, summary("running")))
+            .unwrap();
+    }
+    driver
+        .commands
+        .send(Command::Rpc(1, "app.ping", json!({})))
+        .unwrap();
+    assert_eq!(driver.request().await["method"], "app.ping");
+    driver
+        .replies
+        .send(thread_event("thread-1", 7, summary("idle")))
+        .unwrap();
+    assert_eq!(driver.request().await["method"], "threads.relayActions");
+    driver.finish().await;
+}

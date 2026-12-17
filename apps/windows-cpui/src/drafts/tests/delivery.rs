@@ -170,3 +170,123 @@ fn a_definite_queue_rejection_clears_the_persisted_edit_marker() {
         }
     }
 }
+
+/// A send still waiting for its draft write was never handed to the backend. A disconnect ends
+/// it as not sent with its draft kept, and the write finishing after a reconnect sends nothing.
+#[test]
+fn a_disconnect_ends_a_send_still_waiting_for_its_draft_write() {
+    let mut app = Conversation::default();
+    app.product.connected = true;
+    let (backend, mut outbound) = crate::backend::Backend::recording();
+    app.backend = Some(backend);
+    let commands = recording_writer(&mut app);
+    let params = serde_json::json!({"threadId":"chat","clientMessageId":"held-receipt","content":[{"type":"text","text":"held"}]});
+    app.drafts.insert("chat".into(), "held".into());
+    app.product.pending_sends.insert("chat".into());
+    app.rpc(
+        "threads.send",
+        params.clone(),
+        Pending::Sent {
+            thread: "chat".into(),
+            text: "held".into(),
+            attachments: Vec::new(),
+            reviews: Vec::new(),
+            replies: Vec::new(),
+            method: "threads.send",
+            params,
+            generation: app.generation,
+        },
+    );
+    let id = app.product.next;
+    let revision = loop {
+        if let Command::Write(mut writes) = commands.try_recv().unwrap() {
+            break writes.pop().unwrap().1.revision;
+        }
+    };
+    assert!(app.product.composer.drafts.deferred.contains_key(&id));
+    app.update_model(crate::backend::Update::Disconnected("offline".into()));
+    assert!(!app.product.composer.drafts.deferred.contains_key(&id));
+    assert!(!app.product.pending.contains_key(&id));
+    assert!(!app.product.pending_sends.contains("chat"));
+    assert!(!app.product.recovery.contains_key("chat"));
+    assert_eq!(app.drafts["chat"], "held");
+    app.product.connected = true;
+    app.draft_reply(Reply::Written {
+        key: "chat".into(),
+        revision,
+    });
+    assert!(outbound.try_recv().is_err());
+}
+
+fn held_send(app: &mut Conversation, params: serde_json::Value) -> (u64, u64) {
+    app.product.pending_sends.insert("chat".into());
+    app.rpc(
+        "threads.send",
+        params.clone(),
+        Pending::Sent {
+            thread: "chat".into(),
+            text: "held".into(),
+            attachments: Vec::new(),
+            reviews: Vec::new(),
+            replies: Vec::new(),
+            method: "threads.send",
+            params,
+            generation: app.generation,
+        },
+    );
+    (app.product.next, app.product.composer.drafts.latest["chat"])
+}
+
+/// A receipt query held for its draft write leaves the original send as uncertain as before
+/// when the connection drops, so its recovery and receipt text stay for the next check.
+#[test]
+fn a_disconnect_keeps_recovery_for_a_receipt_query_that_was_not_sent() {
+    let mut app = Conversation::default();
+    app.product.connected = true;
+    let (backend, mut outbound) = crate::backend::Backend::recording();
+    app.backend = Some(backend);
+    let _commands = recording_writer(&mut app);
+    app.drafts.insert("chat".into(), "held".into());
+    app.product
+        .composer
+        .review_receipts
+        .insert("original".into(), ("held".into(), Vec::new(), Vec::new()));
+    let params = serde_json::json!({"threadId":"chat","clientMessageId":"original","recoverOnly":true,"content":[]});
+    let (id, _) = held_send(&mut app, params);
+    assert!(app.product.composer.drafts.deferred.contains_key(&id));
+    app.update_model(crate::backend::Update::Disconnected("offline".into()));
+    assert!(!app.product.composer.drafts.deferred.contains_key(&id));
+    assert_eq!(app.product.recovery["chat"].0, "threads.send");
+    assert!(
+        app.product
+            .composer
+            .review_receipts
+            .contains_key("original")
+    );
+    assert!(outbound.try_recv().is_err());
+}
+
+/// The SSH transport ends with `Stopped`, not `Disconnected`. A send still held for its draft
+/// write there is not sent either, rather than left uncertain.
+#[test]
+fn a_stopped_backend_ends_a_send_still_waiting_for_its_draft_write_as_not_sent() {
+    let mut app = Conversation::default();
+    app.product.connected = true;
+    let (backend, mut outbound) = crate::backend::Backend::recording();
+    app.backend = Some(backend);
+    let _commands = recording_writer(&mut app);
+    app.drafts.insert("chat".into(), "held".into());
+    let params = serde_json::json!({"threadId":"chat","clientMessageId":"held-receipt","content":[{"type":"text","text":"held"}]});
+    let (id, revision) = held_send(&mut app, params);
+    app.update_model(crate::backend::Update::Stopped("ssh closed".into()));
+    assert!(!app.product.composer.drafts.deferred.contains_key(&id));
+    assert!(!app.product.pending.contains_key(&id));
+    assert!(!app.product.recovery.contains_key("chat"));
+    assert_eq!(app.drafts["chat"], "held");
+    app.product.connected = true;
+    app.draft_reply(Reply::Written {
+        key: "chat".into(),
+        revision,
+    });
+    assert!(outbound.try_recv().is_err());
+}

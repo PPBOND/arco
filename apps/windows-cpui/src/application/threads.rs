@@ -184,7 +184,14 @@ impl Conversation {
                     self.product.replace_options(Vec::new());
                 }
                 if prepare {
+                    if !self.product.new_options.loading_model() {
+                        self.product.preload = Default::default();
+                    }
                     self.product.new_options.prepare();
+                } else if let Some(cached) = self.product.new_options.cached_model() {
+                    *self.product.revisions.entry("options").or_default() += 1;
+                    self.install_options(cached);
+                    return;
                 }
                 if (changed || prepare)
                     && (option_error.as_ref() == Some(&self.status)
@@ -198,9 +205,23 @@ impl Conversation {
                 self.product
                     .new_options
                     .model_request(&self.product.options)
+            } else if let Some(model) = self.product.thread.as_ref().and_then(|t| t.model.as_ref())
+                && (agent == "claude"
+                    || agent == "antigravity"
+                    || self
+                        .product
+                        .agents
+                        .iter()
+                        .any(|info| info.id == agent && info.kind == arco_proto::AgentKind::Codex))
+                && !model.is_empty()
+            {
+                BTreeMap::from([("model".into(), model.clone())])
             } else {
                 BTreeMap::new()
             };
+            if self.selected.is_empty() && !prepare && self.use_preload(&agent, &cwd, &selected) {
+                return;
+            }
             self.fetch(
                 "agents.options",
                 json!({"agentId":agent,"cwd":cwd,"selected":selected,"prepare":prepare}),

@@ -1,4 +1,5 @@
 use super::*;
+use crate::instance::ScopedKey;
 #[path = "history/entries.rs"]
 mod entries;
 #[derive(Default)]
@@ -48,7 +49,7 @@ impl Conversation {
     }
 
     pub(crate) fn git_history_ui(&mut self, ui: &mut Ui<'_>) {
-        ui.global_key("git-history-body", |ui| self.git_history_body(ui));
+        ui.scoped_key("git-history-body", |ui| self.git_history_body(ui));
     }
 
     pub(super) fn git_history_body(&mut self, ui: &mut Ui<'_>) {
@@ -325,7 +326,7 @@ impl Conversation {
         let mut nav = Navigation::default();
         let HistoryLayout { count, graph, .. } = *layout;
         let top = self.workspace.log.top.take();
-        ui.global_key("git-history-list", |ui| {
+        ui.scoped_key("git-history-list", |ui| {
             let list = ui.list(count).row_height(ROW).fill().show(|ui, index| {
                 nav.first.get_or_insert(index);
                 nav.end = index + 1;

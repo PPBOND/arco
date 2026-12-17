@@ -36,18 +36,25 @@ impl Conversation {
         ui.global_key(("side-chat", panel.chat), |ui| {
             ui.column().fill().gap(0).overflow_hidden().children(|ui| {
                 Self::side_header(ui, wide, labels, &mut actions);
-                Self::context_controls(ui, &panel, labels, fixed_available, &mut actions);
+                // An ended chat has no context left to choose, and a stacked panel under an
+                // SSH terminal can be about 100 pixels tall, so its restart stays near the top.
+                if !panel.ended {
+                    Self::context_controls(ui, &panel, labels, fixed_available, &mut actions);
+                }
                 self.side_status(ui, &panel, labels, support, switching, &mut actions);
                 let enabled = supported && connected && !switching && !panel.ended;
                 Self::side_results(ui, &mut panel, labels, enabled, &mut actions);
-                self.side_composer(
-                    ui,
-                    &mut panel,
-                    labels,
-                    fixed_available,
-                    enabled,
-                    &mut actions,
-                );
+                // An ended chat cannot send, so it shows no composer.
+                if !panel.ended {
+                    self.side_composer(
+                        ui,
+                        &mut panel,
+                        labels,
+                        fixed_available,
+                        enabled,
+                        &mut actions,
+                    );
+                }
             });
         });
         self.apply_side_actions(ui, panel, actions);
@@ -142,11 +149,24 @@ impl Conversation {
     ) {
         let connected = self.product.connected;
         let supported = support.is_ok();
-        if panel.ended || !supported || !connected || switching {
+        if panel.ended {
+            // The only way forward, beside the reason and above the history, where
+            // bottom-right status toasts cannot cover it. Top alignment keeps it in view when
+            // the reason wraps in a short panel. The new chat offers the failed question as a
+            // draft.
+            ui.row()
+                .w_fill()
+                .px(12)
+                .py(6)
+                .gap(8)
+                .items_start()
+                .children(|ui| {
+                    ui.text(labels.ended).text_sm().muted().w_fill();
+                    actions.restart = ui.button(labels.restart).primary().clicked();
+                });
+        } else if !supported || !connected || switching {
             ui.row().w_fill().px(12).py(6).children(|ui| {
-                ui.text(if panel.ended {
-                    labels.ended
-                } else if let Err(reason) = support {
+                ui.text(if let Err(reason) = support {
                     self.unsupported_side_reason(reason)
                 } else if switching {
                     labels.finish_switch
@@ -156,11 +176,6 @@ impl Conversation {
                 .text_sm()
                 .muted()
                 .w_fill();
-            });
-        }
-        if panel.ended {
-            ui.row().w_fill().px(12).pb(6).children(|ui| {
-                actions.restart = ui.button(labels.restart).small().ghost().clicked();
             });
         }
     }

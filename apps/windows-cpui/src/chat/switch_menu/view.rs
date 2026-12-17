@@ -120,7 +120,10 @@ impl MenuView<'_> {
         let (id, _, account, _) = agent;
         let tr = |cn: &'static str, en: &'static str| if zh { cn } else { en };
         let mut detail = account.clone().unwrap_or_default();
-        if id != current && !state.loading && !state.targets.iter().any(|t| t.agent_id == *id) {
+        if id != current
+            && !state.loading
+            && !state.targets.iter().any(|t| t.target.agent_id == *id)
+        {
             if !detail.is_empty() {
                 detail.push_str(" · ");
             }
@@ -162,11 +165,11 @@ impl MenuView<'_> {
         let models: Vec<_> = state
             .targets
             .iter()
-            .filter(|m| m.agent_id == page)
+            .filter(|m| m.target.agent_id == page)
             .collect();
         let profile = models
             .first()
-            .and_then(|m| m.account.as_deref())
+            .and_then(|m| m.target.account.as_deref())
             .or(account.as_deref());
         let mark = assets::icon_color_at(ui, page, true, look.strong, 16.);
         if self.heading(ui, name, profile) {
@@ -298,7 +301,7 @@ impl MenuView<'_> {
         ui: &mut Ui<'_>,
         search: &mut String,
         mark: &cpui::Bitmap,
-        models: Vec<&Target>,
+        models: Vec<&ModelTarget>,
         action: &mut MenuAction,
     ) {
         let Self {
@@ -313,27 +316,53 @@ impl MenuView<'_> {
             meters: width >= 330.
                 && models
                     .iter()
-                    .any(|m| model_rating(&m.model, &m.label).is_some()),
+                    .any(|m| model_rating(&m.target.model, &m.target.label).is_some()),
             ..*look
         };
         picker_head(ui, &look, assets::t("composer.model"));
         let mut shown = 0;
-        let mut caption = None;
-        ui.scroll().w_fill().max_h(306).gap(0).children(|ui| {
-            for model in models {
+        let selected = self
+            .draft_target
+            .and_then(|t| models.iter().find(|m| m.target.same_model(t)))
+            .or_else(|| models.iter().find(|m| m.active));
+        let mut caption = selected.and_then(|m| m.description.as_deref());
+        ui.scroll().w_fill().max_h(260).gap(0).children(|ui| {
+            for row in &models {
+                let model = &row.target;
+                let detail = row.description.as_deref().unwrap_or_else(|| {
+                    if model.model.eq_ignore_ascii_case(&model.label) {
+                        ""
+                    } else {
+                        &model.model
+                    }
+                });
                 if !query.is_empty()
                     && !model.label.to_lowercase().contains(&query)
                     && !model.model.to_lowercase().contains(&query)
+                    && !detail.to_lowercase().contains(&query)
                 {
                     continue;
                 }
-                let row = self.model_row(ui, model, mark, &look);
-                if row.lit {
-                    caption = Some(model.model.as_str());
+                let response = self.model_row(ui, model, detail, mark, &look);
+                if response.lit {
+                    caption = Some(if detail.is_empty() {
+                        &model.label
+                    } else {
+                        detail
+                    });
                 }
-                if row.chosen {
-                    action.picked = Some(model.clone());
-                    ui.close_popover();
+                if response.chosen {
+                    action.picked = Some(
+                        self.draft_target
+                            .filter(|t| t.same_model(model))
+                            .unwrap_or(model)
+                            .clone(),
+                    );
+                    if row.settings.is_none() && models.iter().any(|m| m.settings.is_some()) {
+                        action.prepare = Some(model.agent_id.clone());
+                    } else if row.settings.as_ref().is_none_or(Vec::is_empty) {
+                        ui.close_popover();
+                    }
                 }
                 shown += 1;
             }
@@ -341,6 +370,36 @@ impl MenuView<'_> {
                 ui.text(assets::t("find.noResults")).text_sm().muted();
             }
         });
+        if let Some(row) = selected
+            && let Some(settings) = &row.settings
+        {
+            let mut target = self
+                .draft_target
+                .filter(|t| t.same_model(&row.target))
+                .unwrap_or(&row.target)
+                .clone();
+            let mut options = settings.clone();
+            for option in &mut options {
+                if let Some(value) = target.inference.get(&option.id) {
+                    option.current_value.clone_from(value);
+                }
+            }
+            let mut parts = super::super::composer_style::chip(&options);
+            parts.settings = options
+                .iter()
+                .enumerate()
+                .filter_map(|(i, o)| (o.category == arco_proto::ConfigCategory::Other).then_some(i))
+                .collect();
+            if parts.effort.is_some() {
+                ui.separator();
+            }
+            if let Some((id, value)) =
+                super::super::model::ModelMenu::settings(&parts, ui, &look, &options)
+            {
+                target.inference.insert(id, value);
+                action.picked = Some(target);
+            }
+        }
         ui.separator();
         picker_foot(
             ui,
@@ -354,6 +413,7 @@ impl MenuView<'_> {
         &self,
         ui: &mut Ui<'_>,
         model: &Target,
+        detail: &str,
         mark: &cpui::Bitmap,
         look: &PickerLook,
     ) -> super::super::picker::RowState {
@@ -365,7 +425,7 @@ impl MenuView<'_> {
         } = *self;
         let checked = draft_target.map_or_else(
             || current == model.agent_id && native_model == Some(model.model.as_str()),
-            |t| t == model,
+            |t| t.same_model(model),
         );
         let choice = arco_proto::ConfigChoice {
             value: model.model.clone(),
@@ -374,12 +434,6 @@ impl MenuView<'_> {
             group: None,
             danger: false,
         };
-        let detail = if model.model.eq_ignore_ascii_case(&model.label) {
-            ""
-        } else {
-            &model.model
-        };
-
         ui.key((&model.agent_id, &model.option_id, &model.model), |ui| {
             picker_row(ui, look, mark, &choice, PickerEntry::Model(detail), checked)
         })

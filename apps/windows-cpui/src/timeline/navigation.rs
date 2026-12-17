@@ -1,4 +1,5 @@
 use super::{Block, Timeline, TrackedSelection, cache, visit_cells};
+use arco_proto::{ContentBlock, ItemKind};
 
 impl Timeline {
     pub(crate) fn can_retain_tail(&self) -> bool {
@@ -49,6 +50,24 @@ impl Timeline {
     }
     pub(crate) fn item_count(&self) -> usize {
         self.ids.len()
+    }
+    pub(crate) fn newest_ordinal(&self) -> Option<u64> {
+        self.rows.back().map(|row| row.ordinal)
+    }
+    /// The agent's copy of a sent message: the first user message newer than `after` whose
+    /// original content `carries` accepts, so another sender's message does not count. The
+    /// content comes from the action index, not from the rendered rows, which split it.
+    pub(crate) fn echo_of(
+        &self,
+        after: Option<u64>,
+        carries: impl Fn(&[ContentBlock]) -> bool,
+    ) -> Option<u64> {
+        self.actions
+            .users_after(after)
+            .find(
+                |item| matches!(&item.kind, ItemKind::UserMessage { content } if carries(content)),
+            )
+            .map(|item| item.ordinal)
     }
     /// True only when a live rewrite detached the selection from its text.
     pub(crate) fn sync_document_selection(

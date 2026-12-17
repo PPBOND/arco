@@ -37,7 +37,6 @@ impl Conversation {
     }
 
     pub(crate) fn show_browser(&mut self, ui: &mut Ui<'_>, url: Option<String>) {
-        let zh = assets::language(&self.product.prefs).starts_with("zh");
         let already_visible = self.browser_open();
         self.panel_picker = false;
         if url.is_none() && already_visible {
@@ -45,21 +44,30 @@ impl Conversation {
                 browser.expanded = false;
             }
         } else {
-            self.close_side_chat();
-            if self.child.visible() {
-                self.close_child();
-            }
-            self.workspace.open = false;
-            self.product.settings_page = None;
-            let browser = self
-                .browser
-                .get_or_insert_with(|| Box::new(Browser::new(zh)));
-            browser.expanded = true;
+            let browser = self.reveal_browser();
             if browser.tabs.is_empty() || url.is_some() {
                 browser.add(url);
             }
         }
         ui.request_repaint();
+    }
+
+    /// Puts the browser in the right pane in place of the other tools, keeping its tabs. The
+    /// frame that changed it lays the pane out next, as `sync_browser` asks for one.
+    pub(super) fn reveal_browser(&mut self) -> &mut Browser {
+        let zh = assets::language(&self.product.prefs).starts_with("zh");
+        self.panel_picker = false;
+        self.close_side_chat();
+        if self.child.visible() {
+            self.close_child();
+        }
+        self.workspace.open = false;
+        self.product.settings_page = None;
+        let browser = self
+            .browser
+            .get_or_insert_with(|| Box::new(Browser::new(zh)));
+        browser.expanded = true;
+        browser
     }
 
     pub(crate) fn browser_open(&self) -> bool {
@@ -92,6 +100,21 @@ impl Conversation {
                 self.browser = None;
                 ui.request_repaint();
             }
+        }
+        if let Some(path) = self.browser.as_mut().and_then(|b| b.source.take()) {
+            self.view_page_source(path);
+            ui.request_repaint();
+        }
+    }
+
+    /// Hides the native page when the window stops showing this view, for example when it
+    /// switches to another computer. The tabs stay alive and idle out as hidden tabs do.
+    pub(crate) fn hide_browser_pane(&mut self, ui: &mut Ui<'_>) {
+        if let Some(b) = self.browser.as_mut()
+            && let Some(tab) = b.tabs.get_mut(b.active)
+        {
+            tab.sync_control(ui, false);
+            tab.hide(true);
         }
     }
 
@@ -138,7 +161,7 @@ impl Conversation {
         };
         let had_error = tab.error.is_some();
         if let Err(error) = tab
-            .sync(ui, &mut b.context, area)
+            .sync(ui, &mut b.context, &b.previews, area)
             .and_then(|_| tab.clip_comment(card, ui.scale_factor()))
         {
             tab.error = Some(format!("WebView2 · {error}"));

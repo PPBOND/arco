@@ -73,7 +73,11 @@ impl Metadata {
                         .any(|s| text.contains(s))
             }
             ItemKind::Request(request) => {
-                r.base = request.resolution.is_some();
+                r.base = request.resolution.is_some()
+                    && !matches!(
+                        &request.resolution,
+                        Some(arco_proto::RequestResolution::Answered { .. })
+                    );
                 r.hidden = request.resolution.is_none() && !inline;
             }
             ItemKind::TurnEnd { .. } => {

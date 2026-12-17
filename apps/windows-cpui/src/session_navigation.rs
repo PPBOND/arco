@@ -27,7 +27,6 @@ impl Conversation {
         if self.selected.is_empty()
             || !self.snapshot_ready
             || self.opening
-            || self.loading
             || self.history.active(crate::history_load::Lane::Main)
             || !self.pending.is_empty()
         {

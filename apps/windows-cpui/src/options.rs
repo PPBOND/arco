@@ -168,6 +168,7 @@ enum Stage {
     #[default]
     Defaults,
     Model,
+    LookupModel,
     Unavailable,
     Failed,
     DefaultAccepted,
@@ -186,8 +187,52 @@ pub struct Draft {
     pub selected: BTreeMap<String, String>,
     stage: Stage,
     error: Option<String>,
+    models: std::collections::VecDeque<(std::time::Instant, arco_proto::rpc::AgentOptionsResult)>,
 }
 impl Draft {
+    // Scoped to begin()'s agent, version, workspace and permission scope. Cache before
+    // applying remembered choices so each model restores its own effort.
+    pub fn cache_model(&mut self, result: &arco_proto::rpc::AgentOptionsResult) {
+        if !self.loading() {
+            return;
+        }
+        self.store_model(result);
+    }
+    pub(crate) fn store_model(&mut self, result: &arco_proto::rpc::AgentOptionsResult) {
+        if result.needs_session {
+            return;
+        }
+        let Some(model) = result
+            .options
+            .iter()
+            .find(|o| o.category == ConfigCategory::Model)
+        else {
+            return;
+        };
+        if model.choices.len() > 256
+            || !model.choices.iter().any(|c| c.value == model.current_value)
+            || (self.loading_model() && self.selected.get(&model.id) != Some(&model.current_value))
+        {
+            return;
+        }
+        self.models.truncate(7);
+        self.models
+            .push_front((std::time::Instant::now(), result.clone()));
+    }
+
+    pub fn cached_model(&self) -> Option<arco_proto::rpc::AgentOptionsResult> {
+        if !self.lookup_model() {
+            return None;
+        }
+        self.models.iter().find_map(|(at, result)| {
+            (at.elapsed().as_secs() < 60
+                && result.options.iter().any(|o| {
+                    o.category == ConfigCategory::Model
+                        && self.selected.get(&o.id) == Some(&o.current_value)
+                }))
+            .then(|| result.clone())
+        })
+    }
     pub fn has_target(&self) -> bool {
         self.target.is_some()
     }
@@ -225,7 +270,10 @@ impl Draft {
         matches!(self.stage, Stage::Unavailable)
     }
     pub fn fetching(&self) -> bool {
-        matches!(self.stage, Stage::Defaults | Stage::Model)
+        matches!(
+            self.stage,
+            Stage::Defaults | Stage::Model | Stage::LookupModel
+        )
     }
     pub fn failure(&self) -> Option<&str> {
         self.error
@@ -243,13 +291,21 @@ impl Draft {
         }
     }
     pub fn loading_model(&self) -> bool {
-        matches!(self.stage, Stage::Model)
+        matches!(self.stage, Stage::Model | Stage::LookupModel)
+    }
+    pub fn lookup_model(&self) -> bool {
+        matches!(self.stage, Stage::LookupModel)
     }
     pub fn prepare(&mut self) {
         self.error = None;
         if !self.loading_model() {
-            self.stage = Stage::Defaults;
+            self.models.clear();
         }
+        self.stage = if self.loading_model() {
+            Stage::Model
+        } else {
+            Stage::Defaults
+        };
     }
     pub fn failed(&mut self, options: &mut [ConfigOption]) {
         if self.loading_model() {
@@ -305,7 +361,7 @@ impl Draft {
             Stage::Defaults | Stage::Failed => {
                 accepted = self.load_defaults(prefs, agent, cwd, options);
             }
-            Stage::Model => {
+            Stage::Model | Stage::LookupModel => {
                 if self.confirm_model(prefs, agent, cwd, options, needs_session) {
                     accepted_model = true;
                 } else {
@@ -439,7 +495,7 @@ impl Draft {
             {
                 self.selected.remove(&thought.id);
             }
-            self.stage = Stage::Model;
+            self.stage = Stage::LookupModel;
         }
         self.selected.insert(option.id.clone(), value.into());
     }

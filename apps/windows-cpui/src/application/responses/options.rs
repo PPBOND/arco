@@ -134,8 +134,7 @@ impl Conversation {
     }
 
     pub(super) fn reply_options(&mut self, value: Value) {
-        let mut result = match serde_json::from_value::<arco_proto::rpc::AgentOptionsResult>(value)
-        {
+        let result = match serde_json::from_value::<arco_proto::rpc::AgentOptionsResult>(value) {
             Ok(result) => result,
             Err(error) => {
                 self.product
@@ -145,7 +144,18 @@ impl Conversation {
                 return;
             }
         };
+        if self.selected.is_empty() {
+            self.product.new_options.cache_model(&result);
+        }
+        self.install_options(result);
+    }
+
+    pub(crate) fn install_options(&mut self, mut result: arco_proto::rpc::AgentOptionsResult) {
         let was_model = self.product.new_options.loading_model() && self.selected.is_empty();
+        if was_model && result.needs_session && self.product.new_options.lookup_model() {
+            self.load_options(true);
+            return;
+        }
         let unconfirmed = was_model
             && (result.needs_session
                 || !result

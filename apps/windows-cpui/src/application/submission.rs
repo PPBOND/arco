@@ -87,6 +87,16 @@ impl Conversation {
         self.cancel_voice();
         let draft = self.outgoing_draft(&thread);
         let content = draft.content(self, &thread);
+        self.submit_draft(thread, mode, draft, content);
+    }
+
+    fn submit_draft(
+        &mut self,
+        thread: String,
+        mode: Option<String>,
+        draft: OutgoingDraft,
+        content: Value,
+    ) {
         let receipt = uuid::Uuid::new_v4().to_string();
         let Some((method, params)) = self.submission_request(&thread, mode, content, &receipt)
         else {
@@ -141,6 +151,7 @@ impl Conversation {
         );
         let draft_owner = thread.clone();
         self.product.pending_sends.insert(thread.clone());
+        self.show_outgoing(&thread, method, &params);
         self.rpc(
             method,
             params.clone(),
@@ -156,6 +167,93 @@ impl Conversation {
             },
         );
         self.mark_draft(&draft_owner);
+    }
+
+    /// Shows the message at the end of an idle conversation at once. Before an agent echoes it,
+    /// Codex may resume the thread, start its MCP servers and run hooks, which can take seconds.
+    /// The core queues a message behind a turn or an earlier queued message, and the queue shows
+    /// it. A new conversation keeps its centred composer in place and shows the message when it
+    /// opens.
+    fn show_outgoing(&mut self, thread: &str, method: &str, params: &Value) {
+        if !matches!(
+            method,
+            "threads.send" | "conversations.submit" | "conversations.preview"
+        ) || crate::work_projection::running(self.product.thread.as_ref())
+            || !self.product.queue.is_empty()
+        {
+            return;
+        }
+        let Ok(blocks) = <Vec<ContentBlock> as serde::Deserialize>::deserialize(&params["content"])
+        else {
+            return;
+        };
+        if blocks.is_empty() {
+            return;
+        }
+        let texts: Vec<&str> = blocks
+            .iter()
+            .filter_map(|block| match block {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        let preview = preview(&texts.join("\n\n"));
+        let attachments = blocks.len() - texts.len();
+        let drops_files = self.product.thread.as_ref().is_some_and(|thread| {
+            thread.agent_id == "codex" || arco_core::registry::is_codex_profile(&thread.agent_id)
+        });
+        let outgoing = super::state::Outgoing {
+            blocks,
+            drops_files,
+            preview,
+            attachments,
+            after: self.timeline.newest_ordinal(),
+        };
+        self.product
+            .composer
+            .outgoing
+            .insert(thread.to_owned(), outgoing);
+    }
+
+    /// Whether the selected conversation shows a message it is sending. The agent's copy takes
+    /// its place without the arrival fade, and a queued message leaves it to the queue. Both are
+    /// checked before settled sends are dropped, because they and the receipt can arrive before
+    /// one draw. The core queues the content as sent, so the queue keeps every file block.
+    pub(crate) fn outgoing_shown(&mut self) -> bool {
+        if let Some(sent) = self.product.composer.outgoing.get(&self.selected) {
+            let queued = self
+                .product
+                .queue
+                .iter()
+                .any(|queued| sent.carried_by(&queued.content, false));
+            let echo = self.timeline.echo_of(sent.after, |content| {
+                sent.carried_by(content, sent.drops_files)
+            });
+            if let Some(ordinal) = echo {
+                self.arrivals.settle(ordinal);
+            }
+            if queued || echo.is_some() {
+                self.product.composer.outgoing.remove(&self.selected);
+            }
+        }
+        let pending = &self.product.pending_sends;
+        let outgoing = &mut self.product.composer.outgoing;
+        outgoing.retain(|thread, _| {
+            pending.contains(thread)
+                || (thread == &self.selected
+                    && self
+                        .product
+                        .continuity
+                        .routes
+                        .get(thread)
+                        .is_some_and(|route| route.send_generation == Some(self.generation))
+                    && self
+                        .product
+                        .pending
+                        .values()
+                        .any(|p| matches!(p, Pending::RoutePreview(id, _) if id == thread)))
+        });
+        outgoing.contains_key(&self.selected)
     }
 
     fn try_side_command(&mut self, thread: &str) -> bool {
@@ -367,6 +465,9 @@ impl Conversation {
                     .contains_key(thread);
             selection.dismiss_review();
             selection.send_generation = fresh.then_some(self.generation);
+            if fresh {
+                self.show_outgoing(thread, "conversations.preview", &intent);
+            }
             let pending = Pending::RoutePreview(thread.to_owned(), intent.clone());
             intent["clientMessageId"] = json!(receipt);
             self.rpc("conversations.preview", intent, pending);
@@ -378,7 +479,8 @@ impl Conversation {
         if self.selected != thread || !self.can_submit_draft(thread) {
             return;
         }
-        let content = self.outgoing_draft(thread).content(self, thread);
+        let draft = self.outgoing_draft(thread);
+        let content = draft.content(self, thread);
         let Some(selection) = self.product.continuity.routes.get_mut(thread) else {
             return;
         };
@@ -415,7 +517,8 @@ impl Conversation {
             return;
         }
         selection.approved = true;
-        self.send_draft();
+        // Reuse the exact draft just compared with the preview, including large attachments.
+        self.submit_draft(thread.to_owned(), None, draft, content);
         if let Some(selection) = self.product.continuity.routes.get_mut(thread) {
             selection.approved = false;
         }
@@ -514,6 +617,8 @@ impl Conversation {
             .unwrap_or((text, Vec::new(), Vec::new()));
         params["recoverOnly"] = json!(true);
         self.product.pending_sends.insert(thread.clone());
+        // Before the request: a query refused at once stores the recovery again.
+        self.product.recovery.remove(&thread);
         self.rpc(
             method,
             params.clone(),
@@ -528,8 +633,43 @@ impl Conversation {
                 generation: self.generation,
             },
         );
-        self.product.recovery.remove(&thread);
         self.mark_draft(&thread);
         true
     }
+}
+
+/// The start of a long message: at most eight lines and 4 KiB with the ellipsis. The outgoing
+/// bubble also stops at the height the agent's copy folds to (`user_message::FOLDED`).
+fn preview(text: &str) -> String {
+    const BYTES: usize = 4096;
+    const LINES: usize = 8;
+    const MORE: &str = "…";
+    let lines = text
+        .match_indices('\n')
+        .nth(LINES - 1)
+        .map_or(text.len(), |(at, _)| at);
+    if lines == text.len() && text.len() <= BYTES {
+        return text.to_owned();
+    }
+    let end = text.floor_char_boundary(lines.min(BYTES - MORE.len()));
+    format!("{}{MORE}", text[..end].trim_end())
+}
+
+#[test]
+fn an_outgoing_preview_keeps_eight_lines_and_four_kibibytes_with_its_ellipsis() {
+    assert_eq!(preview("short"), "short");
+    let long = "a".repeat(4097);
+    let shown = preview(&long);
+    assert!(shown.len() <= 4096 && shown.ends_with('…'));
+    let wide = "中".repeat(2000);
+    let shown = preview(&wide);
+    assert!(shown.len() <= 4096 && shown.ends_with('…'));
+    let lines = (1..=9)
+        .map(|n| format!("line {n}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(
+        preview(&lines),
+        format!("{}…", lines.rsplit_once('\n').unwrap().0)
+    );
 }

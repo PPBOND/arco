@@ -61,6 +61,7 @@ $env:ARCO_PERF_SIZES = "3000"
 & $testExe perf_reading_long_replies --ignored --nocapture --test-threads=1
 & $testExe perf_mention_context --ignored --nocapture --test-threads=1
 & $testExe perf_prepared_page_insert --ignored --nocapture --test-threads=1
+& $testExe perf_send_in_long_thread --ignored --nocapture --test-threads=1
 & $codexTestExe perf_reasoning_append --ignored --nocapture --test-threads=1
 ```
 
@@ -69,7 +70,14 @@ through them once. Compare the number of cache hits as well as time to the
 first drawn tail. The long-reply test separates lines, outlines and tables.
 Compare frame time and build time separately from Markdown parsing.
 
-The last three tests compare algorithms in one release binary in both orders.
+The send test sends five messages at the end of the conversation. It times
+the `send_draft` call, then the frames after it, after the agent's copy
+arrives and after the receipt. It excludes keyboard handling, the agent and
+transport. The desktop's wire log in `~/.arco/raw` records only the agent
+protocol messages and their times. Measure input to first frame separately.
+
+`perf_mention_context`, `perf_prepared_page_insert` and
+`perf_reasoning_append` compare algorithms in one release binary in both orders.
 The mention test repeats the Markdown context check on a 34 KiB draft
 with an unchanged prefix. It excludes the file search and suggestion menu.
 The page test inserts 200 prepared answers before 2,800 loaded ones. It

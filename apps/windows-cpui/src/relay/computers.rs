@@ -1,92 +1,21 @@
 use super::*;
 
 impl Workspace {
-    pub(super) fn header(&mut self, ui: &mut Ui<'_>, op: &mut Option<Operation>) -> bool {
-        let loading = self.loading();
-        let v = &self.view;
+    /// The pairing form's title row. True returns the window to the local view.
+    pub(super) fn header(&mut self, ui: &mut Ui<'_>) -> bool {
+        let label = if self.rename.is_some() {
+            tr("重命名", "Rename")
+        } else if self.loading() {
+            tr("连接中…", "Connecting…")
+        } else if !self.view.host.is_empty() {
+            &self.view.host
+        } else {
+            tr("添加设备", "Add device")
+        };
         let mut close = false;
-        let muted = ui.theme().muted_foreground;
         ui.row().w_fill().gap(6).items_center().children(|ui| {
-            if !v.online {
-                let label = if self.rename.is_some() {
-                    tr("重命名", "Rename")
-                } else if loading {
-                    tr("连接中…", "Connecting…")
-                } else if !v.host.is_empty() {
-                    &v.host
-                } else {
-                    tr("添加设备", "Add device")
-                };
-                close = assets::button(ui, "arrow-left", tr("返回本机", "Return to local"));
-                ui.text(label).font_medium().w_fill().truncate();
-                return;
-            }
-            let compact = ui.available_width() < 520.;
-            icon(ui, "monitor", 16., token("infoForeground"));
-            let chars = if compact { 6 } else { 15 };
-            let mut label = v.host.chars().take(chars).collect::<String>();
-            if label != v.host {
-                label.push('…');
-            }
-            ui.text(label).font_medium().tooltip(&v.host);
-            icon(ui, "chevron-right", 14., muted);
-            if v.project.is_empty() {
-                ui.text(tr("项目", "Projects")).font_medium();
-            } else {
-                let project = v.projects.iter().find(|p| p.id == v.project).map_or_else(
-                    || v.project.rsplit(['/', '\\']).next().unwrap_or(""),
-                    |p| p.title.as_str(),
-                );
-                if !compact {
-                    let label = project.chars().take(12).collect::<String>();
-                    if ui
-                        .button(label)
-                        .ghost()
-                        .small()
-                        .tooltip(&v.project)
-                        .clicked()
-                    {
-                        *op = Some(Operation::Projects)
-                    }
-                    icon(ui, "chevron-right", 14., muted);
-                }
-                let title = if v.thread.is_empty() {
-                    tr("新会话", "New chat")
-                } else {
-                    &v.title
-                };
-                ui.text(title)
-                    .font_medium()
-                    .w_fill()
-                    .truncate()
-                    .tooltip(title);
-            }
-            if v.project.is_empty() {
-                ui.spacer();
-            }
-            if self.busy && !compact {
-                ui.text(tr("处理中…", "Working…")).text_size(12.).muted();
-            }
-            if !v.project.is_empty() {
-                let trigger = more(ui);
-                ui.dropdown_menu(&trigger).children(|ui| {
-                    if ui
-                        .menu_item(tr("查看文件或差异", "Preview file or diff"))
-                        .clicked()
-                    {
-                        self.show_files = !self.show_files;
-                    }
-                    if ui.menu_item(tr("新会话", "New chat")).clicked() {
-                        *op = Some(Operation::Project {
-                            path: v.project.clone(),
-                        })
-                    }
-                    if ui.menu_item(tr("所有项目", "All projects")).clicked() {
-                        *op = Some(Operation::Projects)
-                    }
-                });
-            }
-            close |= assets::button(ui, "arrow-left", tr("返回本机", "Return to local"));
+            close = assets::button(ui, "arrow-left", tr("返回本机", "Return to local"));
+            ui.text(label).font_medium().w_fill().truncate();
         });
         close
     }

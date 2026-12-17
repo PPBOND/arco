@@ -62,6 +62,7 @@ fn block(budget: &mut Budget, mut block: &Block) -> Option<()> {
         Block::User(text)
         | Block::Thought(text)
         | Block::Formula(text)
+        | Block::Diagram(text)
         | Block::Tool(text)
         | Block::Request(text)
         | Block::Note(text)

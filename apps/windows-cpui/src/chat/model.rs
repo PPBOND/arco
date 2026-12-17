@@ -7,7 +7,7 @@ use super::{
 };
 #[path = "model/menu.rs"]
 mod menu;
-use menu::ModelMenu;
+pub(super) use menu::ModelMenu;
 
 impl Conversation {
     /// What the model control shows: the agent's icon, then the model, then the effort.
@@ -18,7 +18,11 @@ impl Conversation {
             return Some(ModelChip {
                 agent: selection.target.agent_id.clone(),
                 model: selection.target.label.clone(),
-                effort: None,
+                effort: self
+                    .product
+                    .continuity
+                    .switch_menu
+                    .effort(&selection.target),
                 new: false,
                 loading: false,
             });
@@ -60,9 +64,13 @@ impl Conversation {
                     .then(|| name.unwrap_or_else(|| agent.clone()))
             })
             .filter(|model| !model.is_empty())?;
-        let model = chip_model(&model).to_owned();
+        let model = if self.product.model_catalog.keep_qualifier {
+            model
+        } else {
+            chip_model(&model).to_owned()
+        };
         let effort = label(thought)
-            .filter(|effort| !effort.eq_ignore_ascii_case("default") && *effort != model)
+            .filter(|effort| !effort.is_empty() && *effort != model)
             .map(|effort| capitalized(&effort));
         self.model_summary(agent, model, effort, new, can_load)
     }
@@ -353,7 +361,7 @@ impl Conversation {
                     self.product.composer.request_focus = true;
                 }
             }
-            if let Some(setting) = menu.settings(ui, &look, &options) {
+            if let Some(setting) = ModelMenu::settings(parts, ui, &look, &options) {
                 changed = Some(setting);
             }
             self.model_recovery(ui, chip, options.is_empty());

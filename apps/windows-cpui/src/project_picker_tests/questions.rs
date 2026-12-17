@@ -1,0 +1,246 @@
+use super::*;
+
+#[test]
+fn stop_dispatches_on_release_and_blocks_repeat_until_failure_or_turn_end() {
+    let (mut d, mut rx) = existing_picker(true);
+    d.app.0.product.thread.as_mut().unwrap().status = arco_proto::ThreadStatus::Running;
+    settle(&mut d);
+    let pos = crate::test_driver::center(&d.node(Role::Button, t("composer.stop")));
+    d.ctx.input.pointer = Some(pos);
+    (d.ctx.input.pressed, d.ctx.input.down) = (true, true);
+    d.frame();
+    (d.ctx.input.released, d.ctx.input.down) = (true, false);
+    let start = std::time::Instant::now();
+    d.frame();
+    let (id, _, params) = rpcs(&mut rx)
+        .into_iter()
+        .find(|(_, m, _)| *m == "threads.interrupt")
+        .unwrap();
+    println!(
+        "stop RPC observed in release frame, frame including render {:?}",
+        start.elapsed()
+    );
+    assert_eq!(params["threadId"], d.app.0.selected);
+    d.frame();
+    assert!(d.node(Role::Button, "正在停止…").is_disabled());
+    d.click_at(pos);
+    assert!(
+        rpcs(&mut rx)
+            .iter()
+            .all(|(_, m, _)| *m != "threads.interrupt")
+    );
+    d.app.0.reject_reply(id, "busy".into(), "busy".into());
+    settle(&mut d);
+    d.click(Role::Button, t("composer.stop"));
+    let retry = rpcs(&mut rx)
+        .into_iter()
+        .find(|(_, m, _)| *m == "threads.interrupt")
+        .unwrap()
+        .0;
+    d.app.0.receive_reply(retry, json!({}));
+    assert!(d.app.0.stopping());
+    d.app.0.product.thread.as_mut().unwrap().status = arco_proto::ThreadStatus::Idle;
+    d.frame();
+    assert!(!d.app.0.stopping());
+    assert_eq!(d.app.0.drafts[&d.app.0.selected], "  继续上一步  ");
+}
+
+fn question(id: &str, multiple: bool, free: bool) -> Value {
+    json!({"id":id,"header":"检查方式","text":"你希望怎么执行强制检查？","multiSelect":multiple,"allowFreeText":free,
+        "choices":[{"label":"提交前检查","description":"每次提交前自动运行检查。"},
+            {"label":"合并时检查","description":"在合并请求中显示检查结果。"}]})
+}
+
+fn form(questions: Value, narrow: bool) -> (Driver<Page>, UnboundedReceiver<Command>) {
+    let (host, rx) = existing_picker(true);
+    let mut app = host.app.0;
+    if narrow {
+        app.product.prefs["theme"] = json!("dark");
+    }
+    app.set_item(serde_json::from_value(json!({
+        "id":"ask","ordinal":999,"type":"request","requestId":"ask-1","title":"Claude needs an answer",
+        "body":{"type":"questions","questions":questions}
+    })).unwrap());
+    (driver(app, if narrow { 392. } else { 1152. }, 720.), rx)
+}
+
+fn response(rx: &mut UnboundedReceiver<Command>) -> (u64, Value) {
+    let mut replies = rpcs(rx)
+        .into_iter()
+        .filter(|(_, m, _)| *m == "threads.respond");
+    let (id, _, params) = replies.next().unwrap();
+    assert!(replies.next().is_none());
+    assert_eq!(params["requestId"], "ask-1");
+    (id, params["resolution"].clone())
+}
+
+#[test]
+fn single_choice_and_custom_answer_are_exclusive_and_retryable() {
+    for narrow in [false, true] {
+        let (mut d, mut rx) = form(json!([question("q", false, true)]), narrow);
+        let submit = t("request.submit");
+        assert!(d.node(Role::Button, submit).is_disabled());
+        d.click(Role::RadioButton, "提交前检查");
+        settle(&mut d);
+        let choice = d
+            .nodes()
+            .iter()
+            .find(|(_, n)| n.value() == Some("合并时检查"))
+            .unwrap()
+            .1
+            .clone();
+        d.click_node(&choice);
+        settle(&mut d);
+        let key = (d.app.0.selected.clone(), "ask".to_string());
+        assert_eq!(
+            d.app.0.product.composer.question_drafts[&key].selected["q"],
+            ["合并时检查"]
+        );
+        save(
+            &mut d,
+            if narrow {
+                "questions-narrow"
+            } else {
+                "questions-single"
+            },
+        );
+        d.click(Role::MultilineTextInput, "或自行回答");
+        d.type_text("参考团队已有的检查规则");
+        settle(&mut d);
+        d.click(Role::RadioButton, "提交前检查");
+        settle(&mut d);
+        d.click(Role::Button, submit);
+        settle(&mut d);
+        assert!(d.node(Role::Button, submit).is_disabled());
+        let (id, value) = response(&mut rx);
+        assert_eq!(
+            value,
+            json!({"type":"answered","answers":{"q":["提交前检查"]}})
+        );
+        d.app.0.reject_reply(id, "busy".into(), "busy".into());
+        settle(&mut d);
+        d.click(Role::Button, "改用自填答案");
+        settle(&mut d);
+        d.click(Role::Button, submit);
+        let (_, value) = response(&mut rx);
+        assert_eq!(value["answers"]["q"], json!(["参考团队已有的检查规则"]));
+        assert_eq!(d.app.0.drafts[&key.0], "  继续上一步  ");
+    }
+}
+
+#[test]
+fn multi_choice_supplement_and_text_only_keep_order_and_content() {
+    let (mut d, mut rx) = form(
+        json!([question("z",true,true),
+        {"id":"a","text":"补充说明","multiSelect":false,"allowFreeText":true,"choices":[]}]),
+        false,
+    );
+    assert!(d.node(Role::Button, "下一题").is_disabled());
+    for label in ["提交前检查", "合并时检查", "提交前检查", "提交前检查"] {
+        d.click(Role::CheckBox, label);
+        settle(&mut d);
+    }
+    d.click(Role::MultilineTextInput, "补充或自行回答");
+    d.type_text("保留报告");
+    settle(&mut d);
+    save(&mut d, "questions-multiple");
+    d.click(Role::Button, "下一题");
+    settle(&mut d);
+    assert!(d.node(Role::Button, t("request.submit")).is_disabled());
+    d.click(Role::MultilineTextInput, t("request.otherPlaceholder"));
+    d.type_text("  ");
+    settle(&mut d);
+    assert!(d.node(Role::Button, t("request.submit")).is_disabled());
+    d.type_text("逐项验证");
+    settle(&mut d);
+    d.click(Role::Button, "上一题");
+    settle(&mut d);
+    d.click(Role::Button, "下一题");
+    settle(&mut d);
+    d.click(Role::Button, t("request.submit"));
+    let (_, value) = response(&mut rx);
+    assert_eq!(
+        value["answers"],
+        json!({"z":["合并时检查","提交前检查","保留报告"],"a":["逐项验证"]})
+    );
+    let mut req = d.app.0.timeline.requests["ask"].clone();
+    req.resolution = Some(serde_json::from_value(value).unwrap());
+    d.app.0.set_item(arco_proto::Item {
+        id: "ask".into(),
+        ordinal: 999,
+        ts: None,
+        turn_id: None,
+        kind: arco_proto::ItemKind::Request(req),
+    });
+    settle(&mut d);
+    save(&mut d, "questions-answered");
+    let labels: Vec<_> = d
+        .nodes()
+        .iter()
+        .filter_map(|(_, n)| n.value().map(str::to_owned))
+        .collect();
+    assert!(
+        labels.windows(4).any(|v| v
+            == [
+                "你希望怎么执行强制检查？",
+                "合并时检查、提交前检查、保留报告",
+                "补充说明",
+                "逐项验证"
+            ]),
+        "{labels:?}"
+    );
+}
+
+#[test]
+fn closed_choice_hides_text_and_cancel_does_not_send() {
+    let (mut d, mut rx) = form(json!([question("one", false, false)]), true);
+    assert!(!has(&d, Role::MultilineTextInput, "或自行回答"));
+    d.click(Role::Button, t("common.cancel"));
+    assert_eq!(response(&mut rx).1, json!({"type":"cancelled"}));
+    assert!(!d.app.0.product.pending_sends.contains(&d.app.0.selected));
+}
+
+#[test]
+fn custom_answer_enter_keeps_the_main_draft_and_does_not_send_it() {
+    let (mut d, mut rx) = form(json!([question("q", false, true)]), false);
+    d.click(Role::RadioButton, "提交前检查");
+    settle(&mut d);
+    d.click(Role::MultilineTextInput, "或自行回答");
+    d.type_text("先检查");
+    d.key(Key::Enter);
+    d.type_text("再提交");
+    settle(&mut d);
+    assert!(!rpcs(&mut rx).iter().any(|(_, method, _)| matches!(
+        *method,
+        "threads.respond" | "threads.send" | "conversations.submit"
+    )));
+    assert_eq!(d.app.0.drafts[&d.app.0.selected], "  继续上一步  ");
+    d.click(Role::Button, t("request.submit"));
+    assert_eq!(
+        response(&mut rx).1["answers"]["q"],
+        json!(["先检查\n再提交"])
+    );
+}
+
+#[test]
+fn disconnected_controls_never_dispatch_a_stop_or_answer() {
+    let (mut d, mut rx) = form(json!([question("q", false, true)]), true);
+    d.click(Role::RadioButton, "提交前检查");
+    d.app.0.product.connected = false;
+    d.app.0.product.thread.as_mut().unwrap().status = arco_proto::ThreadStatus::AwaitingInput;
+    settle(&mut d);
+    for label in [t("request.submit"), t("common.cancel"), t("composer.stop")] {
+        let button = d.node(Role::Button, label);
+        assert!(button.is_disabled(), "{label}");
+        d.click_node(&button);
+    }
+    assert!(
+        !rpcs(&mut rx)
+            .iter()
+            .any(|(_, m, _)| matches!(*m, "threads.interrupt" | "threads.respond"))
+    );
+    d.app.0.product.connected = true;
+    settle(&mut d);
+    d.click(Role::Button, t("request.submit"));
+    assert_eq!(response(&mut rx).1["answers"]["q"], json!(["提交前检查"]));
+}

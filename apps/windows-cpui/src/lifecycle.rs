@@ -30,6 +30,9 @@ impl Conversation {
         self.history.cancel(history_load::Lane::Main);
         self.history.cancel(history_load::Lane::Child);
         self.flush_shutdown_drafts();
+        // Opened computers save their drafts and close their circuits before the local core.
+        #[cfg(windows)]
+        self.close_computers();
         self.shutdown = Shutdown::Drafts(action);
     }
 

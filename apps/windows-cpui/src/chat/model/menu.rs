@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) struct ModelMenu<'a> {
+pub(in crate::chat) struct ModelMenu<'a> {
     pub(super) chip: &'a ModelChip,
     pub(super) parts: &'a composer_style::Chip,
     pub(super) width: f32,
@@ -109,7 +109,17 @@ impl ModelMenu<'_> {
         checked: bool,
     ) -> super::super::picker::RowState {
         let (_, suffix) = name_parts(&choice.name);
-        let description = model_description(suffix, choice.description.as_deref());
+        let description = model_description(
+            suffix,
+            choice
+                .description
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    (!choice.name.eq_ignore_ascii_case(&choice.value))
+                        .then_some(choice.value.as_str())
+                }),
+        );
         // The provider first, so that models of the same name
         // from two providers can be told apart.
         let description = model_description(
@@ -125,13 +135,12 @@ impl ModelMenu<'_> {
             checked,
         )
     }
-    pub(super) fn settings(
-        &self,
+    pub(in crate::chat) fn settings(
+        parts: &composer_style::Chip,
         ui: &mut Ui<'_>,
         look: &PickerLook,
         options: &[arco_proto::ConfigOption],
     ) -> Option<(String, String)> {
-        let parts = self.parts;
         let mut changed = None;
         if let Some(index) = parts.effort {
             if parts.model.is_some() {
@@ -176,6 +185,9 @@ impl ModelMenu<'_> {
         let caption = |choice: &arco_proto::ConfigChoice| {
             let (title, suffix) = name_parts(&choice.name);
             let description = model_description(suffix, choice.description.as_deref());
+            if description.starts_with(title) {
+                return description;
+            }
             model_description(title, Some(&description))
         };
         let shown = models

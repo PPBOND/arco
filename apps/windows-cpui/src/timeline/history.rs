@@ -329,7 +329,11 @@ impl Timeline {
                 self.rows.push_back(Row {
                     ordinal,
                     part: 0,
-                    block: Block::Note(crate::document::resolved_request(&request)),
+                    block: crate::user_message::resolved_answers(&request)
+                        .map(Block::Answered)
+                        .unwrap_or_else(|| {
+                            Block::Note(crate::document::resolved_request(&request))
+                        }),
                 });
             }
             ItemKind::Reasoning { text, streaming } => {

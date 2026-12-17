@@ -122,11 +122,12 @@ pub(crate) fn resolved_request(request: &arco_proto::InteractionRequest) -> Stri
                 RequestBody::Permission { options } => options
                     .iter()
                     .find(|option| &option.id == option_id)
-                    .map(|option| option.label.as_str()),
+                    .map(|option| crate::chat::permission::label(&option.label)),
                 RequestBody::Questions { .. } => None,
             };
             t("request.chosen").replace("{label}", label.unwrap_or(option_id.as_str()))
         }
     };
-    format!("{} · {outcome}", request.title)
+    let title = crate::chat::permission::title(&request.title);
+    format!("{title} · {outcome}")
 }

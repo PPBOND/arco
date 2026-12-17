@@ -1,4 +1,5 @@
 mod history;
+mod relay;
 mod transport;
 
 use super::*;
@@ -161,6 +162,15 @@ struct ChannelDriver {
 
 impl ChannelDriver {
     fn new() -> Self {
+        Self::transport(false)
+    }
+
+    /// A client whose transport is a relay circuit to a paired computer.
+    fn relay() -> Self {
+        Self::transport(true)
+    }
+
+    fn transport(relay: bool) -> Self {
         let (commands, mut command_rx) = queue::unbounded_channel();
         let (outgoing, requests) = queue::unbounded_channel();
         let (replies, incoming) = queue::unbounded_channel();
@@ -171,12 +181,9 @@ impl ChannelDriver {
             waker: Waker::new(|| {}),
         };
         let task = tokio::spawn(async move {
-            let mut client = Client {
-                socket: Socket::Channel { incoming, outgoing },
-                mailbox: &mailbox,
-                next: 0,
-                desired: Default::default(),
-            };
+            let mut client = Client::new(Socket::Channel { incoming, outgoing }, &mailbox);
+            client.relay =
+                relay.then(|| Box::new(super::relay_guards::Relay::new("device-1".to_owned())));
             client.serve(&mut command_rx).await
         });
         Self {

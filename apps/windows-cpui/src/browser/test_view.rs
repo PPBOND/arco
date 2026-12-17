@@ -33,6 +33,13 @@ pub(super) fn pump(mut ready: impl FnMut() -> bool) {
 }
 
 pub(super) fn with_view(test: impl FnOnce(wry::WebView, Arc<AtomicU64>)) {
+    with_configured_view(|builder| builder, test);
+}
+
+pub(super) fn with_configured_view(
+    configure: impl for<'a> FnOnce(wry::WebViewBuilder<'a>) -> wry::WebViewBuilder<'a>,
+    test: impl FnOnce(wry::WebView, Arc<AtomicU64>),
+) {
     // SAFETY: this test thread owns the hidden window until the view drops.
     let hwnd = unsafe {
         CreateWindowExW(
@@ -61,7 +68,7 @@ pub(super) fn with_view(test: impl FnOnce(wry::WebView, Arc<AtomicU64>)) {
     let ready = loaded.clone();
     let epoch = Arc::new(AtomicU64::new(0));
     let nav = epoch.clone();
-    let view = wry::WebViewBuilder::new_with_web_context(&mut context)
+    let view = configure(wry::WebViewBuilder::new_with_web_context(&mut context))
         .with_html("<title>Fixture</title><p>test</p>")
         .with_navigation_handler(move |_| {
             nav.fetch_add(1, Ordering::Release);

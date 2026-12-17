@@ -266,7 +266,7 @@ impl Budget {
 struct Entry {
     id: String,
     state: State,
-    expires: Instant,
+    expires: Option<Instant>,
     timeline_bytes: usize,
     metadata_bytes: usize,
     items: usize,
@@ -296,7 +296,7 @@ impl Entry {
 #[derive(Clone, Copy)]
 struct Limits {
     count: usize,
-    ttl: Duration,
+    ttl: Option<Duration>,
     items: usize,
     rows: usize,
     bytes: usize,
@@ -308,7 +308,7 @@ impl Default for Limits {
             // Let short conversations share the same aggregate budget. A
             // rotation through five threads should not miss on every switch.
             count: 8,
-            ttl: Duration::from_secs(30),
+            ttl: Some(Duration::from_secs(30)),
             items: 600,
             rows: 4096,
             bytes: 8 * 1024 * 1024,
@@ -323,6 +323,12 @@ pub(crate) struct Cache {
 }
 
 impl Cache {
+    /// Remote rows remain subscribed within the existing LRU and aggregate memory budgets.
+    /// Disconnect and host changes still invalidate the replica.
+    pub(crate) fn set_remote(&mut self, remote: bool) {
+        self.limits.ttl = if remote { None } else { Limits::default().ttl };
+    }
+
     pub(crate) fn compact(
         &self,
         state: &mut State,
@@ -368,7 +374,7 @@ impl Cache {
         self.entries.push_back(Entry {
             id,
             state,
-            expires: now + self.limits.ttl,
+            expires: self.limits.ttl.map(|ttl| now + ttl),
             timeline_bytes,
             metadata_bytes,
             items,
@@ -397,13 +403,13 @@ impl Cache {
     }
 
     pub(crate) fn next_expiry(&self) -> Option<Instant> {
-        self.entries.iter().map(|entry| entry.expires).min()
+        self.entries.iter().filter_map(|entry| entry.expires).min()
     }
 
     pub(crate) fn expire(&mut self, now: Instant) -> Vec<String> {
         let mut evicted = Vec::new();
         self.entries.retain(|entry| {
-            if now >= entry.expires {
+            if entry.expires.is_some_and(|at| now >= at) {
                 evicted.push(entry.id.clone());
                 false
             } else {

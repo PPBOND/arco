@@ -1,4 +1,5 @@
 use super::*;
+use crate::instance::ScopedKey;
 
 impl Conversation {
     pub(super) fn child_history_view(&mut self, ui: &mut Ui<'_>, action: &mut DrawerAction) {
@@ -7,7 +8,7 @@ impl Conversation {
         }
         let group = self.child.id.clone();
         let epoch = self.child.epoch;
-        ui.global_key(("child-timeline", epoch, group.as_str()), |ui| {
+        ui.scoped_key(("child-timeline", epoch, group.as_str()), |ui| {
             let list = self.render_child_rows(ui, &group, action);
             action.older |= self.child.scroll_history(ui, &list, self.product.connected);
         });

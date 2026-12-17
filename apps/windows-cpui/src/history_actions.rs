@@ -112,6 +112,12 @@ impl Index {
         self.set_prepared(item, &[]);
     }
 
+    /// User messages newer than `after`, oldest first, with their original content.
+    pub(crate) fn users_after(&self, after: Option<u64>) -> impl Iterator<Item = &Item> + '_ {
+        let start = after.map_or(0, |after| after.saturating_add(1));
+        self.users.range(start..).map(|(_, item)| item)
+    }
+
     pub(crate) fn set_prepared(&mut self, item: &Item, blocks: &[crate::document::PreparedBlock]) {
         self.update_work(item);
         match &item.kind {

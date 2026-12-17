@@ -121,7 +121,8 @@ impl Conversation {
         }
         for thread in actions.notification_clicks {
             shell::Shell::show(app);
-            if thread != "arco" {
+            if thread != "arco" && !self.open_computer_alert(&thread) {
+                self.return_local();
                 self.product.settings_page = None;
                 self.open(thread);
             }
@@ -221,11 +222,16 @@ impl App for Conversation {
         #[cfg(windows)]
         self.product.notices.focus(shell::focused());
         self.pump_backend();
+        // A preview page's requests wake the app; they are read even while the pane is hidden.
+        #[cfg(windows)]
+        self.serve_previews();
         self.expire_sessions();
         self.poll_history(app.waker());
         self.poll_drafts(app.waker());
         #[cfg(windows)]
         self.poll_ssh();
+        #[cfg(windows)]
+        self.update_computers(app.waker());
         self.sync_notices();
         self.update_window_settings(app);
         #[cfg(windows)]
@@ -307,6 +313,12 @@ impl App for Conversation {
             return;
         }
         self.restore_last_thread();
+        // A paired computer shown in the window renders in place of the local view.
+        #[cfg(windows)]
+        if self.show_computer(ui) {
+            self.draft_timer(ui);
+            return;
+        }
         self.render(ui);
         self.draft_timer(ui);
         self.trace_startup_frame();

@@ -1,3 +1,4 @@
+use crate::instance::ScopedKey;
 use crate::{Conversation, assets};
 use cpui::{Response, SelectionRange, Ui};
 use serde::{Deserialize, Serialize};
@@ -173,7 +174,7 @@ impl Conversation {
     ) -> (Option<crate::history_actions::Action>, bool) {
         let mut action = None;
         let mut holding = false;
-        ui.global_key("answer-selection-actions", |ui| {
+        ui.scoped_key("answer-selection-actions", |ui| {
             ui.popover(trigger)
                 .open(&mut state.open)
                 .at(state.anchor.0, state.anchor.1)
@@ -227,7 +228,7 @@ impl Conversation {
             .fields
             .remove("reply:text")
             .unwrap_or_default();
-        let (action, bounds) = ui.global_key("reply-selection", |ui| {
+        let (action, bounds) = ui.scoped_key("reply-selection", |ui| {
             crate::review::card(ui, anchor, |ui| {
                 let icon =
                     assets::icon_color_at(ui, "quote", false, ui.theme().muted_foreground, 14.);

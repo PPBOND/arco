@@ -144,15 +144,10 @@ impl Capture {
         self.indented = self.code.is_none();
     }
     pub(super) fn end_code(&mut self, text: &str, range: &Range<usize>) {
-        let Some(code) = &self.code else {
-            return;
-        };
-        let end = range.end.min(text.len());
-        let body = text[code.start.min(end)..end].trim_end_matches(['\n', '\r']);
-        if let Some((_, last)) = body.rsplit_once('\n')
-            && super::container_fence(last).is_some_and(|(kind, count, empty)| {
-                empty && kind == code.fence.0 && count >= code.fence.1
-            })
+        if self
+            .code
+            .as_ref()
+            .is_some_and(|code| super::fence_closed(text, &(code.start..range.end)))
         {
             self.code = None;
         }

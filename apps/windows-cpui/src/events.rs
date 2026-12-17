@@ -219,11 +219,33 @@ impl Conversation {
                 if let Some(crate::application::Pending::SideQuestion { chat, entry }) =
                     self.product.pending.remove(&id)
                 {
+                    let message = self.side_chat_failure(&code, message);
                     self.side_reply(chat, entry, Err((code, message)));
+                }
+            }
+            #[cfg(windows)]
+            Update::Computer(failure) => {
+                if let Some(guest) = self.guest.as_deref_mut() {
+                    guest.failure = Some(failure);
                 }
             }
             _ => {}
         }
+    }
+
+    /// A paired computer that predates side chat for paired devices refuses it as a local-only
+    /// request. Say what to do instead of naming the refused authentication.
+    fn side_chat_failure(&self, code: &str, message: String) -> String {
+        #[cfg(windows)]
+        if self.guest.is_some() && code == "unauthorized" {
+            return if assets::language(&self.product.prefs).starts_with("zh") {
+                "请先将那台电脑上的 Arco 更新到最新版本，再使用侧聊。".into()
+            } else {
+                "Update Arco on that computer to use side chat from here.".into()
+            };
+        }
+        let _ = code;
+        message
     }
 
     fn apply_deltas(&mut self, mut run: crate::backend::Deltas) {
@@ -275,16 +297,42 @@ impl Conversation {
     }
 
     fn connected(&mut self, info: arco_proto::rpc::AppInfo) {
-        self.recent.clear();
+        // A circuit that dropped and came back reaches the same core. Its session replicas were
+        // marked dirty on the way down, so each shows its last content at once and reopens in
+        // the background, as a hot switch does. Another core or version starts empty.
+        let same_host = self
+            .product
+            .host
+            .app_info
+            .as_ref()
+            .is_some_and(|previous| same_core(previous, &info));
+        if same_host {
+            self.recent
+                .mark_all_dirty(hot_sessions::DirtyReason::Disconnected);
+        } else {
+            self.recent.clear();
+        }
+        let remote = info.remote_client;
+        #[cfg(windows)]
+        let remote = remote || crate::remote_project::link::target().is_some();
+        self.recent.set_remote(remote);
         self.product.pref_store.reset_transport();
         self.product.tools.raw.loading = false;
         self.product.tools.raw.dirty = true;
         self.product.notices.reset_transport();
         self.product.connected = true;
         self.product.host.app_info = Some(info);
+        #[cfg(windows)]
+        if let Some(guest) = self.guest.as_deref_mut() {
+            guest.connected();
+        }
         self.status.clear();
         self.catalog_pending = false;
-        self.product.ready = false;
+        // The same core keeps the view usable while its state is read again. `prefs.get` below
+        // starts a read that holds back local preference writes until the host's values arrive.
+        if !same_host {
+            self.product.ready = false;
+        }
         self.product.new_options = Default::default();
         self.initialize();
         self.fetch(
@@ -302,6 +350,8 @@ impl Conversation {
         self.recent.clear();
         self.snapshot_ready = false;
         self.product.connected = false;
+        // Sends still held for their draft write never reached the backend.
+        self.settle_deferred_sends();
         self.reset_mcp_transport();
         self.side_link_lost();
         self.fail_open(&message);
@@ -335,6 +385,7 @@ impl Conversation {
         self.snapshot_ready = false;
         self.product.pref_store.reset_transport();
         self.product.connected = false;
+        self.settle_deferred_sends();
         self.reset_mcp_transport();
         self.side_link_lost();
         self.fail_open(&message);
@@ -377,4 +428,13 @@ impl Conversation {
             self.refresh();
         }
     }
+}
+
+/// Whether two hellos come from the same core, so thread IDs and item formats carry over.
+fn same_core(previous: &arco_proto::rpc::AppInfo, next: &arco_proto::rpc::AppInfo) -> bool {
+    previous.version == next.version
+        && previous.protocol_version == next.protocol_version
+        && previous.platform == next.platform
+        && previous.hostname == next.hostname
+        && previous.data_dir == next.data_dir
 }

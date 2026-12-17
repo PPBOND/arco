@@ -58,6 +58,456 @@ fn accepted_send_leaves_history_and_follows_the_next_reply() {
     }
 }
 
+fn send_marker(bench: &mut Bench, text: &str) -> (String, u64) {
+    let app = bench.conversation();
+    let thread = app.selected.clone();
+    app.drafts.insert(thread.clone(), text.into());
+    app.send_draft();
+    assert!(app.product.pending_sends.contains(&thread));
+    (thread, app.product.next)
+}
+
+/// Accessibility nodes outside the composer that show `text`. The composer keeps the draft
+/// until the receipt, so it is left out.
+fn shown_outside_composer(bench: &Bench, text: &str) -> usize {
+    use cpui::accesskit::Role;
+    bench
+        .ctx
+        .accessibility()
+        .nodes
+        .iter()
+        .filter(|(_, node)| {
+            node.role() != Role::MultilineTextInput
+                && (node.label().is_some_and(|label| label.contains(text))
+                    || node.value().is_some_and(|value| value.contains(text)))
+        })
+        .count()
+}
+
+fn user_item(ordinal: u64, text: &str) -> Item {
+    item(
+        ordinal,
+        100,
+        ItemKind::UserMessage {
+            content: vec![ContentBlock::Text { text: text.into() }],
+        },
+    )
+}
+
+/// The first frame after Enter shows the message. The agent's copy takes its place in one frame
+/// without the arrival fade, also when the receipt arrives before the same draw.
+#[test]
+fn a_sent_message_shows_at_once_until_the_agent_copy_replaces_it() {
+    for receipt_with_copy in [false, true] {
+        let mut bench = Bench::new(loaded(&conversation_items(40, "original-tail")), false);
+        bench.settle(20, None);
+        let (thread, request) = send_marker(&mut bench, "outgoing-marker");
+        bench.frame();
+        assert!(bench.label_visible("Sending…"));
+        assert_eq!(shown_outside_composer(&bench, "outgoing-marker"), 1);
+        // The timeline sticks to its end, so the note sits below the bubble, where a short
+        // view still shows it.
+        let bounds = |text: &str| {
+            use cpui::accesskit::Role;
+            bench
+                .ctx
+                .accessibility()
+                .nodes
+                .iter()
+                .find(|(_, node)| {
+                    node.role() != Role::MultilineTextInput
+                        && (node.label().is_some_and(|label| label.contains(text))
+                            || node.value().is_some_and(|value| value.contains(text)))
+                })
+                .and_then(|(_, node)| node.bounds())
+                .unwrap()
+        };
+        let (note, bubble) = (bounds("Sending…"), bounds("outgoing-marker"));
+        assert!(note.y0 >= bubble.y1 - 1., "{note:?} {bubble:?}");
+        let app = bench.conversation();
+        assert_eq!(app.drafts[&thread], "outgoing-marker");
+        let copy = user_item(40, "outgoing-marker");
+        app.event(app.seq + 1, ThreadEvent::ItemAdded { item: copy });
+        if receipt_with_copy {
+            app.receive_reply(request, json!({}));
+        }
+        bench.frame();
+        assert!(!bench.label_visible("Sending…"));
+        assert_eq!(shown_outside_composer(&bench, "outgoing-marker"), 1);
+        assert!(!bench.conversation().arrivals.fading(40));
+        if !receipt_with_copy {
+            bench.conversation().receive_reply(request, json!({}));
+        }
+        bench.settle(10, None);
+        // The composer writes an empty draft back on the next frame.
+        let drafts = &bench.conversation().drafts;
+        assert!(drafts.get(&thread).is_none_or(String::is_empty));
+        assert_eq!(shown_outside_composer(&bench, "outgoing-marker"), 1);
+    }
+}
+
+#[test]
+fn a_message_from_another_sender_leaves_the_outgoing_message() {
+    let mut bench = Bench::new(loaded(&conversation_items(40, "original-tail")), false);
+    bench.settle(20, None);
+    send_marker(&mut bench, "outgoing-marker");
+    bench.frame();
+    let app = bench.conversation();
+    let other = user_item(40, "from-the-browser");
+    app.event(app.seq + 1, ThreadEvent::ItemAdded { item: other });
+    bench.frame();
+    assert!(bench.label_visible("Sending…"));
+    assert!(bench.conversation().arrivals.fading(40));
+    let app = bench.conversation();
+    let copy = user_item(41, "outgoing-marker");
+    app.event(app.seq + 1, ThreadEvent::ItemAdded { item: copy });
+    bench.frame();
+    assert!(!bench.label_visible("Sending…"));
+    assert_eq!(shown_outside_composer(&bench, "outgoing-marker"), 1);
+}
+
+#[test]
+fn a_receipt_before_the_agent_copy_removes_the_outgoing_message() {
+    let mut bench = Bench::new(loaded(&conversation_items(40, "original-tail")), false);
+    bench.settle(20, None);
+    let (_, request) = send_marker(&mut bench, "outgoing-marker");
+    bench.frame();
+    bench.conversation().receive_reply(request, json!({}));
+    bench.frame();
+    assert!(!bench.label_visible("Sending…"));
+    assert_eq!(shown_outside_composer(&bench, "outgoing-marker"), 0);
+    let app = bench.conversation();
+    let copy = user_item(40, "outgoing-marker");
+    app.event(app.seq + 1, ThreadEvent::ItemAdded { item: copy });
+    bench.settle(10, None);
+    assert_eq!(shown_outside_composer(&bench, "outgoing-marker"), 1);
+}
+
+#[test]
+fn a_failed_send_drops_its_timeline_copy_and_keeps_the_draft() {
+    let mut bench = Bench::new(loaded(&conversation_items(40, "original-tail")), false);
+    bench.settle(20, None);
+    let (thread, request) = send_marker(&mut bench, "outgoing-marker");
+    bench.frame();
+    assert!(bench.label_visible("Sending…"));
+    bench.conversation().reject_reply(
+        request,
+        "not_sent".into(),
+        "The connection closed before this message was sent.".into(),
+    );
+    bench.frame();
+    assert!(!bench.label_visible("Sending…"));
+    assert_eq!(shown_outside_composer(&bench, "outgoing-marker"), 0);
+    let app = bench.conversation();
+    assert_eq!(app.drafts[&thread], "outgoing-marker");
+    assert!(app.product.composer.outgoing.is_empty());
+}
+
+/// An empty conversation shows its first message in place of the empty state, and the
+/// composer stays where it was.
+#[test]
+fn the_first_message_of_an_empty_conversation_replaces_its_empty_state() {
+    use cpui::accesskit::Role;
+    let mut bench = Bench::new(loaded(&[]), false);
+    bench.settle(20, None);
+    let empty = assets::t("thread.empty");
+    assert!(bench.label_visible(empty));
+    let composer = |bench: &Bench| {
+        bench
+            .ctx
+            .accessibility()
+            .nodes
+            .iter()
+            .find(|(_, node)| node.role() == Role::MultilineTextInput)
+            .and_then(|(_, node)| node.bounds())
+            .unwrap()
+    };
+    let before = composer(&bench);
+    let (_, request) = send_marker(&mut bench, "outgoing-marker");
+    bench.frame();
+    assert!(bench.label_visible("Sending…"));
+    assert!(!bench.label_visible(empty));
+    assert_eq!(shown_outside_composer(&bench, "outgoing-marker"), 1);
+    assert_eq!(composer(&bench), before);
+    bench
+        .conversation()
+        .reject_reply(request, "not_sent".into(), "unavailable".into());
+    bench.settle(10, None);
+    assert!(bench.label_visible(empty));
+}
+
+/// During a turn the core may queue a message, so the queue shows it rather than the timeline.
+#[test]
+fn a_message_sent_during_a_turn_shows_only_in_the_queue() {
+    let mut bench = Bench::new(loaded(&conversation_items(40, "original-tail")), false);
+    bench.conversation().product.thread.as_mut().unwrap().status =
+        arco_proto::ThreadStatus::Running;
+    bench.settle(20, None);
+    send_marker(&mut bench, "queued-marker");
+    bench.frame();
+    assert!(!bench.label_visible("Sending…"));
+    assert!(bench.conversation().product.composer.outgoing.is_empty());
+    let app = bench.conversation();
+    let messages = vec![arco_proto::QueuedMessage {
+        id: "q:1".into(),
+        content: vec![ContentBlock::Text {
+            text: "queued-marker".into(),
+        }],
+    }];
+    app.event(app.seq + 1, ThreadEvent::Queue { messages });
+    bench.frame();
+    assert!(!bench.label_visible("Sending…"));
+    assert_eq!(shown_outside_composer(&bench, "queued-marker"), 1);
+}
+
+/// Another client can start a turn first, so the core queues a message sent while the
+/// conversation looked idle. The queue then shows it instead of the timeline.
+#[test]
+fn a_message_the_core_queues_after_enter_moves_to_the_queue() {
+    let mut bench = Bench::new(loaded(&conversation_items(40, "original-tail")), false);
+    bench.settle(20, None);
+    let (_, request) = send_marker(&mut bench, "queued-later");
+    bench.frame();
+    assert!(bench.label_visible("Sending…"));
+    let app = bench.conversation();
+    let messages = vec![arco_proto::QueuedMessage {
+        id: "q:1".into(),
+        content: vec![ContentBlock::Text {
+            text: "queued-later".into(),
+        }],
+    }];
+    app.event(app.seq + 1, ThreadEvent::Queue { messages });
+    bench.frame();
+    assert!(!bench.label_visible("Sending…"));
+    assert_eq!(shown_outside_composer(&bench, "queued-later"), 1);
+    bench.conversation().receive_reply(request, json!({}));
+    bench.settle(10, None);
+    assert!(!bench.label_visible("Sending…"));
+}
+
+/// A restored draft can send text, a file and more text as separate blocks; the agent's copy
+/// repeats them, and the outgoing message must not stay beside it.
+#[test]
+fn the_agent_copy_of_a_message_in_several_blocks_replaces_it() {
+    let mut bench = Bench::new(loaded(&conversation_items(40, "original-tail")), false);
+    bench.settle(20, None);
+    let blocks = vec![
+        ContentBlock::Text {
+            text: "first part".into(),
+        },
+        ContentBlock::File {
+            path: "src/a.rs".into(),
+            name: Some("a.rs".into()),
+        },
+        ContentBlock::Text {
+            text: "second part".into(),
+        },
+    ];
+    let app = bench.conversation();
+    let thread = app.selected.clone();
+    app.drafts
+        .insert(thread.clone(), "first partsecond part".into());
+    app.product
+        .composer
+        .attachments
+        .insert(thread.clone(), vec![blocks[1].clone()]);
+    app.product
+        .continuity
+        .recovered_blocks
+        .insert(thread.clone(), blocks.clone());
+    app.send_draft();
+    assert!(app.product.pending_sends.contains(&thread));
+    bench.frame();
+    assert!(bench.label_visible("Sending…"));
+    let app = bench.conversation();
+    let copy = item(40, 100, ItemKind::UserMessage { content: blocks });
+    app.event(app.seq + 1, ThreadEvent::ItemAdded { item: copy });
+    bench.frame();
+    assert!(!bench.label_visible("Sending…"));
+    assert!(!bench.conversation().arrivals.fading(40));
+}
+
+/// Codex leaves the file hint of a typed path out of its copy, which still replaces the message.
+#[test]
+fn the_agent_copy_without_file_hints_replaces_a_message_with_a_typed_path() {
+    let mut bench = Bench::new(loaded(&conversation_items(40, "original-tail")), false);
+    bench.settle(20, None);
+    let app = bench.conversation();
+    let thread = app.selected.clone();
+    app.product.composer.mentioned.insert(
+        thread.clone(),
+        std::collections::BTreeSet::from(["src/a.rs".to_owned()]),
+    );
+    let (_, request) = send_marker(&mut bench, "check @src/a.rs");
+    let app = bench.conversation();
+    let crate::application::Pending::Sent { params, .. } = &app.product.pending[&request] else {
+        panic!("a send");
+    };
+    assert_eq!(params["content"][1]["type"], "file");
+    bench.frame();
+    assert!(bench.label_visible("Sending…"));
+    let app = bench.conversation();
+    let copy = user_item(40, "check @src/a.rs");
+    app.event(app.seq + 1, ThreadEvent::ItemAdded { item: copy });
+    bench.frame();
+    assert!(!bench.label_visible("Sending…"));
+    assert!(!bench.conversation().arrivals.fading(40));
+}
+
+/// A message with only a file is not replaced by another sender's text.
+#[test]
+fn a_message_with_only_a_file_waits_for_its_own_copy() {
+    let mut bench = Bench::new(loaded(&conversation_items(40, "original-tail")), false);
+    bench.settle(20, None);
+    let file = ContentBlock::File {
+        path: "notes/plan.md".into(),
+        name: Some("plan.md".into()),
+    };
+    let app = bench.conversation();
+    let thread = app.selected.clone();
+    app.product
+        .composer
+        .attachments
+        .insert(thread.clone(), vec![file.clone()]);
+    app.send_draft();
+    assert!(app.product.pending_sends.contains(&thread));
+    bench.frame();
+    assert!(bench.label_visible("Sending… · 1 attachment"));
+    let app = bench.conversation();
+    let other = user_item(40, "from-the-browser");
+    app.event(app.seq + 1, ThreadEvent::ItemAdded { item: other });
+    bench.frame();
+    assert!(bench.label_visible("Sending… · 1 attachment"));
+    let app = bench.conversation();
+    let copy = item(
+        41,
+        100,
+        ItemKind::UserMessage {
+            content: vec![file],
+        },
+    );
+    app.event(app.seq + 1, ThreadEvent::ItemAdded { item: copy });
+    bench.frame();
+    assert!(!bench.label_visible("Sending…"));
+}
+
+/// A long paragraph without line breaks still leaves the note in view and the composer where
+/// it was, because the outgoing bubble stops at the folded height.
+#[test]
+fn a_long_paragraph_keeps_the_note_in_view_of_an_empty_conversation() {
+    use cpui::accesskit::Role;
+    let mut bench = Bench::new(loaded(&[]), false);
+    bench.settle(20, None);
+    let composer = |bench: &Bench| {
+        bench
+            .ctx
+            .accessibility()
+            .nodes
+            .iter()
+            .find(|(_, node)| node.role() == Role::MultilineTextInput)
+            .and_then(|(_, node)| node.bounds())
+            .unwrap()
+    };
+    // The composer grows with the draft, so measure it with the draft in place.
+    let paragraph = "words without a break ".repeat(180);
+    let app = bench.conversation();
+    let thread = app.selected.clone();
+    app.drafts.insert(thread, paragraph.clone());
+    bench.settle(20, None);
+    let before = composer(&bench);
+    let (_, request) = send_marker(&mut bench, &paragraph);
+    bench.frame();
+    assert!(bench.label_visible("Sending…"));
+    assert_eq!(composer(&bench), before);
+    // The note comes before the bubble, so it stays wholly above the composer.
+    let note = bench
+        .ctx
+        .accessibility()
+        .nodes
+        .iter()
+        .find(|(_, node)| {
+            node.label().is_some_and(|label| label.contains("Sending…"))
+                || node.value().is_some_and(|value| value.contains("Sending…"))
+        })
+        .and_then(|(_, node)| node.bounds())
+        .unwrap();
+    assert!(note.y1 <= before.y0, "{note:?} {before:?}");
+    bench
+        .conversation()
+        .reject_reply(request, "not_sent".into(), "unavailable".into());
+    bench.settle(10, None);
+}
+
+/// Typing in the composer and pressing Enter shows the message in the next frame.
+#[test]
+fn enter_in_the_composer_shows_the_message_in_the_next_frame() {
+    use cpui::{Key, accesskit::Role};
+    let app = loaded(&conversation_items(40, "original-tail"));
+    let thread = app.selected.clone();
+    let mut d = crate::test_driver::Driver::with_size(Page(app), WIDTH, HEIGHT);
+    for _ in 0..12 {
+        d.frame();
+    }
+    d.click(Role::MultilineTextInput, assets::t("native.messageLabel"));
+    d.type_text("typed-marker");
+    d.key(Key::Enter);
+    let sends = d
+        .app
+        .0
+        .product
+        .pending
+        .values()
+        .filter(|pending| matches!(pending, crate::application::Pending::Sent { .. }))
+        .count();
+    assert_eq!(sends, 1);
+    assert!(d.app.0.product.pending_sends.contains(&thread));
+    d.frame();
+    let shown = d.ctx.accessibility().nodes.iter().any(|(_, node)| {
+        (node.label().is_some_and(|label| label.contains("Sending…"))
+            || node.value().is_some_and(|value| value.contains("Sending…")))
+            && node
+                .bounds()
+                .is_some_and(|bounds| bounds.y1 > 48. && bounds.y0 < f64::from(HEIGHT))
+    });
+    assert!(shown);
+}
+
+/// One send at the end of a long conversation, as the window sees it: the `send_draft` call,
+/// then the frames after it, after the agent's copy arrives and after the receipt.
+#[test]
+#[ignore]
+fn perf_send_in_long_thread() {
+    let mut results = Vec::new();
+    for size in sizes() {
+        let mut bench = Bench::new(loaded(&conversation_items(size, "original-tail")), false);
+        bench.settle(30, None);
+        let mut send_draft_ms = Vec::new();
+        let (mut submit, mut echo, mut receipt) =
+            (Samples::default(), Samples::default(), Samples::default());
+        for run in 0..RUNS {
+            let text = format!("perf-send-{run}");
+            let started = Instant::now();
+            let (_, request) = send_marker(&mut bench, &text);
+            send_draft_ms.push(started.elapsed().as_secs_f64() * 1000.);
+            bench.settle(5, Some(&mut submit));
+            let app = bench.conversation();
+            let user = item(
+                (size + run) as u64,
+                10_000 + run,
+                ItemKind::UserMessage {
+                    content: vec![ContentBlock::Text { text }],
+                },
+            );
+            app.event(app.seq + 1, ThreadEvent::ItemAdded { item: user });
+            bench.settle(5, Some(&mut echo));
+            bench.conversation().receive_reply(request, json!({}));
+            bench.settle(5, Some(&mut receipt));
+        }
+        results.push(json!({"size":size,"send_draft_ms":stats(&send_draft_ms),"submit":report(&submit),"echo":report(&echo),"receipt":report(&receipt)}));
+    }
+    emit("send_in_long_thread", json!(results));
+}
+
 /// Opening a conversation from the sidebar, as the app does: its newest page of 50 items
 /// arrives, is prepared off the UI thread and applied, then the tail is laid out and drawn.
 /// Switching back to a conversation still in the hot cache restores it without a read.

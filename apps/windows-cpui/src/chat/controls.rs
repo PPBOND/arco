@@ -119,6 +119,11 @@ pub(super) fn switch_row(
         return None;
     };
     let mut enabled = option.current_value == on.value;
+    let label = if on.value == "true" {
+        option.name.as_str()
+    } else {
+        &on.name
+    };
     let icon = assets::icon_color_at(ui, icon, false, look.secondary, 16.);
     let mut changed = false;
     let (_, row) = ui
@@ -137,7 +142,7 @@ pub(super) fn switch_row(
                 .children(|ui| {
                     ui.image(&icon).size(16, 16);
                 });
-            ui.text(&on.name)
+            ui.text(label)
                 .text_size(13.)
                 .text_color(look.strong)
                 .w_fill()
@@ -145,7 +150,7 @@ pub(super) fn switch_row(
             changed = ui
                 .switch(&mut enabled, "")
                 .size(26, 16)
-                .aria_label(&on.name)
+                .aria_label(label)
                 .changed();
         });
     // The whole row toggles, as the rows above it choose; a click on the switch is its own.

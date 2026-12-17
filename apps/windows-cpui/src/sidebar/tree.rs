@@ -167,6 +167,16 @@ impl Conversation {
                             .truncate()
                             .tooltip(&target.path);
                     }
+                    // Every view of a paired computer names it where the local view says Arco.
+                    #[cfg(windows)]
+                    if let Some(name) = self.computer_name() {
+                        ui.text(name)
+                            .text_size(12.)
+                            .muted()
+                            .w_fill()
+                            .truncate()
+                            .tooltip(name);
+                    }
                     ui.spacer();
                 }
                 if assets::button(
@@ -232,6 +242,7 @@ impl Conversation {
     }
     fn sidebar_entries(&mut self, ui: &mut Ui<'_>, colors: RowColors) {
         let rows = std::mem::take(&mut self.product.sidebar.rows);
+        // The device list comes first. The rows below it are the shown device's own projects.
         #[cfg(windows)]
         let (folded, remote) = self
             .relay
@@ -241,7 +252,7 @@ impl Conversation {
             .unwrap_or_default();
         #[cfg(not(windows))]
         let (folded, remote) = (false, Vec::<(u64, ())>::new());
-        let first = remote.len() + usize::from(!remote.is_empty());
+        let first = remote.len();
         ui.list(first + if folded { 0 } else { rows.len() })
             .estimated_row_height(34)
             .fill()
@@ -254,13 +265,9 @@ impl Conversation {
             })
             .show(|ui, i| {
                 #[cfg(windows)]
-                if i < first {
+                if let Some(&(key, item)) = remote.get(i) {
                     let c = self.relay.computers.as_mut().unwrap();
-                    if let Some(&(key, item)) = remote.get(i) {
-                        ui.key(key, |ui| c.row(ui, item));
-                    } else {
-                        c.local_group(ui);
-                    }
+                    ui.key(key, |ui| c.row(ui, item));
                     return;
                 }
                 let i = i - first;

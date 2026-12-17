@@ -191,6 +191,10 @@ fn settle(driver: &mut Driver<Page>) {
 #[path = "project_picker_tests/composer.rs"]
 mod composer;
 use composer::*;
+#[path = "project_picker_tests/approvals.rs"]
+mod approvals;
+#[path = "project_picker_tests/questions.rs"]
+mod questions;
 #[path = "project_picker_tests/takeover.rs"]
 mod takeover;
 #[path = "project_picker_tests/usage.rs"]

@@ -36,6 +36,7 @@ mod conversation_layout_tests;
 mod conversation_open_tests;
 #[cfg(all(test, windows))]
 mod conversation_perf_tests;
+mod diagrams;
 mod document;
 mod document_table;
 mod document_view;
@@ -49,6 +50,7 @@ mod history_load;
 mod hot_sessions;
 mod image_viewer;
 mod inline_images;
+mod instance;
 mod math;
 #[cfg(windows)]
 mod native_updater;
@@ -149,6 +151,9 @@ enum ExitAction {
 struct Conversation {
     #[cfg(windows)]
     relay: relay::Panel,
+    /// Set when this view shows a paired computer inside the local window.
+    #[cfg(windows)]
+    guest: Option<Box<relay::Guest>>,
     panel_picker: bool,
     #[cfg(windows)]
     browser: Option<Box<browser::Browser>>,
@@ -158,6 +163,8 @@ struct Conversation {
     link_ui: web_links::LinkUi,
     #[cfg(windows)]
     remote_projects: Option<Box<remote_project::State>>,
+    #[cfg(windows)]
+    theme_import: Option<std::sync::mpsc::Receiver<Option<Result<serde_json::Value, String>>>>,
     theme_previews: settings::PreviewCache,
     codex_manager: codex_manager::Manager,
     quit_check: quit::Check,

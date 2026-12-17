@@ -14,6 +14,7 @@ pub(crate) struct ModelCatalog {
     pub(super) names: Vec<String>,
     pub(super) value: Option<String>,
     pub(super) current: Option<usize>,
+    pub(super) keep_qualifier: bool,
     pub(super) main: Vec<usize>,
     pub(super) more: Vec<usize>,
     pub(super) query: Option<String>,
@@ -41,7 +42,16 @@ impl ModelCatalog {
             self.names = option
                 .choices
                 .iter()
-                .map(|choice| choice.name.to_lowercase())
+                .map(|choice| {
+                    format!(
+                        "{}\n{}\n{}\n{}",
+                        choice.name,
+                        choice.value,
+                        choice.group.as_deref().unwrap_or_default(),
+                        choice.description.as_deref().unwrap_or_default()
+                    )
+                    .to_lowercase()
+                })
                 .collect();
         }
         self.value = Some(option.current_value.clone());
@@ -49,6 +59,15 @@ impl ModelCatalog {
             .choices
             .iter()
             .position(|choice| choice.value == option.current_value);
+        self.keep_qualifier = self.current.is_some_and(|at| {
+            let name = &option.choices[at].name;
+            let short = super::chip_model(name);
+            short != name
+                && option
+                    .choices
+                    .iter()
+                    .any(|other| other.name != *name && super::chip_model(&other.name) == short)
+        });
         (self.main, self.more) = split_models(option.choices.len(), self.current);
         self.query = None;
         self.focus = None;
@@ -225,7 +244,14 @@ impl ModelFocus {
 }
 fn model_note(ui: &mut Ui<'_>, list: &MoreModels<'_>, look: &PickerLook, lit: Option<usize>) {
     if let Some(note) = lit
-        .and_then(|at| list.option.choices[at].description.as_deref())
+        .map(|at| &list.option.choices[at])
+        .map(|choice| {
+            choice
+                .description
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&choice.value)
+        })
         .filter(|note| !note.is_empty())
     {
         ui.separator();

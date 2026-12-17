@@ -31,6 +31,8 @@ When the host shows **Connected**, choose **Add device**. The QR code and countd
 
 Keep the invitation private, including any clipboard copies. It expires after ten minutes. **Regenerate** immediately replaces the previous invitation. Leaving settings hides the code but does not revoke a copy already shared. Stop the relay to disable access.
 
+On Windows, each paired computer appears under **Devices** at the top of the sidebar. Select it and the window shows that computer with the full Arco interface: its projects and conversations, the native timeline, side chat, files and diffs, and the built-in browser. Select **This computer** to return. An opened computer stays connected in the background, so switching back is immediate and its approvals still mark it in the list. Its notifications appear on this PC. Theme, fonts, layout and terminals belong to this PC and look the same on every computer. Drafts of a computer's conversations stay on this PC. Use the menu beside a computer to disconnect it or revoke this device's access. Side chat from this PC needs a current Arco on the paired computer as well.
+
 Check the relay address on the receiving device before connecting. Within one minute, compare all five code groups there and in **Remote access** on the host. Allow access only if you initiated the request and every group matches. Otherwise deny it. Paired devices can reconnect without a new code or bringing the host window forward.
 
 ## Tailscale Serve

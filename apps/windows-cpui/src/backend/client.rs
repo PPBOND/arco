@@ -13,14 +13,14 @@ struct Request<'a> {
 }
 
 impl Command {
-    fn request(&self, id: u64) -> Request<'_> {
+    fn request(&self, id: u64, open_limit: u32) -> Request<'_> {
         use Cow::{Borrowed, Owned};
         let (method, params) = match self {
             Self::Catalog(params) | Self::More(params) => ("threads.list", Borrowed(params)),
             Self::Open(_, thread) => (
                 "threads.open",
                 Owned(json!({
-                   "threadId":thread,"limit":OPEN_PAGE_LIMIT,"deferTerminalOutput":true
+                   "threadId":thread,"limit":open_limit,"deferTerminalOutput":true
                 })),
             ),
             Self::Earlier(_, thread, before, seq) => (
@@ -32,7 +32,7 @@ impl Command {
             ),
             Self::Rpc(_, "threads.open", params) => {
                 let mut page = params.clone();
-                page["limit"] = json!(OPEN_PAGE_LIMIT);
+                page["limit"] = json!(open_limit);
                 ("threads.open", Owned(page))
             }
             Self::Rpc(_, method, params) => (*method, Borrowed(params)),
@@ -64,6 +64,11 @@ impl Command {
     }
 }
 
+/// `show_failure` translates these by prefix.
+pub(crate) const STALE_REQUEST: &str =
+    "This request is no longer waiting for an answer. Check the conversation for its state";
+pub(crate) const STALE_TURN: &str = "This turn has already ended";
+
 fn timeout_for(method: &str) -> Duration {
     let timeout = match method {
         "conversations.submit" | "conversations.preview" => 86400,
@@ -82,6 +87,9 @@ impl Client<'_> {
     pub(super) async fn close_unwanted(&mut self, thread: &str) -> Result<()> {
         if self.desired.contains(thread) {
             return Ok(());
+        }
+        if let Some(relay) = self.relay.as_mut() {
+            relay.forget(thread);
         }
         self.next += 1;
         self.socket
@@ -186,8 +194,16 @@ impl Client<'_> {
         commands: &mut queue::UnboundedReceiver<Command>,
     ) -> Result<()> {
         let mut pending = PendingRequests::new();
-        let mut deadlines = tokio::time::interval(Duration::from_secs(1));
         loop {
+            let next = pending
+                .values()
+                .map(|(_, at)| *at)
+                .chain(
+                    self.relay
+                        .iter()
+                        .flat_map(|relay| relay.ahead.values().map(|(_, at)| *at)),
+                )
+                .min();
             let result = tokio::select! {
                packet = self.receive() => match packet {
                    Ok(frame) => self.route_packet(frame, &mut pending).await,
@@ -197,7 +213,7 @@ impl Client<'_> {
                    Some(command) => self.send_command(command, &mut pending).await,
                    None => return Ok(()),
                },
-               _ = deadlines.tick() => {
+               _ = async { tokio::time::sleep_until(next.unwrap().into()).await }, if next.is_some() => {
                    self.expire_requests(&mut pending).await;
                    Ok(())
                }
@@ -217,15 +233,56 @@ impl Client<'_> {
         packet: Received,
         pending: &mut PendingRequests,
     ) -> Result<()> {
+        if let (Some(relay), Received::Event(event)) = (self.relay.as_mut(), &packet)
+            && let Some(thread) = relay.changed(event)
+        {
+            self.read_ahead(thread).await?;
+        }
         let Some(reply) = self.deliver(packet).await else {
             return Ok(());
         };
-        let Some((command, _)) = reply.id().and_then(|id| pending.remove(&id)) else {
+        let id = reply.id();
+        if let (Some(relay), Some(id)) = (self.relay.as_mut(), id) {
+            relay.received_control(id, &reply);
+        }
+        if let (Some(relay), Some(id)) = (self.relay.as_mut(), id)
+            && relay.ahead.contains_key(&id)
+        {
+            let actions = reply
+                .error()
+                .is_none()
+                .then(|| reply.result::<arco_proto::rpc::RelayActions>().ok())
+                .flatten();
+            if let Some(thread) = relay.read(id, actions) {
+                self.read_ahead(thread).await?;
+            }
+            return Ok(());
+        }
+        let Some((command, _)) = id.and_then(|id| pending.remove(&id)) else {
             if let Some(thread) = reply.opened_thread() {
                 self.close_unwanted(&thread).await?;
             }
             return Ok(());
         };
+        if let (Some(relay), Some(id)) = (self.relay.as_mut(), id) {
+            if relay.reads.remove(&id) {
+                return self.send_guarded(command, reply, pending).await;
+            }
+            if relay.optimistic.remove(&id)
+                && let Some(error) = reply.error()
+                && relay_guards::refused(&error)
+                && let Command::Rpc(_, _, params) = &command
+            {
+                // The known values went stale and the host acted on nothing. Read them once.
+                let thread = params["threadId"].clone();
+                return self.read_guard(thread, command, pending).await;
+            }
+            if let Some(thread) = open_target(&command)
+                && let Some(actions) = reply.relay_actions()
+            {
+                relay.opened(thread, actions);
+            }
+        }
         if let Some(thread) = open_target(&command)
             && let Err(error) = self.close_unwanted(thread).await
         {
@@ -262,7 +319,12 @@ impl Client<'_> {
             return self.subscriptions(ids).await;
         }
         let closing_side = command.supersede(pending);
-        if !closing_side && pending.len() >= 32 {
+        // Match the core's single extra slot for Stop and approval replies.
+        let control = matches!(
+            command,
+            Command::Rpc(_, "threads.interrupt" | "threads.respond", _)
+        );
+        if !closing_side && pending.len() >= 32 + usize::from(control) {
             if let Command::Rpc(id, "threads.sideChat", params) = &command
                 && params["requireExisting"] == false
             {
@@ -273,26 +335,161 @@ impl Client<'_> {
             }
             return Ok(());
         }
+        if let (Some(relay), Command::Rpc(_, method, params)) = (self.relay.as_mut(), &command)
+            && matches!(*method, "threads.respond" | "threads.interrupt")
+        {
+            let method: &'static str = *method;
+            let thread = params["threadId"].clone();
+            let Some(guarded) = relay.known(method, params) else {
+                return self.read_guard(thread, command, pending).await;
+            };
+            // Read ahead when the approval or turn appeared, so the action leaves at once.
+            self.next += 1;
+            let id = self.next;
+            relay.optimistic.insert(id);
+            let message = serde_json::to_string(&Request {
+                id,
+                method,
+                params: Cow::Owned(guarded),
+            })?;
+            pending.insert(id, (command, Instant::now() + timeout_for(method)));
+            return self.socket.send(Message::Text(message.into())).await;
+        }
+        let mut command = command;
+        if let (Some(relay), Command::Rpc(_, "remote.revokeDevice", params)) =
+            (&self.relay, &mut command)
+            && params["deviceId"].is_null()
+        {
+            // A paired computer's view revokes the device its circuit authenticated as.
+            params["deviceId"] = json!(relay.device);
+        }
         self.next += 1;
         let id = self.next;
-        let request = command.request(id);
+        let open_limit = if self.remote_history || self.relay.is_some() {
+            REMOTE_OPEN_PAGE_LIMIT
+        } else {
+            OPEN_PAGE_LIMIT
+        };
+        let request = command.request(id, open_limit);
         let method = request.method;
         crate::startup_trace::step(format_args!("send {method} id={id}"));
         let message = serde_json::to_string(&request)?;
+        if method == "app.presence"
+            && let Some(relay) = self.relay.as_mut()
+        {
+            relay.sent_control(id);
+        }
         if !closing_side {
             pending.insert(id, (command, Instant::now() + timeout_for(method)));
         }
         self.socket.send(Message::Text(message.into())).await
     }
 
-    async fn expire_requests(&self, pending: &mut PendingRequests) {
+    /// Reads a thread's guard values ahead of any action, after an approval arrived or a turn
+    /// started or ended. Its reply only updates the known values.
+    async fn read_ahead(&mut self, thread: String) -> Result<()> {
+        let Some(relay) = self.relay.as_mut() else {
+            return Ok(());
+        };
+        let Some(id) = relay.read_ahead(thread.clone(), self.next + 1) else {
+            return Ok(());
+        };
+        self.next = id;
+        relay.sent_control(id);
+        let message = serde_json::to_string(&Request {
+            id,
+            method: "threads.relayActions",
+            params: Cow::Owned(json!({ "threadId": thread })),
+        })?;
+        self.socket.send(Message::Text(message.into())).await
+    }
+
+    /// A relay host takes an answer or a Stop only with the session incarnation, and the action
+    /// or turn it currently waits on, so an answer meant for a replaced session never reaches the
+    /// new one. Without known values, read them right before sending. The command stays pending
+    /// meanwhile, so its timeout, a disconnect or the reply table's limit fail it as they would
+    /// fail the action.
+    async fn read_guard(
+        &mut self,
+        thread: Value,
+        command: Command,
+        pending: &mut PendingRequests,
+    ) -> Result<()> {
+        self.next += 1;
+        let id = self.next;
+        let message = serde_json::to_string(&Request {
+            id,
+            method: "threads.relayActions",
+            params: Cow::Owned(json!({ "threadId": thread })),
+        })?;
+        if let Some(relay) = self.relay.as_mut() {
+            relay.sent_control(id);
+            relay.reads.insert(id);
+        }
+        pending.insert(
+            id,
+            (
+                command,
+                Instant::now() + timeout_for("threads.relayActions"),
+            ),
+        );
+        self.socket.send(Message::Text(message.into())).await
+    }
+
+    async fn send_guarded(
+        &mut self,
+        command: Command,
+        reply: Reply,
+        pending: &mut PendingRequests,
+    ) -> Result<()> {
+        if let Some(error) = reply.error() {
+            self.reject(command, &error.code, &error.message).await;
+            return Ok(());
+        }
+        let Command::Rpc(request, method, params) = command else {
+            unreachable!("only approvals and Stop read relay guards");
+        };
+        let guarded = reply
+            .result::<arco_proto::rpc::RelayActions>()
+            .ok()
+            .and_then(|actions| relay_guards::guard(method, &params, actions));
+        let Some(guarded) = guarded else {
+            let message = if method == "threads.interrupt" {
+                STALE_TURN
+            } else {
+                STALE_REQUEST
+            };
+            let command = Command::Rpc(request, method, params);
+            self.reject(command, "stale_view", message).await;
+            return Ok(());
+        };
+        self.next += 1;
+        let id = self.next;
+        let message = serde_json::to_string(&Request {
+            id,
+            method,
+            params: Cow::Owned(guarded),
+        })?;
+        let command = Command::Rpc(request, method, params);
+        pending.insert(id, (command, Instant::now() + timeout_for(method)));
+        self.socket.send(Message::Text(message.into())).await
+    }
+
+    async fn expire_requests(&mut self, pending: &mut PendingRequests) {
         let now = Instant::now();
         let expired: Vec<_> = pending
             .iter()
             .filter(|(_, (_, deadline))| *deadline <= now)
             .map(|(&id, _)| id)
             .collect();
+        if let Some(relay) = self.relay.as_mut() {
+            relay.expire(now);
+        }
         for id in expired {
+            if let Some(relay) = self.relay.as_mut() {
+                relay.reads.remove(&id);
+                relay.optimistic.remove(&id);
+            }
             if let Some((command, _)) = pending.remove(&id) {
                 self.reject(
                     command,

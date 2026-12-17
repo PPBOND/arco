@@ -70,6 +70,9 @@ pub enum Pending {
         params: Value,
         generation: u64,
     },
+    /// A chunk of a file an HTML preview's page asked for, by its request in the browser.
+    #[cfg(windows)]
+    Asset(u64),
 }
 
 pub enum WorkspaceRequest {
@@ -127,6 +130,7 @@ pub enum SettingsRequest {
 }
 
 pub enum SuggestionsRequest {
+    Preload(preload::Request),
     Models(u64),
     ConversationPage(String, u64),
     LoadTargets(u64),
@@ -177,6 +181,8 @@ pub enum ToolLoad {
 
 #[derive(Default)]
 pub struct AnswerDraft {
+    pub expanded: bool,
+    pub page: usize,
     pub selected: BTreeMap<String, Vec<String>>,
     pub free: HashMap<String, String>,
 }
@@ -185,8 +191,11 @@ pub struct AnswerDraft {
 #[path = "option_refresh_tests.rs"]
 mod option_refresh_tests;
 
+mod preload;
 mod state;
+pub(crate) use state::StopRequest;
 pub struct Product {
+    pub(crate) preload: preload::Preload,
     pub(crate) composer: state::Composer,
     pub(crate) continuity: state::Continuity,
     pub(crate) finder: state::MessageFinder,
@@ -266,6 +275,7 @@ impl Default for Product {
             agent: String::new(),
             cwd: String::new(),
             new_options: Default::default(),
+            preload: Default::default(),
             new_thread_open: false,
             option_edits: HashMap::new(),
             usage_view: Default::default(),

@@ -18,6 +18,16 @@ pub(super) fn icon(ui: &mut Ui<'_>, name: &str, size: f32, color: Color) {
     ui.image(&glyph).size(size, size);
 }
 
+/// The empty title row above content without a header of its own, clear of the caption buttons.
+pub(super) fn title_bar(ui: &mut Ui<'_>) {
+    ui.row()
+        .w_fill()
+        .h(48)
+        .pr(crate::chrome::CAPTION_WIDTH)
+        .drag_window()
+        .children(|_| {});
+}
+
 pub(super) fn tile(ui: &mut Ui<'_>, name: &str, color: Color) {
     ui.row()
         .w(40)
@@ -31,16 +41,6 @@ pub(super) fn tile(ui: &mut Ui<'_>, name: &str, color: Color) {
         });
 }
 
-pub(super) fn action(ui: &mut Ui<'_>, name: &str, label: &str) -> bool {
-    let glyph = assets::icon_color_at(ui, name, false, ui.theme().muted_foreground, 16.);
-    ui.button(label)
-        .icon(&glyph)
-        .icon_size(16.)
-        .ghost()
-        .small()
-        .clicked()
-}
-
 pub(super) fn more(ui: &mut Ui<'_>) -> cpui::Response {
     let glyph = assets::icon(ui, "ellipsis", false);
     let label = tr("更多操作", "More actions");
@@ -52,54 +52,6 @@ pub(super) fn more(ui: &mut Ui<'_>) -> cpui::Response {
         .small()
         .tooltip(label)
         .response()
-}
-
-pub(super) fn nav_row(ui: &mut Ui<'_>, name: &str, title: &str, selected: bool) -> bool {
-    let theme = ui.theme();
-    ui.action_row(title, None, |ui, response| {
-        let bg = if selected {
-            theme.surface
-        } else if response.hovered() {
-            token("sidebarRowHover")
-        } else {
-            theme.surface.alpha(0.)
-        };
-        let color = if name == "folder" || name == "folder-open" || selected {
-            token("info")
-        } else {
-            theme.muted_foreground
-        };
-        ui.row()
-            .w_fill()
-            .h(34)
-            .px(10)
-            .gap(9)
-            .rounded(8)
-            .items_center()
-            .bg(bg)
-            .children(|ui| {
-                icon(ui, name, 16., color);
-                ui.text(title)
-                    .text_size(13.)
-                    .w_fill()
-                    .truncate()
-                    .tooltip(title);
-                if selected {
-                    ui.row().w(6).h(6).rounded(3).bg(color).children(|_| {});
-                }
-            });
-    })
-    .clicked()
-}
-
-pub(super) fn section(ui: &mut Ui<'_>, title: &str) {
-    ui.row().w_fill().px(10).pt(10).pb(4).children(|ui| {
-        ui.text(title)
-            .text_size(12.)
-            .font_medium()
-            .muted()
-            .truncate();
-    });
 }
 
 pub(super) fn failure(error: arco_mobile::Failure) -> &'static str {

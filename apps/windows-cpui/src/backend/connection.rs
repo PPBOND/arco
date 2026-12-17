@@ -1,14 +1,22 @@
 use super::*;
 
 pub(super) async fn run(
+    target: Target,
     mut commands: queue::UnboundedReceiver<Command>,
     mailbox: &Mailbox,
     mut stopping: oneshot::Receiver<()>,
     visible: bool,
 ) -> Result<()> {
+    match target {
+        Target::Local => {}
+        #[cfg(windows)]
+        Target::Computer(computer) => {
+            return run_computer(&computer, &mut commands, mailbox, &mut stopping).await;
+        }
+    }
     #[cfg(windows)]
     if let Some(target) = crate::remote_project::link::target() {
-        return run_ssh(target, &mut commands, mailbox, &mut stopping, visible).await;
+        return run_ssh(target, &mut commands, mailbox, &mut stopping).await;
     }
     let trace = std::env::var_os("CPUI_TRACE").is_some();
     let core_started = Instant::now();
@@ -67,19 +75,13 @@ async fn run_ssh(
     commands: &mut queue::UnboundedReceiver<Command>,
     mailbox: &Mailbox,
     stopping: &mut oneshot::Receiver<()>,
-    visible: bool,
 ) -> Result<()> {
     use crate::remote_project::link::Link;
     let (link, session) = tokio::select! {
         r=Link::connect(target)=>r?,
         _=&mut *stopping=>return Ok(()),
     };
-    let mut client = Client {
-        socket: Socket::Ssh(Box::new(link)),
-        mailbox,
-        next: 0,
-        desired: Default::default(),
-    };
+    let mut client = Client::new(Socket::Ssh(Box::new(link)), mailbox);
     let work = async {
         let info = client
             .call(
@@ -87,9 +89,8 @@ async fn run_ssh(
                 json!({"clientName":"Arco SSH","protocolVersion":1,"session":session}),
             )
             .await?;
-        client
-            .call("app.presence", json!({"visible":visible}))
-            .await?;
+        // Connected publishes the current presence; do not wait for another SSH round trip.
+        client.remote_history = true;
         mailbox.post(Update::Connected(info.result()?)).await;
         client.serve(commands).await
     };
@@ -98,6 +99,104 @@ async fn run_ssh(
         link.close().await
     }
     result
+}
+
+/// Serves a paired computer over the relay with the same requests as the local core. A dropped
+/// circuit reconnects with jittered backoff and the view keeps its last snapshot. A failed identity
+/// check, a missing card or an incompatible host stops until the user reconnects.
+#[cfg(windows)]
+async fn run_computer(
+    computer: &crate::relay::Computer,
+    commands: &mut queue::UnboundedReceiver<Command>,
+    mailbox: &Mailbox,
+    stopping: &mut oneshot::Receiver<()>,
+) -> Result<()> {
+    use arco_mobile::Failure;
+    let mut failures = 0u32;
+    loop {
+        computer.latency.clear();
+        let setup = tokio::select! {
+            result = open_computer(computer, mailbox) => result,
+            _ = &mut *stopping => return Ok(()),
+        };
+        let failure = match setup {
+            Ok(mut client) => {
+                failures = 0;
+                let served = tokio::select! {
+                    result = client.serve(commands) => result,
+                    _ = &mut *stopping => return Ok(()),
+                };
+                let Err(error) = served else {
+                    return Ok(());
+                };
+                computer.latency.clear();
+                mailbox
+                    .post(Update::Disconnected(format!("{error:#}")))
+                    .await;
+                Failure::TransportClosed
+            }
+            Err(failure) => failure,
+        };
+        mailbox.post(Update::Computer(failure)).await;
+        if matches!(
+            failure,
+            Failure::UntrustedKey | Failure::Locked | Failure::UnsupportedVersion
+        ) {
+            bail!("The paired computer cannot be used: {failure:?}");
+        }
+        while let Ok(command) = commands.try_recv() {
+            reject(
+                mailbox,
+                command,
+                "delivery_unknown",
+                "Connection lost; check the original receipt before sending again",
+            )
+            .await;
+        }
+        // 0.5 s doubling to 16 s, plus up to half again so hosts are not dialed in step.
+        let base = 500u64 << failures.min(5);
+        failures = failures.saturating_add(1);
+        let delay = base + (uuid::Uuid::new_v4().as_u128() as u64) % (base / 2 + 1);
+        tokio::select! {
+            _ = tokio::time::sleep(std::time::Duration::from_millis(delay)) => {}
+            _ = &mut *stopping => return Ok(()),
+        }
+    }
+}
+
+/// Verifies the circuit and the host before the view sends anything else. The relay
+/// authenticated this device, so hello carries no local session. Presence follows from the view
+/// with its first requests, so connecting waits for one round trip less.
+#[cfg(windows)]
+async fn open_computer<'a>(
+    computer: &crate::relay::Computer,
+    mailbox: &'a Mailbox,
+) -> std::result::Result<Client<'a>, arco_mobile::Failure> {
+    use arco_mobile::Failure;
+    let paired = computer.connect().await?;
+    let device = paired.connection.device_id().to_owned();
+    let mut client = Client::new(Socket::Relay(Box::new(paired.connection)), mailbox);
+    let mut relay = relay_guards::Relay::new(device);
+    relay.latency = computer.latency.clone();
+    client.relay = Some(Box::new(relay));
+    let started = Instant::now();
+    let hello = client
+        .call(
+            "app.hello",
+            json!({"clientName":"Arco","protocolVersion":arco_proto::PROTOCOL_VERSION}),
+        )
+        .await
+        .map_err(|_| Failure::HostUnavailable)?;
+    let info: arco_proto::rpc::AppInfo = hello.result().map_err(|_| Failure::UnsupportedVersion)?;
+    if !info.remote_client
+        || info.protocol_version != arco_proto::PROTOCOL_VERSION
+        || !info.relay_actions_v1
+    {
+        return Err(Failure::UnsupportedVersion);
+    }
+    computer.latency.record(started.elapsed());
+    mailbox.post(Update::Connected(info)).await;
+    Ok(client)
 }
 
 async fn wait_for_shutdown(shutdown: Option<&mut crate::core_host::ShutdownHandle>) {
@@ -259,12 +358,7 @@ pub(super) async fn connections(
         let connecting = Instant::now();
         let result = async {
             let (socket, session) = endpoint.connect().await?;
-            let mut client = Client {
-                socket,
-                mailbox,
-                next: 0,
-                desired: Default::default(),
-            };
+            let mut client = Client::new(socket, mailbox);
             let info = client
                 .call(
                     "app.hello",
@@ -279,7 +373,9 @@ pub(super) async fn connections(
                 "endpoint-hello-complete",
                 Some(connecting),
             );
-            mailbox.post(Update::Connected(info.result()?)).await;
+            let info: arco_proto::rpc::AppInfo = info.result()?;
+            client.remote_history = info.remote_client;
+            mailbox.post(Update::Connected(info)).await;
             client.serve(commands).await
         }
         .await;
@@ -289,18 +385,21 @@ pub(super) async fn connections(
         mailbox
             .post(Update::Disconnected(format!("{}", result.unwrap_err())))
             .await;
+        // Requests still queued were never taken by the connection, so none of them was sent.
+        // `Client::serve` settles the ones it sent as uncertain. Requests the window hands over
+        // during the wait, before it reads the disconnect, must not go out on the next
+        // connection either.
         while let Ok(command) = commands.try_recv() {
-            reject(
-                mailbox,
-                command,
-                "delivery_unknown",
-                "Connection lost; check the original receipt before sending again",
-            )
-            .await;
+            reject(mailbox, command, "not_sent", NOT_SENT).await;
         }
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        while let Ok(command) = commands.try_recv() {
+            reject(mailbox, command, "not_sent", NOT_SENT).await;
+        }
     }
 }
+
+const NOT_SENT: &str = "The connection closed before this request was sent.";
 
 pub(super) async fn reject(mailbox: &Mailbox, command: Command, code: &str, message: &str) {
     match command {

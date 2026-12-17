@@ -228,7 +228,9 @@ impl<'a, I> Renderer<'a, I> {
                 if let Some(capture) = &mut self.structure.capture {
                     capture.end_code(text, &offset);
                 }
-                self.out.push(self.structure.wrap(Block::CodeEnd));
+                if !self.settle_diagram(text, &offset) {
+                    self.out.push(self.structure.wrap(Block::CodeEnd));
+                }
             }
             Event::End(TagEnd::Heading(_) | TagEnd::Paragraph | TagEnd::Item) => {
                 self.end_paragraph(matches!(event, Event::End(TagEnd::Paragraph)))
@@ -396,6 +398,32 @@ impl<'a, I> Renderer<'a, I> {
             self.structure
                 .wrap(Block::CodeHeader(language, String::new())),
         );
+    }
+    /// Replaces the rows of a closed ```mermaid fence with one diagram, keeping the container
+    /// layout of its header. A streaming reply and a reviewed document keep the code: the first
+    /// would redraw on every chunk, and the second maps each source line to a row.
+    fn settle_diagram(&mut self, text: &str, range: &std::ops::Range<usize>) -> bool {
+        if self.review || self.structure.capture.is_some() {
+            return false;
+        }
+        let Some(header) = self.code_header else {
+            return false;
+        };
+        let Some(Block::CodeHeader(language, source)) = self.out.get(header).map(Block::content)
+        else {
+            return false;
+        };
+        if !language.eq_ignore_ascii_case("mermaid")
+            || source.trim().is_empty()
+            || source.len() > crate::diagrams::MAX_SOURCE
+            || !super::fence_closed(text, range)
+        {
+            return false;
+        }
+        let source = source.clone();
+        self.out.truncate(header + 1);
+        *self.out[header].content_mut() = Block::Diagram(source);
+        true
     }
     fn end_paragraph(&mut self, paragraph: bool) {
         if self.review

@@ -172,6 +172,7 @@ impl BlockPainter<'_> {
                 return plain_table(ui, cells, *header, size, self.math, font);
             }
             Block::Formula(src) => formula(ui, src, size, self.math),
+            Block::Diagram(source) => return diagram(ui, source, size),
             Block::Image(pic) => return attachment(ui, pic),
             Block::Request(_) | Block::TurnEnd => {}
             Block::Note(text) if text.starts_with("Handoff · quoted history\n") => {
@@ -367,6 +368,77 @@ fn formula(ui: &mut Ui<'_>, src: &str, size: f32, math: &mut Math) {
             });
         }
     }
+}
+/// A Mermaid diagram in a code card under the fence's header, which keeps its source one click
+/// from the clipboard. The diagram is drawn at its own size, or narrower to fit the answer, and
+/// opens in the image viewer when clicked. Until it is drawn the card keeps the diagram's room,
+/// so the rows below stay put; a source the renderer cannot draw shows as code.
+fn diagram(ui: &mut Ui<'_>, source: &str, size: f32) -> Option<PaintAction> {
+    let mut action = None;
+    code_card(ui, true, true, |ui| {
+        code_header(ui, "mermaid", source);
+        let measured = ui.available_width();
+        // Before its first layout a row reports the window's width and is built again within the
+        // frame; asking then would draw the diagram for a width it is never shown at.
+        if measured >= ui.window_size().0 - 0.5 {
+            ui.column().w_fill().h(160.).children(|_| {});
+            return;
+        }
+        // The card's border and the 12-pixel margins on each side.
+        let room = (measured - 26.).max(1.);
+        let shown = crate::diagrams::get(ui, source, room);
+        if let crate::diagrams::Shown::Failed = shown {
+            ui.column().w_fill().px(12).pt(2).pb(8).children(|ui| {
+                ui.text(source)
+                    .mono()
+                    .text_size(size * 0.9)
+                    .w_fill()
+                    .selectable();
+            });
+            return;
+        }
+        // A diagram comes drawn for this width; only one drawn for a wider window, standing in
+        // while it is drawn again, is shown smaller.
+        let fit = |width: f32, height: f32| {
+            let factor = (room / width.max(1.)).min(1.);
+            if factor > 0.999 {
+                (width, height)
+            } else {
+                (width * factor, height * factor)
+            }
+        };
+        ui.column()
+            .w_fill()
+            .px(12)
+            .pt(4)
+            .pb(12)
+            .items_center()
+            .children(|ui| match shown {
+                crate::diagrams::Shown::Ready {
+                    bitmap,
+                    width,
+                    height,
+                } => {
+                    let (w, h) = fit(width, height);
+                    let target = ui
+                        .image(&bitmap)
+                        .size(w, h)
+                        .button(assets::t("native.previewImage"))
+                        .response();
+                    if image_viewer::image_menu(ui, &target, &bitmap, true) || target.clicked() {
+                        action = Some(PaintAction::Picture(Rc::new(RefCell::new(Picture::Still(
+                            bitmap,
+                        )))));
+                    }
+                }
+                crate::diagrams::Shown::Pending { size: laid_out, .. } => {
+                    let (w, h) = laid_out.map_or((room, 160.), |(w, h)| fit(w, h));
+                    ui.column().w(w).h(h).children(|_| {});
+                }
+                crate::diagrams::Shown::Failed => {}
+            });
+    });
+    action
 }
 fn attachment(ui: &mut Ui<'_>, pic: &Rc<RefCell<Picture>>) -> Option<PaintAction> {
     let palette = assets::current_palette();

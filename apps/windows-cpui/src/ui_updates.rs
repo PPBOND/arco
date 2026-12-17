@@ -22,6 +22,8 @@ fn history_phase(update: &crate::backend::Update) -> Option<(&'static str, usize
 
 impl Conversation {
     pub(crate) fn pump_backend(&mut self) {
+        #[cfg(windows)]
+        self.finish_theme_import();
         self.pump_backend_with_clock(Instant::now);
     }
     fn pump_backend_with_clock(&mut self, mut now: impl FnMut() -> Instant) {
@@ -54,9 +56,14 @@ impl Conversation {
                 break;
             }
         }
+        let pause = if self.stopping() {
+            Duration::from_millis(1)
+        } else {
+            UPDATE_PAUSE
+        };
         if let Some(backend) = &mut self.backend {
             // Immediate posted wakes can outrank Windows input and paint while output continues.
-            backend.defer_updates(now() + UPDATE_PAUSE);
+            backend.defer_updates(now() + pause);
         }
     }
 }
@@ -65,6 +72,31 @@ impl Conversation {
 mod tests {
     use super::*;
     use crate::backend::{Backend, Update};
+
+    #[test]
+    fn stopping_shortens_a_burst_pause_without_skipping_events() {
+        let mut app = Conversation::default();
+        app.backend = Some(Backend::with_updates(
+            (0..128).map(|n| Update::Failed(n.to_string())),
+        ));
+        let now = Instant::now();
+        app.product.composer.stopping = Some(crate::application::StopRequest {
+            generation: app.generation,
+            after: None,
+            request: 1,
+            started: now,
+        });
+        app.pump_backend_with_clock(|| now);
+        let first = app.status.clone();
+        app.pump_backend_with_clock(|| now);
+        assert_eq!(first, app.status);
+        app.pump_backend_with_clock(|| now + Duration::from_millis(1));
+        assert_ne!(first, app.status);
+        for n in 2..=128 {
+            app.pump_backend_with_clock(|| now + Duration::from_millis(n));
+        }
+        assert_eq!(app.status, "127");
+    }
 
     #[test]
     fn a_backend_burst_yields_and_preserves_all_later_updates() {

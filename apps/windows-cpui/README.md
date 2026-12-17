@@ -15,6 +15,17 @@ dimensions regardless of zoom. For animations, copy exports one frame as PNG.
 Remove a draft image with its adjacent ×. Thumbnails use the shared background
 decoder and cache up to 32 previews, each at most 144 pixels on its longest side.
 
+## Mermaid diagrams
+
+A closed ```` ```mermaid ```` fence in a finished reply shows as a diagram under
+its code header, whose button still copies the source. A reply that is still
+streaming, an unclosed fence and a reviewed Markdown file show the code. One
+background thread lays out and draws each diagram at the width it is shown, so
+scrolling copies pixels instead of scaling them. Until it is drawn, the card
+keeps the diagram's size. Text uses Segoe UI and Microsoft YaHei, loaded on
+first use. Up to 48 drawn diagrams or 24 MiB stay cached, and a source the
+renderer cannot draw, or one over 16 KiB, shows as code.
+
 ## MCP settings
 
 **Marketplace** offers local templates and explicit searches of the public MCP
@@ -58,6 +69,10 @@ environment of a separate agent process. The manager runs no periodic probes.
 For the VM connector the local tunnel check is shown separately. Reaching the
 local port does not prove that the remote memory service can answer a query.
 An enabled server can consume resources when its agent runs.
+
+## Sending messages
+
+A message sent to an idle conversation appears at its end at once, marked Sending…. An agent can take seconds to echo it: Codex may first resume the thread, start its MCP servers and run hooks. The agent's copy then takes its place. The composer keeps the draft until the receipt confirms delivery, so a failed send loses nothing. A message still being saved when the connection drops is not sent, even after a reconnect; it stays in the composer. During a turn the message appears in the queue or in the turn it steers. A new conversation keeps its composer in place and shows the first message when it opens.
 
 ## Switching agents
 
@@ -227,8 +242,11 @@ the side chat sits below the main chat. It shows only side questions and their
 answers. Codex reads current progress on each explicit question or uses a fixed
 snapshot. A fixed selection before the first question takes effect when that
 question is sent. Switching back to live continues from the last synchronized
-main progress. If the temporary context is lost, choose **Start new side chat**
-before sending again. Claude Code's native side request uses live context.
+main progress. If the temporary context is lost, the composer and context controls
+are hidden and **Start new side chat** appears beside the status message, near the
+top even of a short panel. The new chat, or a
+reopened panel, restores the failed question as an unsent draft. Claude Code's
+native side request uses live context.
 The side chat inherits the main model, reasoning effort and speed. When Codex
 advertises choices for that model, the two controls in the side composer can
 override effort and Standard or Fast independently. Other agents inherit the

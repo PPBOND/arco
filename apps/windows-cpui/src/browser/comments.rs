@@ -1,6 +1,7 @@
 //! The page has no IPC bridge. Only a native WebView2 menu command can
 //! transfer a selection to the main window's review composer.
 use super::{Conversation, Ui, Url, WebViewExtWindows, assets};
+use crate::instance::ScopedKey;
 use crate::review::{Draft, Edit, WebQuote};
 use arco_proto::ContentBlock;
 use std::{cell::Cell, rc::Rc};
@@ -360,6 +361,13 @@ impl Conversation {
         let Some(page) = source(&pick.page) else {
             return;
         };
+        // A preview's comment names the file on the conversation's host, which the agent can
+        // read, rather than the page's private address.
+        let file = |url: String| match self.browser.as_ref().and_then(|b| b.previews.shown(&url)) {
+            Some(shown) => shown.path,
+            None => url,
+        };
+        let page = file(page);
         let mut loading = None;
         if let WebQuote::Image(url) = &mut pick.quote {
             if self
@@ -368,7 +376,9 @@ impl Conversation {
             {
                 loading = image::cached(view, url);
             }
-            *url = source(url).unwrap_or_else(|| assets::t("item.image").into());
+            *url = source(url)
+                .map(file)
+                .unwrap_or_else(|| assets::t("item.image").into());
         }
         let scale = ui.scale_factor();
         let (left, top, _, _) = tab.bounds.unwrap_or_default();
@@ -453,7 +463,7 @@ impl Conversation {
                 _ => {}
             }
         }
-        let (action, bounds) = ui.global_key("web-comment-card", |ui| {
+        let (action, bounds) = ui.scoped_key("web-comment-card", |ui| {
             crate::review::card(ui, form.anchor, |ui| form.content(ui, self))
         });
         form.opened = true;

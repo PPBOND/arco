@@ -16,6 +16,32 @@ pub(crate) struct Answer {
     pub answer: String,
 }
 
+pub(crate) fn resolved_answers(request: &arco_proto::InteractionRequest) -> Option<Vec<Answer>> {
+    use arco_proto::{RequestBody, RequestResolution};
+    let (RequestBody::Questions { questions }, Some(RequestResolution::Answered { answers })) =
+        (&request.body, &request.resolution)
+    else {
+        return None;
+    };
+    // IDs can be opaque and their lexical order need not match the questions.
+    let rows: Vec<_> = questions
+        .iter()
+        .filter_map(|q| {
+            let values = answers.get(&q.id).filter(|v| !v.is_empty())?;
+            Some(Answer {
+                _id: (),
+                question: q.text.clone(),
+                answer: values.join(if assets::current_language().starts_with("zh") {
+                    "、"
+                } else {
+                    ", "
+                }),
+            })
+        })
+        .collect();
+    (!rows.is_empty()).then_some(rows)
+}
+
 fn question_id<'de, D: serde::Deserializer<'de>>(de: D) -> Result<(), D::Error> {
     use serde::{Deserialize, de::Error};
     let key = String::deserialize(de)?;
@@ -61,9 +87,10 @@ pub(crate) fn answered_card(ui: &mut Ui<'_>, rows: &[Answer], owner: Option<(&st
     let theme = ui.theme();
     let (size, font) = assets::chat_style();
     let label_size = (size * 0.93).max(11.);
-    let bg = theme
-        .background
-        .mix(theme.foreground, if theme.is_dark() { 0.09 } else { 0.045 });
+    let bg = theme.background.mix(
+        theme.foreground,
+        if theme.is_dark() { 0.065 } else { 0.022 },
+    );
     let muted = theme.muted_foreground.mix(theme.foreground, 0.14);
     let check = assets::icon_color_at(
         ui,
@@ -75,10 +102,11 @@ pub(crate) fn answered_card(ui: &mut Ui<'_>, rows: &[Answer], owner: Option<(&st
     ui.row()
         .w_fill()
         .items_start()
-        .px(16)
-        .py(14)
-        .gap(11)
+        .px(14)
+        .py(12)
+        .gap(9)
         .bg(bg)
+        .border(1, theme.border)
         .rounded(11)
         .clip_children()
         .children(|ui| {
@@ -106,7 +134,10 @@ fn answer_rows(
 ) {
     let theme = ui.theme();
     for (i, pair) in rows.iter().enumerate() {
-        ui.column().w_fill().gap(3).children(|ui| {
+        if i > 0 {
+            ui.separator();
+        }
+        ui.column().w_fill().gap(4).children(|ui| {
             for (offset, text) in [&pair.question, &pair.answer].into_iter().enumerate() {
                 if text.is_empty() {
                     continue;
@@ -314,6 +345,65 @@ fn user_markdown_spans_keep_unicode_source_ranges_and_skip_nested_syntax() {
     assert_eq!(&text[spans[0].range.clone()], "[文档](https://example.com)");
     assert_eq!(&text[spans[1].range.clone()], "`代码`");
     assert!(text[spans[2].range.clone()].contains("let s = 1;"));
+}
+
+/// A message on its way, dimmed, with a note. `preview` is the start of a long text, because
+/// the agent's copy replaces it within seconds, and the bubble stops at the height the agent's
+/// copy folds to, so the replacement moves little. The note sits on the side the area keeps in
+/// view when it is short, as under an SSH terminal: below the bubble at the end of the
+/// timeline, which sticks to its end, and above it in a top-aligned area (`note_first`).
+pub(crate) fn outgoing(
+    ui: &mut Ui<'_>,
+    inset: f32,
+    (preview, attachments, checking): (&str, usize, bool),
+    note_first: bool,
+    last: bool,
+    zh: bool,
+) {
+    let note = match (zh, attachments) {
+        (true, _) if checking => "正在检查模型切换…".to_owned(),
+        (false, _) if checking => "Checking model switch…".to_owned(),
+        (true, 0) => "发送中…".to_owned(),
+        (true, n) => format!("发送中… · {n} 个附件"),
+        (false, 0) => "Sending…".to_owned(),
+        (false, 1) => "Sending… · 1 attachment".to_owned(),
+        (false, n) => format!("Sending… · {n} attachments"),
+    };
+    let (size, font) = crate::assets::chat_style();
+    // The bubble's own vertical padding, as `bubble` sets it.
+    let padding = (size * 0.6).round().clamp(7., 12.);
+    let note_row = |ui: &mut Ui<'_>| {
+        ui.row().w_fill().justify_end().children(|ui| {
+            ui.text(&note).text_size(12.).muted();
+        });
+    };
+    ui.column()
+        .w(cpui::Sizing::Percent(1.))
+        .pl(inset + 20.)
+        .pr(inset + 24.)
+        .pt(24.)
+        .gap(4)
+        .children(|ui| {
+            if note_first {
+                note_row(ui);
+            }
+            if !preview.is_empty() {
+                ui.column()
+                    .w_fill()
+                    .max_h(FOLDED + 2. * padding)
+                    .overflow_hidden()
+                    .opacity(0.7)
+                    .children(|ui| {
+                        let _ = bubble(ui, preview, size, font, None);
+                    });
+            }
+            if !note_first {
+                note_row(ui);
+            }
+            if last {
+                ui.column().h(32).children(|_| {});
+            }
+        });
 }
 
 pub(crate) fn bubble(

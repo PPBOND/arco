@@ -1,5 +1,6 @@
 use super::*;
 use crate::application::WorkspaceRequest;
+use crate::instance::ScopedKey;
 
 impl Conversation {
     pub(crate) fn workspace_files_start(&mut self) {
@@ -175,7 +176,7 @@ impl Conversation {
         } else {
             self.workspace.files.rebuild();
         }
-        ui.global_key(
+        ui.scoped_key(
             if changes {
                 "changed-files-browser"
             } else {

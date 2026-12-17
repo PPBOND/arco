@@ -280,6 +280,14 @@ pub(super) fn switch_parts(option: &ConfigOption) -> Option<(usize, usize)> {
     if option.category != ConfigCategory::Other || option.choices.len() != 2 {
         return None;
     }
+    match (
+        option.choices[0].value.as_str(),
+        option.choices[1].value.as_str(),
+    ) {
+        ("false", "true") => return Some((0, 1)),
+        ("true", "false") => return Some((1, 0)),
+        _ => {}
+    }
     let speed = [&option.id, &option.name]
         .iter()
         .any(|text| text.to_ascii_lowercase().contains("speed"));

@@ -131,14 +131,35 @@ impl Conversation {
                 self.reopen();
             }
         } else if !work_projection::running(self.product.thread.as_ref()) {
-            ui.column()
-                .fill()
-                .pt(64)
-                .px(inset)
-                .items_center()
-                .children(|ui| {
-                    ui.text(assets::t("thread.empty")).text_sm().muted();
+            // The first message of an empty conversation takes the place of its empty state.
+            let zh = assets::language(&self.product.prefs).starts_with("zh");
+            let sending = self.outgoing_shown();
+            if let Some(sent) = self
+                .product
+                .composer
+                .outgoing
+                .get(&self.selected)
+                .filter(|_| sending)
+            {
+                let shown = (
+                    sent.preview.as_str(),
+                    sent.attachments,
+                    !self.product.pending_sends.contains(&self.selected),
+                );
+                // This area does not scroll, so a short one clips the bubble under the note.
+                ui.column().fill().overflow_hidden().children(|ui| {
+                    crate::user_message::outgoing(ui, inset, shown, true, false, zh);
                 });
+            } else {
+                ui.column()
+                    .fill()
+                    .pt(64)
+                    .px(inset)
+                    .items_center()
+                    .children(|ui| {
+                        ui.text(assets::t("thread.empty")).text_sm().muted();
+                    });
+            }
             self.composer(ui, inset);
         } else {
             return false;

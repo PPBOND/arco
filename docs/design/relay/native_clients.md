@@ -121,6 +121,8 @@ Keep shared secrets in Rust for a live connection. Platform vault integration ne
 
 ### 4.1 Host and controller coexistence
 
+**Implementation.** Each opened computer is a complete native view: its own `Conversation` with a relay backend (`Socket::Relay`), timeline, side chat, panes and device-local drafts, rendered in place of the local view. Per-view state is therefore separated by construction instead of by a target key on every field. Global widget keys carry the shown view's scope. The device list, window appearance, layout and SSH terminals stay with the local view and are shared, never written to a host's preferences. A hidden view keeps its circuit, is drained at a low rate and is not laid out. Answers and Stop read `threads.relayActions` immediately before sending. Its notifications are shown by the local window.
+
 Keep the local backend and host lifetime rooted at application startup. The sidebar target picker owns exactly one foreground selection. Display a fixed Local entry plus saved host cards. Selecting a remote opens a native workspace with its own project list, composer and permission state. Local settings and relay administration always target the local Core, even if a remote conversation is selected. Show the trusted target name above the composer and every approval. Disable remote actions while the active generation is unresolved.
 
 ```mermaid

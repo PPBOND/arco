@@ -90,6 +90,10 @@ impl Notices {
         self.pending.remove(id);
         self.completed.remove(id);
     }
+    /// A top-level thread waits for an answer.
+    pub(crate) fn waiting(&self) -> bool {
+        !self.pending.is_empty()
+    }
     pub(crate) fn focus(&mut self, focused: bool) {
         if focused && !self.focused && self.settings.badge_clear == BadgeClearMode::OnWindowFocus {
             self.cleared_on_focus = true;
@@ -206,7 +210,12 @@ impl crate::Conversation {
         }
     }
     fn thread_read(&self, id: &str) -> bool {
+        #[cfg(windows)]
+        let shown = !self.remote_active();
+        #[cfg(not(windows))]
+        let shown = true;
         self.product.host.visible
+            && shown
             && self.product.notices.focused
             && self.product.settings_page.is_none()
             && self.selected == id
@@ -224,6 +233,15 @@ impl crate::Conversation {
             crate::chime::play(kind);
         }
         if self.product.notices.popup() {
+            // A paired computer's own core would show it on that computer. This PC shows it.
+            #[cfg(windows)]
+            if self.computer_alert(
+                &thread.title,
+                &crate::assets::text(&self.product.prefs, kind.key()),
+                &thread.id,
+            ) {
+                return;
+            }
             self.fetch("app.notify",serde_json::json!({"title":thread.title,"body":crate::assets::text(&self.product.prefs,kind.key()),"threadId":thread.id}),"ignore");
         }
     }
@@ -330,6 +348,8 @@ impl crate::Conversation {
             self.clear_unread(&self.selected.clone());
         }
         let count = self.product.notices.count();
+        #[cfg(windows)]
+        let count = count + self.computers_badge();
         if self.product.ready || self.product.catalogue.loaded {
             self.product.host.badge = count;
         }

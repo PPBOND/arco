@@ -83,6 +83,8 @@ impl Conversation {
             Pending::Data(key, generation, revision) => {
                 self.reply_data(key, generation, revision, value)
             }
+            #[cfg(windows)]
+            Pending::Asset(job) => self.asset_reply(job, Ok(value)),
         }
     }
 
@@ -154,6 +156,7 @@ impl Conversation {
 
     fn dispatch_suggestions(&mut self, request: SuggestionsRequest, value: Value) {
         match request {
+            SuggestionsRequest::Preload(request) => self.receive_preload(request, value),
             SuggestionsRequest::SwitchTargets(request) => self.reply_switch_targets(request, value),
             SuggestionsRequest::PrepareSwitch(request) => self.reply_prepare_switch(request),
             SuggestionsRequest::SlashCatalog(epoch) => self.reply_slash_catalog(epoch, value),

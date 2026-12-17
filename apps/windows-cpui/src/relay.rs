@@ -1,20 +1,20 @@
-//! Local and paired computers share the main window, each with its own backend.
-use crate::{Conversation, document::Picture};
+//! Paired computers share the main window. Each opened computer is a complete native view with
+//! its own relay backend, drafts and panes. The sidebar's device list switches the whole window
+//! between the local view and one computer, the way the local core is shown.
+use crate::{Conversation, backend::Backend};
 use arco_mobile::{Controller, Operation, Vault, View};
-use base64::{Engine, engine::general_purpose::STANDARD};
 use cpui::Ui;
-use std::{
-    cell::RefCell, collections::HashMap, fs, io::Write, path::PathBuf, sync::Arc, time::Duration,
-};
+use serde_json::{Map, Value};
+use std::{collections::HashMap, fs, io::Write, path::PathBuf, sync::Arc, time::Duration};
 use stellar_agent_windows_identity::{
     admits_only_current_user, create_owner_only_directory, dpapi_protect, dpapi_unprotect,
 };
 
 mod computers;
 mod controls;
-mod conversation;
 mod desktop;
 mod groups;
+mod guest;
 mod host;
 use crate::assets;
 use controls::*;
@@ -79,6 +79,10 @@ impl Vault for LocalVault {
     }
 }
 
+fn vault(home: &str) -> PathBuf {
+    PathBuf::from(home).join("controllers-v1")
+}
+
 #[derive(Default)]
 pub(crate) struct Panel {
     setup: host::Setup,
@@ -91,98 +95,158 @@ pub(crate) struct Panel {
     pub(crate) computers: Option<Box<Computers>>,
 }
 
+/// The local pairing directory: invitations, saved cards, renaming and removal. Opened computers
+/// have backends of their own and never go through this controller.
 struct Workspace {
     client: Arc<Controller>,
     view: View,
     busy: bool,
     restart: bool,
-    connecting: Option<String>,
-    disconnecting: bool,
-    collapsed: bool,
     input: String,
-    path: String,
-    agent: String,
     rename: Option<(String, String)>,
-    show_files: bool,
-    answers: HashMap<(String, String), Vec<String>>,
     confirm: Option<(String, Operation)>,
-    picture: Option<RefCell<Picture>>,
 }
 
-fn permission_label(title: &str, kind: &str) -> String {
-    let scope = match kind {
-        "AllowOnce" => tr("允许一次", "Allow once"),
-        "AllowAlways" => tr("始终允许", "Always allow"),
-        "RejectOnce" => tr("拒绝一次", "Deny once"),
-        "RejectAlways" => tr("始终拒绝", "Always deny"),
-        _ => return title.to_owned(),
-    };
-    if [
-        "allow",
-        "deny",
-        "reject",
-        "allow once",
-        "deny once",
-        "always allow",
-        "always deny",
-        "允许",
-        "拒绝",
-        "允许一次",
-        "拒绝一次",
-        "始终允许",
-        "始终拒绝",
-    ]
-    .iter()
-    .any(|s| s.eq_ignore_ascii_case(title.trim()))
-    {
-        scope.into()
-    } else {
-        format!("{title} · {scope}")
+/// A paired computer that a view connects to. Its card stays in the local vault and is only read.
+#[derive(Clone)]
+pub(crate) struct Computer {
+    card: String,
+    vault: PathBuf,
+    pub(crate) latency: crate::backend::RelayLatency,
+}
+
+impl Computer {
+    pub(crate) async fn connect(&self) -> Result<arco_mobile::Paired, arco_mobile::Failure> {
+        arco_mobile::connect_paired(&LocalVault(self.vault.clone()), &self.card).await
     }
+}
+
+/// Window appearance, layout and this PC's terminals. They belong to this PC, so every computer
+/// shown in the window follows the local view, and none of them is stored on a computer.
+/// Preferences about a computer's own threads stay with that computer.
+const SHARED: [&str; 29] = [
+    "theme",
+    "themeId",
+    "customThemes",
+    "language",
+    "fontSans",
+    "fontMono",
+    "fontStyle",
+    "fontScale",
+    "chatFontSize",
+    "uiZoom",
+    "paperGrain",
+    "codeWrap",
+    "chatWidth",
+    "workspaceChatWidth",
+    "sidebarCollapsed",
+    "sidebarWidth",
+    "fileTreeWidth",
+    "drawerWidth",
+    "browserWidth",
+    "openLinksIn",
+    "confirmLinks",
+    "linkSites",
+    "knownLinkSites",
+    "composerShowLimits",
+    "composerShowContext",
+    "sshRecent",
+    "sshSessionList",
+    "sshLogins",
+    "sshBackground",
+];
+
+/// A computer's view writes its preferences document without this PC's window preferences.
+pub(crate) fn strip_shared(prefs: &mut Value) {
+    if let Some(prefs) = prefs.as_object_mut() {
+        for key in SHARED {
+            prefs.remove(key);
+        }
+    }
+}
+
+/// What makes a view the view of a paired computer inside the local window.
+pub(crate) struct Guest {
+    computer: Computer,
+    pub(crate) name: String,
+    drafts: PathBuf,
+    /// Why the computer could not be reached or verified, until it connects again.
+    pub(crate) failure: Option<arco_mobile::Failure>,
+    /// The local values of [`SHARED`] last copied into this view.
+    copied: Map<String, Value>,
+    /// Shared preferences edited in this view, for the local view to apply and keep.
+    pub(crate) edited: Map<String, Value>,
+    /// System notifications for the local window to show.
+    pub(crate) alerts: Vec<Value>,
+    /// A settings page the local view should open, asked from this view's sidebar.
+    pub(crate) local_page: Option<&'static str>,
+    pub(crate) revoked: bool,
+}
+
+/// What a computer's view asked of the local window during its last frame.
+struct Requests {
+    edited: Map<String, Value>,
+    alerts: Vec<Value>,
+    page: Option<&'static str>,
+    revoked: bool,
+}
+
+impl Requests {
+    fn take(view: &mut Conversation) -> Option<Self> {
+        let g = view.guest.as_deref_mut()?;
+        if g.edited.is_empty() && g.alerts.is_empty() && g.local_page.is_none() && !g.revoked {
+            return None;
+        }
+        Some(Self {
+            edited: std::mem::take(&mut g.edited),
+            alerts: std::mem::take(&mut g.alerts),
+            page: g.local_page.take(),
+            revoked: std::mem::take(&mut g.revoked),
+        })
+    }
+}
+
+/// A stable scope for the global widget keys of one computer's view. The local view uses 0.
+fn scope(card: &str) -> u64 {
+    use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+    BuildHasherDefault::<DefaultHasher>::default().hash_one(card) | 1
+}
+
+/// Notification targets name the computer and its thread, so a click opens the right view.
+const ALERT_PREFIX: &str = "computer:";
+
+fn alert_target(card: &str, thread: &str) -> String {
+    format!("{ALERT_PREFIX}{card}:{thread}")
+}
+
+pub(crate) fn parse_alert_target(target: &str) -> Option<(&str, &str)> {
+    let (card, thread) = target.strip_prefix(ALERT_PREFIX)?.split_once(':')?;
+    (!card.is_empty() && !thread.is_empty()).then_some((card, thread))
 }
 
 #[cfg(test)]
 impl Panel {
-    pub(crate) fn sample_workspace(&mut self, view: View) {
-        let computers = self.computers.as_mut().unwrap();
-        computers.sample(view);
+    pub(crate) fn sample_directory(&mut self, view: View) {
+        self.computers.as_mut().unwrap().sample_directory(view);
     }
 
-    pub(crate) fn sample_current(&self) -> (&View, &str) {
+    pub(crate) fn sample_computer(&mut self, computer: Box<Conversation>) {
+        self.computers.as_mut().unwrap().sample_computer(computer);
+    }
+
+    pub(crate) fn sample_disconnect(&mut self, id: &str) {
+        self.computers.as_mut().unwrap().disconnect(id);
+    }
+
+    pub(crate) fn sample_opened(&self) -> Vec<String> {
         let c = self.computers.as_ref().unwrap();
-        let view = &c.open[c.active.as_ref().unwrap()].view;
-        (view, c.drafts.get(&key(view)).map_or("", String::as_str))
+        c.guests.keys().cloned().collect()
     }
 
-    pub(crate) fn sample_zh_conversation(&mut self) {
-        let computers = self.computers.as_mut().unwrap();
-        let view = &mut computers.current_mut().unwrap().view;
-        view.host = "工作室".into();
-        view.title = "检查本次修改".into();
-        view.threads[0].title = view.title.clone();
-        view.threads[1].title = "恢复历史会话".into();
-        view.threads[2].title = "预览文件内容".into();
-        view.items[0].detail = "帮我检查一下刚才的改动，尤其是断线重连。".into();
-        view.items[1].detail="重连后会重新核对发送回执。\n\n配对和历史记录测试已通过，还需要运行完整测试来检查并发场景。".into();
-        view.approvals[0].title = "允许运行项目测试吗？".into();
-        let scope = key(view);
-        computers
-            .drafts
-            .insert(scope, "也请检查一下重试时会不会重复发送。".into());
-    }
-
-    pub(crate) fn sample_long_request(&mut self) {
-        self.computers
-            .as_mut()
-            .unwrap()
-            .current_mut()
-            .unwrap()
-            .view
-            .approvals[0]
-            .detail = (1..=30)
-            .map(|n| format!("Check {n} of 30 · Review before allowing access."))
-            .collect::<Vec<_>>()
-            .join("\n");
+    pub(crate) fn sample_shown(&mut self) -> Option<&mut Conversation> {
+        let c = self.computers.as_mut()?;
+        let id = c.active.clone()?;
+        c.guests.get_mut(&id).map(|guest| &mut **guest)
     }
 }
 
@@ -202,8 +266,22 @@ fn relay_vault_is_private_and_replaces_atomically() {
     assert!(vault.ids().unwrap().is_empty());
 }
 
+#[cfg(test)]
+#[test]
+fn notification_targets_keep_the_computer_with_its_thread() {
+    let target = alert_target("card", "codex:019");
+    assert_eq!(parse_alert_target(&target), Some(("card", "codex:019")));
+    assert_eq!(parse_alert_target("codex:019"), None);
+    assert_eq!(parse_alert_target("computer::thread"), None);
+    assert_ne!(scope("a"), 0);
+    assert_ne!(scope("a"), scope("b"));
+}
+
 impl Conversation {
     pub(crate) fn poll_computers(&mut self, ui: &mut Ui<'_>) {
+        if self.guest.is_some() {
+            return;
+        }
         if self.product.settings_page.as_deref() != Some("remote") {
             if self.relay_setup_pending() {
                 self.cancel_relay_setup()
@@ -211,25 +289,41 @@ impl Conversation {
             self.relay.clear_setup();
             self.leave_add_device();
         }
-        let Some(app) = self
+        let home = match self
             .product
             .host
             .app_info
             .as_ref()
             .filter(|a| !a.remote_client)
-        else {
-            self.relay.computers = None;
+        {
+            Some(app)
+                if self
+                    .relay
+                    .computers
+                    .as_ref()
+                    .is_some_and(|c| c.home == app.data_dir) =>
+            {
+                None
+            }
+            Some(app) => Some(Some(app.data_dir.clone())),
+            None => Some(None),
+        };
+        if let Some(home) = home {
+            self.close_computers();
+            self.relay.computers = home.map(|home| Box::new(Computers::new(home)));
+        }
+        // Opened computers reconnect once the local view has its conversations, never before.
+        let settled = self.product.catalogue.loaded && !self.awaiting_last_thread();
+        let Some(c) = self.relay.computers.as_mut() else {
             return;
         };
-        let panel = &mut self.relay;
-        if panel
-            .computers
-            .as_ref()
-            .is_none_or(|c| c.home != app.data_dir)
-        {
-            panel.computers = Some(Box::new(Computers::new(app.data_dir.clone())));
+        c.poll(ui, &self.product.prefs, settled);
+        if std::mem::take(&mut c.changed) {
+            let ids = serde_json::json!(c.opened_ids());
+            if self.product.prefs["openComputers"] != ids {
+                self.pref("openComputers", ids);
+            }
         }
-        panel.computers.as_mut().unwrap().poll(ui);
     }
 
     pub(crate) fn open_add_computer(&mut self) {
@@ -239,73 +333,234 @@ impl Conversation {
         }
     }
 
+    /// The pairing form replaces the local view. An opened computer replaces the whole window.
     pub(crate) fn remote_active(&self) -> bool {
-        self.relay
-            .computers
-            .as_ref()
-            .is_some_and(|c| c.active.is_some())
+        self.guest.is_none()
+            && self
+                .relay
+                .computers
+                .as_ref()
+                .is_some_and(|c| c.active.is_some())
     }
 
+    /// Shows the local view again. A computer's view stays on that computer: its own controls
+    /// never send the window back.
     pub(crate) fn return_local(&mut self) {
+        if self.guest.is_some() {
+            return;
+        }
         if let Some(c) = self.relay.computers.as_mut() {
             c.active = None;
         }
     }
-}
 
-type Scope = (String, String, String);
-type Drafts = HashMap<Scope, String>;
+    /// The shown computer, if the window shows one.
+    fn shown_computer(&self) -> Option<&str> {
+        let c = self.relay.computers.as_ref()?;
+        c.active
+            .as_deref()
+            .filter(|id| !id.is_empty() && c.guests.contains_key(*id))
+    }
 
-fn key(v: &View) -> Scope {
-    (v.card.clone(), v.project.clone(), v.thread.clone())
-}
+    /// Renders the selected computer in place of the local view. False leaves the frame to the
+    /// local view. Local settings and local confirmations always belong to this PC.
+    pub(crate) fn show_computer(&mut self, ui: &mut Ui<'_>) -> bool {
+        if self.guest.is_some() {
+            return false;
+        }
+        self.poll_computers(ui);
+        if self.product.settings_page.is_some() || self.product.dialogs.confirm.is_some() {
+            self.return_local();
+        }
+        let shown = self.shown_computer().map(str::to_owned);
+        self.conceal_left_view(ui, shown.as_deref());
+        let Some(id) = shown else {
+            return false;
+        };
+        let c = self.relay.computers.as_mut().unwrap();
+        let mut guest = c.guests.remove(&id).unwrap();
+        c.shown = Some(desktop::Shown::of(&id, &guest));
+        self.share_preferences(&mut guest);
+        guest.set_computer_visible(self.product.host.visible);
+        // The view renders the shared device list in its sidebar and can switch the window. It
+        // also shows this PC's terminals, which the local view keeps running.
+        std::mem::swap(&mut self.relay.computers, &mut guest.relay.computers);
+        std::mem::swap(&mut self.ssh, &mut guest.ssh);
+        crate::instance::within(scope(&id), || {
+            ui.key(("computer", &id), |ui| guest.computer_frame(ui));
+        });
+        std::mem::swap(&mut self.ssh, &mut guest.ssh);
+        std::mem::swap(&mut self.relay.computers, &mut guest.relay.computers);
+        let requests = Requests::take(&mut guest);
+        let c = self.relay.computers.as_mut().unwrap();
+        c.shown = None;
+        if c.closing.as_deref() == Some(&id) {
+            // Disconnected from its own sidebar: its circuit closes now, its drafts stay.
+            c.closing = None;
+            guest.conceal_computer(ui);
+            guest.flush_shutdown_drafts();
+            drop(guest);
+        } else {
+            c.guests.insert(id.clone(), guest);
+        }
+        if c.active.as_deref() != Some(&id) {
+            // The view switched the window during its frame. Show the next view at once.
+            ui.request_repaint();
+        }
+        self.apply_computer_requests(&id, requests);
+        if !ui.input().down {
+            // Shared edits wait for a pane drag to end, as local pane widths do.
+            self.flush_prefs();
+        }
+        if self.browser.is_some() {
+            // A local page must never cover the computer shown in its place.
+            self.sync_browser(ui);
+        }
+        true
+    }
 
-impl Workspace {
-    fn poll(&mut self, drafts: &mut Drafts) -> bool {
-        let mut changed = false;
-        for _ in 0..16 {
-            let Some(batch) = self.client.try_batch() else {
-                break;
-            };
-            changed = true;
-            if batch.completed {
-                self.busy = false
+    /// When the window stops showing a view, its native page and microphone stop with it, and
+    /// the local view later returns where it was.
+    fn conceal_left_view(&mut self, ui: &mut Ui<'_>, shown: Option<&str>) {
+        let Some(c) = self.relay.computers.as_mut() else {
+            return;
+        };
+        if c.last_shown.as_deref() == shown {
+            return;
+        }
+        let left = std::mem::replace(&mut c.last_shown, shown.map(str::to_owned));
+        match left {
+            Some(left) => {
+                if let Some(guest) = c.guests.get_mut(&left) {
+                    guest.conceal_computer(ui);
+                }
+                if shown.is_none() {
+                    self.restore_view_position();
+                }
             }
-            if let Some(next) = batch.snapshot {
-                if let Some(sent) = &next.confirmed {
-                    let owner = (next.card.clone(), sent.project.clone(), sent.thread.clone());
-                    if drafts.get(&owner) == Some(&sent.text) {
-                        drafts.remove(&owner);
-                    }
-                }
-                if next.generation != self.view.generation || key(&next) != key(&self.view) {
-                    self.path.clear();
-                    self.rename = None;
-                    self.show_files = false;
-                    self.agent.clear();
-                    self.answers.clear();
-                    self.confirm = None;
-                }
-                self.picture = (!next.image.is_empty()).then(|| {
-                    RefCell::new(Picture::Encoded {
-                        mime: "image/png".into(),
-                        data: STANDARD.encode(&next.image),
-                    })
-                });
-                self.view = next;
-            } else if batch.generation == self.view.generation
-                && batch.first_seq == self.view.seq + 1
-                && let Some(item) = self
-                    .view
-                    .items
-                    .iter_mut()
-                    .rev()
-                    .find(|row| row.id == batch.item)
-            {
-                item.detail.push_str(&batch.delta);
-                self.view.seq = batch.last_seq;
+            None => {
+                self.cancel_voice();
             }
         }
-        changed
+    }
+
+    /// Keeps opened computers current in the background and tells each whether it is visible.
+    pub(crate) fn update_computers(&mut self, waker: cpui::Waker) {
+        let visible = self.product.host.visible;
+        let shown = self.shown_computer().map(str::to_owned);
+        let Some(c) = self.relay.computers.as_mut() else {
+            return;
+        };
+        let mut asked = Vec::new();
+        for (id, guest) in &mut c.guests {
+            let active = shown.as_deref() == Some(id);
+            guest.set_computer_visible(visible && active);
+            guest.keep_computer_current(waker.clone(), active);
+            if let Some(requests) = Requests::take(guest) {
+                asked.push((id.clone(), requests));
+            }
+        }
+        for (id, requests) in asked {
+            self.apply_computer_requests(&id, Some(requests));
+        }
+    }
+
+    /// The local count plus every opened computer's, for the window's badge.
+    pub(crate) fn computers_badge(&self) -> u32 {
+        self.relay.computers.as_ref().map_or(0, |c| {
+            c.guests
+                .values()
+                .map(|guest| guest.product.notices.count())
+                .sum()
+        })
+    }
+
+    /// Opens a clicked notification of a computer's thread in that computer's view.
+    pub(crate) fn open_computer_alert(&mut self, target: &str) -> bool {
+        let Some((card, thread)) = parse_alert_target(target) else {
+            return false;
+        };
+        let Some(c) = self.relay.computers.as_mut() else {
+            return true;
+        };
+        if let Some(guest) = c.guests.get_mut(card) {
+            c.active = Some(card.to_owned());
+            self.product.settings_page = None;
+            guest.product.settings_page = None;
+            guest.open(thread.to_owned());
+        }
+        true
+    }
+
+    /// Flushes every computer's drafts and closes their circuits, for a quit or a new local home.
+    pub(crate) fn close_computers(&mut self) {
+        let Some(c) = self.relay.computers.as_mut() else {
+            return;
+        };
+        c.active = None;
+        c.last_shown = None;
+        for (_, mut guest) in c.guests.drain() {
+            guest.flush_shutdown_drafts();
+        }
+    }
+
+    /// The local view returns where it was when a computer was shown over it.
+    fn restore_view_position(&mut self) {
+        if self.restore.is_none() {
+            self.restore = self.bookmarks.get(&self.selected).copied();
+        }
+    }
+
+    /// Does what a computer's view asked of the local window during its last frame.
+    fn apply_computer_requests(&mut self, id: &str, requests: Option<Requests>) {
+        let Some(Requests {
+            edited,
+            alerts,
+            page,
+            revoked,
+        }) = requests
+        else {
+            return;
+        };
+        if !edited.is_empty() {
+            // As a local edit, except that a pane drag writes once it ends.
+            for (key, value) in &edited {
+                self.product.resize_prefs.remove(key);
+                self.product.prefs[key.as_str()] = value.clone();
+            }
+            self.product.sidebar.dirty = true;
+            self.queue_prefs(edited);
+        }
+        for alert in alerts {
+            self.fetch("app.notify", alert, "ignore");
+        }
+        if let Some(page) = page {
+            self.return_local();
+            self.product.settings_page = Some(page.into());
+            if page == "remote" {
+                self.start_add_device();
+            }
+        }
+        if revoked && let Some(c) = self.relay.computers.as_mut() {
+            c.forget(id);
+        }
+    }
+
+    /// Copies the local appearance into a computer's view when it changed here, after the view's
+    /// own preferences were read, or when the view first opens.
+    fn share_preferences(&self, guest: &mut Conversation) {
+        let Some(g) = guest.guest.as_mut() else {
+            return;
+        };
+        for key in SHARED {
+            let local = &self.product.prefs[key];
+            if g.copied.get(key) != Some(local) {
+                g.copied.insert(key.into(), local.clone());
+                guest.product.resize_prefs.remove(key);
+                guest.product.prefs[key] = local.clone();
+                // Labels such as the sidebar's follow the language and layout like a local edit.
+                guest.product.sidebar.dirty = true;
+            }
+        }
     }
 }

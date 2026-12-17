@@ -176,16 +176,23 @@ fn picker_description(
     let check = if checked { 18. } else { 0. };
     let meters = if look.meters { METERS_WIDTH + 10. } else { 0. };
     let text = (look.row - 30. - meters).max(0.);
-    let width = (ui.font_system().measure(font, title).ceil() + 1.).min((text - check).max(0.));
+    let natural = ui.font_system().measure(font, title).ceil() + 1.;
+    let width = natural.min((text - check).max(0.));
     let check = checked.then(|| assets::icon_color_at(ui, "check", false, look.accent, 14.));
     ui.column().w(text).children(|ui| {
         ui.row().w_fill().gap(4).items_center().children(|ui| {
-            ui.text(title)
+            let label = ui
+                .text(title)
                 .text_size(13.)
                 .font_medium()
                 .text_color(look.strong)
                 .w(width)
                 .truncate();
+            if width < natural {
+                label.tooltip(name);
+            } else {
+                drop(label);
+            }
             if let Some(check) = &check {
                 ui.image(check).size(14, 14);
             }

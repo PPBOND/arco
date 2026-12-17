@@ -26,6 +26,24 @@ async fn full_transport_defers_only_the_first_side_chat_request() {
     ));
     assert!(matches!(driver.update().await,Update::SideChatRejected(34,code,_) if code=="busy"));
     assert!(driver.requests.try_recv().is_err());
+    driver
+        .commands
+        .send(Command::Rpc(
+            35,
+            "threads.interrupt",
+            json!({"threadId":"one"}),
+        ))
+        .unwrap();
+    assert_eq!(driver.request().await["method"], "threads.interrupt");
+    driver
+        .commands
+        .send(Command::Rpc(
+            36,
+            "threads.interrupt",
+            json!({"threadId":"two"}),
+        ))
+        .unwrap();
+    assert!(matches!(driver.update().await, Update::Rejected(36, code, _) if code=="busy"));
     driver.finish().await;
 }
 
@@ -305,12 +323,7 @@ async fn check_concurrent_requests(address: &std::net::SocketAddr) {
     let (socket, _) = tokio_tungstenite::connect_async(format!("ws://{address}"))
         .await
         .unwrap();
-    let mut client = Client {
-        socket: Socket::Web(Box::new(socket)),
-        mailbox: &mailbox,
-        next: 0,
-        desired: Default::default(),
-    };
+    let mut client = Client::new(Socket::Web(Box::new(socket)), &mailbox);
     tx.send(Command::Rpc(11, "slow", json!({}))).unwrap();
     tx.send(Command::Rpc(22, "fast", json!({}))).unwrap();
     let observe = async move {
@@ -420,12 +433,7 @@ async fn typed_desktop_history_reaches_updates_as_the_same_values() {
         scheduled: Arc::new(AtomicBool::new(false)),
         waker: Waker::new(|| {}),
     };
-    let client = Client {
-        socket: Socket::Channel { incoming, outgoing },
-        mailbox: &mailbox,
-        next: 0,
-        desired: Default::default(),
-    };
+    let client = Client::new(Socket::Channel { incoming, outgoing }, &mailbox);
     let opened = Reply::Desktop(DesktopReply::Opened(1, Box::new(snapshot.clone())));
     assert_eq!(opened.id(), Some(1));
     assert!(opened.error().is_none());
@@ -476,4 +484,124 @@ async fn assert_earlier_page(
         serde_json::to_value(&delivered).unwrap(),
         serde_json::to_value(&page).unwrap()
     );
+}
+
+/// A send the window hands over after the connection dropped, before it has read the
+/// disconnect, never goes out on the next connection.
+#[tokio::test]
+async fn a_send_handed_over_after_a_disconnect_is_not_sent_on_the_next_connection() {
+    use std::time::Duration;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let mut sends = 0;
+        for round in 0..2 {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            for _ in 0..2 {
+                let packet = socket.next().await.unwrap().unwrap();
+                let request: Value = serde_json::from_str(packet.to_text().unwrap()).unwrap();
+                let result = if request["method"] == "app.hello" {
+                    json!({"version":"fixture","protocolVersion":1,"platform":"windows","hostname":"fixture","homeDir":"C:/fixture","dataDir":"C:/fixture/data","remoteClient":false})
+                } else {
+                    json!({})
+                };
+                socket
+                    .send(Message::Text(
+                        json!({"id":request["id"],"result":result})
+                            .to_string()
+                            .into(),
+                    ))
+                    .await
+                    .unwrap();
+            }
+            if round == 0 {
+                socket.send(Message::Close(None)).await.unwrap();
+            } else {
+                while let Some(Ok(packet)) = socket.next().await {
+                    if packet.is_text() {
+                        let request: Value =
+                            serde_json::from_str(packet.to_text().unwrap()).unwrap();
+                        if request["method"] == "threads.send" {
+                            sends += 1;
+                        }
+                    }
+                }
+            }
+        }
+        sends
+    });
+    let (commands, mut rx) = queue::unbounded_channel();
+    let (updates, received) = mail::channel();
+    let mailbox = Mailbox {
+        tx: updates,
+        scheduled: Arc::new(AtomicBool::new(false)),
+        waker: Waker::new(|| {}),
+    };
+    let observe = async move {
+        let (mut connected, mut rejected) = (0, None);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while connected < 2 || rejected.is_none() {
+                for update in received.try_iter() {
+                    match update {
+                        Update::Connected(_) => connected += 1,
+                        Update::Disconnected(_) => {
+                            // After the drain at the disconnect, as a window that has not read it.
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                            commands
+                                .send(Command::Rpc(
+                                    77,
+                                    "threads.send",
+                                    json!({"clientMessageId":"held-receipt"}),
+                                ))
+                                .unwrap();
+                        }
+                        Update::Rejected(77, code, _) => rejected = Some(code),
+                        _ => {}
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+        drop(commands);
+        rejected
+    };
+    let url = format!("ws://{address}");
+    let (result, rejected) = tokio::join!(
+        connections(
+            Endpoint::Web(url, json!("fixture-session")),
+            &mut rx,
+            &mailbox,
+            true
+        ),
+        observe
+    );
+    result.unwrap();
+    assert_eq!(rejected.as_deref(), Some("not_sent"));
+    assert_eq!(server.await.unwrap(), 0);
+}
+
+#[cfg(windows)]
+#[test]
+fn hidden_mailbox_parks_until_work_without_sliding_its_deadline() {
+    use std::time::Duration;
+    let mut backend = Backend::with_updates([]);
+    let (timer, mut schedule) = watch::channel(None);
+    backend.resume = Some(timer);
+    let now = Instant::now();
+    let at = now + Duration::from_millis(250);
+    backend.defer_updates(at);
+    assert!(!schedule.has_changed().unwrap());
+    backend.scheduled.store(true, Ordering::Release);
+    assert!(!backend.ready_to_drain(now));
+    assert!(!backend.begin_drain(now));
+    assert_eq!(*schedule.borrow_and_update(), Some(at));
+    assert!(!backend.begin_drain(now + Duration::from_millis(200)));
+    assert!(!schedule.has_changed().unwrap());
+    assert!(backend.ready_to_drain(at));
+    backend.resume_foreground();
+    assert!(backend.ready_to_drain(now));
+    assert!(schedule.borrow().is_none());
 }

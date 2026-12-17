@@ -23,42 +23,49 @@ impl Conversation {
         }
         let mut next = None;
         let mut enable = None;
+        let (width, height) = ui.window_size();
         ui.popover(&trigger)
             .side(cpui::Side::Top)
             .align(cpui::Align::Start)
-            .w(280)
+            .w((width - 24.).clamp(160., 280.))
             .compact()
             .children(|ui| {
                 group_label(ui, assets::t("composer.agent"));
-                for agent in self.product.usable_agents() {
-                    let icon = assets::icon_color_at(ui, &agent.id, true, muted, 16.);
-                    let mut item = ui
-                        .menu_item(&agent.name)
-                        .icon(&icon)
-                        .checked(agent.id == self.product.agent);
-                    if agent.auth.state == arco_proto::AuthState::Required {
-                        item = item.description(assets::t("composer.needsSignIn"));
-                    }
-                    if item.clicked() {
-                        next = Some(agent.id.clone());
-                        ui.close_popover();
-                    }
-                    if agent.id == "codex" {
-                        // Offer discovered homes here too, before they have been registered.
-                        for profile in self.available_codex_profiles() {
-                            if ui
-                                .menu_item(&profile.name)
+                ui.scroll()
+                    .w_fill()
+                    .max_h((height - 180.).clamp(128., 400.))
+                    .gap(0)
+                    .children(|ui| {
+                        for agent in self.product.usable_agents() {
+                            let icon = assets::icon_color_at(ui, &agent.id, true, muted, 16.);
+                            let mut item = ui
+                                .menu_item(&agent.name)
                                 .icon(&icon)
-                                .description(assets::t("settings.enabled"))
-                                .tooltip(profile.home.to_string_lossy())
-                                .clicked()
-                            {
-                                enable = Some((profile.id.clone(), profile.home.clone()));
+                                .checked(agent.id == self.product.agent);
+                            if agent.auth.state == arco_proto::AuthState::Required {
+                                item = item.description(assets::t("composer.needsSignIn"));
+                            }
+                            if item.clicked() {
+                                next = Some(agent.id.clone());
                                 ui.close_popover();
                             }
+                            if agent.id == "codex" {
+                                // Offer discovered homes here too, before they have been registered.
+                                for profile in self.available_codex_profiles() {
+                                    if ui
+                                        .menu_item(&profile.name)
+                                        .icon(&icon)
+                                        .description(assets::t("settings.enabled"))
+                                        .tooltip(profile.home.to_string_lossy())
+                                        .clicked()
+                                    {
+                                        enable = Some((profile.id.clone(), profile.home.clone()));
+                                        ui.close_popover();
+                                    }
+                                }
+                            }
                         }
-                    }
-                }
+                    });
             });
         self.apply_agent_choice(enable, next);
     }
@@ -206,30 +213,42 @@ impl Conversation {
                 .tooltip(crate::assets::t("composer.moreOptions"))
                 .response()
         });
+        let (width, height) = ui.window_size();
         ui.popover(&response)
             .side(cpui::Side::Top)
-            .w(320)
+            .w((width - 24.).clamp(160., 320.))
             .compact()
             .children(|ui| {
-                ui.scroll().w_fill().max_h(320).gap(0).children(|ui| {
-                    for (group, index) in rest.enumerate() {
-                        if group > 0 {
-                            ui.menu_separator();
-                        }
-                        let option = &options[index];
-                        group_label(ui, &option.name);
-                        for choice in &option.choices {
-                            if ui
-                                .menu_item(&choice.name)
-                                .checked(choice.value == option.current_value)
-                                .clicked()
-                            {
-                                changed = Some((option.id.clone(), choice.value.clone()));
-                                ui.close_popover();
+                ui.scroll()
+                    .w_fill()
+                    .max_h((height - 180.).clamp(128., 320.))
+                    .gap(0)
+                    .children(|ui| {
+                        for (group, index) in rest.enumerate() {
+                            if group > 0 {
+                                ui.menu_separator();
+                            }
+                            let option = &options[index];
+                            group_label(ui, &option.name);
+                            for choice in &option.choices {
+                                let checked = choice.value == option.current_value;
+                                let mut item = ui.menu_item(&choice.name).checked(checked);
+                                if let Some(detail) = choice
+                                    .description
+                                    .as_deref()
+                                    .filter(|value| !value.trim().is_empty())
+                                {
+                                    item = item.tooltip(detail);
+                                }
+                                if item.clicked() {
+                                    if !checked {
+                                        changed = Some((option.id.clone(), choice.value.clone()));
+                                    }
+                                    ui.close_popover();
+                                }
                             }
                         }
-                    }
-                });
+                    });
             });
         changed
     }

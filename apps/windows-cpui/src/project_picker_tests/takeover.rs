@@ -560,6 +560,51 @@ fn discover_agent(
 }
 
 #[test]
+fn picker_switch_shows_model_details_and_keeps_inference_on_the_target() {
+    let (mut d, mut rx) = existing_picker(true);
+    let id = d.app.0.selected.clone();
+    d.click(Role::Button, "GPT-6.1-Sol High");
+    settle(&mut d);
+    d.click(Role::Button, "切换智能体");
+    settle(&mut d);
+    let request = rpcs(&mut rx)
+        .into_iter()
+        .find(|(_, m, _)| *m == "conversations.targets")
+        .unwrap()
+        .0;
+    let rows = json!([{
+        "agentId":"claude","account":"Claude Ultra","optionId":"model","model":"fable","label":"Fable","version":"fixture",
+        "active":true,"description":"Fable 5.2 · For your toughest challenges",
+        "settings":[
+            {"id":"effort","name":"Effort","category":"thought_level","currentValue":"high","choices":[{"name":"Low","value":"low"},{"name":"High","value":"high"}]},
+            {"id":"speed","name":"Speed","category":"other","currentValue":"standard","choices":[{"name":"Standard","value":"standard"},{"name":"Fast mode","value":"fast"}]},
+            {"id":"ultracode","name":"Ultracode","category":"other","currentValue":"false","choices":[{"name":"Off","value":"false"},{"name":"Ultracode","value":"true"}]}
+        ]
+    },{"agentId":"claude","account":"Claude Ultra","optionId":"model","model":"sonnet","label":"Sonnet","version":"fixture","description":"Sonnet 5.5 · Efficient"}]);
+    d.app.0.receive_reply(request, rows);
+    settle(&mut d);
+    d.click(Role::Button, "Claude Code");
+    settle(&mut d);
+    assert!(has(&d, Role::Switch, "Fast mode"));
+    assert!(has(&d, Role::Switch, "Ultracode"));
+    save(&mut d, "picker-claude");
+    d.click(Role::RadioButton, "Low");
+    settle(&mut d);
+    d.click(Role::Switch, "Ultracode");
+    settle(&mut d);
+    let target = &d.app.0.product.continuity.routes[&id].target;
+    assert_eq!(target.inference["effort"], "low");
+    assert_eq!(target.inference["ultracode"], "true");
+    assert!(has(&d, Role::Button, "Fable Low"));
+    assert_eq!(d.app.0.product.options[1].current_value, "high");
+    assert!(
+        !rpcs(&mut rx)
+            .iter()
+            .any(|(_, m, _)| matches!(*m, "agents.options" | "threads.setOption" | "threads.send"))
+    );
+}
+
+#[test]
 fn existing_model_menu_switches_agent_without_sending() {
     for native in [true, false] {
         let (mut d, mut rx) = existing_picker(native);

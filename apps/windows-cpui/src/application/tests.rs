@@ -101,6 +101,8 @@ fn check_question_state(app: &mut Conversation, ingress: i32) {
         app.product.composer.question_drafts.insert(
             (thread.into(), item.into()),
             AnswerDraft {
+                expanded: false,
+                page: 0,
                 selected: BTreeMap::from([("choice".into(), vec![thread.into()])]),
                 free: HashMap::from([("choice".into(), item.into())]),
             },
@@ -261,6 +263,49 @@ fn malformed_initial_options_can_use_explicit_defaults_but_never_bypass_agent_av
             assert!(app.product.pending.is_empty());
         }
     }
+}
+#[test]
+fn an_outgoing_message_tells_images_and_files_apart() {
+    let image = |data: String| ContentBlock::Image {
+        mime_type: "image/gif".into(),
+        data: Some(data),
+        uri: None,
+    };
+    let file = |path: &str| ContentBlock::File {
+        path: path.into(),
+        name: None,
+    };
+    let text = |text: &str| ContentBlock::Text { text: text.into() };
+    let message = |blocks: Vec<ContentBlock>, drops_files: bool| super::state::Outgoing {
+        blocks,
+        drops_files,
+        preview: String::new(),
+        attachments: 1,
+        after: None,
+    };
+    // Two pictures of one length and the same first and last bytes, as two GIFs that differ
+    // in one palette entry.
+    let first = format!("{}A{}", "x".repeat(100), "y".repeat(100));
+    let second = format!("{}B{}", "x".repeat(100), "y".repeat(100));
+    let picture = message(vec![image(first.clone())], false);
+    assert!(picture.carried_by(&[image(first.clone())], false));
+    assert!(!picture.carried_by(&[image(second)], false));
+    assert!(!picture.carried_by(&[text("x"), image(first)], false));
+    // A file sent on its own needs its own path, not another file or nothing.
+    let attached = message(vec![file("a.rs")], false);
+    assert!(attached.carried_by(&[file("a.rs")], false));
+    assert!(!attached.carried_by(&[file("b.rs")], false));
+    assert!(!attached.carried_by(&[file("a.rs"), file("b.rs")], false));
+    assert!(!attached.carried_by(&[], false));
+    // Blocks keep their order across kinds, as a restored draft sends them.
+    let mixed = message(vec![text("A"), file("x"), text("B")], false);
+    assert!(mixed.carried_by(&[text("A"), file("x"), text("B")], false));
+    assert!(!mixed.carried_by(&[text("A"), text("B"), file("x")], false));
+    // Codex leaves every file block out of its copy, attached or typed as `@path`.
+    let edited = message(vec![text("edited"), file("x")], true);
+    assert!(edited.carried_by(&[text("edited")], true));
+    assert!(!edited.carried_by(&[text("edited")], false));
+    assert!(!edited.carried_by(&[text("other")], true));
 }
 #[test]
 fn choosing_a_font_preset_clears_the_previous_numeric_override() {

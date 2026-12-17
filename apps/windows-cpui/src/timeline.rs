@@ -104,6 +104,7 @@ fn detach(block: Block) -> crate::document::PreparedBlock {
         Block::Thought(text) => Block::Thought(text),
         Block::Table(cells, header) => Block::Table(cells, header),
         Block::Formula(text) => Block::Formula(text),
+        Block::Diagram(source) => Block::Diagram(source),
         Block::InlineImage { path, alt } => Block::InlineImage { path, alt },
         Block::Tool(text) => Block::Tool(text),
         Block::Request(text) => Block::Request(text),

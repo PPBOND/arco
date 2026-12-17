@@ -296,9 +296,11 @@ fn queued_messages_and_expanded_commands_fit_the_conversation_column() {
                 {
                     assert_eq!(params["queueId"], "queue-one");
                     assert_eq!(params["threadId"], d.app.0.selected);
-                    if method == "threads.steerQueued" {
+                    if matches!(method, "threads.steerQueued" | "threads.cancelQueued") {
                         d.frame();
-                        assert!(d.node(Role::Button, "引导").is_disabled());
+                        for action in ["引导", "取消", "退回编辑"] {
+                            assert!(d.node(Role::Button, action).is_disabled());
+                        }
                         d.app.0.reject_reply(request, "busy".into(), "busy".into());
                         d.frame();
                     }

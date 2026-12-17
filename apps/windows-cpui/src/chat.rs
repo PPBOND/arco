@@ -1,3 +1,4 @@
+use crate::instance::ScopedKey;
 use crate::{Conversation, application::Pending, assets};
 use arco_proto::{ContentBlock, Question, RequestBody, RequestResolution, ThreadStatus};
 use cpui::{Key, Ui};
@@ -21,11 +22,19 @@ impl Conversation {
         let (Some(runtime), Some(core)) = (&self.core_runtime, self.core.upgrade()) else {
             return;
         };
-        let Some(agent) = self.composer_agent() else {
+        let Some(agent) = self.attachment_agent() else {
             return;
         };
         let thread = self.product.thread.as_ref();
-        if self.warmup_blocked(agent, &thread) {
+        let destination = self
+            .product
+            .continuity
+            .routes
+            .get(&self.selected)
+            .map(|route| &route.target)
+            .filter(|target| thread.is_some_and(|t| t.agent_id != target.agent_id));
+        let native = thread.filter(|_| destination.is_none());
+        if self.warmup_blocked(agent, &native) {
             return;
         }
         let cwd = thread
@@ -33,12 +42,31 @@ impl Conversation {
             .unwrap_or(&self.product.cwd);
         // A new scratch directory is only known after Send. Never resume a saved Claude
         // session or start inside a worktree that has not yet been created.
-        if agent.id == "claude"
-            && (thread.is_some() || cwd.is_empty() || self.product.new_options.loading())
-        {
-            return;
-        }
-        let options = if agent.id == "claude" {
+        let options = if let Some(target) = destination {
+            if cwd.is_empty()
+                || agent.auth.account != target.account
+                || target.option_id != "model"
+                || thread.is_none_or(|t| !t.resumable || t.id != self.selected || t.cwd.is_none())
+            {
+                return;
+            }
+            // A returning Claude member will resume its own process. Do not start a spare.
+            if agent.id == "claude"
+                && self
+                    .product
+                    .continuity
+                    .logical
+                    .by_id
+                    .get(&self.selected)
+                    .is_some_and(|group| group.members.iter().any(|id| id.starts_with("claude:")))
+            {
+                return;
+            }
+            switch_warmup_options(target)
+        } else if agent.id == "claude" {
+            if thread.is_some() || cwd.is_empty() || self.product.new_options.loading() {
+                return;
+            }
             self.product.new_options.submitted(&self.product.options)
         } else {
             Default::default()
@@ -53,7 +81,7 @@ impl Conversation {
             return;
         }
         let id = agent.id.clone();
-        let native = thread.map(|t| t.native_id.clone());
+        let native = native.map(|t| t.native_id.clone());
         let cwd = cwd.clone();
         self.draft_warmup = Some(DraftWarmup {
             generation: self.generation,
@@ -89,6 +117,15 @@ impl Conversation {
             || !matches!(agent.id.as_str(), "claude" | "antigravity" | "codex")
                 && !arco_core::registry::is_codex_profile(&agent.id)
     }
+}
+
+fn switch_warmup_options(
+    target: &arco_proto::conversation::Target,
+) -> std::collections::BTreeMap<String, String> {
+    let mut choices = target.inference.clone();
+    choices.retain(|key, _| matches!(key.as_str(), "speed" | "effort" | "ultracode"));
+    choices.insert("model".into(), target.model.clone());
+    choices
 }
 
 #[path = "composer_style.rs"]
@@ -195,11 +232,15 @@ fn question_answers(
     selected: &std::collections::BTreeMap<String, Vec<String>>,
     free: &std::collections::HashMap<String, String>,
 ) -> Option<std::collections::BTreeMap<String, Vec<String>>> {
+    if questions.is_empty() {
+        return None;
+    }
     questions
         .iter()
         .map(|question| {
             let mut answer = selected.get(&question.id).cloned().unwrap_or_default();
             if question.allow_free_text
+                && (question.multi_select || answer.is_empty())
                 && let Some(text) = free
                     .get(&question.id)
                     .map(|text| text.trim())
@@ -207,7 +248,8 @@ fn question_answers(
             {
                 answer.push(text.into());
             }
-            (!answer.is_empty()).then(|| (question.id.clone(), answer))
+            (!answer.is_empty() && (question.multi_select || answer.len() == 1))
+                .then(|| (question.id.clone(), answer))
         })
         .collect()
 }
@@ -217,6 +259,8 @@ mod inspection;
 mod model;
 mod new_thread;
 mod options;
+pub(crate) mod permission;
+mod questions;
 mod queue;
 
 /// Request controls are shared by the main dock and an inspector's timeline.
@@ -228,91 +272,17 @@ pub(crate) fn request_form(
     disabled: bool,
 ) -> Option<RequestResolution> {
     let mut resolution = None;
-    ui.global_key(("request-form", &key), |ui| {
-        ui.card()
-            .w_fill()
-            .mx(16)
-            .p(16)
-            .gap(8)
-            .disabled(disabled)
-            .children(|ui| {
-                ui.text(&request.title).font_medium().selectable();
-                // A long command or patch scrolls inside the card, so the title and the choices
-                // stay in view.
-                if let Some(detail) = &request.detail {
-                    ui.scroll().w_fill().max_h(240).children(|ui| {
-                        ui.text(detail).w_fill().selectable();
-                    });
-                }
-                match &request.body {
-                    RequestBody::Permission { options } => {
-                        ui.row().w_fill().gap(8).flex_wrap().children(|ui| {
-                            for option in options {
-                                if ui.button(&option.label).clicked() {
-                                    resolution = Some(RequestResolution::Selected {
-                                        option_id: option.id.clone(),
-                                    });
-                                }
-                            }
-                        });
-                    }
-                    RequestBody::Questions { questions } => {
-                        let draft = forms.entry(key.clone()).or_default();
-                        resolution = answer_questions(ui, questions, draft);
-                    }
-                }
-            });
+    ui.scoped_key(("request-form", &key), |ui| {
+        if let RequestBody::Permission { options } = &request.body {
+            let draft = forms.entry(key.clone()).or_default();
+            resolution = permission::card(ui, request, options, &mut draft.expanded, disabled);
+            return;
+        }
+        if let RequestBody::Questions { questions } = &request.body {
+            let draft = forms.entry(key.clone()).or_default();
+            resolution = questions::card(ui, request, questions, draft, disabled);
+        }
     });
-    resolution
-}
-
-fn answer_questions(
-    ui: &mut Ui<'_>,
-    questions: &[Question],
-    draft: &mut crate::application::AnswerDraft,
-) -> Option<RequestResolution> {
-    let mut resolution = None;
-    for question in questions {
-        ui.text(&question.text).w_fill();
-        let chosen = draft.selected.entry(question.id.clone()).or_default();
-        for choice in &question.choices {
-            let mut value = chosen.contains(&choice.label);
-            if ui.checkbox(&mut value, &choice.label).changed() {
-                if !question.multi_select {
-                    chosen.clear();
-                }
-                if value {
-                    chosen.push(choice.label.clone());
-                } else {
-                    chosen.retain(|s| s != &choice.label);
-                }
-            }
-            if let Some(description) = &choice.description {
-                ui.text(description).text_sm().muted();
-            }
-        }
-        if question.allow_free_text {
-            ui.text_input(draft.free.entry(question.id.clone()).or_default())
-                .placeholder(crate::assets::t("request.otherPlaceholder"))
-                .w_fill();
-        }
-    }
-    let answers = question_answers(questions, &draft.selected, &draft.free);
-    if ui
-        .button(crate::assets::t("request.submit"))
-        .disabled(answers.is_none())
-        .clicked()
-        && let Some(answers) = answers
-    {
-        resolution = Some(RequestResolution::Answered { answers });
-    }
-    if ui
-        .button(crate::assets::t("common.cancel"))
-        .ghost()
-        .clicked()
-    {
-        resolution = Some(RequestResolution::Cancelled);
-    }
     resolution
 }
 

@@ -1,0 +1,218 @@
+use super::{Ui, assets};
+use arco_proto::{InteractionRequest, PermissionOption, PermissionOptionKind, RequestResolution};
+use std::borrow::Cow;
+
+pub(crate) fn title(text: &str) -> Cow<'_, str> {
+    if !assets::current_language().starts_with("zh") {
+        return text.into();
+    }
+    match text {
+        "Allow Bash?" => "允许执行 Bash 命令？",
+        "Approve command execution" => "允许执行命令？",
+        "Approve file changes" => "允许修改文件？",
+        "Approve additional permissions" => "授予额外权限？",
+        "Approve Claude's plan" => "批准 Claude 的计划？",
+        "Allow Claude to enter plan mode" => "允许 Claude 进入计划模式？",
+        "Permission request" => "权限请求",
+        _ => {
+            if let Some(tool) = text
+                .strip_prefix("Allow ")
+                .and_then(|t| t.strip_suffix('?'))
+            {
+                return format!("允许使用 {tool}？").into();
+            }
+            text
+        }
+    }
+    .into()
+}
+
+pub(crate) fn label(text: &str) -> &str {
+    if !assets::current_language().starts_with("zh") {
+        return text;
+    }
+    match text {
+        "Allow once" | "Allow Once" => "允许一次",
+        "Allow for this turn" => "本轮允许",
+        "Allow for this session" => "本会话允许",
+        "Always allow (Claude's suggested rules)" => "按建议规则始终允许",
+        "Allow similar commands" => "允许同类命令",
+        "Always allow this host" => "始终允许此主机",
+        "Always deny this host" => "始终拒绝此主机",
+        "Always allow" | "Allow always" => "始终允许",
+        "Allow" => "允许",
+        "Approve" => "批准",
+        "Accept" => "接受",
+        "Decline" | "Deny" | "Reject" => "拒绝",
+        "Cancel" => "取消",
+        _ => text,
+    }
+}
+
+// Bound layout work on the collapsed path, including single-line scripts and JSON.
+fn preview(text: &str) -> &str {
+    let start = &text[..text.floor_char_boundary(360.min(text.len()))];
+    start
+        .match_indices('\n')
+        .nth(2)
+        .map_or(start, |(at, _)| &start[..at])
+}
+
+pub(super) fn card(
+    ui: &mut Ui<'_>,
+    request: &InteractionRequest,
+    options: &[PermissionOption],
+    expanded: &mut bool,
+    disabled: bool,
+) -> Option<RequestResolution> {
+    let zh = assets::current_language().starts_with("zh");
+    let theme = ui.theme();
+    let icon = assets::icon_color_at(ui, "lock", false, theme.foreground, 14.);
+    let mut heading = title(&request.title);
+    let mut detail = request.detail.as_deref().unwrap_or("");
+    // ACP providers can put the entire command in the title.
+    let long_title = heading.contains('\n') || heading.chars().nth(44).is_some();
+    let extra = if long_title {
+        heading = if zh {
+            "权限请求"
+        } else {
+            "Permission request"
+        }
+        .into();
+        let extra = detail;
+        detail = &request.title;
+        extra
+    } else {
+        ""
+    };
+    let (reason, body) = detail
+        .split_once("\n\n")
+        .filter(|(s, b)| s.len() <= 160 && !s.contains('\n') && !b.is_empty())
+        .unwrap_or(("", detail));
+    let short = preview(body);
+    let more = short.len() < body.len() || !extra.is_empty();
+    let mut response = None;
+    ui.column()
+        .w_fill()
+        .p(12)
+        .gap(8)
+        .rounded(12)
+        .bg(theme.surface)
+        .border(1, theme.border_strong)
+        .children(|ui| {
+            ui.row().w_fill().items_center().gap(8).children(|ui| {
+                ui.row()
+                    .w(24)
+                    .h(24)
+                    .rounded(7)
+                    .bg(theme.muted)
+                    .items_center()
+                    .justify_center()
+                    .children(|ui| {
+                        ui.image(&icon).size(14, 14);
+                    });
+                ui.text(heading.as_ref())
+                    .font_medium()
+                    .text_size(14.)
+                    .w_fill()
+                    .selectable();
+                if more {
+                    let name = match (zh, *expanded) {
+                        (true, true) => "收起",
+                        (true, false) => "查看全文",
+                        (false, true) => "Collapse",
+                        (false, false) => "Show all",
+                    };
+                    let arrow = assets::icon_color_at(
+                        ui,
+                        if *expanded {
+                            "chevron-up"
+                        } else {
+                            "chevron-down"
+                        },
+                        false,
+                        theme.muted_foreground,
+                        12.,
+                    );
+                    if ui
+                        .button(name)
+                        .small()
+                        .ghost()
+                        .icon_end(&arrow)
+                        .icon_end_size(12.)
+                        .clicked()
+                    {
+                        *expanded = !*expanded;
+                    }
+                }
+            });
+            if !reason.is_empty() {
+                ui.text(reason).text_size(13.).muted().w_fill().selectable();
+            }
+            if !body.is_empty() || !extra.is_empty() {
+                ui.column()
+                    .w_fill()
+                    .px(10)
+                    .py(7)
+                    .rounded(7)
+                    .bg(theme.background.mix(theme.foreground, 0.05))
+                    .children(|ui| {
+                        ui.scroll()
+                            .w_fill()
+                            .max_h(if *expanded { 190 } else { 64 })
+                            .children(|ui| {
+                                let shown = if more && !*expanded {
+                                    Cow::Owned(format!("{short}…"))
+                                } else {
+                                    Cow::Borrowed(body)
+                                };
+                                ui.text(shown.as_ref())
+                                    .mono()
+                                    .text_size(12.)
+                                    .w_fill()
+                                    .selectable();
+                                if *expanded && !extra.is_empty() {
+                                    ui.text(extra).text_size(12.).w_fill().selectable();
+                                }
+                            });
+                    });
+            }
+            ui.row()
+                .w_fill()
+                .flex_wrap()
+                .justify_end()
+                .items_center()
+                .gap(6)
+                .disabled(disabled)
+                .children(|ui| {
+                    use PermissionOptionKind::*;
+                    for kind in [RejectAlways, RejectOnce, AllowAlways, AllowOnce] {
+                        for option in options.iter().filter(|o| o.kind == kind) {
+                            let name = label(&option.label);
+                            let clicked = ui.key(&option.id, |ui| {
+                                let room = ui.available_width().max(64.);
+                                let font = cpui::Font::ui(ui.theme().text_size(13.));
+                                let clipped = ui.font_system().measure(font, name) + 28. > room;
+                                let button = ui.button(name).small();
+                                let button = match kind {
+                                    AllowOnce => button.primary(),
+                                    AllowAlways | RejectAlways => button.outline(),
+                                    RejectOnce => button.ghost(),
+                                };
+                                if clipped {
+                                    button.w(room).truncate().tooltip(name).clicked()
+                                } else {
+                                    button.clicked()
+                                }
+                            });
+                            if clicked && !disabled {
+                                response = Some(RequestResolution::Selected {
+                                    option_id: option.id.clone(),
+                                });
+                            }
+                        }
+                    }
+                });
+        });
+    response
+}

@@ -25,6 +25,10 @@ impl App for Gallery {
         for key in self.open.drain(..) {
             ui.open_dialog(key);
         }
+        // An opened computer renders in place of the local view, as in the window.
+        if self.app.show_computer(ui) {
+            return;
+        }
         self.app.render(ui);
     }
 }
@@ -166,7 +170,7 @@ fn shoot(gallery: &mut Gallery, width: f32, height: f32, name: &str) {
 
 #[test]
 fn relay_offscreen_local_host_and_controller() {
-    use arco_mobile::{Approval, Entry, View};
+    use arco_mobile::{Entry, View};
     let deadline = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -177,7 +181,7 @@ fn relay_offscreen_local_host_and_controller() {
     app.product.host.app_info.as_mut().unwrap().data_dir = home.path().to_string_lossy().into();
     app.product.host.app_info.as_mut().unwrap().hostname = "工作室".into();
     app.product.host.remote = json!({
-        "relayProfileId":"studio", "relaySavedId":"studio","relayOrigin":"https://relay.example.org:50000", "relayOnline":true, "devices":[],
+        "relayProfileId":"studio", "relaySavedId":"studio","relayOrigin":"https://relay.example.org:50000", "relayOnline":true, "relayRegistrationMs":34, "devices":[],
         "relayPairing":{"invitationId":"synthetic","fingerprint":"0000 1111 2222 3333 4444","expiresAt":deadline}
     });
     app.product.settings_page = Some("remote".into());
@@ -205,97 +209,135 @@ fn relay_offscreen_local_host_and_controller() {
     gallery.app.product.prefs["theme"] = json!("dark");
     shoot(&mut gallery, 900., 600., "relay-connect-dark");
     gallery.app.product.prefs["theme"] = json!("light");
-    gallery.app.relay.sample_workspace(View {
+    gallery.app.relay.sample_directory(View {
         origin: "https://relay.example.org:50000".into(),
         ..View::default()
     });
     shoot(&mut gallery, 900., 600., "relay-connect-confirm");
-    gallery.app.relay.sample_workspace(View {
+    gallery.app.relay.sample_directory(View {
         origin: "https://relay.example.org:50000".into(),
         fingerprint: "0000 1111 2222 3333 4444".into(),
         ..View::default()
     });
     shoot(&mut gallery, 900., 600., "relay-connect-code");
-    gallery.app.relay.sample_workspace(View {
+    gallery.app.relay.sample_directory(View {
         hosts: vec![
-            Entry::new("a", "工作室", "https://relay.example.org · 1700000000"),
-            Entry::new("b", "MacBook Pro", "https://relay.example.org · 1700000000"),
+            Entry::new(STUDIO, "工作室", "https://relay.example.org · 1700000000"),
+            Entry::new(
+                LAPTOP,
+                "MacBook Pro",
+                "https://relay.example.org · 1700000000",
+            ),
         ],
         ..View::default()
     });
     shoot(&mut gallery, 1024., 760., "relay-computers");
-    gallery.app.product.prefs["language"] = json!("en");
-    gallery.app.relay.sample_workspace(View {
-        online: true,
-        card: "a".into(),
-        host: "Studio".into(),
-        project: "/projects/alpha".into(),
-        title: "Review changes".into(),
-        thread: "t1".into(),
-        projects: vec![
-            Entry::new("/projects/alpha", "Alpha", ""),
-            Entry::new("/projects/atlas", "Atlas", ""),
-        ],
-        threads: vec![
-            Entry::new("t1", "Review changes", "codex · AwaitingInput"),
-            Entry::new("t2", "Session recovery", "claude · Running"),
-            Entry::new("t3", "File previews", "codex · Idle"),
-        ],
-        agents: vec![
-            Entry::new("codex", "Codex", ""),
-            Entry::new("claude", "Claude Code", ""),
-        ],
-        turn: "turn".into(),
-        items: vec![
-            Entry::new("1", "You", "Check the new tests."),
-            Entry::new("2", "Agent", "The first two checks passed."),
-        ],
-        approvals: vec![Approval {
-            id: "action".into(),
-            title: "Run tests?".into(),
-            detail: "cargo test --locked".into(),
-            permissions: vec![
-                Entry::new("allow", "Allow once", "AllowOnce"),
-                Entry::new("deny", "Deny", "RejectOnce"),
-            ],
-            questions: vec![],
-        }],
-        ..View::default()
-    });
-    shoot(&mut gallery, 1024., 760., "relay-conversation");
-    gallery.app.product.prefs["language"] = json!("zh");
-    gallery.app.relay.sample_zh_conversation();
-    shoot(&mut gallery, 1024., 760., "relay-conversation-zh");
-    shoot(&mut gallery, 1024., 760., "relay-add-device");
+    // An opened computer shows the whole local interface, served by that computer.
+    gallery.app.relay.sample_computer(computer_view(
+        STUDIO,
+        "工作室",
+        home.path(),
+        "精确统计 ART 逻辑垃圾量",
+    ));
+    gallery.app.relay.sample_shown().unwrap().sample_latency(68);
+    settle(&mut gallery);
+    shoot(&mut gallery, 1024., 760., "relay-computer-zh");
     gallery.app.product.prefs["theme"] = json!("dark");
-    shoot(&mut gallery, 1024., 760., "relay-dark-zh");
+    shoot(&mut gallery, 1024., 760., "relay-computer-dark");
     gallery.app.product.prefs["theme"] = json!("light");
-    gallery.app.relay.sample_long_request();
-    shoot(&mut gallery, 900., 600., "relay-long-approval");
-    shoot(&mut gallery, 900., 600., "relay-approval-end");
-    gallery.app.relay.sample_workspace(View {
-        online: true,
-        card: "b".into(),
-        host: "MacBook Pro".into(),
-        project: "/projects/alpha".into(),
-        title: "检查文档".into(),
-        thread: "t1".into(),
-        projects: vec![Entry::new("/projects/alpha", "Alpha", "")],
-        agents: vec![Entry::new("claude", "Claude Code", "")],
-        threads: vec![Entry::new("t1", "检查文档", "claude · Idle")],
-        items: vec![
-            Entry::new("1", "You", "帮我检查一下文档里的链接。"),
-            Entry::new("2", "Agent", "已检查 12 个链接，均可访问。"),
-        ],
-        ..View::default()
-    });
-    shoot(&mut gallery, 1024., 760., "relay-two-computers");
+    gallery.app.product.prefs["language"] = json!("en");
+    shoot(&mut gallery, 1024., 760., "relay-computer");
+    let mut connecting = computer_view(LAPTOP, "MacBook Pro", home.path(), "Review");
+    connecting.product.ready = false;
+    gallery.app.relay.sample_computer(connecting);
+    shoot(&mut gallery, 1024., 760., "relay-computer-connecting");
+    gallery
+        .app
+        .relay
+        .sample_shown()
+        .unwrap()
+        .guest
+        .as_mut()
+        .unwrap()
+        .failure = Some(arco_mobile::Failure::UntrustedKey);
+    shoot(&mut gallery, 1024., 760., "relay-computer-failed");
     gallery.app.return_local();
     shoot(&mut gallery, 1024., 760., "relay-local");
 }
 
+const STUDIO: &str = "4b7d2e6a-61a4-4c8e-9f1d-2a5c7e0b3d91";
+const LAPTOP: &str = "9e3f1c52-08b7-4d6a-b2e4-71c9a0f5d863";
+
+/// A paired computer's view over the conversation fixture, with the tool rows of a real turn.
+fn computer_view(card: &str, name: &str, home: &std::path::Path, title: &str) -> Box<Conversation> {
+    use arco_proto::{Item, ItemKind, ToolCall, ToolKind, ToolStatus};
+    let mut view = crate::render_tests::conversation_fixture();
+    view.product.connected = true;
+    view.product.host.app_info = Some(arco_proto::rpc::AppInfo {
+        version: "1.1.5".into(),
+        protocol_version: 1,
+        platform: "windows".into(),
+        hostname: name.into(),
+        home_dir: "C:/Users/remote".into(),
+        data_dir: "C:/Users/remote/.arco".into(),
+        remote_client: true,
+        relay_actions_v1: true,
+    });
+    for thread in &mut view.catalog {
+        thread.title = title.into();
+    }
+    if let Some(thread) = view.product.thread.as_mut() {
+        thread.title = title.into();
+    }
+    view.product.sidebar.dirty = true;
+    for (ordinal, kind, title, status) in [
+        (1, ToolKind::Edit, "Edit files", ToolStatus::Completed),
+        (2, ToolKind::Execute, "Run command", ToolStatus::Failed),
+    ] {
+        view.timeline.set(Item {
+            id: format!("tool-{ordinal}"),
+            ordinal,
+            ts: None,
+            turn_id: None,
+            kind: ItemKind::ToolCall(ToolCall {
+                call_id: format!("call-{ordinal}"),
+                kind,
+                name: None,
+                title: title.into(),
+                status,
+                input: None,
+                output: None,
+                content: vec![],
+                locations: vec![],
+                child_thread_ids: vec![],
+            }),
+        });
+    }
+    Conversation::sample_computer(card, name, home, view)
+}
+
+/// Frames until the shown computer has read its drafts, as it does once after opening.
+fn settle(gallery: &mut Gallery) {
+    let mut target = Offscreen::new(1024., 760., 1.).unwrap();
+    let mut context = Context::new(Theme::light());
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        context.frame(&mut target, gallery);
+        if gallery
+            .app
+            .relay
+            .sample_shown()
+            .is_some_and(|view| !view.drafts_loading())
+        {
+            return;
+        }
+        assert!(std::time::Instant::now() < until, "drafts never loaded");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
 #[test]
-fn relay_sidebar_switches_in_place_and_preserves_independent_drafts() {
+fn computers_replace_the_whole_window_and_keep_their_own_state() {
     use arco_mobile::{Entry, View};
     use cpui::accesskit::Role;
     let home = tempfile::tempdir().unwrap();
@@ -303,76 +345,127 @@ fn relay_sidebar_switches_in_place_and_preserves_independent_drafts() {
     app.product.host.app_info.as_mut().unwrap().data_dir = home.path().to_string_lossy().into();
     let mut d = crate::test_driver::Driver::with_size(Gallery { app, open: vec![] }, 1080., 900.);
     d.frame();
-    d.click(Role::Button, "Add device");
-    d.frame();
-    d.click(Role::MenuItem, "Connect another computer");
-    d.frame();
-    assert!(d.app.app.remote_active());
-    assert!(!d.nodes().iter().any(|(_, n)| n.role() == Role::Dialog));
-    d.app.app.relay.sample_workspace(View {
-        hosts: vec![Entry::new("a", "Studio", ""), Entry::new("b", "Laptop", "")],
+    d.app.app.relay.sample_directory(View {
+        hosts: vec![
+            Entry::new(STUDIO, "Studio", "https://relay.example.org · 1700000000"),
+            Entry::new(LAPTOP, "Laptop", "https://relay.example.org · 1700000000"),
+        ],
         ..View::default()
     });
-    for (card, host) in [("a", "Studio"), ("b", "Laptop")] {
-        d.app.app.relay.sample_workspace(View {
-            card: card.into(),
-            host: host.into(),
-            online: true,
-            project: "project".into(),
-            thread: "same".into(),
-            title: format!("Chat on {host}"),
-            projects: vec![Entry::new("project", "Project", "")],
-            threads: vec![Entry::new(
-                "same",
-                format!("Chat on {host}"),
-                "Agent · Idle",
-            )],
-            ..View::default()
-        });
+    for (card, name) in [(STUDIO, "Studio"), (LAPTOP, "Laptop")] {
+        let view = computer_view(card, name, home.path(), &format!("Review on {name}"));
+        view.sample_latency(if card == STUDIO { 68 } else { 281 });
+        d.app.app.relay.sample_computer(view);
     }
-    for _ in 0..4 {
-        d.frame();
+    d.app.app.return_local();
+    // Buttons carry their name as a label, rendered text as a value.
+    let label = |d: &crate::test_driver::Driver<Gallery>, text: &str| {
+        d.nodes()
+            .iter()
+            .any(|(_, n)| n.label().or(n.value()) == Some(text))
+    };
+    let settle = |d: &mut crate::test_driver::Driver<Gallery>| {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            d.frame();
+            let ready = d
+                .app
+                .app
+                .relay
+                .sample_shown()
+                .is_none_or(|view| !view.drafts_loading());
+            if ready {
+                d.frame();
+                return;
+            }
+            assert!(std::time::Instant::now() < until, "drafts never loaded");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    };
+    settle(&mut d);
+    assert!(label(&d, "Parity fixture"));
+    assert!(!label(&d, "Review on Studio"));
+    for (host, expected) in [("Studio", "68 ms"), ("Laptop", "281 ms")] {
+        let row = d.node(Role::Button, host);
+        assert!(
+            row.description()
+                .is_some_and(|text| text.ends_with(expected)),
+            "{host} {:?}",
+            row.description()
+        );
     }
-    for (host, text) in [("Studio", "first"), ("Laptop", "second")] {
-        d.click(Role::Button, &format!("Chat on {host}"));
-        d.frame();
-        assert_eq!(d.app.app.relay.sample_current().0.host, host);
-        d.click(Role::TextInput, &format!("Message {host}"));
+    let composer = crate::assets::t("native.messageLabel");
+    for (host, text) in [("Studio", "studio draft"), ("Laptop", "laptop draft")] {
+        d.click(Role::Button, host);
+        settle(&mut d);
+        // The whole window shows the computer: its threads, its timeline and its name.
+        assert!(label(&d, &format!("Review on {host}")), "{host}");
+        assert!(!label(&d, "Parity fixture"), "{host}");
+        d.click(Role::MultilineTextInput, composer);
         d.type_text(text);
-        assert_eq!(d.app.app.relay.sample_current().1, text);
+        let view = d.app.app.relay.sample_shown().unwrap();
+        assert_eq!(view.drafts["codex:fixture"], text);
+        assert_eq!(view.computer_name(), Some(host));
     }
     d.click(Role::Button, "This computer");
-    d.frame();
-    assert!(!d.app.app.remote_active());
-    assert_eq!(d.app.app.selected, "codex:fixture");
+    settle(&mut d);
+    assert!(label(&d, "Parity fixture"));
+    assert!(!label(&d, "Review on Laptop"));
+    assert!(
+        d.app
+            .app
+            .drafts
+            .get("codex:fixture")
+            .is_none_or(String::is_empty)
+    );
     d.click(Role::Button, "Studio");
+    settle(&mut d);
+    let view = d.app.app.relay.sample_shown().unwrap();
+    assert_eq!(view.drafts["codex:fixture"], "studio draft");
+    assert_eq!(view.computer_name(), Some("Studio"));
+}
+
+#[test]
+fn computer_views_share_this_pcs_look_and_keep_it_off_the_computer() {
+    let home = tempfile::tempdir().unwrap();
+    let mut app = app("en", false, 1.);
+    app.product.host.app_info.as_mut().unwrap().data_dir = home.path().to_string_lossy().into();
+    let mut d = crate::test_driver::Driver::with_size(Gallery { app, open: vec![] }, 1080., 900.);
     d.frame();
-    assert_eq!(d.app.app.relay.sample_current().1, "first");
-    assert!(!d.nodes().iter().any(|(_, n)| n.role() == Role::Dialog));
-    d.click(Role::Button, "Return to local");
+    d.app.app.relay.sample_directory(arco_mobile::View {
+        hosts: vec![arco_mobile::Entry::new(STUDIO, "Studio", "")],
+        ..Default::default()
+    });
+    d.app
+        .app
+        .relay
+        .sample_computer(computer_view(STUDIO, "Studio", home.path(), "Review"));
     d.frame();
-    assert!(!d.app.app.remote_active());
-    d.click(Role::Button, "Toggle local projects");
-    d.app.app.relay.sample_workspace(View::default());
     d.frame();
-    assert!(!d.app.app.relay.computers.as_ref().unwrap().rows().0);
-    d.app.app.product.host.remote = json!({"devices":[]});
-    d.app.app.product.settings_page = Some("remote".into());
-    for _ in 0..4 {
-        d.frame();
-    }
-    d.click(Role::Button, "Connect another computer");
+    let view = d.app.app.relay.sample_shown().unwrap();
+    assert_eq!(view.product.prefs["fontSans"], "Arial");
+    assert_eq!(
+        view.product.prefs["customThemes"][0]["id"],
+        "custom-gallery"
+    );
+    // The computer's own stored document replaces the view's but never its look.
+    view.receive_preferences(
+        json!({"theme": "dark", "fontSans": "Comic Sans MS", "filters": {"x": 1}}),
+    );
+    assert_eq!(view.product.prefs["fontSans"], "Arial");
+    assert_eq!(view.product.prefs["theme"], "light");
+    assert_eq!(view.product.prefs["filters"]["x"], 1);
+    let mut stored = view.product.prefs.clone();
+    crate::relay::strip_shared(&mut stored);
+    assert!(stored.get("fontSans").is_none() && stored.get("theme").is_none());
+    assert_eq!(stored["filters"]["x"], 1);
+    // A look chosen in the computer's view applies to this PC and every view.
+    view.pref("theme", json!("dark"));
     d.frame();
-    assert!(d.app.app.product.settings_page.is_none());
-    assert!(d.app.app.remote_active());
-    assert!(!d.nodes().iter().any(|(_, n)| n.role() == Role::Dialog));
-    d.app.app.product.prefs["sidebarCollapsed"] = json!(true);
-    for _ in 0..4 {
-        d.frame();
-    }
-    d.click(Role::Button, "Return to local");
+    assert_eq!(d.app.app.product.prefs["theme"], "dark");
     d.frame();
-    assert!(!d.app.app.remote_active());
+    let view = d.app.app.relay.sample_shown().unwrap();
+    assert_eq!(view.product.prefs["theme"], "dark");
 }
 
 #[test]
@@ -764,4 +857,38 @@ fn settings_frame_cost() {
             println!("SETTINGS {round} {page} {switch} {stable}");
         }
     }
+}
+
+#[test]
+fn opened_computers_reconnect_in_the_background_once_the_local_view_settles() {
+    use arco_mobile::{Entry, View};
+    let home = tempfile::tempdir().unwrap();
+    let mut app = app("en", false, 1.);
+    app.product.host.app_info.as_mut().unwrap().data_dir = home.path().to_string_lossy().into();
+    app.product.prefs["openComputers"] = json!([STUDIO, LAPTOP, "missing"]);
+    let mut d = crate::test_driver::Driver::with_size(Gallery { app, open: vec![] }, 1080., 900.);
+    d.frame();
+    d.app.app.relay.sample_directory(View {
+        hosts: vec![
+            Entry::new(STUDIO, "Studio", "https://relay.example.org · 1700000000"),
+            Entry::new(LAPTOP, "Laptop", "Pending · https://relay.example.org"),
+        ],
+        ..View::default()
+    });
+    // Nothing reconnects before the local conversations are listed.
+    d.frame();
+    assert!(d.app.app.relay.sample_opened().is_empty());
+    d.app.app.product.catalogue.loaded = true;
+    d.frame();
+    // Only usable cards come back, hidden: the window stays on this computer.
+    assert_eq!(d.app.app.relay.sample_opened(), [STUDIO]);
+    assert!(!d.app.app.remote_active());
+    assert_eq!(
+        d.app.app.product.prefs["openComputers"],
+        json!([STUDIO, LAPTOP, "missing"])
+    );
+    d.app.app.relay.sample_disconnect(STUDIO);
+    d.frame();
+    assert!(d.app.app.relay.sample_opened().is_empty());
+    assert_eq!(d.app.app.product.prefs["openComputers"], json!([]));
 }

@@ -115,7 +115,14 @@ impl Conversation {
             && self.generation == generation
             && self.selected == thread;
         if let Some(summary) = delivery.destination {
-            self.open_destination(method, &thread, generation, &params, summary);
+            self.open_destination(
+                method,
+                &thread,
+                generation,
+                &params,
+                summary,
+                delivery.awaiting,
+            );
         }
         if follow {
             self.follow_sent = Some(self.generation);
@@ -165,6 +172,7 @@ impl Conversation {
         generation: u64,
         params: &Value,
         summary: ThreadSummary,
+        awaiting: bool,
     ) {
         self.product.continuity.routes.remove(thread);
         let target = summary.id.clone();
@@ -177,12 +185,17 @@ impl Conversation {
             return;
         }
         self.upsert(vec![summary]);
-        self.request_bindings(vec![thread.to_owned(), target.clone()]);
+        let mut ids = vec![thread.to_owned()];
+        if target != thread {
+            ids.push(target.clone());
+        }
+        self.request_bindings(ids);
         if self.generation == generation && self.selected == thread {
-            if target == self.selected {
-                self.reopen();
-            } else {
+            // A confirmed send to the current member is already covered by its event stream.
+            if target != self.selected {
                 self.open(target);
+            } else if awaiting || params["recoverOnly"] == true || !self.snapshot_ready {
+                self.reopen();
             }
         }
     }

@@ -25,6 +25,7 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, tungstenite::Message};
 
 type WebSocket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 pub(crate) const OPEN_PAGE_LIMIT: u32 = 50;
+pub(crate) const REMOTE_OPEN_PAGE_LIMIT: u32 = 12;
 pub(crate) const EARLIER_PAGE_LIMIT: u32 = 200;
 
 fn trace_lifecycle(enabled: bool, phase: &str, started: Option<Instant>) {
@@ -42,6 +43,10 @@ fn trace_lifecycle(enabled: bool, phase: &str, started: Option<Instant>) {
 enum Socket {
     #[cfg(windows)]
     Ssh(Box<crate::remote_project::link::Link>),
+    /// An authenticated relay circuit to a paired computer. It carries the same JSON text as the
+    /// web transport.
+    #[cfg(windows)]
+    Relay(Box<arco_mobile::Connection>),
     Web(Box<WebSocket>),
     Desktop(arco_core::server::DesktopConnection),
     #[cfg(test)]
@@ -124,6 +129,21 @@ impl Reply {
         }
     }
 
+    /// The guard values a relay host adds to an open reply.
+    fn relay_actions(&self) -> Option<arco_proto::rpc::RelayActions> {
+        let Self::Json(packet) = self else {
+            return None;
+        };
+        let result = &packet["result"];
+        let pending = result.get("pendingActions")?;
+        serde_json::from_value(json!({
+            "incarnation": result["incarnation"],
+            "turnId": result["turnId"],
+            "pendingActions": pending,
+        }))
+        .ok()
+    }
+
     fn opened_thread(&self) -> Option<String> {
         #[derive(serde::Deserialize)]
         struct Opened {
@@ -157,6 +177,14 @@ impl Socket {
                 .next()
                 .await
                 .map(|r| r.map(|s| Incoming::Message(Message::Text(s.into())))),
+            // The connection keeps a partly received message across select cancellation.
+            #[cfg(windows)]
+            Self::Relay(connection) => Some(
+                connection
+                    .recv()
+                    .await
+                    .map(|text| Incoming::Message(Message::Text(text.into()))),
+            ),
             Self::Web(socket) => socket
                 .next()
                 .await
@@ -179,6 +207,11 @@ impl Socket {
             Self::Ssh(link) => match message {
                 Message::Text(text) => link.send(&text).await,
                 _ => bail!("Unsupported SSH frame"),
+            },
+            #[cfg(windows)]
+            Self::Relay(connection) => match message {
+                Message::Text(text) => connection.send(&text).await,
+                _ => bail!("Unsupported relay frame"),
             },
             Self::Web(socket) => socket.send(message).await.map_err(Into::into),
             Self::Desktop(socket) => {
@@ -221,6 +254,16 @@ impl Endpoint {
     }
 }
 
+/// What one backend serves. The window's own backend hosts the local core. A paired computer
+/// shown in the same window has a backend of its own that reaches that computer's core over the
+/// relay and never starts a core here.
+#[derive(Clone)]
+pub(crate) enum Target {
+    Local,
+    #[cfg(windows)]
+    Computer(crate::relay::Computer),
+}
+
 #[derive(Debug)]
 pub enum Command {
     Subscriptions(Vec<String>),
@@ -250,6 +293,9 @@ pub enum Update {
     Rejected(u64, String, String),
     SideChatRejected(u64, String, String),
     SideChatOpenDeferred(u64),
+    /// Why a paired computer could not be reached or verified, for the computer's own view.
+    #[cfg(windows)]
+    Computer(arco_mobile::Failure),
 }
 
 impl Update {
@@ -263,6 +309,25 @@ impl Update {
             generation,
             Box::new(crate::history_load::Opening::new(page, None)),
         )
+    }
+}
+
+/// Shared only by a computer and its own relay circuit. Zero means no successful sample.
+#[derive(Default, Clone)]
+pub(crate) struct RelayLatency(Arc<std::sync::atomic::AtomicU32>);
+
+impl RelayLatency {
+    pub(crate) fn millis(&self) -> Option<u32> {
+        std::num::NonZeroU32::new(self.0.load(Ordering::Relaxed)).map(|n| n.get())
+    }
+
+    pub(crate) fn record(&self, elapsed: std::time::Duration) {
+        let ms = elapsed.as_millis().clamp(1, u32::MAX as u128) as u32;
+        self.0.store(ms, Ordering::Relaxed);
+    }
+
+    fn clear(&self) {
+        self.0.store(0, Ordering::Relaxed);
     }
 }
 
@@ -324,6 +389,7 @@ impl Backend {
                 }
             }),
             visible,
+            Target::Local,
         );
         *EARLY.lock().unwrap_or_else(|e| e.into_inner()) = Some((backend, target));
     }
@@ -343,10 +409,32 @@ impl Backend {
             let _ = target.set(waker);
             return backend;
         }
-        Self::spawn(waker, visible)
+        Self::spawn(waker, visible, Target::Local)
     }
 
-    fn spawn(waker: Waker, visible: bool) -> Self {
+    /// The backend of a paired computer shown in this window.
+    #[cfg(windows)]
+    pub(crate) fn computer(waker: Waker, computer: crate::relay::Computer, visible: bool) -> Self {
+        Self::spawn(waker, visible, Target::Computer(computer))
+    }
+
+    fn spawn(waker: Waker, visible: bool, target: Target) -> Self {
+        // The in-process core shares the local workers; with two, its startup work could hold the
+        // first replies back by 20-30 ms. A relay circuit only decodes replies and events.
+        let runtime = match target {
+            Target::Local => {
+                let mut builder = tokio::runtime::Builder::new_multi_thread();
+                builder.worker_threads(4);
+                builder
+            }
+            #[cfg(windows)]
+            Target::Computer(_) => tokio::runtime::Builder::new_current_thread(),
+        };
+        let name = match target {
+            Target::Local => "arco-backend",
+            #[cfg(windows)]
+            Target::Computer(_) => "arco-computer",
+        };
         let (commands, rx_commands) = queue::unbounded_channel();
         let (updates, rx) = mail::channel();
         let (stop, stopping) = oneshot::channel();
@@ -359,13 +447,12 @@ impl Backend {
         };
         let trace = std::env::var_os("CPUI_TRACE").is_some();
         let worker = std::thread::Builder::new()
-            .name("arco-backend".into())
+            .name(name.into())
             .spawn(move || {
                 trace_lifecycle(trace, "backend-worker-started", None);
-                let result = tokio::runtime::Builder::new_multi_thread()
-                    // The in-process core shares these workers; with two, its startup work could
-                    // hold the first replies back by 20-30 ms.
-                    .worker_threads(4)
+                let mut runtime = runtime;
+                let result = runtime
+                    .thread_name(name)
                     .enable_all()
                     .build()
                     .map_err(anyhow::Error::from)
@@ -374,7 +461,7 @@ impl Backend {
                         runtime.block_on(async {
                             let service = async {
                                 if let Err(error) =
-                                    run(rx_commands, &mailbox, stopping, visible).await
+                                    run(target, rx_commands, &mailbox, stopping, visible).await
                                 {
                                     mailbox.post(Update::Stopped(format!("{error:#}"))).await;
                                 }
@@ -434,7 +521,8 @@ impl Backend {
     }
 
     pub(crate) fn begin_drain(&mut self, now: Instant) -> bool {
-        if self.deferred_until.is_some_and(|at| now < at) {
+        if let Some(at) = self.deferred_until.filter(|at| now < *at) {
+            self.wake_at(Some(at));
             return false;
         }
         self.deferred_until = None;
@@ -453,10 +541,32 @@ impl Backend {
         }
         update
     }
+    #[cfg(windows)]
+    pub(crate) fn ready_to_drain(&self, now: Instant) -> bool {
+        !self.updates_drained() && self.deferred_until.is_none_or(|at| now >= at)
+    }
+    #[cfg(windows)]
+    pub(crate) fn resume_foreground(&mut self) {
+        self.deferred_until = None;
+        self.wake_at(None);
+    }
     pub(crate) fn defer_updates(&mut self, at: Instant) {
         self.deferred_until = Some(at);
+        // An empty mailbox has an armed producer wake. Schedule a continuation only
+        // for queued work, or when that producer subsequently hits the cooldown.
+        if !self.updates_drained() {
+            self.wake_at(Some(at));
+        }
+    }
+    fn wake_at(&self, at: Option<Instant>) {
         if let Some(resume) = &self.resume {
-            resume.send_replace(Some(at));
+            resume.send_if_modified(|previous| {
+                if *previous == at {
+                    return false;
+                }
+                *previous = at;
+                true
+            });
         }
     }
     #[cfg(test)]
@@ -514,10 +624,26 @@ async fn resume_updates(mut resuming: watch::Receiver<Option<Instant>>, waker: &
 }
 
 struct Client<'a> {
+    remote_history: bool,
     socket: Socket,
     mailbox: &'a Mailbox,
     next: u64,
     desired: std::collections::BTreeSet<String>,
+    /// Set on a relay circuit, whose host takes approvals and Stop only with guard values.
+    relay: Option<Box<relay_guards::Relay>>,
+}
+
+impl<'a> Client<'a> {
+    fn new(socket: Socket, mailbox: &'a Mailbox) -> Self {
+        Self {
+            socket,
+            remote_history: false,
+            mailbox,
+            next: 0,
+            desired: Default::default(),
+            relay: None,
+        }
+    }
 }
 
 fn open_target(command: &Command) -> Option<&str> {
@@ -548,3 +674,6 @@ mod connection;
 use connection::*;
 #[path = "backend/client.rs"]
 mod client;
+pub(crate) use client::{STALE_REQUEST, STALE_TURN};
+#[path = "backend/relay_guards.rs"]
+mod relay_guards;

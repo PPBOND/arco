@@ -2,6 +2,7 @@ use super::*;
 
 #[derive(Default)]
 pub(crate) struct Composer {
+    pub stopping: Option<StopRequest>,
     pub request_focus: bool,
     pub focused: bool,
     pub reply_open: bool,
@@ -24,6 +25,56 @@ pub(crate) struct Composer {
     pub mentioned: HashMap<String, std::collections::BTreeSet<String>>,
     pub mentions: Vec<MentionTarget>,
     pub question_drafts: HashMap<(String, String), AnswerDraft>,
+    /// Messages being sent, by conversation, until the agent's copy arrives or the send settles.
+    pub outgoing: HashMap<String, Outgoing>,
+}
+
+pub(crate) struct StopRequest {
+    pub generation: u64,
+    pub after: Option<u64>,
+    pub request: u64,
+    pub started: std::time::Instant,
+}
+
+/// What a send shows at the end of its conversation before the agent's copy of it arrives.
+/// The draft keeps its text until delivery is confirmed, so a failed send loses nothing.
+pub(crate) struct Outgoing {
+    /// The sent blocks in their order.
+    pub blocks: Vec<ContentBlock>,
+    /// Whether the conversation's agent leaves file blocks out of its copy, as Codex does
+    /// for every file, typed as `@path` or attached.
+    pub drops_files: bool,
+    /// The start of the text, about as tall as the agent's copy folds it.
+    pub preview: String,
+    /// Images and files sent with it.
+    pub attachments: usize,
+    /// The newest timeline ordinal when it was sent. The agent's copy comes after it.
+    pub after: Option<u64>,
+}
+
+impl Outgoing {
+    /// Whether `content` repeats this message block for block in order, comparing files by
+    /// path. With `drops_files`, file blocks are skipped on both sides. A different image
+    /// payload stops the comparison at its length or first differing byte; only the real
+    /// copy is read through, once, because it removes the message.
+    pub fn carried_by(&self, content: &[ContentBlock], drops_files: bool) -> bool {
+        let kept =
+            |block: &&ContentBlock| !drops_files || !matches!(block, ContentBlock::File { .. });
+        let mut sent = self.blocks.iter().filter(kept);
+        let mut copy = content.iter().filter(kept);
+        loop {
+            match (sent.next(), copy.next()) {
+                (None, None) => return true,
+                (
+                    Some(ContentBlock::File { path: sent, .. }),
+                    Some(ContentBlock::File { path: copy, .. }),
+                ) if sent == copy => {}
+                (Some(sent), Some(copy))
+                    if !matches!(sent, ContentBlock::File { .. }) && sent == copy => {}
+                _ => return false,
+            }
+        }
+    }
 }
 
 #[derive(Default)]

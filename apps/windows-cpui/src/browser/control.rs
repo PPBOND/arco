@@ -40,7 +40,10 @@ impl Tab {
         else {
             return;
         };
-        self.address.clone_from(&url);
+        // A preview keeps showing its file, never its private address.
+        if !super::preview::names_preview(&url) {
+            self.address.clone_from(&url);
+        }
         self.editing = false;
         match mcp::Grant::start(url, ui.waker(), self.navigated.clone()) {
             Ok(grant) => {

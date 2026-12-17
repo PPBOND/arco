@@ -82,6 +82,12 @@ impl Conversation {
         }) else {
             return;
         };
+        if self.product.options[index].category == arco_proto::ConfigCategory::Model
+            && self.product.options[index].current_value == value
+            && !self.product.new_options.unavailable()
+        {
+            return;
+        }
         let previous = std::mem::replace(
             &mut self.product.options[index].current_value,
             value.to_owned(),
@@ -152,7 +158,7 @@ impl Conversation {
             .new_options
             .change(option, value, &self.product.options);
         if option.category == arco_proto::ConfigCategory::Model {
-            self.load_options(true);
+            self.load_options(false);
         }
     }
     pub(super) fn restore_option(&mut self, change: &OptionChange) {

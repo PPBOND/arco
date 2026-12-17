@@ -274,13 +274,14 @@ impl Conversation {
                 assets::icon_color_at(ui, "file-up", false, ui.theme().muted_foreground, 14.);
             if ui
                 .button(assets::t("theme.import"))
+                .disabled(self.theme_import.is_some())
                 .icon(&icon)
                 .icon_size(14.)
                 .ghost()
                 .small()
                 .clicked()
             {
-                self.import_theme_file();
+                self.import_theme_file(ui.waker());
             }
         }
         let icon = assets::icon_color_at(ui, "plus", false, ui.theme().foreground, 14.);

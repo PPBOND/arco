@@ -51,15 +51,23 @@ fn address(input: &str) -> Option<String> {
         }
         url
     };
-    allowed(url.as_str()).then(|| url.into())
+    // Every tab serves `https://arco-preview.*` itself. A typed address never reaches it.
+    let preview = url.scheme() == "https"
+        && url
+            .host_str()
+            .is_some_and(|host| host.starts_with("arco-preview."));
+    (allowed(url.as_str()) && !preview).then(|| url.into())
 }
 
 mod background;
 mod control;
 mod pane;
+mod preview;
 
 #[derive(Default)]
 struct Tab {
+    /// Matches the tab's page requests to it, so closing it ends them.
+    id: u64,
     view: Option<WebView>,
     comment: comments::Inbox,
     address: String,
@@ -71,12 +79,16 @@ struct Tab {
     input_blocked: bool,
     editing: bool,
     checked_at: Option<std::time::Instant>,
+    source_dirty: Rc<std::cell::Cell<bool>>,
+    source_events: bool,
     runtime_missing: bool,
     grant: Option<mcp::Grant>,
     navigated: std::sync::Arc<std::sync::atomic::AtomicU64>,
     title: Rc<RefCell<String>>,
     focus: bool,
     error: Option<String>,
+    /// The host file a preview shows, in place of its private address.
+    page: Option<preview::Shown>,
 }
 
 struct Runtime {
@@ -93,6 +105,10 @@ pub(super) struct Browser {
     // Keep the environment alive until after the last controller closes.
     context: Option<Runtime>,
     zh: bool,
+    previews: preview::Previews,
+    /// A preview's file to show as source, asked from the toolbar.
+    source: Option<String>,
+    opened: u64,
 }
 
 impl Browser {
@@ -105,6 +121,9 @@ impl Browser {
             active: 0,
             context: None,
             zh,
+            previews: Default::default(),
+            source: None,
+            opened: 0,
         }
     }
 
@@ -120,7 +139,9 @@ impl Browser {
     }
 
     fn add(&mut self, pending: Option<String>) {
+        self.opened += 1;
         self.tabs.push(Tab {
+            id: self.opened,
             pending,
             ..Tab::default()
         });
@@ -128,7 +149,8 @@ impl Browser {
     }
 
     fn remove_active(&mut self) {
-        self.tabs.remove(self.active);
+        let tab = self.tabs.remove(self.active);
+        self.previews.close_tab(tab.id);
         if self.tabs.is_empty() {
             self.context = None;
         } else {
@@ -180,10 +202,16 @@ impl Browser {
                             .and_then(Url::host_str)
                             .unwrap_or(tr("新标签页", "New tab"));
                         let title = tab.title.borrow();
-                        let name = if title.trim().is_empty() {
-                            host
-                        } else {
+                        // A page without a title shows its file's name. WebView2's default
+                        // title would show the preview's private address.
+                        let untitled = title.trim().is_empty()
+                            || (tab.page.is_some() && preview::names_preview(&title));
+                        let name = if !untitled {
                             title.as_str()
+                        } else if let Some(page) = &tab.page {
+                            page.name()
+                        } else {
+                            host
                         };
                         let active = index == self.active;
                         ui.row()
@@ -203,7 +231,7 @@ impl Browser {
                                 ui.with_theme(small, |ui| {
                                     let icon = assets::icon_color_at(
                                         ui,
-                                        "globe",
+                                        if tab.page.is_some() { "file" } else { "globe" },
                                         false,
                                         if active {
                                             theme.foreground
@@ -275,8 +303,14 @@ impl Browser {
                 return;
             }
             let tab = &mut self.tabs[self.active];
-            if tab.view.is_some() || tab.pending.is_some() {
-                ui.key(Rc::as_ptr(&tab.updates), |ui| tab.toolbar(ui, zh));
+            // A preview keeps its toolbar even if its page could not open, to show the source.
+            let chrome = tab.view.is_some() || tab.pending.is_some() || tab.page.is_some();
+            if chrome {
+                let previews = &self.previews;
+                let source = ui.key(Rc::as_ptr(&tab.updates), |ui| tab.toolbar(ui, zh, previews));
+                if source.is_some() {
+                    self.source = source;
+                }
                 crate::settings::divider(ui);
             }
             tab.pairing_bar(ui, zh);
@@ -306,7 +340,7 @@ impl Browser {
                             .children(|ui| {
                                 let icon = assets::icon_color_at(
                                     ui,
-                                    "globe",
+                                    if tab.page.is_some() { "file" } else { "globe" },
                                     false,
                                     theme.muted_foreground,
                                     30.,
@@ -323,14 +357,18 @@ impl Browser {
                                     .children(|ui| {
                                         ui.image(&icon).size(28, 28);
                                     });
-                                ui.text(tr("浏览网页", "Browse the web"))
-                                    .text_size(19.)
-                                    .font_semibold();
-                                ui.column().w_fill().max_w(416).children(|ui| {
-                                    ui.key(Rc::as_ptr(&tab.updates), |ui| {
-                                        tab.address_field(ui, zh, true)
+                                let heading = tab
+                                    .page
+                                    .as_ref()
+                                    .map_or(tr("浏览网页", "Browse the web"), preview::Shown::name);
+                                ui.text(heading).text_size(19.).font_semibold();
+                                if !chrome {
+                                    ui.column().w_fill().max_w(416).children(|ui| {
+                                        ui.key(Rc::as_ptr(&tab.updates), |ui| {
+                                            tab.address_field(ui, zh, true)
+                                        });
                                     });
-                                });
+                                }
                                 if tab.runtime_missing
                                     && ui
                                         .button(tr(
@@ -374,6 +412,8 @@ impl Tab {
             .children(|ui| {
                 let glyph = if empty {
                     "search"
+                } else if self.page.is_some() {
+                    "file"
                 } else if self.address.starts_with("https://") {
                     "lock"
                 } else {
@@ -407,7 +447,17 @@ impl Tab {
                     && (self.editing || input.changed())
                     && !ui.key_pressed(cpui::Key::Escape);
                 let submit = input.submitted() && ui.input().preedit.is_empty();
-                if assets::button(ui, "arrow-right", tr("打开", "Go")) || submit {
+                let go = assets::button(ui, "arrow-right", tr("打开", "Go")) || submit;
+                // The file a preview shows reads anew. Another typed path is no web address.
+                if go
+                    && let Some(page) = &self.page
+                    && page.path == self.address.trim()
+                {
+                    if let Some(view) = &self.view {
+                        let _ = view.reload();
+                    }
+                    self.editing = false;
+                } else if go {
                     match address(&self.address) {
                         Some(url) => self.pending = Some(url),
                         None => {
@@ -424,24 +474,38 @@ impl Tab {
             });
     }
 
-    fn toolbar(&mut self, ui: &mut Ui<'_>, zh: bool) {
+    /// The page's controls. Returns the preview file to show as source, if asked.
+    fn toolbar(
+        &mut self,
+        ui: &mut Ui<'_>,
+        zh: bool,
+        previews: &preview::Previews,
+    ) -> Option<String> {
         let tr = |cn, en| if zh { cn } else { en };
+        let mut current = None;
         if let Some(view) = &self.view {
             let interval = std::time::Duration::from_millis(750);
-            ui.request_repaint_after(interval);
+            if !self.source_events {
+                ui.request_repaint_after(interval);
+            }
             if ui.key_pressed(cpui::Key::Escape) || !self.editing {
-                if let Some(url) = self.updates.borrow_mut().take() {
-                    self.address = url;
-                } else if (self.checked_at.is_none_or(|t| t.elapsed() >= interval)
-                    || ui.key_pressed(cpui::Key::Escape))
-                    && let Ok(url) = view.url()
-                    && allowed(&url)
-                {
+                let queued = self.updates.borrow_mut().take();
+                let refresh = self.source_dirty.replace(false)
+                    || ui.key_pressed(cpui::Key::Escape)
+                    || (!self.source_events
+                        && self.checked_at.is_none_or(|t| t.elapsed() >= interval));
+                current = if refresh {
                     self.checked_at = Some(std::time::Instant::now());
-                    self.address = url;
-                }
+                    view.url().ok().filter(|url| allowed(url)).or(queued)
+                } else {
+                    queued
+                };
             }
         }
+        if let Some(url) = current {
+            self.show_url(&url, previews);
+        }
+        let mut source = None;
         ui.row()
             .w_fill()
             .h(46)
@@ -469,22 +533,39 @@ impl Tab {
                 }
                 self.address_field(ui, zh, false);
                 self.pair_button(ui, zh);
-                if assets::button(ui, "external-link", assets::t("open.browser"))
-                    && let Some(url) = self.view.as_ref().map_or_else(
-                        || address(&self.address),
-                        |v| v.url().ok().filter(|s| allowed(s)),
-                    )
+                if let Some(page) = &self.page
+                    && assets::button(ui, "code", tr("查看源码", "View source"))
+                {
+                    source = Some(page.path.clone());
+                }
+                // A preview opens its file in the system browser only when it is an HTML file on
+                // this PC: the default handler of another kind of file might run it.
+                let external = self
+                    .page
+                    .as_ref()
+                    .is_none_or(|page| page.local && preview::is_page(&page.path));
+                if external
+                    && assets::button(ui, "external-link", assets::t("open.browser"))
+                    && let Some(url) = match &self.page {
+                        Some(page) => Some(page.path.clone()),
+                        None => self.view.as_ref().map_or_else(
+                            || address(&self.address),
+                            |v| v.url().ok().filter(|s| allowed(s)),
+                        ),
+                    }
                     && let Err(error) = shell::open_url(&url)
                 {
                     self.error = Some(error);
                 }
             });
+        source
     }
 
     fn sync(
         &mut self,
         ui: &mut Ui<'_>,
         context: &mut Option<Runtime>,
+        previews: &preview::Previews,
         area: Rect,
     ) -> Result<(), String> {
         let scale = ui.scale_factor();
@@ -511,7 +592,7 @@ impl Tab {
         self.grant = None;
         self.editing = false;
         self.updates.borrow_mut().take();
-        self.address.clone_from(&url);
+        self.show_url(&url, previews);
         if let Some(view) = &self.view {
             view.load_url(&url).map_err(|e| e.to_string())?;
         } else {
@@ -530,6 +611,7 @@ impl Tab {
             let updates = self.updates.clone();
             let navigated = self.navigated.clone();
             let title = self.title.clone();
+            let title_waker = ui.waker();
             let wake = ui.waker();
             // Reuse the first tab's environment and keep SmartScreen enabled.
             let builder = WebViewBuilder::new_with_web_context(&mut runtime.context)
@@ -550,8 +632,11 @@ impl Tab {
                     allowed(&url)
                 })
                 .with_document_title_changed_handler(move |value| {
-                    *title.borrow_mut() = value.chars().take(128).collect();
-                    // The toolbar refreshes periodically. Avoid waking all windows here.
+                    let value: String = value.chars().take(128).collect();
+                    if *title.borrow() != value {
+                        *title.borrow_mut() = value;
+                        title_waker.wake();
+                    }
                 })
                 .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
                 .with_on_page_load_handler(move |_, url| {
@@ -560,8 +645,31 @@ impl Tab {
                         wake.wake();
                     }
                 })
+                // Every tab serves previews, but only from the tokens its browser handed out.
+                .with_https_scheme(true)
+                .with_asynchronous_custom_protocol(
+                    preview::SCHEME.into(),
+                    preview::handler(previews.inbox(), self.id, ui.waker()),
+                )
                 .build_as_child(ui)
                 .map_err(|e| e.to_string())?;
+            let dirty = self.source_dirty.clone();
+            let wake = ui.waker();
+            let mut token = 0;
+            // The controller owns this subscription until the tab closes. Same-document
+            // navigation changes Source even when it produces no page-load callback.
+            self.source_events = unsafe {
+                view.webview().add_SourceChanged(
+                    &webview2_com::SourceChangedEventHandler::create(Box::new(move |_, _| {
+                        if !dirty.replace(true) {
+                            wake.wake();
+                        }
+                        Ok(())
+                    })),
+                    &mut token,
+                )
+            }
+            .is_ok();
             self.bounds = Some(bounds);
             runtime
                 .environment

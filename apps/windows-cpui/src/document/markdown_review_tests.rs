@@ -89,6 +89,7 @@ fn signature(block: &Block) -> String {
         ),
         Block::InlineImage { path, alt } => format!("image:{path}:{alt}"),
         Block::Formula(text) => format!("math:{text}"),
+        Block::Diagram(source) => format!("diagram:{source}"),
         Block::CodeFold(hidden) => format!("code-fold:{hidden}"),
         Block::Rule => "rule".into(),
         _ => panic!("unexpected Markdown block"),
@@ -488,4 +489,81 @@ fn source_ranges_preserve_rendered_blocks_and_reference_links() {
     assert!(
         matches!(&blocks[2], Block::Paragraph(runs, _) if runs.iter().any(|run| run.link.as_deref() == Some("notes.md")))
     );
+}
+
+#[test]
+fn only_a_closed_mermaid_fence_in_a_settled_answer_becomes_one_diagram() {
+    let flow = "flowchart LR\n  A[开始] --> B{检查}\n  B -->|是| C[完成]\n";
+    let settled = |text: &str| markdown(text).iter().map(signature).collect::<Vec<_>>();
+    let blocks = settled(&format!("Before\n\n```mermaid\n{flow}```\n\nAfter"));
+    assert_eq!(blocks.len(), 3, "{blocks:?}");
+    assert!(blocks[0].starts_with("paragraph:") && blocks[0].contains("Before"));
+    assert_eq!(blocks[1], format!("diagram:{flow}"));
+    assert!(blocks[2].starts_with("paragraph:") && blocks[2].contains("After"));
+    // A tilde fence with an info string after the name, and a longer closing fence.
+    assert_eq!(
+        settled(&format!("~~~ Mermaid title\n{flow}~~~~\n")),
+        [format!("diagram:{flow}")]
+    );
+    // Inside a list item the diagram keeps the item's marker and indentation.
+    let listed = markdown(&format!(
+        "1. Step\n\n   ```mermaid\n   {}   ```\n",
+        "graph TD\n   A-->B\n"
+    ));
+    let Some(Block::Markup { layout, block }) = listed.last() else {
+        panic!("A listed diagram keeps its container layout")
+    };
+    assert!(!layout.path.is_empty());
+    assert!(matches!(&**block, Block::Diagram(source) if source == "graph TD\nA-->B\n"));
+
+    // An open fence is still being written, so it stays code; so do other languages, an empty
+    // diagram, a reviewed document and the streaming projection.
+    for text in [
+        format!("```mermaid\n{flow}"),
+        format!("```rust\n{flow}```\n"),
+        "```mermaid\n```\n".to_owned(),
+    ] {
+        let blocks = settled(&text);
+        assert!(
+            blocks.iter().all(|block| !block.starts_with("diagram:")),
+            "{text:?}"
+        );
+        assert!(blocks[0].starts_with("code:"), "{text:?}");
+    }
+    let closed = format!("```mermaid\n{flow}```\n");
+    let (reviewed, _) = markdown_with_ranges(&closed);
+    assert!(
+        matches!(reviewed[0].content(), Block::CodeHeader(language, _) if language == "mermaid")
+    );
+    let (streamed, _) = markdown_stream(&closed);
+    assert!(
+        matches!(streamed[0].content(), Block::CodeHeader(language, _) if language == "mermaid")
+    );
+    let long = format!(
+        "```mermaid\nflowchart LR\n{}```\n",
+        "  A --> B\n".repeat(crate::diagrams::MAX_SOURCE / 10)
+    );
+    assert!(matches!(
+        markdown(&long)[0].content(),
+        Block::CodeHeader(..)
+    ));
+}
+
+#[test]
+fn fence_closure_matches_the_opening_fence() {
+    let closed = |text: &str| fence_closed(text, &(0..text.len()));
+    assert!(closed("```mermaid\nA\n```"));
+    assert!(closed("````\nA\n`````\n\n"));
+    assert!(closed("> ```\n> A\n> ```\n"));
+    assert!(!closed("```mermaid\nA\n"));
+    assert!(
+        !closed("````\nA\n```\n"),
+        "a shorter fence does not close a longer one"
+    );
+    assert!(!closed("```\nA\n~~~\n"), "tildes do not close backticks");
+    assert!(
+        !closed("```\nA\n``` trailing\n"),
+        "a closing fence has no info string"
+    );
+    assert!(!closed("```"));
 }

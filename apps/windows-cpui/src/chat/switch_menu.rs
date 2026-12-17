@@ -6,7 +6,7 @@ use crate::application::SuggestionsRequest;
 
 #[path = "switch_menu/view.rs"]
 mod view;
-use arco_proto::conversation::Target;
+use arco_proto::conversation::{ModelTarget, Target};
 
 type SwitchAgent = (String, String, Option<String>, arco_proto::AuthState);
 struct MenuView<'a> {
@@ -40,8 +40,27 @@ pub(crate) struct SwitchMenu {
     pub(crate) generation: u64,
     pub(crate) request: u64,
     pub(crate) loading: bool,
-    pub(crate) targets: Vec<arco_proto::conversation::Target>,
+    pub(crate) targets: Vec<ModelTarget>,
     pub(crate) error: String,
+}
+
+impl SwitchMenu {
+    pub(super) fn effort(&self, target: &Target) -> Option<String> {
+        let option = self
+            .targets
+            .iter()
+            .find(|row| row.target.same_model(target))?
+            .settings
+            .as_ref()?
+            .iter()
+            .find(|o| o.category == arco_proto::ConfigCategory::ThoughtLevel)?;
+        let value = target
+            .inference
+            .get(&option.id)
+            .unwrap_or(&option.current_value);
+        let choice = option.choices.iter().find(|c| &c.value == value)?;
+        Some(super::capitalized(&choice.name))
+    }
 }
 
 pub(crate) fn switch_row_link(
@@ -117,9 +136,24 @@ impl Conversation {
         }
         state.loading = true;
         if let Some(id) = prepare {
+            let target = self
+                .product
+                .continuity
+                .routes
+                .get(&self.selected)
+                .map(|route| &route.target)
+                .filter(|target| target.agent_id == id);
+            if let Some(pending) = self.preload_request(&id, &cwd, target.map(|t| &t.model)) {
+                self.product.pending.insert(
+                    pending,
+                    Pending::Suggestions(SuggestionsRequest::PrepareSwitch(request)),
+                );
+                return;
+            }
+            let selected = target.map(|target| json!({(target.option_id.clone()): target.model}));
             self.rpc(
                 "agents.options",
-                json!({"agentId":id,"cwd":cwd,"prepare":true}),
+                json!({"agentId":id,"cwd":cwd,"prepare":true,"selected":selected}),
                 Pending::Suggestions(SuggestionsRequest::PrepareSwitch(request)),
             );
         } else {
@@ -136,7 +170,9 @@ impl Conversation {
         state.page = Some(String::new());
         state.prepared_for = None;
         state.search.clear();
-        state.targets.clear();
+        if state.owner != self.selected || state.generation != self.generation {
+            state.targets.clear();
+        }
         self.request_switch_targets(None);
     }
 
@@ -215,7 +251,8 @@ impl Conversation {
             );
             self.mark_draft(&self.selected.clone());
             self.product.composer.request_focus = true;
-        } else if reload || prepare.is_some() {
+        }
+        if reload || prepare.is_some() {
             self.request_switch_targets(prepare);
         }
     }

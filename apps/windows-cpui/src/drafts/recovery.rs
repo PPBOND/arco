@@ -58,6 +58,27 @@ impl Conversation {
         !self.product.composer.drafts.deferred.is_empty()
     }
 
+    /// A request still waiting for its draft write was never handed to the backend. When the
+    /// connection drops it ends as not sent and its draft stays, so a later write cannot send
+    /// it on the next connection. Requests the backend holds are settled by the backend.
+    pub(crate) fn settle_deferred_sends(&mut self) {
+        let waiting: Vec<u64> = self
+            .product
+            .composer
+            .drafts
+            .deferred
+            .keys()
+            .copied()
+            .collect();
+        for id in waiting {
+            self.reject_reply(
+                id,
+                "not_sent".into(),
+                "The connection closed before this message was sent.".into(),
+            );
+        }
+    }
+
     pub(crate) fn settle_disconnected_delivery(&mut self) {
         let pending: Vec<_> = self
             .product
@@ -103,6 +124,10 @@ impl Conversation {
     }
 
     fn draft_root(&self) -> Option<std::path::PathBuf> {
+        #[cfg(windows)]
+        if let Some(root) = self.computer_drafts() {
+            return Some(root);
+        }
         if let Some(core) = self.core.upgrade() {
             return Some(core.home.root().join("native-drafts-v1"));
         }
@@ -192,8 +217,14 @@ impl Conversation {
     /// Run after startup messages and notification clicks. Opening or starting
     /// a conversation advances generation, so late reads never steal navigation.
     pub(crate) fn restore_last_thread(&mut self) {
+        // A paired computer's view opens its last conversation while hidden, so showing it later
+        // is immediate.
+        #[cfg(windows)]
+        let hidden = self.guest.is_some();
+        #[cfg(not(windows))]
+        let hidden = false;
         if self.generation != 0
-            || !self.product.host.visible
+            || (!self.product.host.visible && !hidden)
             || !self.product.ready
             || !self.product.connected
             || self.shutting_down()

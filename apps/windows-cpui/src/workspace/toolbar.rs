@@ -364,6 +364,8 @@ impl Conversation {
                 }
                 self.preview_title(ui, &full, show_size);
                 self.preview_modes(ui, (wide, repo, can_blame), markdown && !blame && !history);
+                #[cfg(windows)]
+                self.page_button(ui, &full);
                 if wide {
                     self.preview_shortcuts(ui, &cwd, &full, editable);
                 } else {

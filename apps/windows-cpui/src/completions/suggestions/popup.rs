@@ -1,4 +1,5 @@
 use super::*;
+use crate::instance::ScopedKey;
 
 impl Suggestions<'_> {
     pub(super) fn show(&self, ui: &mut Ui<'_>, state: &mut State) -> (Option<usize>, bool, bool) {
@@ -24,7 +25,7 @@ impl Suggestions<'_> {
                 && (state.files_pending
                     || state.file_due.is_some()
                     || model_query && state.models.is_none()));
-        ui.global_key("composer-completion-popup", |ui| {
+        ui.scoped_key("composer-completion-popup", |ui| {
             ui.popover(input)
                 .open(&mut open)
                 .side(cpui::Side::Top)

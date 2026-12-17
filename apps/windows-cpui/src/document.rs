@@ -134,6 +134,8 @@ pub enum Block<I = Rc<RefCell<Picture>>> {
     Thought(String),
     Table(std::sync::Arc<[Vec<Run>]>, bool),
     Formula(String),
+    /// The source of a closed Mermaid fence in a settled answer, drawn by [`crate::diagrams`].
+    Diagram(String),
     Image(I),
     InlineImage {
         path: String,
@@ -379,6 +381,27 @@ pub(crate) fn container_fence(mut text: &str) -> Option<(u8, usize, bool)> {
         .filter(|&&kind| kind == b'`' || kind == b'~')?;
     let count = text.bytes().take_while(|byte| *byte == kind).count();
     (count >= 3).then(|| (kind, count, text[count..].trim().is_empty()))
+}
+
+/// Whether the fenced code block in `text[range]` ends with its closing fence. A reply that is
+/// still streaming, or was cut off, leaves the fence open to the end of the text, and Markdown
+/// still ends the block there.
+pub(crate) fn fence_closed(text: &str, range: &std::ops::Range<usize>) -> bool {
+    let end = range.end.min(text.len());
+    let Some(body) = text.get(range.start.min(end)..end) else {
+        return false;
+    };
+    let body = body.trim_end_matches(['\n', '\r']);
+    let Some((first, rest)) = body.split_once('\n') else {
+        return false;
+    };
+    let Some((kind, count, _)) = container_fence(first) else {
+        return false;
+    };
+    rest.rsplit('\n')
+        .next()
+        .and_then(container_fence)
+        .is_some_and(|(last, length, empty)| empty && last == kind && length >= count)
 }
 
 fn settle_markup<I>(blocks: &mut [Block<I>]) {

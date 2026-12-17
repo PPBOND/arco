@@ -104,6 +104,10 @@ fn ordinary_switch_sends_once_only_for_the_original_visible_draft() {
             assert_eq!(params["handoff"], "context");
             assert_eq!(params["approvedSources"], json!([]));
         }
+        if case != "normal" {
+            assert!(!app.outgoing_shown(), "stale preview for {case}");
+            assert!(!app.drafts[&id].is_empty());
+        }
     }
 }
 
@@ -111,6 +115,7 @@ fn ordinary_switch_sends_once_only_for_the_original_visible_draft() {
 fn request_preview(app: &mut Conversation, id: String, body: &str) -> String {
     use crate::application::Pending;
     let target = arco_proto::conversation::Target {
+        inference: Default::default(),
         agent_id: "claude".into(),
         account: Some("Fixture".into()),
         option_id: "model".into(),

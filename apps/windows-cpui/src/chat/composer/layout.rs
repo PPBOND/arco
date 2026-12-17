@@ -68,7 +68,7 @@ impl Conversation {
                 self.attach_path_hint(selected, &path);
             }
         }
-        self.approvals(ui);
+        self.approvals(ui, inset);
         self.incomplete_turn(ui, inset);
         self.queued(ui, inset);
         if self.product.pending.values().any(|pending| {

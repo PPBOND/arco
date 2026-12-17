@@ -23,27 +23,48 @@ impl Conversation {
             })
             .collect()
     }
-    pub(super) fn approvals(&mut self, ui: &mut Ui<'_>) {
+    pub(super) fn approvals(&mut self, ui: &mut Ui<'_>, inset: f32) {
+        if self.timeline.requests.is_empty() {
+            return;
+        }
         let mut requests: Vec<_> = self
             .timeline
             .requests
             .iter()
             .filter(|(_, r)| r.resolution.is_none())
-            .map(|(id, request)| (id.clone(), request.clone()))
             .collect();
         requests.sort_unstable_by_key(|(id, _)| self.timeline.ordinal(id));
         let owner = self.selected.clone();
         let responding = self.responding(&owner);
-        for (item_id, request) in requests {
-            if let Some(resolution) = request_form(
-                ui,
-                (owner.clone(), item_id),
-                &request,
-                &mut self.product.composer.question_drafts,
-                !self.product.connected || responding.contains(&request.request_id),
-            ) {
-                self.action("threads.respond",json!({"threadId":owner,"requestId":request.request_id,"resolution":resolution}));
+        let mut replies = Vec::new();
+        let mut draw = |ui: &mut Ui<'_>| {
+            for (item_id, request) in &requests {
+                if let Some(resolution) = request_form(
+                    ui,
+                    (owner.clone(), (*item_id).clone()),
+                    request,
+                    &mut self.product.composer.question_drafts,
+                    !self.product.connected || responding.contains(&request.request_id),
+                ) {
+                    replies.push((request.request_id.clone(), resolution));
+                }
             }
+        };
+        if requests.len() > 1 {
+            ui.scroll()
+                .w_fill()
+                .mx(inset)
+                .max_h(260)
+                .gap(8)
+                .children(draw);
+        } else {
+            ui.column().w_fill().mx(inset).children(|ui| draw(ui));
+        }
+        for (id, resolution) in replies {
+            self.action(
+                "threads.respond",
+                json!({"threadId":owner,"requestId":id,"resolution":resolution}),
+            );
         }
     }
     pub(super) fn queued(&mut self, ui: &mut Ui<'_>, inset: f32) {
@@ -92,14 +113,26 @@ impl Conversation {
     ) {
         let text = Self::queued_text(&message.content);
         let attached = attachment_summary(&message.content);
-        let editing = self.product.pending.values().any(|pending| {
-            matches!(pending, Pending::EditQueue {thread, queue_id, ..}
-                if thread == &self.selected && queue_id == &message.id)
-        });
-        let steering = self.product.pending.values().any(|pending| {
-            matches!(pending, Pending::Action { method: "threads.steerQueued", params, .. }
-                if params["threadId"] == self.selected && params["queueId"] == message.id)
-        });
+        // A slow cancellation must also exclude editing or steering this same message.
+        let pending = self
+            .product
+            .pending
+            .values()
+            .find_map(|pending| match pending {
+                Pending::EditQueue {
+                    thread, queue_id, ..
+                } if thread == &self.selected && queue_id == &message.id => {
+                    Some("threads.editQueued")
+                }
+                Pending::Action { method, params, .. }
+                    if matches!(*method, "threads.steerQueued" | "threads.cancelQueued")
+                        && params["threadId"] == self.selected
+                        && params["queueId"] == message.id =>
+                {
+                    Some(*method)
+                }
+                _ => None,
+            });
         let theme = ui.theme();
         let compact = ui.available_width() < 480. * theme.text_scale;
         ui.row()
@@ -110,14 +143,30 @@ impl Conversation {
             .gap(8)
             .items_center()
             .children(|ui| {
-                let label = if steering {
-                    if assets::language(&self.product.prefs).starts_with("zh") {
-                        "引导中…"
-                    } else {
-                        "Steering…"
+                let zh = assets::current_language().starts_with("zh");
+                let label = match pending {
+                    Some("threads.steerQueued") => {
+                        if zh {
+                            "引导中…"
+                        } else {
+                            "Steering…"
+                        }
                     }
-                } else {
-                    assets::t("composer.queued")
+                    Some("threads.cancelQueued") => {
+                        if zh {
+                            "取消中…"
+                        } else {
+                            "Cancelling…"
+                        }
+                    }
+                    Some("threads.editQueued") => {
+                        if zh {
+                            "退回中…"
+                        } else {
+                            "Returning…"
+                        }
+                    }
+                    _ => assets::t("composer.queued"),
                 };
                 let icon = assets::icon_color_at(ui, "layers", false, theme.muted_foreground, 15.);
                 ui.image(&icon).size(15, 15).aria_label(label);
@@ -143,7 +192,7 @@ impl Conversation {
                 ui.row()
                     .gap(2)
                     .items_center()
-                    .disabled(editing || steering)
+                    .disabled(!self.product.connected || pending.is_some())
                     .children(|ui| {
                         self.queue_actions(ui, message, can_steer, compact);
                     });

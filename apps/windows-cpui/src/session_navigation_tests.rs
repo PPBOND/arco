@@ -283,6 +283,42 @@ fn resync_and_disconnect_never_reuse_an_unvalidated_snapshot_as_current() {
 }
 
 #[test]
+fn reconnecting_to_the_same_core_keeps_replicas_and_the_view_usable() {
+    let info = |version: &str| arco_proto::rpc::AppInfo {
+        version: version.into(),
+        protocol_version: arco_proto::PROTOCOL_VERSION,
+        platform: "windows".into(),
+        hostname: "host".into(),
+        home_dir: "C:/Users/host".into(),
+        data_dir: "C:/Users/host/.arco".into(),
+        remote_client: true,
+        relay_actions_v1: true,
+    };
+    for (version, same) in [("1.0.0", true), ("1.0.1", false)] {
+        let (mut app, mut commands) = fixture();
+        app.update_model(Update::Connected(info("1.0.0")));
+        // The host's preferences arrived.
+        app.product.ready = true;
+        load(&mut app, "a", "A");
+        load(&mut app, "b", "B");
+        app.update_model(Update::Disconnected("relay closed".into()));
+        app.update_model(Update::Connected(info(version)));
+        assert_eq!(app.product.ready, same, "{version}");
+        drain(&mut commands);
+        app.open("a".into());
+        // A kept replica shows at once and is reopened behind it; another core starts empty.
+        let shown: Vec<&str> = if same { vec!["A"] } else { vec![] };
+        assert_eq!(contents(&app), shown, "{version}");
+        assert!(app.opening && !app.snapshot_ready);
+        assert!(
+            drain(&mut commands)
+                .iter()
+                .any(|command| matches!(command, Command::Open(_, id) if id == "a"))
+        );
+    }
+}
+
+#[test]
 fn a_resync_rereads_global_state_and_a_broadcast_outdates_older_reads() {
     let (mut app, mut commands) = fixture();
     drain(&mut commands);

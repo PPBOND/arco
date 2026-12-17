@@ -38,6 +38,10 @@ impl Conversation {
             .children(|ui| {
                 let can_steer = self.can_steer();
                 let running = self.composer_running();
+                if !running {
+                    self.product.composer.stopping = None;
+                }
+                let stopping = running && self.stopping();
                 let show_send = !running || has_content;
                 let chip = self.model_chip_text(&frame.selected);
                 let available = ui.available_width();
@@ -72,9 +76,27 @@ impl Conversation {
                     ui.with_theme(composer_style::controls(ui), |ui| {
                         self.voice_controls(ui, frame.can_send, voice_status)
                     });
-                    if running {
-                        frame.stop =
-                            composer_style::send(ui, assets::t("composer.stop"), true, true);
+                    if stopping {
+                        let label = if assets::current_language().starts_with("zh") {
+                            "正在停止…"
+                        } else {
+                            "Stopping…"
+                        };
+                        composer_style::busy(ui, label);
+                        if let Some(stop) = &self.product.composer.stopping
+                            && !self.product.pending.contains_key(&stop.request)
+                        {
+                            ui.request_repaint_after(
+                                super::STOP_GRACE.saturating_sub(stop.started.elapsed()),
+                            );
+                        }
+                    } else if running {
+                        frame.stop = composer_style::send(
+                            ui,
+                            assets::t("composer.stop"),
+                            self.product.connected,
+                            true,
+                        );
                     }
                     self.send_controls(ui, frame, can_steer, has_content, side_command, show_send);
                 });
@@ -283,6 +305,7 @@ impl Conversation {
                         } else {
                             "composer.steer"
                         }))
+                        .checked(mode == self.default_send_mode())
                         .disabled(!frame.can_send || !has_content)
                         .clicked()
                     {

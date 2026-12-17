@@ -53,6 +53,10 @@ impl Conversation {
         self.flush_prefs();
     }
     pub(crate) fn queue_prefs(&mut self, patch: Map<String, Value>) {
+        #[cfg(windows)]
+        if let Some(guest) = self.guest.as_deref_mut() {
+            guest.edit_shared(&patch);
+        }
         let store = &mut self.product.pref_store;
         for (key, value) in patch {
             if store.reading && key != "unreadCompleted" {
@@ -79,12 +83,15 @@ impl Conversation {
             values: store.dirty.clone(),
             unread: store.unread.take(),
         };
+        #[allow(unused_mut)]
+        let mut prefs = self.product.prefs.clone();
+        #[cfg(windows)]
+        if self.guest.is_some() {
+            crate::relay::strip_shared(&mut prefs);
+        }
         self.rpc(
             "prefs.set",
-            Value::Object(Map::from_iter([(
-                "prefs".into(),
-                self.product.prefs.clone(),
-            )])),
+            Value::Object(Map::from_iter([("prefs".into(), prefs)])),
             Pending::Settings(SettingsRequest::Preferences(write)),
         );
     }
@@ -111,6 +118,10 @@ impl Conversation {
             }
         }
         self.product.prefs = Value::Object(prefs);
+        #[cfg(windows)]
+        if let Some(guest) = self.guest.as_deref() {
+            guest.preferences_replaced(&mut self.product.prefs);
+        }
         // Unread edits are per thread, including removals. A stale whole map
         // must not erase another thread restored by this read.
         self.product

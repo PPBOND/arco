@@ -1,4 +1,5 @@
 use super::{Conversation, Detail, Ui, Value, assets, json, loading_spinner};
+use crate::instance::ScopedKey;
 
 impl Conversation {
     pub(crate) fn workspace_sheet_needed(&self, ui: &Ui<'_>) -> bool {
@@ -59,7 +60,7 @@ impl Conversation {
         if self.side_open() {
             return;
         }
-        ui.global_key("workspace-panel", |ui| self.workspace_inner(ui));
+        ui.scoped_key("workspace-panel", |ui| self.workspace_inner(ui));
     }
     fn workspace_inner(&mut self, ui: &mut Ui<'_>) {
         // A clipping row keeps its own width whatever it holds, so a row wider than
@@ -309,7 +310,7 @@ impl Conversation {
             })
             .second_with_response(|ui| {
                 if commit_diff {
-                    ui.global_key("workspace-commit-pane", |ui| {
+                    ui.scoped_key("workspace-commit-pane", |ui| {
                         ui.column().fill().gap(0).children(|ui| self.commit_ui(ui));
                     });
                 } else if history {
@@ -325,7 +326,7 @@ impl Conversation {
         }
     }
     fn workspace_details(&mut self, ui: &mut Ui<'_>) {
-        ui.global_key("workspace-detail-body", |ui| {
+        ui.scoped_key("workspace-detail-body", |ui| {
             let details = ui.column().fill().gap(0).overflow_hidden();
             let details = match self.workspace.preview_width {
                 Some(width) => details.w(width.max(1.)),

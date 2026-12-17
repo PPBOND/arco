@@ -129,6 +129,17 @@ impl Panel {
             }
         }
     }
+
+    /// Ends the chat. The question that ended it becomes the draft unless the user already
+    /// wrote one. Restarting or reopening later keeps the draft as it is then, and nothing
+    /// is resent by itself.
+    fn end(&mut self, question: Option<String>) {
+        if let Some(question) = question.filter(|_| self.draft.trim().is_empty()) {
+            self.draft = question;
+        }
+        self.ended = true;
+        self.archive();
+    }
 }
 
 impl State {
@@ -278,17 +289,18 @@ impl Conversation {
             return;
         };
         self.forget_side_request(panel.chat);
-        if let Some(entry) = panel
+        let lost = panel
             .entries
             .last_mut()
             .filter(|entry| matches!(entry.state, Answer::Waiting))
-        {
-            entry.state = Answer::Error(words(&self.product.prefs).offline.into());
-        }
+            .map(|entry| {
+                entry.state = Answer::Error(words(&self.product.prefs).offline.into());
+                entry.question.clone()
+            });
         panel.ended |= panel.requested;
         panel.requested = false;
         if panel.ended {
-            panel.archive();
+            panel.end(lost);
         }
         panel.layout();
         self.product.side_questions.panel = Some(panel);
@@ -495,8 +507,8 @@ impl Conversation {
             }
         };
         if ended {
-            panel.ended = true;
-            panel.archive();
+            let question = entry.question.clone();
+            panel.end(Some(question));
         }
         panel.layout();
     }

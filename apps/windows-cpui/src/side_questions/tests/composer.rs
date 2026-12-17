@@ -314,7 +314,12 @@ fn a_lost_fixed_context_requires_an_explicit_new_chat_and_archives_the_old_text(
         );
         assert!(panel.ended);
         assert!(panel.entries.iter().all(|entry| entry.archived));
-        verify_lost_context(app, &mut wire);
+        let failed = if disconnect {
+            ""
+        } else {
+            "Uncertain continuation"
+        };
+        verify_lost_context(app, &mut wire, failed);
         let (_, new) = question(&mut wire);
         assert_ne!(new["chatId"], first["chatId"]);
         assert_eq!(new["requireExisting"], false);
@@ -326,6 +331,7 @@ fn a_lost_fixed_context_requires_an_explicit_new_chat_and_archives_the_old_text(
 fn verify_lost_context(
     mut app: Fixture,
     wire: &mut tokio::sync::mpsc::UnboundedReceiver<crate::backend::Command>,
+    failed: &str,
 ) {
     assert!(!app.0.ask_side("Must wait for a new chat", None));
     assert!(rpcs(wire).is_empty());
@@ -333,15 +339,21 @@ fn verify_lost_context(
     let labels = words(&driver.app.0.product.prefs);
     visible_text(&driver, labels.ended);
     visible_text(&driver, labels.archive);
+    // The ended chat hides its composer, so no send control is left to try.
+    let ask = assets::t("side.ask");
     assert!(
-        driver
-            .node(Role::Button, assets::t("side.ask"))
-            .is_disabled()
+        !driver
+            .nodes()
+            .iter()
+            .any(|(_, node)| node.role() == Role::Button && node.label() == Some(ask))
     );
     driver.click(Role::Button, labels.restart);
     driver.frame();
     visible_text(&driver, labels.archive);
     visible_text(&driver, "Original fixed answer");
+    let panel = driver.app.0.product.side_questions.panel.as_ref().unwrap();
+    assert_eq!(panel.draft, failed);
+    assert!(!panel.ended && !panel.requested);
     let requests = rpcs(wire);
     assert!(
         requests
@@ -349,6 +361,90 @@ fn verify_lost_context(
             .all(|(_, method, _)| *method != "threads.sideChat")
     );
     assert!(driver.app.0.ask_side("A new fixed question", None));
+}
+
+#[test]
+fn the_question_that_ends_a_chat_returns_once_as_a_draft() {
+    let (Fixture(mut app), mut wire) = fixture("en", false);
+    let reopen = |app: &mut Conversation| {
+        app.show_workspace_at("files", "C:/workspace".into());
+        assert!(!app.side_open());
+        app.open_side_chat();
+    };
+    app.open_side_chat();
+    assert!(app.ask_side("Lost with the chat", None));
+    let (id, _) = question(&mut wire);
+    app.update_model(Update::SideChatRejected(
+        id,
+        "history_changed".into(),
+        "fixture context lost".into(),
+    ));
+    assert!(app.product.side_questions.panel.as_ref().unwrap().ended);
+    reopen(&mut app);
+    let panel = app.product.side_questions.panel.as_mut().unwrap();
+    assert!(!panel.ended && !panel.requested);
+    assert_eq!(panel.draft, "Lost with the chat");
+    assert!(
+        rpcs(&mut wire)
+            .iter()
+            .all(|(_, method, _)| *method != "threads.sideChat")
+    );
+    // A cleared draft stays cleared, and a retryable failure never fills it.
+    panel.draft.clear();
+    reopen(&mut app);
+    assert!(app.ask_side("Busy question", None));
+    let (id, _) = question(&mut wire);
+    app.update_model(Update::SideChatRejected(
+        id,
+        "busy".into(),
+        "fixture busy".into(),
+    ));
+    assert!(!app.product.side_questions.panel.as_ref().unwrap().ended);
+    reopen(&mut app);
+    assert!(
+        app.product
+            .side_questions
+            .panel
+            .as_ref()
+            .unwrap()
+            .draft
+            .is_empty()
+    );
+}
+
+#[test]
+fn a_draft_typed_while_waiting_survives_the_end_of_the_chat() {
+    for (disconnect, typed, expected) in [
+        (false, "Draft B", "Draft B"),
+        (true, "Draft B", "Draft B"),
+        (true, "", "Question A"),
+    ] {
+        let (Fixture(mut app), mut wire) = fixture("en", false);
+        app.open_side_chat();
+        assert!(app.ask_side("Question A", None));
+        let (id, _) = question(&mut wire);
+        app.product.side_questions.panel.as_mut().unwrap().draft = typed.into();
+        if disconnect {
+            app.update_model(Update::Disconnected("fixture offline".into()));
+            app.product.connected = true;
+        } else {
+            app.update_model(Update::SideChatRejected(
+                id,
+                "history_changed".into(),
+                "fixture context lost".into(),
+            ));
+        }
+        assert!(app.product.side_questions.panel.as_ref().unwrap().ended);
+        app.restart_side_chat();
+        let panel = app.product.side_questions.panel.as_ref().unwrap();
+        assert!(!panel.ended);
+        assert_eq!(panel.draft, expected, "disconnect={disconnect}");
+        assert!(
+            rpcs(&mut wire)
+                .iter()
+                .all(|(_, method, _)| *method != "threads.sideChat")
+        );
+    }
 }
 
 #[test]
@@ -410,4 +506,47 @@ fn side_chat_frame_performance() {
             .all(|entry| entry.blocks.is_none())
     );
     eprintln!("BTW frame p50/p95 us unopened={unopened:?} open={open:?} closed={closed:?}");
+}
+
+/// At 900 x 600 with the default sidebar and the SSH terminal at its tallest, the stacked side
+/// chat is about 101 pixels tall. An ended chat still shows its restart there.
+#[test]
+fn an_ended_chat_keeps_restart_in_view_in_a_short_panel() {
+    use cpui::App;
+    struct Short(Conversation);
+    impl App for Short {
+        fn ui(&mut self, ui: &mut cpui::Ui<'_>) {
+            ui.column()
+                .w_fill()
+                .h(101.)
+                .children(|ui| self.0.side_ui(ui, false));
+        }
+    }
+    let (Fixture(mut app), mut wire) = fixture("en", false);
+    app.open_side_chat();
+    app.ask_side("Uncertain continuation", None);
+    let (id, _) = question(&mut wire);
+    app.update_model(Update::SideChatRejected(
+        id,
+        "history_changed".into(),
+        "fixture context lost".into(),
+    ));
+    assert!(app.product.side_questions.panel.as_ref().unwrap().ended);
+    let labels = words(&app.product.prefs);
+    let mut driver = Driver::with_size(Short(app), 644., 600.);
+    for _ in 0..4 {
+        driver.frame();
+    }
+    let restart = driver.node(Role::Button, labels.restart).bounds().unwrap();
+    assert!(restart.y0 >= 48. && restart.y1 <= 101., "{restart:?}");
+    driver.click(Role::Button, labels.restart);
+    driver.frame();
+    let panel = driver.app.0.product.side_questions.panel.as_ref().unwrap();
+    assert!(!panel.ended && !panel.requested);
+    assert_eq!(panel.draft, "Uncertain continuation");
+    assert!(
+        rpcs(&mut wire)
+            .iter()
+            .all(|(_, method, _)| *method != "threads.sideChat")
+    );
 }

@@ -57,6 +57,8 @@ impl Conversation {
             "relayInvitation" => self.relay.invitation(value),
             #[cfg(windows)]
             "relayAnswer" => self.fetch("remote.status", json!({}), "remote"),
+            #[cfg(windows)]
+            "computerRevoke" => self.computer_revoked(),
             "pairing" => self.pairing_code(value),
             "update" => self.update_available(value),
             "voice" => self.voice_status(value),
@@ -108,6 +110,7 @@ impl Conversation {
             .as_mut()
             .and_then(|center| center.reconcile(&value));
         if self.product.settings["agents"] != value["agents"] {
+            self.product.preload = Default::default();
             self.product.codex_profiles = Default::default();
         }
         self.product.settings = value;
@@ -130,6 +133,7 @@ impl Conversation {
     }
 
     fn apply_agents(&mut self, value: Value) {
+        self.product.preload = Default::default();
         self.product.agents =
             serde_json::from_value(take_field(value, "agents")).unwrap_or_default();
         self.product.sidebar.dirty = true;

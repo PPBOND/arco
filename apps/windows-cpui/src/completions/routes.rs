@@ -163,15 +163,20 @@ impl Conversation {
             .get_mut(&self.selected)
             .unwrap();
         ui.request_repaint_after(Duration::from_secs(2));
-        if selection.poll.is_none_or(|at|at.elapsed()>=Duration::from_secs(2)) &&
-                !self.product.pending.values().any(|p|matches!(p,crate::application::Pending::ReservationStatus(id,_) if id==&self.selected)){
-                selection.poll=Some(Instant::now());
-                let id=self.selected.clone();
-                self.rpc("conversations.status",json!({"threadId":id}),crate::application::Pending::ReservationStatus(id,self.generation));
-                return;
-            }
+        let poll = selection.poll.is_none_or(|at|at.elapsed()>=Duration::from_secs(2)) &&
+                !self.product.pending.values().any(|p|matches!(p,crate::application::Pending::ReservationStatus(id,_) if id==&self.selected));
+        if poll {
+            selection.poll = Some(Instant::now());
+        }
         if let Some(method) = reservation_controls(ui, &selection.phase, zh) {
             self.action(method, json!({"threadId":self.selected}));
+        } else if poll {
+            let id = self.selected.clone();
+            self.rpc(
+                "conversations.status",
+                json!({"threadId":id}),
+                crate::application::Pending::ReservationStatus(id, self.generation),
+            );
         }
     }
 

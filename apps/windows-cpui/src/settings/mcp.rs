@@ -199,17 +199,15 @@ impl Conversation {
                 state.checked = None;
                 state.remove = None;
             }
-            let key = if claude {
-                "CLAUDE_CONFIG_DIR"
-            } else {
-                "CODEX_HOME"
-            };
-            let dir = config["env"]
-                .as_object()
-                .and_then(|env| env.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)))
-                .and_then(|(_, v)| v.as_str());
-            let path =
-                arco_core::mcp::native_path(std::path::Path::new(&info.home_dir), claude, dir);
+            // The default Codex home depends on the configured profiles. Scan the file the core
+            // checks when saving.
+            let settings =
+                arco_proto::rpc::Settings::deserialize(&self.product.settings).unwrap_or_default();
+            let path = arco_core::mcp::native_path(
+                std::path::Path::new(&info.home_dir),
+                &state.agent,
+                &settings,
+            );
             if state.path != path {
                 state.path = path;
                 state.native = None;

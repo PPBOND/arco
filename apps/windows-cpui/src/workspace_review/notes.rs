@@ -1,5 +1,6 @@
 use super::*;
 use crate::application::WorkspaceRequest;
+use crate::instance::ScopedKey;
 #[derive(Default)]
 struct NoteActions {
     jump: Option<ReviewNote>,
@@ -187,7 +188,7 @@ impl Conversation {
         // the form between the popover and the dock.
         const COMPOSER_KEY: &str = "workspace-review-composer";
         let Some(anchor) = anchor else {
-            ui.global_key(COMPOSER_KEY, |ui| self.review_form(ui));
+            ui.scoped_key(COMPOSER_KEY, |ui| self.review_form(ui));
             return;
         };
         let palette = assets::current_palette();
@@ -201,7 +202,7 @@ impl Conversation {
             .border(1, border)
             .rounded(radius)
             .shadow_md()
-            .children(|ui| ui.global_key(COMPOSER_KEY, |ui| self.review_form(ui)));
+            .children(|ui| ui.scoped_key(COMPOSER_KEY, |ui| self.review_form(ui)));
     }
 
     pub(super) fn dismiss_review_selection(&mut self, ui: &mut Ui<'_>) {

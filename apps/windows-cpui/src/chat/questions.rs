@@ -1,0 +1,245 @@
+use super::{Question, RequestResolution, Ui, assets, question_answers};
+use crate::application::AnswerDraft;
+use crate::instance::ScopedKey;
+use arco_proto::InteractionRequest;
+
+pub(super) fn card(
+    ui: &mut Ui<'_>,
+    request: &InteractionRequest,
+    questions: &[Question],
+    draft: &mut AnswerDraft,
+    disabled: bool,
+) -> Option<RequestResolution> {
+    let zh = assets::current_language().starts_with("zh");
+    let tr = |cn: &'static str, en: &'static str| if zh { cn } else { en };
+    let theme = ui.theme();
+    draft.page = draft.page.min(questions.len().saturating_sub(1));
+    let current = questions.get(draft.page);
+    let mut result = None;
+    ui.column()
+        .w_fill()
+        .p(12)
+        .gap(9)
+        .rounded(12)
+        .bg(theme.surface)
+        .border(1, theme.border_strong)
+        .disabled(disabled)
+        .children(|ui| {
+            ui.row().w_fill().items_center().gap(8).children(|ui| {
+                let title = current
+                    .and_then(|q| q.header.as_deref())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(assets::t("request.waiting"));
+                ui.text(title)
+                    .text_size(13.)
+                    .font_medium()
+                    .w_fill()
+                    .truncate()
+                    .tooltip(title);
+                if questions.len() > 1 {
+                    ui.text(format!("{} / {}", draft.page + 1, questions.len()))
+                        .text_size(12.)
+                        .muted();
+                }
+                if let Some(q) = current {
+                    let kind = if q.choices.is_empty() {
+                        tr("自填", "Text")
+                    } else if q.multi_select {
+                        tr("多选", "Multiple")
+                    } else {
+                        tr("单选", "Single")
+                    };
+                    ui.row()
+                        .px(7)
+                        .py(3)
+                        .rounded(6)
+                        .bg(theme.muted)
+                        .children(|ui| {
+                            ui.text(kind).text_size(12.).muted();
+                        });
+                }
+            });
+            ui.scoped_key(("question", draft.page), |ui| {
+                ui.scroll().max_h(238).w_fill().gap(6).children(|ui| {
+                    if let Some(q) = current
+                        && !matches!(
+                            request.title.as_str(),
+                            "" | "Claude needs an answer"
+                                | "Codex has a question"
+                                | "Agent question"
+                        )
+                        && request.title != q.text
+                        && Some(&request.title) != q.header.as_ref()
+                    {
+                        ui.text(&request.title)
+                            .w_fill()
+                            .text_sm()
+                            .muted()
+                            .selectable();
+                    }
+                    if let Some(text) = request.detail.as_deref().filter(|s| !s.is_empty()) {
+                        ui.text(text).w_fill().text_sm().muted().selectable();
+                    }
+                    if let Some(q) = current {
+                        ui.text(&q.text)
+                            .w_fill()
+                            .font_medium()
+                            .text_size(14.)
+                            .selectable();
+                        choices(ui, q, draft);
+                    } else {
+                        ui.text(&request.title).w_fill().selectable();
+                    }
+                });
+                if let Some(q) = current.filter(|q| q.allow_free_text) {
+                    let chosen = draft.selected.entry(q.id.clone()).or_default();
+                    let free = draft.free.entry(q.id.clone()).or_default();
+                    let name = if q.multi_select && !q.choices.is_empty() {
+                        tr("补充或自行回答", "Add a note or write your answer")
+                    } else if !q.choices.is_empty() {
+                        tr("或自行回答", "Or write your own answer")
+                    } else {
+                        assets::t("request.otherPlaceholder")
+                    };
+                    if !q.multi_select && !chosen.is_empty() && !free.trim().is_empty() {
+                        if ui
+                            .button(tr("改用自填答案", "Use my written answer"))
+                            .small()
+                            .outline()
+                            .clicked()
+                        {
+                            chosen.clear();
+                        }
+                    } else {
+                        let input = ui
+                            .text_input(free)
+                            .w_fill()
+                            .multiline(1)
+                            .max_rows(3)
+                            .placeholder(name)
+                            .aria_label(name)
+                            .response();
+                        if input.changed() && !q.multi_select && !free.trim().is_empty() {
+                            chosen.clear();
+                        }
+                    }
+                }
+            });
+            ui.row().w_fill().items_center().gap(6).children(|ui| {
+                if ui
+                    .button(assets::t("common.cancel"))
+                    .ghost()
+                    .small()
+                    .clicked()
+                {
+                    result = Some(RequestResolution::Cancelled);
+                }
+                ui.spacer();
+                if draft.page > 0 && ui.button(tr("上一题", "Back")).small().outline().clicked()
+                {
+                    draft.page -= 1;
+                    return;
+                }
+                if draft.page + 1 < questions.len() {
+                    let missing = !answered(&questions[draft.page], draft);
+                    if ui
+                        .button(tr("下一题", "Next"))
+                        .primary()
+                        .small()
+                        .disabled(missing)
+                        .clicked()
+                    {
+                        draft.page += 1;
+                    }
+                } else {
+                    let ready =
+                        !questions.is_empty() && questions.iter().all(|q| answered(q, draft));
+                    if ui
+                        .button(assets::t("request.submit"))
+                        .small()
+                        .primary()
+                        .disabled(!ready)
+                        .clicked()
+                        && let Some(answers) =
+                            question_answers(questions, &draft.selected, &draft.free)
+                    {
+                        result = Some(RequestResolution::Answered { answers });
+                    }
+                }
+            });
+        });
+    result
+}
+
+// Keep layout allocation-free for the answers. Build the wire map only on Submit.
+fn answered(q: &Question, draft: &AnswerDraft) -> bool {
+    let count = draft.selected.get(&q.id).map_or(0, Vec::len);
+    if count > 0 {
+        return q.multi_select || count == 1;
+    }
+    q.allow_free_text
+        && draft
+            .free
+            .get(&q.id)
+            .is_some_and(|text| !text.trim().is_empty())
+}
+
+fn choices(ui: &mut Ui<'_>, q: &Question, draft: &mut AnswerDraft) {
+    let theme = ui.theme();
+    let chosen = draft.selected.entry(q.id.clone()).or_default();
+    for (index, choice) in q.choices.iter().enumerate() {
+        ui.key(index, |ui| {
+            let selected = chosen.contains(&choice.label);
+            let bg = if selected {
+                theme.surface.mix(theme.accent, 0.09)
+            } else {
+                theme.surface
+            };
+            let edge = if selected {
+                theme.accent.alpha(0.65)
+            } else {
+                theme.border
+            };
+            let (changed, row) = ui
+                .row()
+                .w_fill()
+                .items_start()
+                .gap(8)
+                .px(10)
+                .py(7)
+                .rounded(8)
+                .bg(bg)
+                .border(1, edge)
+                .children_with_response(|ui| {
+                    let changed = if q.multi_select {
+                        let mut value = selected;
+                        ui.checkbox(&mut value, "")
+                            .aria_label(&choice.label)
+                            .changed()
+                    } else {
+                        ui.radio(chosen, vec![choice.label.clone()], "")
+                            .aria_label(&choice.label)
+                            .changed()
+                    };
+                    ui.column().w_fill().gap(2).children(|ui| {
+                        ui.text(&choice.label).w_fill().text_size(13.).font_medium();
+                        if let Some(description) =
+                            choice.description.as_deref().filter(|s| !s.is_empty())
+                        {
+                            ui.text(description).w_fill().text_size(12.).muted();
+                        }
+                    });
+                    changed
+                });
+            if changed || row.clicked() {
+                if !q.multi_select {
+                    *chosen = vec![choice.label.clone()];
+                } else if selected {
+                    chosen.retain(|s| s != &choice.label);
+                } else {
+                    chosen.push(choice.label.clone());
+                }
+            }
+        });
+    }
+}

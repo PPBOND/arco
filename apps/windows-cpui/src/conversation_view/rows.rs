@@ -54,6 +54,21 @@ impl Conversation {
         viewport: &Viewport,
         events: &mut FrameActions,
     ) -> (cpui::Response, bool) {
+        let outgoing = if self.outgoing_shown() {
+            self.product
+                .composer
+                .outgoing
+                .get(&self.selected)
+                .map(|sent| {
+                    (
+                        sent.preview.as_str(),
+                        sent.attachments,
+                        !self.product.pending_sends.contains(&self.selected),
+                    )
+                })
+        } else {
+            None
+        };
         let caps = self.history_caps();
         let cwd = thread_directory(&self.product.thread, &self.product.cwd);
         let group = self.selected.as_str();
@@ -106,7 +121,7 @@ impl Conversation {
             group_toggle: &mut events.group_toggle,
         };
         let zh = assets::language(&self.product.prefs).starts_with("zh");
-        painter.show(ui, viewport, &self.product.continuity.past, zh)
+        painter.show(ui, viewport, &self.product.continuity.past, zh, outgoing)
     }
 }
 impl RowPainter<'_> {
@@ -116,6 +131,7 @@ impl RowPainter<'_> {
         viewport: &Viewport,
         past: &crate::continuity::Past,
         zh: bool,
+        outgoing: Option<(&str, usize, bool)>,
     ) -> (cpui::Response, bool) {
         let Viewport {
             trim,
@@ -129,10 +145,12 @@ impl RowPainter<'_> {
         } = *viewport;
         let projection = self.view.projection;
         let mut previous = false;
+        // Rows after the timeline: the message being sent, then the working indicator.
+        let tail = usize::from(outgoing.is_some()) + usize::from(working_since.is_some());
         // An opaque viewport lets CPUI reuse lines shifted by a whole pixel.
         let viewport = cpui::Style::column().fill().bg(ui.theme().background);
         let list = ui
-            .list(items + working_since.is_some() as usize)
+            .list(items + tail)
             .estimated_row_height(40)
             .style(viewport)
             .stick_to_end()
@@ -141,7 +159,9 @@ impl RowPainter<'_> {
                     (5u8, 0u64, history_rows - i)
                 } else if i < more {
                     (0u8, 0u64, 0usize)
-                } else if i == items {
+                } else if i == items && outgoing.is_some() {
+                    (4u8, 0u64, 0usize)
+                } else if i >= items {
                     (3u8, 0u64, 0usize)
                 } else {
                     projection.at(i - more + trim).unwrap().key()
@@ -177,17 +197,25 @@ impl RowPainter<'_> {
                     history_load::older_row(ui, history_busy);
                     return;
                 }
-                if let Some(since) = working_since.filter(|_| i == items) {
+                if i == items
+                    && let Some(outgoing) = outgoing
+                {
+                    crate::user_message::outgoing(
+                        ui,
+                        inset,
+                        outgoing,
+                        false,
+                        working_since.is_none(),
+                        zh,
+                    );
+                    return;
+                }
+                if let Some(since) = working_since.filter(|_| i >= items) {
                     work_log::working(ui, inset, since);
                     ui.column().h(32).children(|_| {});
                     return;
                 }
-                self.content(
-                    ui,
-                    i - more + trim,
-                    inset,
-                    i + 1 == items && working_since.is_none(),
-                );
+                self.content(ui, i - more + trim, inset, i + 1 == items && tail == 0);
             });
         (list, previous)
     }
