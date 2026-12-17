@@ -292,6 +292,12 @@ impl App {
             }
             "item/permissions/requestApproval" => Ok(json!({"permissions": {}, "scope": "turn"})),
             "mcpServer/elicitation/request" => Ok(json!({"action": "decline"})),
+            // Codex returns this result to the model as the tool output, so the turn can
+            // finish with an answer. An RPC error would reach it only as a generic failure.
+            "item/tool/call" => Ok(json!({
+                "contentItems": [{"type": "inputText", "text": TOOL_REFUSAL}],
+                "success": false,
+            })),
             _ => Err(RemoteError {
                 code: -32601,
                 message: "Host interactions are disabled in Codex side chat".into(),

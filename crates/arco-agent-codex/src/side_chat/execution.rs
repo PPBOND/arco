@@ -300,18 +300,21 @@ impl Side {
                     turn.text(id, text, true);
                 }
             }
+            // Arco hosts dynamic tools and refuses every call (`deny_side_request`), so
+            // the call never runs and the model can still answer without it.
+            Some("dynamicToolCall") => {}
             Some(
-                "commandExecution"
+                kind @ ("commandExecution"
                 | "fileChange"
                 | "mcpToolCall"
-                | "dynamicToolCall"
                 | "collabAgentToolCall"
                 | "webSearch"
-                | "imageGeneration",
+                | "imageGeneration"),
             ) => {
-                turn.fail(bad_request(
-                    "Codex attempted a disabled tool in the side chat",
-                ));
+                turn.fail(bad_request(format!(
+                    "Codex attempted a disabled tool in the side chat ({})",
+                    tool_label(kind, item)
+                )));
                 return true;
             }
             _ => {}
@@ -319,3 +322,29 @@ impl Side {
         false
     }
 }
+
+/// Names a blocked item by its type and tool. Arguments, commands, queries and paths can
+/// hold private data, so they stay out of the message. A server or tool name advertised by
+/// an MCP server can be anything, so only a short plain identifier is shown.
+fn tool_label(kind: &str, item: &Value) -> String {
+    let name = [&item["server"], &item["tool"]]
+        .into_iter()
+        .filter_map(nonempty)
+        .filter(|name| {
+            name.len() <= 64
+                && name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"_-.:".contains(&byte))
+        })
+        .collect::<Vec<_>>()
+        .join(".");
+    if name.is_empty() {
+        kind.to_owned()
+    } else {
+        format!("{kind} {name}")
+    }
+}
+
+#[cfg(test)]
+#[path = "execution_tests.rs"]
+mod tests;

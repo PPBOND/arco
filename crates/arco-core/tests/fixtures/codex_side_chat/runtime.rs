@@ -22,15 +22,13 @@ struct SideServer {
     forks: u32,
     side_turns: u32,
     delayed: Option<Value>,
+    tool_turn: Option<String>,
 }
 impl SideServer {
     fn receive(&mut self, request: Value, log: &mut std::fs::File) {
         let params = &request["params"];
         let Some(method) = request["method"].as_str() else {
-            assert_eq!(
-                request,
-                json!({"id":"side-request","result":{"decision":"decline"}})
-            );
+            self.client_reply(&request);
             return;
         };
         let result = match method {
@@ -88,6 +86,7 @@ impl SideServer {
         assert_eq!(params["approvalPolicy"], "never");
         assert_eq!(params["sandbox"], "read-only");
         assert_eq!(params["config"]["features"]["shell_tool"], false);
+        assert_eq!(params["config"]["features"]["view_image"], false);
         assert_eq!(params["config"]["agents"]["enabled"], false);
         assert_eq!(params["config"]["thread_unload_delay_secs"], 0);
         assert_eq!(params["config"]["model_reasoning_effort"], "high");
@@ -209,8 +208,53 @@ impl SideServer {
             return;
         }
         self.side_turns += 1;
+        if question == "use a host tool" {
+            self.call_host_tool(child, id);
+            return;
+        }
         let turn = Self::answer(self.side_turns, child, question);
         emit(json!({"id":id,"result":{"turn":{"id":turn,"status":"inProgress"}}}));
+    }
+    // Codex reports the dynamic tool item before it asks the host to run the tool.
+    fn call_host_tool(&mut self, child: &str, id: &Value) {
+        let turn = format!("side-turn-{}", self.side_turns);
+        emit(json!({"id":id,"result":{"turn":{"id":turn,"status":"inProgress"}}}));
+        notify("turn/started", json!({"threadId":child,"turn":{"id":turn}}));
+        notify(
+            "item/started",
+            json!({"threadId":child,"turnId":turn,"item":{"type":"dynamicToolCall",
+                "id":"host-tool","tool":"app_send_file","arguments":{},"status":"inProgress"}}),
+        );
+        emit(
+            json!({"id":"side-tool","method":"item/tool/call","params":{"threadId":child,
+            "turnId":turn,"callId":"host-tool","tool":"app_send_file","arguments":{}}}),
+        );
+        self.tool_turn = Some(turn);
+    }
+    fn client_reply(&mut self, reply: &Value) {
+        if reply["id"] != "side-tool" {
+            assert_eq!(
+                reply,
+                &json!({"id":"side-request","result":{"decision":"decline"}})
+            );
+            return;
+        }
+        let turn = self.tool_turn.take().expect("a pending dynamic tool call");
+        assert_eq!(reply["result"]["success"], false);
+        notify(
+            "item/completed",
+            json!({"threadId":"side-1","turnId":turn,"item":{"type":"dynamicToolCall",
+                "id":"host-tool","tool":"app_send_file","status":"failed"}}),
+        );
+        notify(
+            "item/completed",
+            json!({"threadId":"side-1","turnId":turn,"item":{"type":"agentMessage",
+                "id":"host-tool-answer","text":"Private answer for use a host tool"}}),
+        );
+        notify(
+            "turn/completed",
+            json!({"threadId":"side-1","turn":{"id":turn,"status":"completed"}}),
+        );
     }
     fn answer(side_turns: u32, child: &str, question: &str) -> String {
         let turn = format!("side-turn-{side_turns}");
@@ -251,8 +295,8 @@ impl SideServer {
     }
     fn interrupt(params: &Value) -> Value {
         match params["threadId"].as_str() {
-            Some("side-1") => assert_eq!(params["turnId"], "side-turn-5"),
-            Some("side-4") => assert_eq!(params["turnId"], "side-turn-6"),
+            Some("side-1") => assert_eq!(params["turnId"], "side-turn-6"),
+            Some("side-4") => assert_eq!(params["turnId"], "side-turn-7"),
             _ => panic!("unexpected interrupt {params}"),
         }
         json!({})

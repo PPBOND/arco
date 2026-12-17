@@ -83,9 +83,15 @@ telemetry.
 
 The fork confirms the effective model, provider, effort and speed when known,
 read-only sandbox, and never-approve policy before any prompt is sent. Thread-local config
-disables shell, configured MCP servers, apps, plugins, hooks, delegation and
-other active integrations. The side turn uses the same restrictions and routes
-host requests to a deny response. `thread_unload_delay_secs: 0` is set only in
+disables shell, image viewing, configured MCP servers, apps, plugins, hooks,
+delegation and other active integrations. The side turn uses the same
+restrictions and routes host requests to a deny response. A fork inherits the
+parent's dynamic tools, and no fork option removes them. Arco refuses each call
+with a failed tool result, so nothing runs and the side turn can still answer.
+A command, file change, MCP, multi-agent, web search or image generation item
+ends the side chat. The error names the item type and any server or tool name
+that is a short plain identifier, never arguments, commands or paths.
+`thread_unload_delay_secs: 0` is set only in
 the ephemeral fork's configuration. Closing an active side turn sends
 `turn/interrupt` for that turn and `thread/unsubscribe` for that fork. The
 provider's account quota remains the quota for the same account.

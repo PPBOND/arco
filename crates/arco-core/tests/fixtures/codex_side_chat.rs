@@ -130,6 +130,8 @@ pub async fn exercise() {
     assert_wire(&log);
     assert_isolation(&mut client, &thread, &advanced).await;
     assert_rejection(&mut client, &parent, &log).await;
+    refuse_dynamic_tool(&mut client, &parent, &log).await;
+    // The same chat still asks after the refused tool, so the refusal kept its handle.
     close_running_chat(&mut client, &parent, &log).await;
     reject_late_forks(&mut client, &parent, &log).await;
     disconnect_while_asking(client, &parent, thread, &log).await;
@@ -318,6 +320,31 @@ async fn assert_rejection(client: &mut Client, parent: &str, log: &std::path::Pa
             .filter(|row| row["method"] == "thread/fork")
             .count(),
         1
+    );
+}
+async fn refuse_dynamic_tool(client: &mut Client, parent: &str, log: &std::path::Path) {
+    assert_eq!(
+        client
+            .call(
+                31,
+                "threads.sideChat",
+                side(parent, 1, "use a host tool", true)
+            )
+            .await
+            .unwrap(),
+        json!({"answer":"Private answer for use a host tool"}),
+    );
+    let rows = wire(log);
+    let reply = rows
+        .iter()
+        .find(|row| row["id"] == "side-tool")
+        .expect("Arco answered the dynamic tool call");
+    assert_eq!(
+        reply["result"],
+        json!({"contentItems": [{"type": "inputText", "text": concat!(
+            "Tools are disabled in this side chat. Nothing ran. ",
+            "Answer from the conversation without tools."
+        )}], "success": false})
     );
 }
 async fn close_running_chat(client: &mut Client, parent: &str, log: &std::path::Path) {
