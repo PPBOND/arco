@@ -1,5 +1,82 @@
 use super::*;
 
+impl State {
+    fn steer_target(&self) -> Option<&str> {
+        if self.closed || self.interrupted || !self.permissions.is_empty() {
+            return None;
+        }
+        self.prompts.front().map(String::as_str)
+    }
+}
+
+impl ClaudeSession {
+    async fn send_input(&self, content: Vec<ContentBlock>, expected: Option<&str>) -> Result<()> {
+        arco_agent_api::preparing_prompt();
+        let blocks = prompt_blocks(&content)?;
+        let id = uuid()?;
+        let mut message = json!({
+            "type":"user","uuid":id,"session_id":self.id,"parent_tool_use_id":null,
+            "message":{"role":"user","content":blocks}
+        });
+        let _writes = self.writes.lock().await;
+        arco_agent_api::claim_prompt(self)?;
+        {
+            let mut state = self.state.lock().unwrap();
+            if expected.is_some() && state.steer_target() != expected {
+                return Err(AgentError::new(
+                    ErrorCode::Busy,
+                    "Claude turn changed or is waiting for input",
+                ));
+            }
+            if state.closed {
+                return Err(AgentError::new(
+                    ErrorCode::AgentUnavailable,
+                    "Claude process closed",
+                ));
+            }
+            let active = state.timeline.turn.clone();
+            state.request_timing = None;
+            state.usage.output_speed = None;
+            let steering = state.steer_target().is_some();
+            if steering {
+                message["priority"] = json!("now");
+            }
+            if expected.is_none() && arco_agent_api::SINGLE_SUBMISSION.try_with(|_| ()).is_ok() {
+                state.managed_prompts.insert(id.clone());
+            }
+            if state.prompts.is_empty() {
+                state.last_request = None;
+            }
+            state.prompts.push_back(id.clone());
+            let mut events = vec![SessionEvent::Usage(state.usage.clone())];
+            state.timeline.user(&id, content, steering, &mut events);
+            state.timeline.turn = state.prompts.front().cloned().or(active);
+            for event in events {
+                self.emit(event);
+            }
+            self.emit(SessionEvent::Status(state.status()));
+        }
+        self.process.begin_user_work();
+        arco_agent_api::writing_prompt(Some(expected.unwrap_or(&id)));
+        let sent = self.write(message).await;
+        if sent.is_err() {
+            let mut state = self.state.lock().unwrap();
+            state.request_timing = None;
+            state.usage.output_speed = None;
+            self.emit(SessionEvent::Usage(state.usage.clone()));
+            state.managed_prompts.remove(&id);
+            state.prompts.retain(|prompt| *prompt != id);
+            state.timeline.turn = state.prompts.front().cloned();
+            self.emit(SessionEvent::Status(if expected.is_some() {
+                state.status()
+            } else {
+                ThreadStatus::Error
+            }));
+        }
+        sent
+    }
+}
+
 #[async_trait]
 impl Session for ClaudeSession {
     fn native_id(&self) -> &str {
@@ -10,57 +87,16 @@ impl Session for ClaudeSession {
         Some(self.state.lock().unwrap().options())
     }
 
+    fn steerable_turn(&self) -> Option<String> {
+        self.state.lock().unwrap().steer_target().map(str::to_owned)
+    }
+
+    async fn steer(&self, turn: &str, content: Vec<ContentBlock>) -> Result<()> {
+        self.send_input(content, Some(turn)).await
+    }
+
     async fn send(&self, content: Vec<ContentBlock>) -> Result<()> {
-        arco_agent_api::preparing_prompt();
-        let blocks = prompt_blocks(&content)?;
-        let id = uuid()?;
-        let _writes = self.writes.lock().await;
-        arco_agent_api::claim_prompt(self)?;
-        {
-            let mut state = self.state.lock().unwrap();
-            if state.closed {
-                return Err(AgentError::new(
-                    ErrorCode::AgentUnavailable,
-                    "Claude process closed",
-                ));
-            }
-            let active = state.timeline.turn.clone();
-            state.request_timing = None;
-            state.usage.output_speed = None;
-            if arco_agent_api::SINGLE_SUBMISSION.try_with(|_| ()).is_ok() {
-                state.managed_prompts.insert(id.clone());
-            }
-            if state.prompts.is_empty() {
-                state.last_request = None;
-            }
-            state.prompts.push_back(id.clone());
-            let mut events = vec![SessionEvent::Usage(state.usage.clone())];
-            state.timeline.user(&id, content, &mut events);
-            state.timeline.turn = state.prompts.front().cloned().or(active);
-            for event in events {
-                self.emit(event);
-            }
-            self.emit(SessionEvent::Status(state.status()));
-        }
-        self.process.begin_user_work();
-        arco_agent_api::writing_prompt(Some(&id));
-        let sent = self
-            .write(json!({
-                "type":"user","uuid":id,"session_id":self.id,"parent_tool_use_id":null,
-                "message":{"role":"user","content":blocks}
-            }))
-            .await;
-        if sent.is_err() {
-            let mut state = self.state.lock().unwrap();
-            state.request_timing = None;
-            state.usage.output_speed = None;
-            self.emit(SessionEvent::Usage(state.usage.clone()));
-            state.managed_prompts.remove(&id);
-            state.prompts.retain(|prompt| *prompt != id);
-            state.timeline.turn = state.prompts.front().cloned();
-            self.emit(SessionEvent::Status(ThreadStatus::Error));
-        }
-        sent
+        self.send_input(content, None).await
     }
 
     async fn interrupt(&self) -> Result<()> {
@@ -86,7 +122,7 @@ impl Session for ClaudeSession {
             return Err(bad_request("Claude option value cannot be empty"));
         }
         let _writes = self.writes.lock().await;
-        let request = match option_id {
+        let mut request = match option_id {
             "model" => json!({"subtype":"set_model","model":value}),
             "mode" => json!({"subtype":"set_permission_mode","mode":value}),
             "effort" => {
@@ -122,18 +158,44 @@ impl Session for ClaudeSession {
                 }
                 json!({"subtype":"apply_flag_settings","settings":{"fastMode":fast(value)?}})
             }
+            "ultracode" => {
+                let state = self.state.lock().unwrap();
+                if state.status() != ThreadStatus::Idle {
+                    return Err(AgentError::new(
+                        ErrorCode::Busy,
+                        "Wait for the current turn to finish before changing Ultracode",
+                    ));
+                }
+                if state.ultracode.is_none() {
+                    return Err(bad_request("Ultracode is unavailable"));
+                }
+                json!({"subtype":"apply_flag_settings","settings":{"ultracode":ultracode(value)?}})
+            }
             _ => return Err(bad_request(format!("Unknown Claude option: {option_id}"))),
         };
+        // Claude clears Ultracode on an effort update unless it travels with the flag.
+        if matches!(option_id, "effort" | "speed")
+            && let Some(enabled) = self.state.lock().unwrap().ultracode
+        {
+            request["settings"]["ultracode"] = json!(enabled);
+        }
         self.control(request, Duration::from_secs(15)).await?;
+        let settings = if option_id == "model" {
+            self.read_settings().await
+        } else {
+            Value::Null
+        };
         let mut state = self.state.lock().unwrap();
         match option_id {
             "model" => {
                 value.clone_into(&mut state.model);
+                state.apply_settings(&settings);
                 self.emit(SessionEvent::Model(Some(value.to_owned())));
             }
             "mode" => value.clone_into(&mut state.mode),
             "effort" => value.clone_into(&mut state.effort),
             "speed" => value.clone_into(&mut state.speed),
+            "ultracode" => state.ultracode = Some(ultracode(value)?),
             _ => unreachable!(),
         }
         let options = state.options();

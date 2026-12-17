@@ -51,7 +51,9 @@ pub struct ClaudeAgent {
     projects: PathBuf,
     sessions: Mutex<Vec<Weak<ClaudeSession>>>,
     prepared: Mutex<Option<Prepared>>,
+    catalogue: Mutex<Option<(Instant, PathBuf, session::Catalogue)>>,
     history: Arc<history::Cache>,
+    index_reads: Arc<history::IndexReads>,
 }
 
 impl Default for ClaudeAgent {
@@ -77,7 +79,9 @@ impl Default for ClaudeAgent {
             projects: config.map(|dir| dir.join("projects")).unwrap_or_default(),
             sessions: Mutex::default(),
             prepared: Mutex::default(),
+            catalogue: Mutex::default(),
             history: Arc::default(),
+            index_reads: Arc::default(),
         }
     }
 }
@@ -257,6 +261,15 @@ impl Agent for ClaudeAgent {
         cwd: Option<&Path>,
         selected: &BTreeMap<String, String>,
     ) -> Result<AgentOptions> {
+        if let Some(cwd) = cwd
+            && selected.contains_key("model")
+            && let Some((created, path, catalogue)) = self.catalogue.lock().unwrap().as_ref()
+            && path == cwd
+            && created.elapsed() < DRAFT_TTL
+            && let Some(options) = catalogue.select(selected)
+        {
+            return Ok(options);
+        }
         self.probe(cwd, selected).await.map(|(_, options)| options)
     }
 
@@ -276,12 +289,13 @@ impl Agent for ClaudeAgent {
         disk(move || history::read(&root, &id, &cache)).await
     }
 
-    /// The index reads every conversation once. Caching those reads would keep the parsed state
-    /// of the largest transcripts in memory while Arco idles, so only `read` uses the cache.
+    /// The index reads every conversation once and keeps nothing from that read. A session read
+    /// again soon is still being written, so `IndexReads` continues it from the appended lines.
     async fn read_without_runtime(&self, native_id: &str) -> Result<Option<Transcript>> {
         let root = self.projects.clone();
         let id = native_id.to_owned();
-        disk(move || history::read(&root, &id, &history::Cache::disabled()).map(Some)).await
+        let reads = self.index_reads.clone();
+        disk(move || reads.read(&root, &id).map(Some)).await
     }
 
     async fn warm_draft(
@@ -359,7 +373,7 @@ impl Agent for ClaudeAgent {
     }
 
     fn resume_option_at_launch(&self, id: &str) -> bool {
-        matches!(id, "effort" | "model" | "mode" | "speed")
+        matches!(id, "effort" | "model" | "mode" | "speed" | "ultracode")
     }
 
     fn retry_option_on_resume(&self, id: &str, error: &AgentError) -> bool {

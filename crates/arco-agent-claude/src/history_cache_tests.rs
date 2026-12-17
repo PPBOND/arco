@@ -78,6 +78,34 @@ fn child(id: &str, text: &str) -> Value {
 }
 
 #[test]
+fn index_reads_keep_state_only_for_a_session_read_again() {
+    let session = Session::new();
+    session.append_rows(&[user("one", None, "First"), answer("one-a", "one", "Answer")]);
+    let reads = IndexReads {
+        cache: Cache::with_limits(4, u64::MAX, 0),
+        recent: Mutex::default(),
+    };
+    let root = session.root.path();
+    let first = reads.read(root, ID).unwrap();
+    assert!(
+        reads.cache.take(&session.path).is_none(),
+        "indexing every session once keeps nothing"
+    );
+    same(&first, &reads.read(root, ID).unwrap());
+    let parsed = session.size();
+    session.append_rows(&[user("two", Some("one-a"), "Second")]);
+    let third = reads.read(root, ID).unwrap();
+    same(&third, &read(root, ID, &Cache::disabled()).unwrap());
+    assert_eq!(texts(&third), ["First", "Answer", "Second"]);
+    let main = reads.cache.take(&session.path).unwrap();
+    assert_eq!(
+        (main.parsed_from, main.offset),
+        (parsed, session.size()),
+        "a session still being written parses only its appended lines"
+    );
+}
+
+#[test]
 fn appended_rows_continue_after_the_last_complete_line() {
     let session = Session::new();
     session.append_rows(&[

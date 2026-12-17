@@ -45,8 +45,23 @@ impl Timeline {
         self.calls.get(id)?.draft.turn_id.clone()
     }
 
-    pub fn user(&mut self, id: &str, content: Vec<ContentBlock>, events: &mut Vec<SessionEvent>) {
-        self.message_user(id, content, None, None, events);
+    pub fn user(
+        &mut self,
+        id: &str,
+        content: Vec<ContentBlock>,
+        steering: bool,
+        events: &mut Vec<SessionEvent>,
+    ) {
+        if !steering {
+            self.message_user(id, content, None, None, events);
+        } else if self.users.insert(id.into()) {
+            // Keep the active turn and its last assistant UUID for usage and history.
+            self.emit(
+                self.draft(id.to_owned(), None, ItemKind::UserMessage { content }),
+                None,
+                events,
+            );
+        }
     }
 
     pub fn message(&mut self, row: &Value, parent: Option<&str>, events: &mut Vec<SessionEvent>) {

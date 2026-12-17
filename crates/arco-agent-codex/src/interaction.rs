@@ -301,6 +301,26 @@ impl Pending {
     }
 }
 
+#[test]
+fn question_card_obeys_the_codex_other_flag() {
+    for other in [true, false] {
+        let pending=Pending::new(Id::String("req".into()),"item/tool/requestUserInput",
+            &json!({"questions":[{"id":"q","question":"Which?","options":[{"label":"One"}],"isOther":other}]})).unwrap();
+        let answer = |value: &str| RequestResolution::Answered {
+            answers: BTreeMap::from([("q".into(), vec![value.into()])]),
+        };
+        assert_eq!(
+            pending.payload(&answer("One")).unwrap(),
+            json!({"answers":{"q":{"answers":["One"]}}})
+        );
+        assert_eq!(pending.payload(&answer("custom")).is_ok(), other);
+        assert_eq!(
+            pending.payload(&RequestResolution::Cancelled).unwrap(),
+            json!({"answers":{}})
+        );
+    }
+}
+
 fn approvals(decisions: Vec<Value>) -> (RequestBody, Response) {
     let options = decisions.into_iter().filter_map(|decision| {
         let (label, kind) = match decision.as_str() {

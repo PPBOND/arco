@@ -27,12 +27,19 @@ pub(super) fn fake(args: &[String]) {
             }
             "control_cancel_request" => cancel_side(&row),
             "user" if first => {
+                assert!(row.get("priority").is_none());
                 first = false;
                 checkpoint = row["uuid"].clone();
                 send_response(row);
             }
             "user" if row["message"]["content"][0]["text"] == "fold this turn" => {
                 folded = Some(row);
+            }
+            "user" if row["message"]["content"][0]["text"] == "steer this turn" => {
+                assert_eq!(row["priority"], "now");
+                let mut replay = row;
+                replay["isReplay"] = json!(true);
+                emit(replay);
             }
             "user" => assert_eq!(row["message"]["content"][0]["text"], "interrupt me"),
             "control_response" => handle_permission(&row, &mut folded),
@@ -60,6 +67,9 @@ fn control(args: &[String], row: &Value, checkpoint: &Value, marker: &mut Option
             };
             value
         }
+        "get_settings" => {
+            json!({"applied":{"ultracode":true},"effective":{"env":{"PRIVATE":"never-log-this"}}})
+        }
         "set_model" => {
             assert_eq!(req["model"], "haiku");
             json!({})
@@ -72,7 +82,10 @@ fn control(args: &[String], row: &Value, checkpoint: &Value, marker: &mut Option
             json!({"mode":req["mode"]})
         }
         "apply_flag_settings" => {
-            assert_eq!(req["settings"], json!({"effortLevel":"high"}));
+            assert_eq!(
+                req["settings"],
+                json!({"effortLevel":"high","ultracode":true})
+            );
             json!({})
         }
         "interrupt" => json!({}),

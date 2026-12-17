@@ -25,8 +25,13 @@ use crate::{bad_request, events::Timeline, history, io_error, string, uuid};
 const DISABLE_CHECKPOINTING: &str = "CLAUDE_CODE_DISABLE_FILE_CHECKPOINTING";
 const ENABLE_CHECKPOINTING: &str = "CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING";
 const SIDE_CONTROL_PREFIX: &str = "arco-btw:";
+const SETTINGS_PREFIX: &str = "arco-settings:";
 
 fn main_wire_line(line: &str) -> bool {
+    // Settings responses can include user environment variables.
+    if line.contains(SETTINGS_PREFIX) {
+        return false;
+    }
     if !line.contains(SIDE_CONTROL_PREFIX) {
         return true;
     }
@@ -51,6 +56,8 @@ pub(crate) struct ClaudeSession {
 struct State {
     timeline: Timeline,
     prompts: VecDeque<String>,
+    steered_usage: Option<TokenUsage>,
+    steered_ms: Option<u64>,
     interrupted: bool,
     closed: bool,
     close_error: Option<String>,
@@ -61,6 +68,7 @@ struct State {
     mode: String,
     effort: String,
     speed: String,
+    ultracode: Option<bool>,
     commands: Vec<SlashCommand>,
     usage: ThreadUsage,
     last_request: Option<TokenUsage>,
@@ -70,6 +78,8 @@ struct State {
     request_timing: Option<RequestTiming>,
     output_messages: HashSet<String>,
 }
+
+pub(crate) struct Catalogue(State);
 
 struct RequestTiming {
     turn: String,
@@ -217,7 +227,7 @@ mod options;
 use crate::usage::{accumulate_usage, add_tokens, token_usage};
 #[cfg(test)]
 use options::model_family;
-use options::{choice, default_alias, fast, model_name, named, option, shown_model};
+use options::{choice, default_alias, fast, model_name, named, option, shown_model, ultracode};
 
 #[cfg(test)]
 mod tests;

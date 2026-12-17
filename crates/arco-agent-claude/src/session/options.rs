@@ -4,6 +4,58 @@ use arco_agent_api::Result;
 use arco_proto::{ConfigCategory, ConfigChoice, ConfigOption};
 use serde_json::Value;
 
+pub(super) fn ultracode(value: &str) -> Result<bool> {
+    value
+        .parse()
+        .map_err(|_| bad_request("Unknown Ultracode setting"))
+}
+
+pub(super) fn model_description(model: &Value) -> Option<String> {
+    let text = string(model, "description").unwrap_or_default().trim();
+    let title = string(model, "resolvedModel").and_then(model_family);
+    match title {
+        Some(title) if title.contains(' ') && !text.contains(&title) => Some(if text.is_empty() {
+            title
+        } else {
+            format!("{title} · {text}")
+        }),
+        _ => (!text.is_empty()).then(|| text.to_owned()),
+    }
+}
+
+// Used only for previews without a reported default. Never submit this as an override.
+pub(super) fn default_effort<'a>(model: &Value, levels: &[&'a str]) -> Option<&'a str> {
+    let resolved = string(model, "resolvedModel")
+        .or_else(|| string(model, "value"))
+        .unwrap_or_default();
+    let wanted = string(model, "defaultEffortLevel").unwrap_or_else(|| {
+        if ["opus-5-5", "sonnet-5-5", "haiku-5-5"]
+            .iter()
+            .any(|id| resolved.contains(id))
+        {
+            "medium"
+        } else if resolved.contains("opus-4-7") {
+            "xhigh"
+        } else {
+            "high"
+        }
+    });
+    let order = ["low", "medium", "high", "xhigh", "max"];
+    let rank = order.iter().position(|level| *level == wanted);
+    levels
+        .iter()
+        .copied()
+        .find(|level| *level == wanted)
+        .or_else(|| {
+            order[..rank?]
+                .iter()
+                .rev()
+                .copied()
+                .find(|level| levels.contains(level))
+        })
+        .or_else(|| levels.first().copied())
+}
+
 /// The `fastMode` setting for a speed choice.
 pub(super) fn fast(speed: &str) -> Result<bool> {
     match speed {

@@ -52,7 +52,9 @@ IDs below are replaced with placeholders. Hook and initialization payloads are r
 < {"type":"result","subtype":"success","stop_reason":"end_turn","duration_ms":2166,…}
 ```
 
-The last two prompts produced one result. After the permission was answered, the CLI consumed the second prompt at the tool boundary and replied `QUEUE` during the original turn. The adapter reports `mid_turn_input` for this behavior. Delivery during uninterrupted text generation and the timing at other tool boundaries were not measured. The fake verifies that a replay acknowledgment for a folded prompt clears the extra pending entry when that turn ends.
+The last two prompts produced one result. After the permission was answered, the CLI consumed the second prompt at the tool boundary and replied `QUEUE` during the original turn. The adapter reports `mid_turn_input` for this behavior. The fake verifies that a replay acknowledgment for a folded prompt clears the extra pending entry when that turn ends.
+
+With Claude Code 2.1.346 and a loopback model fixture, a user message with `priority: "now"` during generation produced an `aborted_streaming` result before the continuation. Managed steering rechecks the active prompt UUID under the writer lock. Claude has no server-side expected-turn field. While another input is pending, the adapter carries interrupted usage forward and waits for the final result. An explicit stop still cancels. Run the isolated queue test with `cargo test --locked -p arco-core --features claude --test websocket -- --claude-steer-fixture`.
 
 Permission answers reference the original request ID. Allow-once returns the original `updatedInput`. Always-allow returns the CLI's own `permission_suggestions` as `updatedPermissions` when offered. `AskUserQuestion` returns `updatedInput.answers` keyed by question text. Plan approval is an interaction request. Denial, interrupt, and cancellations update the timeline. Always-allow, questions, plan approval, interrupt, compaction, rate limits, and subagent forwarding use synthetic coverage. The native test deliberately denies the request to avoid creating a file or storing a permission rule.
 
@@ -67,6 +69,7 @@ the user changes it.
 |---|---|---|
 | Model | `--model`, `set_model`; list from `initialize.models` | Composer model picker |
 | Effort | `--effort`, `apply_flag_settings` `effortLevel`; per model `supportedEffortLevels` | Composer thinking level |
+| Ultracode | `get_settings` reports `applied.ultracode`. Apply explicit changes with `apply_flag_settings` and retain the value on effort or speed changes. | Model picker when reported. Settings responses stay out of the wire log. |
 | Permission mode | `--permission-mode`, `set_permission_mode` | Composer mode |
 | Fast mode | `apply_flag_settings` `fastMode`, right after `initialize` or when changed; per model `supportsFastMode` | Composer → more options → Speed. Print mode needs this opt-in (`fast_mode_disabled_reason: sdk_opt_in_required`). Hidden when Claude reports any other block, unless Fast is already chosen; then the Fast choice shows the reason |
 | Fallback model | `--fallback-model` | Not offered; follows the Claude settings |

@@ -4,7 +4,7 @@ use std::{
     io::{self, BufRead, BufReader, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     sync::{Mutex, PoisonError},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use arco_agent_api::{AgentError, ItemDraft, Result, SessionEvent, SessionRecord, Transcript};
@@ -218,6 +218,43 @@ pub(crate) struct Cache {
     max_bytes: u64,
     /// Smaller files parse quickly; keeping them would only add a copy to every read.
     min_bytes: u64,
+}
+
+/// The index's reads. Its first read of a session keeps nothing, so indexing every
+/// conversation once leaves no parsed state behind. A second read within `HOT` means another
+/// program is still writing that session: its parsed state stays, and each later read parses
+/// only the lines appended since, instead of the whole transcript on every write.
+pub(crate) struct IndexReads {
+    cache: Cache,
+    recent: Mutex<HashMap<String, Instant>>,
+}
+
+impl Default for IndexReads {
+    fn default() -> Self {
+        // Two long sessions written at once, as their parsed state costs about their size.
+        Self {
+            cache: Cache::with_limits(2, 64 << 20, 1 << 20),
+            recent: Mutex::default(),
+        }
+    }
+}
+
+impl IndexReads {
+    const HOT: Duration = Duration::from_secs(10 * 60);
+
+    pub(crate) fn read(&self, root: &Path, id: &str) -> Result<Transcript> {
+        let now = Instant::now();
+        let hot = {
+            let mut recent = self.recent.lock().unwrap_or_else(PoisonError::into_inner);
+            recent.retain(|_, at| now.duration_since(*at) < Self::HOT);
+            recent.insert(id.to_owned(), now).is_some()
+        };
+        if hot {
+            read(root, id, &self.cache)
+        } else {
+            read(root, id, &Cache::disabled())
+        }
+    }
 }
 
 #[derive(Clone, Default)]

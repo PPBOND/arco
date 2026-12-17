@@ -1,6 +1,71 @@
 use super::*;
 
+impl ClaudeSession {
+    // Retain only picker inputs from a prompt-free probe, never a session or account data.
+    pub(crate) fn catalogue(&self) -> Catalogue {
+        let state = self.state.lock().unwrap();
+        Catalogue(State {
+            initialize: json!({
+                "models":state.initialize["models"],
+                "fast_mode_disabled_reason":state.initialize["fast_mode_disabled_reason"],
+                "fast_mode_state":state.initialize["fast_mode_state"],
+            }),
+            commands: state.commands.clone(),
+            mode: state.mode.clone(),
+            ultracode: state.ultracode,
+            ..State::default()
+        })
+    }
+}
+
+impl Catalogue {
+    pub(crate) fn select(&self, selected: &BTreeMap<String, String>) -> Option<AgentOptions> {
+        let model = selected.get("model")?;
+        let models = self.0.initialize["models"].as_array()?;
+        if !models
+            .iter()
+            .any(|m| m["value"] == *model || m["resolvedModel"] == *model)
+        {
+            return None;
+        }
+        Some(AgentOptions {
+            options: self.0.options_for(selected),
+            commands: self.0.commands.clone(),
+        })
+    }
+}
+
 impl State {
+    pub(super) fn apply_settings(&mut self, settings: &Value) {
+        let applied = &settings["applied"];
+        let effective = &settings["effective"];
+        let resolved = string(applied, "model");
+        if self.model == "default"
+            && let Some(id) = resolved
+        {
+            self.model = id.to_owned();
+        }
+        self.ultracode = applied["ultracode"].as_bool().or(self.ultracode);
+        if let Some(models) = self.initialize["models"].as_array_mut() {
+            for model in models {
+                let Some(value) = string(model, "value") else {
+                    continue;
+                };
+                let id = string(model, "resolvedModel").unwrap_or(value);
+                let saved = &effective["modelSettings"];
+                let level = (resolved == Some(id) || resolved == Some(value))
+                    .then(|| string(applied, "effort"))
+                    .flatten()
+                    .or_else(|| string(effective, "effortLevel"))
+                    .or_else(|| string(&saved[id], "effortLevel"))
+                    .or_else(|| string(&saved[value], "effortLevel"));
+                if let Some(level) = level {
+                    model["defaultEffortLevel"] = json!(level);
+                }
+            }
+        }
+    }
+
     pub(super) fn status(&self) -> ThreadStatus {
         if !self.permissions.is_empty() {
             ThreadStatus::AwaitingInput
@@ -66,7 +131,7 @@ impl State {
                     Some(ConfigChoice {
                         value: value.into(),
                         name: model_name(model, value),
-                        description: string(model, "description").map(str::to_owned),
+                        description: options::model_description(model),
                         group: None,
                         danger: false,
                     })
@@ -89,6 +154,18 @@ impl State {
                 });
             self.effort_options(model, selected, &mut options);
             self.speed_options(selected, model, &mut options);
+            if let Some(enabled) = self.ultracode {
+                options.push(option(
+                    "ultracode",
+                    "Ultracode",
+                    ConfigCategory::Other,
+                    selected
+                        .get("ultracode")
+                        .map(String::as_str)
+                        .unwrap_or(if enabled { "true" } else { "false" }),
+                    vec![named("false", "Off"), named("true", "Ultracode")],
+                ));
+            }
         }
         Self::permission_modes(mode, options)
     }
@@ -178,7 +255,7 @@ impl State {
                         description: self.fast_mode_block().map(|reason| {
                             format!("Claude Code reports fast mode is unavailable ({reason})")
                         }),
-                        ..named("fast", "Fast")
+                        ..named("fast", "Fast mode")
                     },
                 ],
             ));
@@ -191,30 +268,28 @@ impl State {
         selected: &BTreeMap<String, String>,
         options: &mut Vec<arco_proto::ConfigOption>,
     ) {
-        let levels = model.and_then(|model| model["supportedEffortLevels"].as_array());
-        if let Some(levels) = levels.filter(|levels| !levels.is_empty()) {
-            let current = selected.get("effort").unwrap_or(&self.effort);
-            let default = model.and_then(|model| model["defaultEffortLevel"].as_str());
-            let effort_value = levels
-                .iter()
-                .find(|level| level.as_str() == Some(current))
-                .and_then(Value::as_str)
-                .or(default)
-                .unwrap_or("default");
-            let mut choices: Vec<_> = levels
-                .iter()
-                .filter_map(Value::as_str)
-                .map(choice)
-                .collect();
-            if !choices.iter().any(|choice| choice.value == effort_value) {
-                choices.insert(0, choice(effort_value));
-            }
+        let Some(model) = model.filter(|model| model["supportsEffort"] != false) else {
+            return;
+        };
+        let levels: Vec<_> = model["supportedEffortLevels"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter(|value| !value.is_empty() && *value != "default")
+            .collect();
+        let current = selected.get("effort").unwrap_or(&self.effort).as_str();
+        if let Some(effort_value) = levels
+            .contains(&current)
+            .then_some(current)
+            .or_else(|| options::default_effort(model, &levels))
+        {
             options.push(option(
                 "effort",
                 "Effort",
                 ConfigCategory::ThoughtLevel,
                 effort_value,
-                choices,
+                levels.into_iter().map(choice).collect(),
             ));
         }
     }

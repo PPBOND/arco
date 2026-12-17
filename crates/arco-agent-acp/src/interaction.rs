@@ -160,6 +160,28 @@ impl Interaction {
     }
 }
 
+#[test]
+fn question_card_restores_acp_values_and_free_text() {
+    let (form,req)=Interaction::parse("elicitation/create",&json!({"requestedSchema":{"type":"object",
+        "properties":{"scope":{"type":"array","items":{"type":"string","enum":["a","b"],"enumNames":["First","Second"]}},
+            "notes":{"type":"string"}},"required":["scope"]}}),"q".into(),false).unwrap();
+    let reply = RequestResolution::Answered {
+        answers: BTreeMap::from([
+            ("scope".into(), vec!["First".into(), "Second".into()]),
+            ("notes".into(), vec!["自填".into()]),
+        ]),
+    };
+    assert_eq!(
+        form.reply(&req.body, &reply).unwrap(),
+        json!({"action":"accept","content":{"scope":["a","b"],"notes":"自填"}})
+    );
+    assert_eq!(
+        form.reply(&req.body, &RequestResolution::Cancelled)
+            .unwrap()["action"],
+        "cancel"
+    );
+}
+
 fn persistent(kind: PermissionOptionKind) -> bool {
     matches!(
         kind,

@@ -380,12 +380,48 @@ fn config_choice(
     })
 }
 
+#[test]
+fn picker_recognizes_acp_effort_without_reclassifying_modes() {
+    for (id, category, expected) in [
+        (
+            "thought_level",
+            "thought_level",
+            ConfigCategory::ThoughtLevel,
+        ),
+        (
+            "reasoning_effort",
+            "model_config",
+            ConfigCategory::ThoughtLevel,
+        ),
+        ("effort", "mode", ConfigCategory::Mode),
+        ("speed", "model_config", ConfigCategory::Other),
+    ] {
+        let option = config_option(&json!({"id":id,"category":category,"currentValue":"high","options":[{"value":"high","name":"High"}]})).unwrap();
+        assert_eq!(option.category, expected);
+        assert_eq!(option.choices[0].value, "high");
+    }
+}
+
 fn config_option(value: &Value) -> Option<ConfigOption> {
     let id = string(value, "id")?;
     let category = match value["category"].as_str().unwrap_or(&id) {
         "mode" => ConfigCategory::Mode,
         "model" => ConfigCategory::Model,
-        "thought_level" => ConfigCategory::ThoughtLevel,
+        "thought_level" | "reasoning_effort" | "reasoningEffort" | "effort" | "thinking_level" => {
+            ConfigCategory::ThoughtLevel
+        }
+        "model_config" | "other"
+            if matches!(
+                id.as_str(),
+                "thought_level"
+                    | "reasoning_effort"
+                    | "reasoningEffort"
+                    | "effort"
+                    | "thinking_level"
+            ) =>
+        {
+            ConfigCategory::ThoughtLevel
+        }
         _ => ConfigCategory::Other,
     };
     let current = &value["currentValue"];

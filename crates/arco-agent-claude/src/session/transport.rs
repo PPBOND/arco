@@ -1,7 +1,7 @@
 use super::*;
 
 impl ClaudeSession {
-    pub fn launch(
+    pub async fn launch(
         mut spec: SpawnSpec,
         id: String,
         cwd: Option<PathBuf>,
@@ -22,10 +22,10 @@ impl ClaudeSession {
         }
         let extra_args = std::mem::take(&mut spec.args);
         Self::configure_launch(&mut spec, &mode, &id);
-        Self::spawn_session(choices, spec, extra_args, id, sink)
+        Self::spawn_session(choices, spec, extra_args, id, sink).await
     }
 
-    fn spawn_session(
+    async fn spawn_session(
         choices: BTreeMap<String, String>,
         mut spec: SpawnSpec,
         extra_args: Vec<std::ffi::OsString>,
@@ -46,16 +46,21 @@ impl ClaudeSession {
                     fast(value)?;
                     continue;
                 }
+                "ultracode" => {
+                    ultracode(value)?;
+                    continue;
+                }
                 _ => return Err(bad_request(format!("Unknown Claude option: {key}"))),
             };
             spec.args.push(flag.into());
             spec.args.push(value.into());
         }
         spec.args.extend(extra_args);
-        let (process, stdout) = Process::spawn(
+        let (process, stdout) = Process::start(
             spec,
             Arc::new(WireLog::default().with_filter(main_wire_line)),
         )
+        .await
         .map_err(|error| AgentError::new(ErrorCode::AgentUnavailable, error.to_string()))?;
         let state = State {
             model: choices
@@ -65,6 +70,7 @@ impl ClaudeSession {
             mode: choices.get("mode").cloned().unwrap_or_default(),
             effort: choices.get("effort").cloned().unwrap_or_default(),
             speed: choices.get("speed").cloned().unwrap_or_default(),
+            ultracode: choices.get("ultracode").map(|v| ultracode(v)).transpose()?,
             ..State::default()
         };
         let session = Arc::new(Self {
@@ -129,33 +135,57 @@ impl ClaudeSession {
         let reply = self
             .control(json!({"subtype":"initialize"}), Duration::from_secs(60))
             .await?;
-        let speed = {
+        let settings = self.read_settings().await;
+        let flags = {
             let mut state = self.state.lock().unwrap();
             if let Some(mode) = string(&reply, "current_permission_mode") {
                 state.mode = mode.into();
             }
             state.commands = slash_commands(&reply["commands"]);
             state.initialize = reply;
-            (!state.speed.is_empty()).then(|| state.speed.clone())
-        };
-        // Claude has no launch flag for fast mode other than `--settings`, which Arco never passes.
-        if let Some(speed) = speed {
-            let applied = self
-                .control(
-                    json!({"subtype":"apply_flag_settings","settings":{"fastMode":fast(&speed)?}}),
-                    Duration::from_secs(15),
-                )
-                .await;
-            if let Err(error) = applied
-                && !error.message.starts_with("Unsupported control request")
-            {
-                return Err(error);
+            let requested = state.ultracode.take();
+            state.apply_settings(&settings);
+            if requested.is_some() && state.ultracode.is_none() {
+                return Err(bad_request(
+                    "Ultracode is unavailable in this Claude Code version",
+                ));
             }
+            if let Some(enabled) = requested {
+                state.ultracode = Some(enabled);
+            }
+            let mut flags = json!({});
+            if !state.speed.is_empty() {
+                flags["fastMode"] = json!(fast(&state.speed)?);
+            }
+            if (requested.is_some() || !state.speed.is_empty())
+                && let Some(enabled) = state.ultracode
+            {
+                flags["ultracode"] = json!(enabled);
+            }
+            flags
+        };
+        if flags != json!({}) {
+            self.control(
+                json!({"subtype":"apply_flag_settings","settings":flags}),
+                Duration::from_secs(15),
+            )
+            .await?;
         }
         let state = self.state.lock().unwrap();
         self.emit(SessionEvent::Options(state.options()));
         self.emit(SessionEvent::Commands(state.commands.clone()));
         Ok(())
+    }
+
+    pub(super) async fn read_settings(&self) -> Value {
+        let Ok(id) = uuid() else { return Value::Null };
+        self.control_with_id(
+            format!("{SETTINGS_PREFIX}{id}"),
+            json!({"subtype":"get_settings"}),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap_or_default()
     }
 
     /// Removes `target` and everything after it from the conversation. Claude refuses the request

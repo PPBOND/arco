@@ -11,7 +11,9 @@ impl ClaudeAgent {
             projects: projects.into(),
             sessions: Mutex::default(),
             prepared: Mutex::default(),
+            catalogue: Mutex::default(),
             history: Arc::default(),
+            index_reads: Arc::default(),
         }
     }
 
@@ -33,7 +35,7 @@ impl ClaudeAgent {
         sink: EventSink,
     ) -> Result<Arc<ClaudeSession>> {
         let session =
-            ClaudeSession::launch(self.spawn_spec()?.clone(), id, cwd, mode, choices, sink)?;
+            ClaudeSession::launch(self.spawn_spec()?.clone(), id, cwd, mode, choices, sink).await?;
         {
             let mut sessions = self.sessions.lock().unwrap();
             sessions.retain(|session| session.strong_count() > 0);
@@ -96,12 +98,17 @@ impl ClaudeAgent {
             LaunchMode::New,
             BTreeMap::new(),
             sink,
-        )?;
+        )
+        .await?;
         if let Err(error) = session.initialize().await {
             session.detach().await;
             return Err(error);
         }
         let metadata = session.metadata(selected);
+        if let Some(cwd) = cwd {
+            *self.catalogue.lock().unwrap() =
+                Some((Instant::now(), cwd.to_owned(), session.catalogue()));
+        }
         session.detach().await;
         Ok(metadata)
     }

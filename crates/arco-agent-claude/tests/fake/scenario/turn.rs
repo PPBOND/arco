@@ -31,6 +31,18 @@ pub(super) async fn exercise(
             },
         };
         if step == "always" {
+            assert!(session.steerable_turn().is_none());
+            assert_eq!(
+                session
+                    .steer(
+                        state.prompt_id.as_deref().unwrap(),
+                        vec![text("must not send")]
+                    )
+                    .await
+                    .unwrap_err()
+                    .code,
+                ErrorCode::Busy
+            );
             exercise_side(session, temp).await;
             let checkpoint = state.prompt_id.as_deref().unwrap();
             assert_eq!(

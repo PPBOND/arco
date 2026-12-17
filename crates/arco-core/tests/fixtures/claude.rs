@@ -17,6 +17,7 @@ const THREAD_ID: &str = "claude:00c02626-cafe-4abc-baba-000010000020";
 const CHECKPOINT: &str = "00c02626-cafe-4abc-baba-000010000021";
 
 pub async fn exercise() {
+    managed_steer().await;
     let temp = tempfile::tempdir().unwrap();
     let project = temp.path().join("project");
     let projects = temp.path().join("projects");
@@ -57,6 +58,65 @@ pub async fn exercise() {
     stop.send(()).unwrap();
     serving.await.unwrap().unwrap();
     println!("Claude rewind, rollback, side question and fork WebSocket fixture passed");
+}
+
+pub async fn managed_steer() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let projects = root.join("projects");
+    seed_claude_history(&root.join("project"), &projects.join("encoded-project"));
+    let home = root.join(".arco");
+    let (mut client, stop, serving) = start_core(&home, root, &projects).await;
+    let thread = json!({"threadId":THREAD_ID});
+    client.call("threads.open", thread.clone()).await;
+    set_option(&mut client, "model", "sonnet").await;
+    client
+        .call(
+            "conversations.setBudget",
+            json!({"threadId":THREAD_ID,"limit":10000000,"reset":false}),
+        )
+        .await;
+    for (key, text) in [
+        ("first", "Hold active turn"),
+        ("second", "Steer queued message"),
+    ] {
+        client
+            .call(
+                "threads.send",
+                json!({"threadId":THREAD_ID,"clientMessageId":key,
+            "mode":"queue","content":[{"type":"text","text":text}]}),
+            )
+            .await;
+    }
+    let before = client.call("threads.open", thread.clone()).await;
+    let queue_id = before["queue"][0]["id"].as_str().unwrap();
+    for _ in 0..2 {
+        client
+            .call(
+                "threads.steerQueued",
+                json!({"threadId":THREAD_ID,"queueId":queue_id}),
+            )
+            .await;
+    }
+    let after = client.call("threads.open", thread.clone()).await;
+    assert_eq!(after["queue"], json!([]));
+    assert_eq!(after["thread"]["status"], "running");
+    let items = after["items"].as_array().unwrap();
+    assert_eq!(
+        items
+            .iter()
+            .filter(|item| item["content"][0]["text"] == "Steer queued message")
+            .count(),
+        1
+    );
+    client.call("threads.interrupt", thread).await;
+    client
+        .until_event(THREAD_ID, |event| event["thread"]["status"] == "idle")
+        .await;
+    drop(client);
+    stop.send(()).unwrap();
+    serving.await.unwrap().unwrap();
+    println!("Managed Claude model switch, queue and duplicate steer passed");
 }
 
 fn seed_claude_history(project: &Path, store: &Path) {
@@ -412,6 +472,18 @@ pub fn fake() {
     for line in io::stdin().lock().lines() {
         let row: Value = serde_json::from_str(&line.unwrap()).unwrap();
         if row["type"] == "user" {
+            if active {
+                assert_eq!(row["message"]["content"][0]["text"], "Steer queued message");
+                assert_eq!(row["priority"], "now");
+                emit(
+                    json!({"type":"result","terminal_reason":"aborted_streaming",
+                    "subtype":"error_during_execution","is_error":true,"usage":{"output_tokens":0}}),
+                );
+                let mut replay = row;
+                replay["isReplay"] = json!(true);
+                emit(replay);
+                continue;
+            }
             assert_eq!(row["message"]["content"][0]["text"], "Hold active turn");
             active = true;
             continue;
@@ -420,6 +492,7 @@ pub fn fake() {
         let id = &row["request_id"];
         let response = match request["subtype"].as_str().unwrap() {
             "initialize" => initialize(mode),
+            "get_settings" => json!({}),
             "set_permission_mode" => {
                 assert!(args.contains(&"--allow-dangerously-skip-permissions"));
                 assert_eq!(request["mode"], "bypassPermissions");

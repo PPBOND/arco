@@ -66,7 +66,11 @@ async fn check_options(agent: &ClaudeAgent, root: &Path) -> arco_proto::AgentInf
     assert_eq!(starter.options[0].choices[0].value, "haiku");
     assert_eq!(starter.commands[0].name, "help");
     let selected = BTreeMap::from([("model".into(), "haiku".into())]);
+    let marker = root.join("warm-session-id");
+    fs::write(&marker, "no-probe").unwrap();
     let options = agent.options(Some(root), &selected).await.unwrap().options;
+    assert_eq!(fs::read_to_string(&marker).unwrap(), "no-probe");
+    fs::remove_file(marker).unwrap();
     assert!(
         options
             .iter()
@@ -180,12 +184,33 @@ async fn check_interrupt(session: &dyn Session, receiver: &mut Events) {
     );
     session.set_option("mode", "plan").await.unwrap();
     session.send(vec![text("interrupt me")]).await.unwrap();
+    let turn = session.steerable_turn().expect("active Claude prompt");
+    assert_eq!(
+        session
+            .steer("stale", vec![text("must not send")])
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::Busy
+    );
+    arco_agent_api::SINGLE_SUBMISSION
+        .scope((), session.steer(&turn, vec![text("steer this turn")]))
+        .await
+        .unwrap();
+    assert_eq!(session.steerable_turn().as_deref(), Some(turn.as_str()));
     session.interrupt().await.unwrap();
+    assert!(session.steerable_turn().is_none());
+    let mut steered = 0;
     let mut cumulative = None;
     loop {
         match next(receiver).await {
             SessionEvent::Usage(usage) => cumulative = usage.total,
             SessionEvent::Item(item) => {
+                if matches!(&item.kind, ItemKind::UserMessage{content} if content == &[text("steer this turn")])
+                {
+                    assert_eq!(item.turn_id.as_deref(), Some(turn.as_str()));
+                    steered += 1;
+                }
                 if let ItemKind::TurnEnd {
                     stop_reason: StopReason::Cancelled,
                     usage,
@@ -200,12 +225,18 @@ async fn check_interrupt(session: &dyn Session, receiver: &mut Events) {
             _ => {}
         }
     }
+    assert_eq!(steered, 1);
+    assert!(session.steerable_turn().is_none());
     let cumulative = cumulative.unwrap();
     assert_eq!(cumulative.input, Some(22));
     assert_eq!(cumulative.reasoning, Some(2));
 }
 fn verify_wire(session: &dyn Session) {
     let log = session.wire_log().snapshot();
+    assert!(
+        log.iter()
+            .all(|entry| !entry.text.contains("never-log-this"))
+    );
     let spawn: Value = serde_json::from_str(
         &log.iter()
             .find(|entry| entry.direction == RawDirection::Spawn)

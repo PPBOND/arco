@@ -1,5 +1,75 @@
 use super::*;
 #[test]
+fn question_card_preserves_custom_and_multiple_answers() {
+    let mut state = State::default();
+    state.permission(
+        "q",
+        &json!({"tool_name":"AskUserQuestion","tool_use_id":"tool",
+        "input":{"questions":[{"question":"Which?","options":[{"label":"One"}]},
+            {"question":"Anything else?","multiSelect":true,"options":[{"label":"Two"}]}]}}),
+        &mut vec![],
+    );
+    let request = &state.permissions["q"];
+    let answer = |values: Vec<String>| RequestResolution::Answered {
+        answers: BTreeMap::from([
+            ("Which?".into(), values),
+            ("Anything else?".into(), vec!["Two".into(), "补充".into()]),
+        ]),
+    };
+    assert!(
+        request
+            .answer(&answer(vec!["One".into(), "custom".into()]))
+            .is_err()
+    );
+    let payload = request.answer(&answer(vec!["自行回答".into()])).unwrap();
+    assert_eq!(
+        payload["updatedInput"]["answers"],
+        json!({"Which?":"自行回答","Anything else?":"Two, 补充"})
+    );
+    assert_eq!(
+        request.answer(&RequestResolution::Cancelled).unwrap()["behavior"],
+        "deny"
+    );
+}
+
+#[test]
+fn picker_uses_native_effort_and_resolves_model_descriptions() {
+    let mut state = State {
+        model: "default".into(),
+        initialize: json!({"models":[
+            {"value":"fable","resolvedModel":"claude-fable-5-2","displayName":"Fable","description":"Hard tasks","supportsFastMode":true,"supportedEffortLevels":["low","high","max"]},
+            {"value":"opus","resolvedModel":"claude-opus-5-5","description":"Opus 5.5 · Work","supportedEffortLevels":["low","medium","high"]},
+            {"value":"other","supportsEffort":false,"supportedEffortLevels":["high"]}
+        ]}),
+        ..State::default()
+    };
+    state.apply_settings(
+        &json!({"applied":{"model":"claude-fable-5-2","effort":"max","ultracode":false}}),
+    );
+    let current = state.options();
+    assert_eq!(current[0].current_value, "fable");
+    assert_eq!(
+        current[0].choices[0].description.as_deref(),
+        Some("Fable 5.2 · Hard tasks")
+    );
+    assert_eq!(
+        current[0].choices[1].description.as_deref(),
+        Some("Opus 5.5 · Work")
+    );
+    assert_eq!(current[1].current_value, "max");
+    assert!(
+        current
+            .iter()
+            .any(|o| o.id == "ultracode" && o.current_value == "false")
+    );
+    let select = |value: &str| state.options_for(&BTreeMap::from([("model".into(), value.into())]));
+    let opus = select("opus");
+    assert_eq!(opus[1].current_value, "medium");
+    assert!(!opus.iter().any(|o| o.id == "speed"));
+    assert!(!select("other").iter().any(|o| o.id == "effort"));
+    assert!(ultracode("yes").is_err());
+}
+#[test]
 fn the_default_model_shows_as_the_alias_of_the_same_model() {
     let models = |state: &State| {
         let option = state
@@ -83,6 +153,37 @@ fn begin(s: &mut State, count: Option<u64>, now: Instant) {
         json!({"type":"message_start","message":{"id":format!("message-{}",s.output_messages.len()),"usage":{"output_tokens":count}}}),
         now,
     );
+}
+#[test]
+fn steer_abort_waits_for_the_continuation_and_counts_both_parts_once() {
+    for reason in ["aborted_streaming", "aborted_tools"] {
+        let mut s = State::default();
+        s.prompts.extend(["first".into(), "guide".into()]);
+        s.managed_prompts.insert("first".into());
+        let mut events = Vec::new();
+        s.result(
+            &json!({"terminal_reason":reason,"user_message_uuid":"first","is_error":true,
+            "duration_ms":35,"usage":{"input_tokens":7,"output_tokens":3}}),
+            &mut events,
+        );
+        assert!(events.is_empty());
+        assert_eq!(s.status(), ThreadStatus::Running);
+        s.match_prompt(&json!({"type":"user","uuid":"guide","isReplay":true}));
+        s.result(
+            &json!({"terminal_reason":"completed","subtype":"success","user_message_uuid":"guide",
+            "duration_ms":42,"usage":{"input_tokens":5,"output_tokens":4}}),
+            &mut events,
+        );
+        assert_eq!(s.status(), ThreadStatus::Idle);
+        assert_eq!(s.usage.last_turn.as_ref().unwrap().input, Some(12));
+        assert_eq!(s.usage.last_turn.as_ref().unwrap().output, Some(7));
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e,SessionEvent::TurnBreakdown {prompt,..} if prompt=="first"))
+        );
+        assert!(events.iter().any(|e| matches!(e,SessionEvent::Item(item) if matches!(item.kind,ItemKind::TurnEnd {duration_ms:Some(77), ..}))));
+    }
 }
 #[test]
 fn managed_result_uses_child_deltas_and_last_main_context_only() {
@@ -358,7 +459,10 @@ fn speed_follows_the_model_and_claudes_fast_mode_report() {
     };
     assert_eq!(
         speed(&state, &[]),
-        Some(("standard".into(), vec!["Standard".into(), "Fast".into()]))
+        Some((
+            "standard".into(),
+            vec!["Standard".into(), "Fast mode".into()]
+        ))
     );
     assert_eq!(speed(&state, &[("speed", "fast")]).unwrap().0, "fast");
     assert_eq!(speed(&state, &[("model", "haiku")]), None);

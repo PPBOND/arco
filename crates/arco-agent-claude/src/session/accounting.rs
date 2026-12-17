@@ -150,6 +150,24 @@ impl State {
 
     pub(super) fn result(&mut self, row: &Value, events: &mut Vec<SessionEvent>) {
         self.request_timing = None;
+        // Claude emits an aborted result before replaying a priority message.
+        if !self.interrupted
+            && self.prompts.len() > 1
+            && matches!(
+                string(row, "terminal_reason"),
+                Some("aborted_streaming" | "aborted_tools")
+            )
+        {
+            self.timeline.finish_streams(events);
+            self.timeline.take_interrupted();
+            if row["usage"].is_object() {
+                let previous = self.steered_usage.take().unwrap_or_default();
+                self.steered_usage = Some(accumulate_usage(&previous, &token_usage(&row["usage"])));
+            }
+            self.steered_ms = add_tokens(self.steered_ms, row["duration_ms"].as_u64());
+            return;
+        }
+        self.match_prompt(row);
         let (managed, confirmed) = self.confirmation_state(row);
         self.refresh_speed(row, events);
         self.timeline.finish_streams(events);
@@ -178,7 +196,7 @@ impl State {
             ItemKind::TurnEnd {
                 stop_reason: reason,
                 usage: usage_this_turn,
-                duration_ms: row["duration_ms"].as_u64(),
+                duration_ms: add_tokens(self.steered_ms.take(), row["duration_ms"].as_u64()),
             },
         );
         turn_end.turn_id = assistant_uuid.or_else(|| self.timeline.turn.clone());
@@ -261,6 +279,12 @@ impl State {
         events: &mut Vec<SessionEvent>,
     ) -> (Option<TokenUsage>, BTreeMap<String, TokenUsage>) {
         let mut usage_this_turn = row["usage"].as_object().map(|_| token_usage(&row["usage"]));
+        if let Some(previous) = self.steered_usage.take() {
+            usage_this_turn = Some(accumulate_usage(
+                &previous,
+                &usage_this_turn.unwrap_or_default(),
+            ));
+        }
         if let Some(last) = &mut usage_this_turn {
             last.context_used = self
                 .last_request
