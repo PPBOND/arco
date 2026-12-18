@@ -108,7 +108,7 @@ impl Builder {
                     return None;
                 }
                 self.finish_turn();
-                if self.turns % STRIDE == 0 {
+                if self.turns.is_multiple_of(STRIDE) {
                     self.checkpoints.push((self.items, offset));
                 }
                 self.turns += 1;
