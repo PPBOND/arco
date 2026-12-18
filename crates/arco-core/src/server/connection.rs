@@ -1,4 +1,10 @@
 use super::*;
+use std::collections::VecDeque;
+
+const MAX_REQUESTS: usize = 32;
+
+#[path = "preferences.rs"]
+mod preferences;
 
 pub(super) fn supersede_open(
     pending: &mut HashMap<String, PendingOpen>,
@@ -106,6 +112,10 @@ pub(super) async fn authenticated(
             Some(result) = session.requests.join_next_with_id(), if !session.requests.is_empty() => {
                 session.complete(result);
             },
+            reply = session.preferences.next() => {
+                let Some(frame) = reply else { break };
+                session.outgoing.push_back(frame);
+            },
             event = events.recv() => {
                 if !session.event(event) {
                     break;
@@ -116,11 +126,11 @@ pub(super) async fn authenticated(
             session.close_revoked(&mut socket).await;
             break;
         }
-        for frame in session.outgoing.drain(..) {
+        while let Some(frame) = session.outgoing.pop_front() {
             tokio::select! {
               _ = &mut invalidated => return,
               _ = stopping.changed() => return,
-              sent = send_frame(&mut socket, frame, &state, transport) => if !sent { return; },
+              sent = send_frame(&mut socket, frame, &state, transport, &mut session) => if !sent { return; },
             }
         }
     }
@@ -136,7 +146,8 @@ struct SocketSession<'a> {
     cancelled_reads: HashSet<tokio::task::Id>,
     pending_opens: HashMap<String, PendingOpen>,
     interactive_search: InteractiveSearch,
-    outgoing: Vec<DesktopFrame>,
+    preferences: preferences::Lane,
+    outgoing: VecDeque<DesktopFrame>,
     revoked: bool,
 }
 
@@ -145,13 +156,26 @@ async fn send_frame(
     frame: DesktopFrame,
     state: &HttpState,
     transport: &str,
+    session: &mut SocketSession<'_>,
 ) -> bool {
     let seconds = if matches!(socket, Socket::Relay(_)) {
         120
     } else {
         10
     };
-    let sent = tokio::time::timeout(Duration::from_secs(seconds), socket.send(frame)).await;
+    let send = async {
+        if let Socket::Relay(relay) = socket {
+            let (text, _lease) = relay::encoding::frame(&frame, relay.budget.as_ref())?;
+            drop(frame);
+            relay
+                .send_servicing(&text, |message| session.serve_control(message))
+                .await
+                .map_err(|_| "Relay closed".to_string())
+        } else {
+            socket.send(frame).await
+        }
+    };
+    let sent = tokio::time::timeout(Duration::from_secs(seconds), send).await;
     let failure = match sent {
         Ok(Ok(())) => return true,
         Ok(Err(error)) => format!("send failed: {}", diagnostic(&error)),
@@ -185,7 +209,8 @@ impl<'a> SocketSession<'a> {
             requests: tokio::task::JoinSet::new(),
             pending_opens: HashMap::new(),
             interactive_search: InteractiveSearch::default(),
-            outgoing: Vec::new(),
+            preferences: preferences::Lane::default(),
+            outgoing: VecDeque::new(),
             revoked: false,
         }
     }
@@ -213,7 +238,18 @@ impl<'a> SocketSession<'a> {
                 if !self.client.valid(self.state) {
                     return false;
                 }
-                self.request(request).await;
+                if matches!(request.method.as_str(), "prefs.get" | "prefs.set") {
+                    let id = request.id;
+                    if !self
+                        .preferences
+                        .submit(self.state, self.client, request, text.len())
+                    {
+                        self.outgoing
+                            .push_back(DesktopFrame::busy(id, "Preference queue is full"));
+                    }
+                } else {
+                    self.request(request).await;
+                }
             }
             Message::Close(frame) => {
                 if frame.is_some_and(|frame| frame.code == HEARTBEAT_TIMEOUT_CLOSE_CODE) {
@@ -238,8 +274,27 @@ impl<'a> SocketSession<'a> {
         ));
     }
 
+    // During a large send, admit only small independent controls. A rejected
+    // peek is retained by the transport for normal ordered dispatch.
+    fn serve_control(&mut self, message: &str) -> bool {
+        if message.len() > 64 * 1024 || self.active_requests.len() > MAX_REQUESTS {
+            return false;
+        }
+        let Ok(request) = serde_json::from_str::<RpcRequest>(message) else {
+            return false;
+        };
+        if !matches!(
+            request.method.as_str(),
+            "threads.respond" | "threads.interrupt"
+        ) || !self.client.valid(self.state)
+        {
+            return false;
+        }
+        self.spawn(request, None);
+        true
+    }
+
     async fn request(&mut self, request: RpcRequest) {
-        const MAX_REQUESTS: usize = 32;
         let method = request.method.as_str();
         let self_revoke = method == "remote.revokeDevice"
             && request.params["deviceId"] == self.client.device_key();
@@ -252,17 +307,17 @@ impl<'a> SocketSession<'a> {
         if self_revoke
             || matches!(
                 method,
-                "threads.close" | "threads.closeSideChat" | "prefs.set" | "app.presence"
+                "threads.close" | "threads.closeSideChat" | "app.presence"
             )
         {
             let response =
                 rpc::dispatch(self.state, self.client, &mut self.connection, request).await;
             self.revoked = self_revoke && response.error.is_none();
-            self.outgoing.push(DesktopFrame::reply(response));
+            self.outgoing.push_back(DesktopFrame::reply(response));
         } else if self.active_requests.len()
             >= MAX_REQUESTS + usize::from(matches!(method, "threads.interrupt" | "threads.respond"))
         {
-            self.outgoing.push(DesktopFrame::busy(
+            self.outgoing.push_back(DesktopFrame::busy(
                 request.id,
                 "Too many concurrent requests",
             ));
@@ -285,7 +340,7 @@ impl<'a> SocketSession<'a> {
         let permit = if matches!(self.client, auth::Client::Relay(_)) {
             let Ok(permit) = self.state.auth.relay.work.clone().try_acquire_owned() else {
                 self.outgoing
-                    .push(DesktopFrame::busy(request.id, "Relay is busy"));
+                    .push_back(DesktopFrame::busy(request.id, "Relay is busy"));
                 return;
             };
             Some(permit)
@@ -362,7 +417,7 @@ impl<'a> SocketSession<'a> {
         if self.cancelled_reads.remove(&task_id) {
             return;
         }
-        self.outgoing.push(message);
+        self.outgoing.push_back(message);
         if opened.is_none_or(|id| {
             if !self
                 .pending_opens
@@ -385,11 +440,11 @@ impl<'a> SocketSession<'a> {
                     if (!self.client.remote() || rpc::paired_event(&self.state.core, &event))
                         && self.connection.accepts(&event)
                     {
-                        self.outgoing.push(DesktopFrame::Event(event));
+                        self.outgoing.push_back(DesktopFrame::Event(event));
                     }
                 }
             }
-            None => self.outgoing.push(DesktopFrame::resync()),
+            None => self.outgoing.push_back(DesktopFrame::resync()),
         }
     }
 
@@ -417,7 +472,7 @@ impl<'a> SocketSession<'a> {
             Err(broadcast::error::RecvError::Lagged(_)) => return true,
             Err(broadcast::error::RecvError::Closed) => return false,
         };
-        self.outgoing.push(frame);
+        self.outgoing.push_back(frame);
         true
     }
 

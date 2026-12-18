@@ -381,3 +381,59 @@ async fn stopping_the_core_cancels_a_backpressured_desktop_sender() {
     assert_eq!(remaining, 64);
     assert!(connection.send("{}".into()).await.is_err());
 }
+
+#[tokio::test]
+async fn preference_writes_keep_read_barriers_while_ping_and_stop_bypass_storage() {
+    let (_root, state, _stop) = fixture();
+    let mut socket = DesktopConnector::new(state.clone()).unwrap().connect();
+    hello(&mut socket).await;
+    let (entered, waiting) = tokio::sync::oneshot::channel();
+    let (release, held) = std::sync::mpsc::channel();
+    let core = state.core.clone();
+    let lock = tokio::task::spawn_blocking(move || {
+        core.home.change_state(|_| {
+            entered.send(()).unwrap();
+            held.recv_timeout(Duration::from_secs(10)).unwrap();
+        })
+    });
+    waiting.await.unwrap();
+    for (id, method, params) in [
+        (2, "prefs.set", json!({"prefs":{"width":1}})),
+        (3, "prefs.get", json!({})),
+        (4, "prefs.set", json!({"prefs":{"width":2}})),
+        (5, "prefs.get", json!({})),
+        (6, "app.ping", json!({})),
+        (7, "threads.interrupt", json!({})),
+    ] {
+        socket
+            .send(json!({"id":id,"method":method,"params":params}).to_string())
+            .await
+            .unwrap();
+    }
+    let mut early = HashSet::new();
+    for _ in 0..2 {
+        let reply = json_of(
+            tokio::time::timeout(Duration::from_secs(3), socket.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+        early.insert(reply["id"].as_u64().unwrap());
+    }
+    assert_eq!(early, HashSet::from([6, 7]));
+    release.send(()).unwrap();
+    lock.await.unwrap().unwrap();
+    for id in 2..=5 {
+        let reply = json_of(
+            tokio::time::timeout(Duration::from_secs(5), socket.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+        assert_eq!(reply["id"], id);
+        assert!(reply.get("error").is_none());
+        if id % 2 == 1 {
+            assert_eq!(reply["result"]["prefs"]["width"], id / 2);
+        }
+    }
+}

@@ -130,3 +130,27 @@ fn downgrades_startup_config_notices_to_info_only() {
         NoticeLevel::Warning
     );
 }
+
+#[test]
+fn generated_images_prefer_saved_files_and_never_copy_prompts_or_raw_results() {
+    let raw = json!({"type":"imageGeneration","id":"ig","status":"completed","savedPath":"C:/generated/one.png","revisedPrompt":"ignored","result":"A".repeat(1_000_000)});
+    let ItemKind::ToolCall(tool) = item(&raw, Some("turn"), false).unwrap().kind else {
+        panic!()
+    };
+    assert_eq!(tool.name.as_deref(), Some("imageGeneration"));
+    assert_eq!(tool.locations[0].path, "C:/generated/one.png");
+    assert!(tool.content.is_empty() && tool.output.is_none() && tool.input.is_none());
+    let inline = json!({"type":"imageGeneration","id":"ig","status":"completed","result":"data:image/jpeg;base64,/9j/AA=="});
+    let ItemKind::ToolCall(tool) = item(&inline, None, false).unwrap().kind else {
+        panic!()
+    };
+    assert!(
+        matches!(&tool.content[..],[ToolContent::Image{mime_type,data}] if mime_type=="image/jpeg" && data=="/9j/AA==")
+    );
+    let view = json!({"type":"imageView","id":"view","path":"C:/work/diagram.png"});
+    let ItemKind::ToolCall(tool) = item(&view, None, false).unwrap().kind else {
+        panic!()
+    };
+    assert_eq!(tool.name.as_deref(), Some("imageView"));
+    assert_eq!(tool.locations[0].path, "C:/work/diagram.png");
+}

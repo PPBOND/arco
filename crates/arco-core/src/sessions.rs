@@ -135,6 +135,7 @@ struct Timeline {
     // Share the whole vector only for that interval; entries remain contiguous.
     items: Arc<Vec<Item>>,
     paged_history: bool,
+    history_view: Option<Arc<dyn arco_agent_api::HistoryView>>,
     by_id: HashMap<String, usize>,
     seq: u64,
     history_since: u64,

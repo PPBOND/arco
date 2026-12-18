@@ -28,6 +28,7 @@ const CODEX_REQUEST_FIELDS = {
   developerInstructions: "never: zero injection",
   disabledPluginIds: "unused: plugins follow the Codex config",
   dynamicTools: "never: zero injection",
+  isolatedDynamicTools: "never: zero injection",
   effort: "option",
   environments: "unused: cloud environments",
   ephemeral: "unused: Arco keeps native history",

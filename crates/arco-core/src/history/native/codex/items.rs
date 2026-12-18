@@ -14,6 +14,19 @@ pub(super) fn rollout_item(
     let done = event["type"] == "item_completed";
     let turn_id = || string(event, "turn_id").or_else(|| active_turn.map(str::to_owned));
     let mapped = match item_type? {
+        "ImageGeneration" | "imageGeneration" | "ImageView" | "imageView" if done => {
+            return Some(ItemDraft {
+                id: native_id.clone(),
+                ts,
+                turn_id: turn_id(),
+                kind: ItemKind::ToolCall(arco_agent_codex::recorded_image(
+                    &native_id,
+                    matches!(item_type, Some("ImageGeneration" | "imageGeneration")),
+                    item,
+                    false,
+                )),
+            });
+        }
         "FileChange" | "fileChange" if done && completed_file_change(item) => {
             return arco_agent_codex::recorded_file_change(
                 native_id,
@@ -110,9 +123,10 @@ pub(super) fn projection_statement(
 ) -> Result<rusqlite::CachedStatement<'_>> {
     const SELECT: &str = "SELECT item_json, turn_id, coalesce(started_at_ms,created_at_ms),
         completed_at_ms, rollout_ordinal FROM thread_items WHERE thread_id=?1";
-    const TYPES: &str = " AND coalesce(item_type, '') IN ('userMessage', 'agentMessage',
+    const TYPES: &str = " AND (coalesce(item_type, '') IN ('userMessage', 'agentMessage',
         'reasoning', 'subAgentActivity', 'commandExecution', 'collabAgentToolCall',
-        'fileChange', 'FileChange', '')";
+        'fileChange', 'FileChange', 'imageView', 'ImageView', '')
+        OR (item_type IN ('imageGeneration','ImageGeneration') AND typeof(item_json)='text'))";
     let filter = if has_typed_items(conn)? { TYPES } else { "" };
     let order = if paged {
         " AND rollout_ordinal >= 0 AND rollout_ordinal < ?2 ORDER BY rollout_ordinal DESC"
@@ -168,6 +182,16 @@ pub(super) fn command_summary(raw: &str) -> Option<Value> {
     Some(fields)
 }
 
+#[derive(serde::Deserialize)]
+struct SavedImage {
+    #[serde(rename = "type")]
+    kind: String,
+    id: String,
+    #[serde(rename = "savedPath", alias = "saved_path")]
+    path: String,
+    status: Option<String>,
+}
+
 pub(super) fn projection_item(row: &Row<'_>, defer: bool) -> Result<Option<ItemDraft>> {
     let raw = row
         .get_ref(0)
@@ -190,6 +214,28 @@ pub(super) fn projection_item(row: &Row<'_>, defer: bool) -> Result<Option<ItemD
                 text: header.text.into_owned(),
                 streaming: false,
             },
+        }));
+    }
+    // Skip the potentially multi-megabyte result string when Codex persisted
+    // a file. Never materialize a Value tree for that inline copy.
+    if raw.len() > 4096
+        && raw.contains("\"imageGeneration\"")
+        && let Ok(header) = serde_json::from_str::<SavedImage>(raw)
+        && header.kind == "imageGeneration"
+        && !header.path.trim().is_empty()
+        && !header.id.is_empty()
+    {
+        let tool = arco_agent_codex::recorded_image(
+            &header.id,
+            true,
+            &json!({"savedPath":header.path,"status":header.status}),
+            false,
+        );
+        return Ok(Some(ItemDraft {
+            id: header.id,
+            ts: row.get(2).map_err(internal)?,
+            turn_id: row.get(1).map_err(internal)?,
+            kind: ItemKind::ToolCall(tool),
         }));
     }
     let summary = defer.then(|| command_summary(raw)).flatten();
@@ -254,6 +300,17 @@ pub(super) fn projected_item(
     let kind = match item_type.as_str()? {
         "fileChange" | "FileChange" if completed_file_change(&raw) => {
             return arco_agent_codex::recorded_file_change(id, turn_id, ts, &raw["changes"]);
+        }
+        "imageGeneration" | "ImageGeneration" | "imageView" | "ImageView" => {
+            ItemKind::ToolCall(arco_agent_codex::recorded_image(
+                &id,
+                matches!(
+                    item_type.as_str(),
+                    Some("imageGeneration" | "ImageGeneration")
+                ),
+                &raw,
+                false,
+            ))
         }
         "userMessage" => ItemKind::UserMessage {
             content: raw["content"]

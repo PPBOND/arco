@@ -13,6 +13,7 @@ impl ClaudeAgent {
             prepared: Mutex::default(),
             catalogue: Mutex::default(),
             history: Arc::default(),
+            views: Default::default(),
             index_reads: Arc::default(),
         }
     }

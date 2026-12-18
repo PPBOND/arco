@@ -20,6 +20,9 @@ use tokio::{
 };
 
 pub(super) struct Relay {
+    // Disk writers always acquire this before active. Authorization only needs
+    // active and can proceed while a metadata snapshot is being persisted.
+    profile_writer: Mutex<()>,
     active: Mutex<Option<Active>>,
     restart: watch::Sender<()>,
     pub work: Arc<Semaphore>,
@@ -31,6 +34,7 @@ impl Default for Relay {
     fn default() -> Self {
         Self {
             active: Mutex::new(None),
+            profile_writer: Mutex::new(()),
             restart: watch::channel(()).0,
             work: Arc::new(Semaphore::new(64)),
             memory: Default::default(),
@@ -114,6 +118,7 @@ impl Relay {
         self.active.lock().unwrap().is_some()
     }
     pub fn activate(&self, state: &HttpState, id: Option<&str>) -> Result<()> {
+        let _writer = self.profile_writer.lock().unwrap();
         let mut active = self.active.lock().unwrap();
         if id.is_some() {
             self.retry_revoke(state)?;
@@ -139,6 +144,7 @@ impl Relay {
         state: &HttpState,
         params: ConfigureRelayParams,
     ) -> Result<RelayProfile> {
+        let _writer = self.profile_writer.lock().unwrap();
         let mut active = self.active.lock().unwrap();
         self.retry_revoke(state)?;
         if Self::unchanged(&active, &params) {
@@ -167,6 +173,7 @@ impl Relay {
             self.restart.send_replace(());
             state.auth.changes.send_replace(());
             drop(active);
+            drop(_writer);
             publish(state);
         }
         Ok(RelayProfile {
@@ -202,6 +209,54 @@ impl Relay {
             a.registration_ms.filter(|_| local && a.online),
         )
     }
+    pub(super) fn record_connection(
+        &self,
+        state: &HttpState,
+        p: &Principal,
+        info: auth::DeviceInfo,
+    ) {
+        let _writer = self.profile_writer.lock().unwrap();
+        let mut guard = self.active.lock().unwrap();
+        let Some(active) = guard
+            .as_mut()
+            .filter(|a| a.online && Arc::ptr_eq(&a.generation, &p.generation))
+        else {
+            return;
+        };
+        let Some(grant) = active
+            .profile
+            .grants
+            .iter_mut()
+            .find(|g| g.peer == p.peer && g.device.id == p.id)
+        else {
+            return;
+        };
+        let timestamp = now();
+        let changed = info.apply(&mut grant.device);
+        // Avoid rewriting encrypted credentials for every brief reconnect.
+        if !changed
+            && grant
+                .device
+                .last_seen_at
+                .is_some_and(|at| timestamp.saturating_sub(at) < 60_000)
+        {
+            return;
+        }
+        grant.device.last_seen_at = Some(timestamp);
+        // Serialize with revoke. A delayed save must never put an old grant back.
+        let snapshot = active.profile.clone();
+        drop(guard);
+        let saved = snapshot.save(state.core.home.root()).is_ok();
+        drop(_writer);
+        if !saved {
+            state
+                .core
+                .home
+                .log("Could not persist relay device details");
+        }
+        publish(state);
+    }
+
     pub fn valid(&self, p: &Principal) -> bool {
         self.active.lock().unwrap().as_ref().is_some_and(|a| {
             a.online
@@ -230,6 +285,7 @@ impl Relay {
         Ok(RelayInvitation { url, expires_at })
     }
     pub fn answer(&self, state: &HttpState, params: AnswerRelayPairingParams) -> Result<()> {
+        let _writer = self.profile_writer.lock().unwrap();
         let mut guard = self.active.lock().unwrap();
         let a = guard
             .as_mut()
@@ -250,6 +306,8 @@ impl Relay {
             }
             let id = format!("relay:{}", random::<16>().map_err(internal)?);
             let device = RemoteDevice {
+                platform: None,
+                model: None,
                 id: id.clone(),
                 name: format!("Relay {}", &id[6..12]),
                 created_at: now(),
@@ -268,10 +326,12 @@ impl Relay {
             let _ = pending.result.send(id);
         }
         drop(guard);
+        drop(_writer);
         publish(state);
         Ok(())
     }
     pub fn revoke(&self, state: &HttpState, id: &str) -> Result<()> {
+        let _writer = self.profile_writer.lock().unwrap();
         let mut guard = self.active.lock().unwrap();
         let a = guard
             .as_mut()
@@ -289,6 +349,7 @@ impl Relay {
             self.restart.send_replace(());
             state.auth.changes.send_replace(());
             drop(guard);
+            drop(_writer);
             let _ = state.core.home.change_state(|home| home.remote = None);
             publish(state);
             return Err(internal(

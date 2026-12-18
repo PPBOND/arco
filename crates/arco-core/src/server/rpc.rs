@@ -24,6 +24,7 @@ use crate::{
 #[derive(Default)]
 pub(super) struct Connection {
     pub(super) hello: bool,
+    pub(super) device: auth::DeviceInfo,
     pub(super) search_cancel: Option<arco_agent_api::blocking::Cancellation>,
     /// Set on the socket's own connection, so `app.presence` knows which client it describes.
     pub(super) presence: Option<u64>,

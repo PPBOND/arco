@@ -284,6 +284,19 @@ pub struct Transcript {
     pub store_ids: bool,
 }
 
+#[async_trait]
+pub trait HistoryView: Send + Sync {
+    /// None means the source changed or cannot be replayed safely. Materialize it
+    /// through Agent::read and invalidate the old cursor before continuing.
+    async fn page(
+        self: Arc<Self>,
+        before: u64,
+        limit: usize,
+    ) -> Result<Option<arco_proto::rpc::ThreadItemsResult>>;
+    fn usage(&self) -> ThreadUsage;
+    fn retained_bytes(&self) -> usize;
+}
+
 #[derive(Debug, Clone)]
 pub struct StartRequest {
     pub cwd: PathBuf,
@@ -358,6 +371,12 @@ fn side_fork_unsupported() -> AgentError {
 
 #[async_trait]
 pub trait Agent: Send + Sync + 'static {
+    /// A read-only, version-checked view for sources with stable item positions.
+    /// Unsupported histories keep the normal transcript path.
+    async fn history_view(&self, _native_id: &str) -> Result<Option<Arc<dyn HistoryView>>> {
+        Ok(None)
+    }
+
     /// Validate the explicitly approved blocks before a model or session change.
     /// A provider must opt in and preserve the order of the supplied text blocks.
     fn validate_takeover(

@@ -214,8 +214,32 @@ async fn relay_pair_recover_authorize_and_revoke() -> Result<()> {
         id: device_id.clone(),
         peer: peer.clone(),
     });
-    let mut socket = Socket::Relay(Box::new(Connection::new(host, channel, device_id.clone())));
+    let mut transport = Connection::new(host, channel, device_id.clone());
     let mut client = Connection::new(client, remote, device_id.clone());
+    // A control is consumed while the multi-fragment transfer is in progress.
+    // A subsequent ordinary command must be retained, exactly once.
+    let large = "x".repeat(8 * 1024 * 1024);
+    let (seen, ready) = tokio::sync::oneshot::channel();
+    let mut seen = Some(seen);
+    let send = transport.send_servicing(&large, |s| {
+        if s == "stop" {
+            seen.take().unwrap().send(()).unwrap();
+            true
+        } else {
+            false
+        }
+    });
+    let controller = async {
+        client.send("stop").await?;
+        client.send("ordinary").await?;
+        // Withhold reads until the reverse direction was actually serviced.
+        timeout(Duration::from_secs(5), ready).await??;
+        client.recv().await
+    };
+    let ((), body) = tokio::try_join!(send, controller)?;
+    assert_eq!(body, large);
+    assert_eq!(transport.recv().await?, "ordinary");
+    let mut socket = Socket::Relay(Box::new(transport));
     let task = tokio::spawn({
         let state = state.clone();
         async move {
@@ -228,13 +252,18 @@ async fn relay_pair_recover_authorize_and_revoke() -> Result<()> {
         &mut client,
         1,
         "app.hello",
-        json!({"clientName":"test","protocolVersion":arco_proto::PROTOCOL_VERSION}),
+        json!({"clientName":"arco-mobile/1","devicePlatform":"android","deviceModel":"Pixel 9","protocolVersion":arco_proto::PROTOCOL_VERSION}),
     )
     .await?;
     assert_eq!(hello["result"]["remoteClient"], true);
     assert_eq!(hello["result"]["relayActionsV1"], true);
     let status = call(&mut client, 2, "remote.status", json!({})).await?;
     assert_eq!(status["result"]["devices"][0]["id"], device_id);
+    assert_eq!(status["result"]["devices"][0]["platform"], "android");
+    assert_eq!(status["result"]["devices"][0]["model"], "Pixel 9");
+    let saved = Profile::load(state.core.home.root(), "fixture")?;
+    assert_eq!(saved.grants[0].device.model.as_deref(), Some("Pixel 9"));
+    assert!(saved.grants[0].device.last_seen_at.is_some());
     assert!(status["result"].get("relayProfileId").is_none());
     assert!(status["result"].get("relayOrigin").is_none());
     assert!(status["result"].get("relaySavedId").is_none());
@@ -272,6 +301,8 @@ async fn relay_failed_revoke_blocks_reactivation_until_repaired() -> Result<()> 
         active.profile.grants.push(Grant {
             peer: random::<32>()?,
             device: RemoteDevice {
+                platform: None,
+                model: None,
                 id: id.clone(),
                 name: "fixture".into(),
                 current: false,
@@ -312,6 +343,8 @@ async fn relay_hello_rejects_local_credentials_before_dispatch() -> Result<()> {
         guard.as_mut().unwrap().profile.grants.push(Grant {
             peer: peer.clone(),
             device: RemoteDevice {
+                platform: None,
+                model: None,
                 id: id.clone(),
                 name: "fixture".into(),
                 current: false,

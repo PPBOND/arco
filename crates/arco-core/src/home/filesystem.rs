@@ -154,8 +154,11 @@ pub(super) fn read<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
 
 pub(super) fn write(path: &Path, value: &impl Serialize) -> Result<()> {
     atomic(path, |file| {
-        serde_json::to_writer_pretty(&mut *file, value)?;
-        file.write_all(b"\n")
+        // Coalesce serde's token-sized writes before atomic() syncs the temporary file.
+        let mut output = io::BufWriter::with_capacity(64 * 1024, file);
+        serde_json::to_writer_pretty(&mut output, value)?;
+        output.write_all(b"\n")?;
+        output.flush()
     })
 }
 

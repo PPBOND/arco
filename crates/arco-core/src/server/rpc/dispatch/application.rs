@@ -37,6 +37,9 @@ impl RpcCall<'_> {
                 "Expected protocol version {PROTOCOL_VERSION}"
             )));
         }
+        if client.remote() {
+            connection.device = auth::DeviceInfo::from_hello(&params);
+        }
         connection.hello = true;
         let mut info = core.app_info(client.remote());
         info.relay_actions_v1 = matches!(client, Client::Relay(_));

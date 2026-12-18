@@ -295,3 +295,58 @@ async fn idle_release_preserves_vendor_sign_in_until_auth_error() {
     assert!(core.auth_result::<()>("devin", Err(error)).await.is_err());
     assert_eq!(core.agents(false).await[0].auth.state, AuthState::Required);
 }
+
+#[cfg(feature = "claude")]
+#[tokio::test]
+async fn claude_pages_have_stable_ordinals_and_reject_stale_cursors() {
+    use arco_proto::rpc::ThreadItemsParams;
+    use std::io::Write;
+    let root = tempfile::tempdir().unwrap();
+    let projects = root.path().join("projects");
+    let project = projects.join("repo");
+    std::fs::create_dir_all(&project).unwrap();
+    let id = "01a07c95-7d45-7983-a759-ad414c92947e";
+    let path = project.join(format!("{id}.jsonl"));
+    let mut file = std::fs::File::create(&path).unwrap();
+    for n in 0..150 {
+        writeln!(
+            file,
+            "{}",
+            json!({"type":"user","uuid":format!("u{n}"),"message":{"content":"x".repeat(2048)}})
+        )
+        .unwrap();
+        writeln!(file,"{}",json!({"type":"assistant","uuid":format!("a{n}"),"message":{"content":[{"type":"text","text":"ok"}]}})).unwrap();
+    }
+    file.flush().unwrap();
+    let agent = Arc::new(arco_agent_claude::ClaudeAgent::from_spec(None, projects));
+    let home = Home::open(root.path().join(".arco"), root.path().into()).unwrap();
+    let core = Core::new(home, Registry::new([agent as Arc<dyn Agent>]).unwrap());
+    let thread = format!("claude:{id}");
+    let first = core.open_thread(&thread, Some(7)).await.unwrap();
+    assert_eq!(first.items[0].ordinal, 444);
+    assert_eq!(first.items.last().unwrap().id, "turn:a149");
+    let params = || ThreadItemsParams {
+        thread_id: thread.clone(),
+        before: 444,
+        limit: Some(5),
+        snapshot_seq: Some(first.seq),
+        defer_terminal_output: None,
+    };
+    let previous = core.thread_page(params()).await.unwrap();
+    assert_eq!(previous.items[0].ordinal, 439);
+    writeln!(
+        file,
+        "{}",
+        json!({"type":"user","uuid":"later","message":{"content":"tail"}})
+    )
+    .unwrap();
+    file.flush().unwrap();
+    assert_eq!(
+        core.thread_page(params()).await.unwrap_err().code,
+        ErrorCode::HistoryChanged
+    );
+    assert_eq!(
+        core.open_thread(&thread, Some(1)).await.unwrap().items[0].id,
+        "later"
+    );
+}

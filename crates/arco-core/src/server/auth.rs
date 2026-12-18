@@ -31,6 +31,9 @@ use crate::{
     not_found, now,
 };
 
+mod device;
+pub(super) use device::DeviceInfo;
+
 const PAIR_TTL: i64 = 10 * 60 * 1000;
 const PAIR_WINDOW: Duration = Duration::from_secs(60);
 const PAIR_GLOBAL_LIMIT: usize = 60;
@@ -184,7 +187,27 @@ impl Client {
         while self.valid(state) && changes.changed().await.is_ok() {}
     }
 
-    pub(super) fn record_connection(&self, state: &HttpState) {
+    /// A host reading status as soon as hello succeeds must see the new details.
+    pub(super) async fn record_connection(
+        &self,
+        state: &std::sync::Arc<HttpState>,
+        connection: &mut super::rpc::Connection,
+    ) {
+        if !connection.hello || !self.remote() {
+            return;
+        }
+        let device = std::mem::take(&mut connection.device);
+        let state = state.clone();
+        let client = self.clone();
+        let _ =
+            tokio::task::spawn_blocking(move || client.persist_connection(&state, device)).await;
+    }
+
+    fn persist_connection(&self, state: &HttpState, info: DeviceInfo) {
+        if let Self::Relay(principal) = self {
+            state.auth.relay.record_connection(state, principal, info);
+            return;
+        }
         let Self::Remote {
             id,
             token_hash,
@@ -209,6 +232,7 @@ impl Client {
             }) else {
                 return false;
             };
+            info.apply(&mut device.details);
             device.details.last_seen_at = Some(timestamp);
             true
         });

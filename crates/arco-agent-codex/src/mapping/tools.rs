@@ -17,6 +17,15 @@ pub(crate) fn plan_steps(raw: &Value) -> Vec<PlanEntry> {
 }
 
 pub(super) fn tool(item_type: &str, id: &str, raw: &Value, streaming: bool) -> Option<ToolCall> {
+    // Avoid cloning a generated image into the generic raw tool output.
+    if matches!(item_type, "imageView" | "imageGeneration") {
+        return Some(recorded_image(
+            id,
+            item_type == "imageGeneration",
+            raw,
+            streaming,
+        ));
+    }
     let mut tool = new_tool(id, raw, item_type, streaming);
     match item_type {
         "commandExecution" => {
@@ -60,14 +69,94 @@ pub(super) fn tool(item_type: &str, id: &str, raw: &Value, streaming: bool) -> O
                 tool.child_thread_ids = vec![format!("codex:{id}")];
             }
         }
-        "imageView" => {
-            tool.kind = ToolKind::Read;
-            tool.title = "View image".into();
-            tool.locations = locations(&json!([raw]));
-        }
         _ => return None,
     }
     Some(tool)
+}
+
+/// A saved image is a reference. Never put its base64 copy, original prompt
+/// or input images in the history page. Older records can have only inline data.
+pub fn recorded_image(id: &str, generated: bool, raw: &Value, streaming: bool) -> ToolCall {
+    let path = ["savedPath", "saved_path", "path"]
+        .into_iter()
+        .find_map(|k| raw[k].as_str().filter(|s| !s.trim().is_empty()));
+    let mut content = Vec::new();
+    if generated
+        && path.is_none()
+        && let Some(result) = raw["result"]
+            .as_str()
+            .filter(|s| !s.is_empty() && s.len() <= 32 * 1024 * 1024)
+    {
+        let (mime, data) = if let Some((mime, body)) = result
+            .strip_prefix("data:")
+            .and_then(|r| r.split_once(";base64,"))
+        {
+            (mime, body)
+        } else {
+            let mime = if result.starts_with("/9j/") {
+                "image/jpeg"
+            } else if result.starts_with("UklGR") {
+                "image/webp"
+            } else if result.starts_with("R0lGOD") {
+                "image/gif"
+            } else {
+                "image/png"
+            };
+            (mime, result)
+        };
+        if matches!(
+            mime,
+            "image/png" | "image/jpeg" | "image/webp" | "image/gif"
+        ) && !data.is_empty()
+        {
+            content.push(ToolContent::Image {
+                mime_type: mime.into(),
+                data: data.into(),
+            });
+        }
+    }
+    let status = match raw["status"].as_str() {
+        Some("failed" | "declined") => ToolStatus::Failed,
+        Some("cancelled" | "interrupted") => ToolStatus::Cancelled,
+        Some("inProgress" | "in_progress" | "generating") => ToolStatus::InProgress,
+        _ if streaming && path.is_none() && content.is_empty() => ToolStatus::InProgress,
+        _ if !raw["failure"].is_null() => ToolStatus::Failed,
+        _ => ToolStatus::Completed,
+    };
+    ToolCall {
+        call_id: id.to_owned(),
+        kind: if generated {
+            ToolKind::Other
+        } else {
+            ToolKind::Read
+        },
+        name: Some(
+            if generated {
+                "imageGeneration"
+            } else {
+                "imageView"
+            }
+            .into(),
+        ),
+        title: if generated {
+            "Generated image"
+        } else {
+            "View image"
+        }
+        .into(),
+        status,
+        input: None,
+        output: None,
+        content,
+        locations: path
+            .into_iter()
+            .map(|p| ToolLocation {
+                path: display_path(p),
+                line: None,
+            })
+            .collect(),
+        child_thread_ids: Vec::new(),
+    }
 }
 
 fn terminal_command(tool: &mut arco_proto::ToolCall, raw: &Value) {

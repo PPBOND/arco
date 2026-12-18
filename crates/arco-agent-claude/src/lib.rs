@@ -53,6 +53,7 @@ pub struct ClaudeAgent {
     prepared: Mutex<Option<Prepared>>,
     catalogue: Mutex<Option<(Instant, PathBuf, session::Catalogue)>>,
     history: Arc<history::Cache>,
+    views: history::ViewRequests,
     index_reads: Arc<history::IndexReads>,
 }
 
@@ -81,6 +82,7 @@ impl Default for ClaudeAgent {
             prepared: Mutex::default(),
             catalogue: Mutex::default(),
             history: Arc::default(),
+            views: Default::default(),
             index_reads: Arc::default(),
         }
     }
@@ -280,6 +282,13 @@ impl Agent for ClaudeAgent {
             sessions: disk(move || history::list(&root)).await?,
             next_cursor: None,
         })
+    }
+
+    async fn history_view(
+        &self,
+        native_id: &str,
+    ) -> Result<Option<Arc<dyn arco_agent_api::HistoryView>>> {
+        self.views.get(&self.projects, native_id).await
     }
 
     async fn read(&self, native_id: &str, _cwd: Option<&Path>) -> Result<Transcript> {

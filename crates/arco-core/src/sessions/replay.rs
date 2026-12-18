@@ -6,6 +6,7 @@ use super::{
 impl Timeline {
     pub(super) fn clear_items(&mut self) {
         self.size_cache = None;
+        self.history_view = None;
         self.index_source += 1;
         self.index_pending.reset_items();
         if let Some(items) = Arc::get_mut(&mut self.items) {

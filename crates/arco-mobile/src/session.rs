@@ -306,7 +306,7 @@ impl Session {
         let hello: Value = self
             .rpc(
                 "app.hello",
-                json!({"protocolVersion":PROTOCOL_VERSION,"clientName":"Arco Native"}),
+                json!({"protocolVersion":PROTOCOL_VERSION,"clientName":"Arco Native","devicePlatform":std::env::consts::OS}),
             )
             .await?;
         if hello["remoteClient"] != true

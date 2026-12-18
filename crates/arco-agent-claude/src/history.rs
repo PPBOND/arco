@@ -246,8 +246,16 @@ impl IndexReads {
         let now = Instant::now();
         let hot = {
             let mut recent = self.recent.lock().unwrap_or_else(PoisonError::into_inner);
-            recent.retain(|_, at| now.duration_since(*at) < Self::HOT);
-            recent.insert(id.to_owned(), now).is_some()
+            // Do not sweep the whole catalogue for every first read.
+            if recent.len() >= 4096 && !recent.contains_key(id) {
+                recent.retain(|_, at| now.saturating_duration_since(*at) < Self::HOT);
+                if recent.len() >= 4096 {
+                    recent.clear();
+                }
+            }
+            recent
+                .insert(id.to_owned(), now)
+                .is_some_and(|at| now.saturating_duration_since(at) < Self::HOT)
         };
         if hot {
             read(root, id, &self.cache)
@@ -296,6 +304,9 @@ pub(crate) use rollout::was_rewound;
 use rollout::*;
 #[path = "history/catalogue.rs"]
 mod catalogue;
+#[path = "history/pages.rs"]
+mod pages;
 #[path = "history/transcript.rs"]
 mod transcript;
 use catalogue::*;
+pub(crate) use pages::ViewRequests;

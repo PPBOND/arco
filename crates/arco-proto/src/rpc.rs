@@ -143,6 +143,12 @@ pub struct Empty {}
 #[ts(export, optional_fields)]
 pub struct HelloParams {
     pub client_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub device_platform: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub device_model: Option<String>,
     pub protocol_version: u32,
     /// The session string from `POST /api/auth/local` or `/api/auth/pair`. A connection can call nothing
     /// else until a hello with a valid session succeeded.

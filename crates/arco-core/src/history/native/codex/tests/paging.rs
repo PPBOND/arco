@@ -93,3 +93,41 @@ fn seed_large_projection(path: &std::path::Path) {
     }
     conn.execute_batch("COMMIT").unwrap();
 }
+
+#[test]
+fn generated_images_keep_sparse_ordinals_without_transmitting_base64_for_saved_files() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch("CREATE TABLE thread_items(thread_id TEXT,rollout_ordinal INTEGER,item_type TEXT,item_json TEXT,turn_id TEXT,started_at_ms INTEGER,created_at_ms INTEGER,completed_at_ms INTEGER,PRIMARY KEY(thread_id,rollout_ordinal))").unwrap();
+    for n in 1..=12 {
+        let path = format!("C:/generated/test-{n}.png");
+        let raw = if n % 2 == 0 {
+            json!({"id":format!("img{n}"),"type":"imageGeneration","status":"completed","result":"A".repeat(134000),"savedPath":path})
+        } else {
+            json!({"id":format!("view{n}"),"type":"imageView","path":path})
+        };
+        db.execute(
+            "INSERT INTO thread_items VALUES ('thread',?1,?2,?3,'turn',NULL,NULL,NULL)",
+            (10 * n, raw["type"].as_str().unwrap(), raw.to_string()),
+        )
+        .unwrap();
+    }
+    let latest = read_projection_page(&db, "thread", u64::MAX, 6, true).unwrap();
+    assert_eq!(latest.items.len(), 6);
+    assert!(latest.has_more);
+    assert_eq!(latest.items[0].ordinal, 71);
+    assert!(serde_json::to_vec(&latest).unwrap().len() < 4096);
+    let earlier = read_projection_page(&db, "thread", 71, 6, true).unwrap();
+    assert_eq!(earlier.items.len(), 6);
+    assert!(!earlier.has_more);
+    assert_eq!(read_projection(&db, "thread").unwrap().items.len(), 12);
+    for (idx, item) in earlier.items.iter().chain(&latest.items).enumerate() {
+        let ItemKind::ToolCall(tool) = &item.kind else {
+            panic!()
+        };
+        assert_eq!(
+            tool.locations[0].path,
+            format!("C:/generated/test-{}.png", idx + 1)
+        );
+        assert!(tool.content.is_empty() && tool.output.is_none());
+    }
+}

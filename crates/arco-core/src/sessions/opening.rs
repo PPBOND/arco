@@ -38,10 +38,23 @@ impl Core {
             })?;
             (thread.snapshot_with_page(limit, None, defer), thread)
         };
-        if !snapshot.thread.live {
-            let (cached, _) = self.cached_thread_options(&snapshot.thread);
-            snapshot.options = cached.options;
-            snapshot.commands = cached.commands;
+        if !snapshot.thread.live
+            && self
+                .detected_options_version(&snapshot.thread.agent_id)
+                .is_none()
+        {
+            snapshot.options.clear();
+            snapshot.commands.clear();
+        } else if !snapshot.thread.live {
+            let core = self.clone();
+            snapshot = tokio::task::spawn_blocking(move || {
+                let (cached, _) = core.cached_thread_options(&snapshot.thread);
+                snapshot.options = cached.options;
+                snapshot.commands = cached.commands;
+                snapshot
+            })
+            .await
+            .map_err(internal)?;
         }
         arco_agent_api::normalize_option_danger(&mut snapshot.options);
         Ok((snapshot, thread))
@@ -74,16 +87,21 @@ impl Core {
                 .await
                 .map_err(crate::internal)??;
         // For a cold destination only the identity, reviewed options and occupancy are needed.
-        if paged && limit > 0 && crate::history::is_codex(&snapshot.thread.agent_id) {
+        if paged
+            && limit > 0
+            && (crate::history::is_codex(&snapshot.thread.agent_id)
+                || self
+                    .sessions
+                    .get(id)
+                    .is_some_and(|t| t.state.lock().unwrap().history_view.is_some()))
+        {
             let mut page = self
-                .read_history_page(&snapshot.thread, u64::MAX, limit, true)
+                .handoff_page(&snapshot.thread, u64::MAX, limit)
                 .await
                 .ok_or_else(|| bad_request("Member history unavailable"))?;
             if early
                 && page.has_more
-                && let Some(head) = self
-                    .read_history_page(&snapshot.thread, 129, 128, true)
-                    .await
+                && let Some(head) = self.handoff_page(&snapshot.thread, 129, 128).await
             {
                 let first = page.items.first().map_or(u64::MAX, |item| item.ordinal);
                 let mut items: Vec<_> = head
@@ -102,6 +120,24 @@ impl Core {
             snapshot.has_more = partial || page.has_more;
         }
         Ok(snapshot)
+    }
+
+    async fn handoff_page(
+        &self,
+        summary: &super::ThreadSummary,
+        before: u64,
+        limit: usize,
+    ) -> Option<ThreadItemsResult> {
+        if summary.agent_id == "claude"
+            && let Some(thread) = self.sessions.get(&summary.id)
+        {
+            return thread
+                .read_page(before, limit, None, true)
+                .await
+                .ok()
+                .flatten();
+        }
+        self.read_history_page(summary, before, limit, true).await
     }
 
     fn handoff_snapshot(
@@ -213,12 +249,34 @@ impl Core {
         let Some(summary) = self.page_summary(id, existing.as_deref()).await? else {
             return Ok(None);
         };
-        let Some(page) = self
-            .read_history_page(&summary, u64::MAX, page_limit(limit, 200, 2000), defer)
-            .await
-        else {
-            return Ok(None);
+        let size = page_limit(limit, 200, 2000);
+        let mut view = None;
+        let page = if let Some(thread) = &existing
+            && summary.agent_id == "claude"
+        {
+            let reader = thread.state.lock().unwrap().history_view.clone();
+            let Some(reader) = reader else {
+                return Ok(None);
+            };
+            reader.page(u64::MAX, size).await?
+        } else if summary.agent_id == "claude" {
+            let registry = self.registry();
+            let agent = registry.get(&summary.agent_id)?;
+            let Some(reader) = self
+                .user_agent_call_on(&registry, &summary.agent_id, || {
+                    agent.history_view(&summary.native_id)
+                })
+                .await?
+            else {
+                return Ok(None);
+            };
+            view = Some(reader.clone());
+            reader.page(u64::MAX, size).await?
+        } else {
+            self.read_history_page(&summary, u64::MAX, size, defer)
+                .await
         };
+        let Some(page) = page else { return Ok(None) };
         if page.items.is_empty() {
             return Ok(None);
         }
@@ -237,8 +295,9 @@ impl Core {
             .await
             .map_err(internal)??;
             state.set_children(children);
-            state.usage = usage;
-            let needs_usage = state.usage == ThreadUsage::default();
+            state.usage = view.as_ref().map_or(usage, |v| v.usage());
+            let needs_usage = view.is_none() && state.usage == ThreadUsage::default();
+            state.history_view = view;
             state.paged_history = true;
             let candidate = Arc::new(Thread::new(self, state));
             let thread = self.sessions.insert(candidate.clone());
@@ -279,11 +338,18 @@ impl Core {
         } else {
             let key = id.to_owned();
             let store = self.store.clone();
-            let Some(summary) = tokio::task::spawn_blocking(move || store.get_catalog(&key))
+            let indexed = tokio::task::spawn_blocking(move || store.get_catalog(&key))
                 .await
-                .map_err(internal)??
-            else {
-                return Ok(None);
+                .map_err(internal)??;
+            let summary = match indexed {
+                Some(summary) => summary,
+                None if id.starts_with("claude:") => {
+                    let (agent, native) = split_id(id)?;
+                    let mut summary = new_summary(agent, native, native.into(), None);
+                    summary.source = ThreadSource::Unknown;
+                    summary
+                }
+                None => return Ok(None),
             };
             if summary.status != ThreadStatus::Idle
                 || self.registry().get(&summary.agent_id).is_err()
@@ -296,10 +362,11 @@ impl Core {
     }
 
     fn supports_paging(id: &str) -> bool {
-        cfg!(feature = "codex")
-            && id
-                .split_once(':')
-                .is_some_and(|(agent, _)| crate::history::is_codex(agent))
+        (cfg!(feature = "claude") && id.starts_with("claude:"))
+            || cfg!(feature = "codex")
+                && id
+                    .split_once(':')
+                    .is_some_and(|(agent, _)| crate::history::is_codex(agent))
     }
 
     pub(crate) async fn thread_page(
@@ -400,17 +467,25 @@ impl Core {
                 self.read_history_items(&agent, &summary)
             })
             .await?;
-        let (cached, _) = self.cached_thread_options(&summary);
-        let mut state = Timeline::new(summary);
-        state.options = cached.options;
-        state.commands = cached.commands;
-        state.set_children(self.store.children(id)?);
+        let mut summary = summary;
         if unknown && agent_id != "claude" && !crate::history::is_codex(agent_id) {
-            state.summary.resumable = self.agent_info(agent_id).await?.capabilities.resume;
+            summary.resumable = self.agent_info(agent_id).await?.capabilities.resume;
         }
-        state.load_items(transcript.items);
-        state.merge_history_usage(transcript.usage);
-        state.update_status();
+        let core = self.clone();
+        let state = tokio::task::spawn_blocking(move || {
+            let (cached, _) = core.cached_thread_options(&summary);
+            let children = core.store.children(&summary.id)?;
+            let mut state = Timeline::new(summary);
+            state.options = cached.options;
+            state.commands = cached.commands;
+            state.set_children(children);
+            state.load_items(transcript.items);
+            state.merge_history_usage(transcript.usage);
+            state.update_status();
+            Ok::<_, AgentError>(state)
+        })
+        .await
+        .map_err(internal)??;
         let candidate = Arc::new(Thread::new(self, state));
         let thread = self.sessions.insert(candidate);
         thread.materialize_history().await?;

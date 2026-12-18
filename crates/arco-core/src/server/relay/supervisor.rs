@@ -274,7 +274,7 @@ async fn approve(
 }
 pub(super) async fn hello(
     socket: &mut Socket,
-    state: &HttpState,
+    state: &Arc<HttpState>,
     client: &auth::Client,
 ) -> Result<rpc::Connection> {
     let Some(Ok(Message::Text(text))) = socket.recv().await else {
@@ -289,6 +289,7 @@ pub(super) async fn hello(
     );
     let mut connection = rpc::Connection::default();
     let response = rpc::dispatch(state, client, &mut connection, request).await;
+    client.record_connection(state, &mut connection).await;
     socket
         .send(DesktopFrame::reply(response))
         .await

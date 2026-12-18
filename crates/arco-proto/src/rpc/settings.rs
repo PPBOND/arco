@@ -354,6 +354,12 @@ pub struct TailscaleStatus {
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct RemoteDevice {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub platform: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub model: Option<String>,
     pub id: String,
     pub name: String,
     #[ts(type = "number")]

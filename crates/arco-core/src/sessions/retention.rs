@@ -75,6 +75,7 @@ impl Timeline {
             usage: ThreadUsage::default(),
             items: Arc::default(),
             paged_history: false,
+            history_view: None,
             by_id: HashMap::new(),
             seq: 0,
             history_since: 0,
@@ -202,6 +203,10 @@ impl Timeline {
         }
         let mut bytes =
             self.items.capacity() * size_of::<Item>() + self.by_id.capacity() * INDEX_ENTRY_BYTES;
+        bytes += self
+            .history_view
+            .as_ref()
+            .map_or(0, |view| view.retained_bytes());
         for item in self.items.iter() {
             bytes += item_heap(item) + item.id.len();
             if bytes > DORMANT_BYTES {

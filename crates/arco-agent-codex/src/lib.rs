@@ -33,7 +33,7 @@ use session::Live;
 use tokio::sync::Mutex as AsyncMutex;
 
 pub use binary::{installed_binaries, resolve_binary};
-pub use mapping::{image_content, recorded_file_change, user_content};
+pub use mapping::{image_content, recorded_file_change, recorded_image, user_content};
 pub use side_chat::supports_side_chat;
 
 const SOURCE_KINDS: &[&str] = &[

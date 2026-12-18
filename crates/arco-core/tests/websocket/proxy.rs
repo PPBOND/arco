@@ -27,10 +27,14 @@ pub(super) async fn exercise_external_proxy(
     assert!(pending["devices"][0]["lastSeenAt"].is_null());
     let session = session.as_str();
     let mut remote = Client::connect(addr, session, origin).await;
-    assert_eq!(
-        remote.call("app.hello", hello()).await["remoteClient"],
-        true
-    );
+    let mut params = hello();
+    params["devicePlatform"] = json!("ios");
+    params["deviceModel"] = json!("iPhone 16 Pro");
+    assert_eq!(remote.call("app.hello", params).await["remoteClient"], true);
+    let snapshot = desktop.call("remote.status", json!({})).await;
+    assert_eq!(snapshot["devices"][0]["platform"], "ios");
+    assert_eq!(snapshot["devices"][0]["model"], "iPhone 16 Pro");
+    assert_eq!(snapshot["devices"][0]["name"], "Proxy device");
     let status = remote.call("remote.status", json!({})).await;
     assert_eq!(status["devices"].as_array().unwrap().len(), 1);
     assert_eq!(status["devices"][0]["current"], true);
@@ -225,6 +229,7 @@ async fn switch_proxy(
         true
     );
     let devices = desktop.call("remote.status", json!({})).await;
+    assert_eq!(devices["devices"][0]["model"], "iPhone 16 Pro");
     let reconnected = devices["devices"][0]["lastSeenAt"].as_i64().unwrap();
     assert!(reconnected > connected, "{reconnected} <= {connected}");
     desktop.call("remote.set", json!({"enabled": false})).await;

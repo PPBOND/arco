@@ -256,13 +256,12 @@ pub async fn connect(
 
 pub struct Connection {
     pub budget: Option<memory::Budget>,
-    input: Option<memory::Lease>,
+    input: Assembly,
+    deferred: Option<(String, Option<memory::Lease>)>,
     link: Link,
     channel: Channel,
     device_id: String,
     expires: Instant,
-    started: Option<Instant>,
-    progress: Instant,
 }
 impl Connection {
     pub fn new(link: Link, channel: Channel, device_id: String) -> Self {
@@ -272,10 +271,9 @@ impl Connection {
             channel,
             device_id,
             expires: now + Duration::from_secs(86400),
-            started: None,
             budget: None,
-            input: None,
-            progress: now,
+            deferred: None,
+            input: Assembly::default(),
         }
     }
     pub fn device_id(&self) -> &str {
@@ -299,29 +297,113 @@ impl Connection {
         )
         .await?
     }
-    // Keep the assembler and deadlines on the connection across select! cancellation.
+    /// A large response must not prevent the host from receiving Stop. There
+    /// is still exactly one writer and one Noise state. Never cancel a fragment
+    /// write to service the other direction, or interleave two outgoing messages.
+    pub async fn send_servicing(
+        &mut self,
+        text: &str,
+        mut accept: impl FnMut(&str) -> bool,
+    ) -> Result<()> {
+        if text.len() <= FRAGMENT || self.deferred.is_some() {
+            return self.send(text).await;
+        }
+        ensure!(text.len() <= LIMIT, "invalid message size");
+        let deadline = self.expires.min(Instant::now() + Duration::from_secs(120));
+        let (mut writer, mut reader) = (&mut self.link.0).split();
+        // Bound work even if a peer sends control frames continuously.
+        let mut reads = 16;
+        for offset in (0..text.len()).step_by(FRAGMENT) {
+            if offset != 0 && offset % (4 * FRAGMENT) == 0 {
+                tokio::task::yield_now().await;
+            }
+            let cipher = self.channel.encode(text.as_bytes(), offset)?;
+            let write = timeout_at(
+                deadline.min(Instant::now() + STALL),
+                writer.send(Message::Binary(cipher.into())),
+            );
+            tokio::pin!(write);
+            loop {
+                tokio::select! {
+                    biased;
+                    incoming = timeout_at(self.input.deadline(self.expires).min(self.link.1+Duration::from_secs(65)), reader.next()), if reads>0 => {
+                        reads -= 1;
+                        let msg = incoming?.context("relay closed")??;
+                        self.link.1=Instant::now();
+                        match msg {
+                            Message::Ping(_) | Message::Pong(_) => continue,
+                            Message::Binary(data) => {
+                                if let Some(message) = self.input.accept(&mut self.channel, self.budget.as_ref(), &data)?
+                                    && !accept(&message)
+                                {
+                                    // Keep arrival order. A normal command is handed to
+                                    // recv before consuming any later control request.
+                                    let mut lease = self.budget.as_ref().map(memory::Budget::lease);
+                                    if let Some(held) = &mut lease { held.reserve(message.capacity())?; }
+                                    self.deferred=Some((message,lease));
+                                    reads=0;
+                                }
+                            }
+                            _ => bail!("expected encrypted data"),
+                        }
+                    }
+                    sent=&mut write => { sent??; break; }
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub async fn recv(&mut self) -> Result<String> {
+        if let Some((message, _lease)) = self.deferred.take() {
+            return Ok(message);
+        }
         loop {
-            let deadline = self.started.map_or(self.expires, |start| {
-                self.expires
-                    .min(self.progress + STALL)
-                    .min(start + Duration::from_secs(120))
-            });
-            let cipher = timeout_at(deadline, self.link.binary()).await??;
-            if let Some(message) = self.channel.decode(&cipher)? {
-                self.started = None;
-                self.input = None;
+            let cipher =
+                timeout_at(self.input.deadline(self.expires), self.link.binary()).await??;
+            if let Some(message) =
+                self.input
+                    .accept(&mut self.channel, self.budget.as_ref(), &cipher)?
+            {
                 return Ok(message);
             }
-            if self.started.is_none()
-                && let Some(budget) = &self.budget
-            {
-                let mut lease = budget.lease();
-                lease.reserve(self.channel.total())?;
-                self.input = Some(lease);
-            }
-            self.progress = Instant::now();
-            self.started.get_or_insert(self.progress);
         }
+    }
+}
+
+/// Keep the assembler, the input lease and the deadlines across select cancellation.
+#[derive(Default)]
+struct Assembly {
+    lease: Option<memory::Lease>,
+    times: Option<(Instant, Instant)>,
+}
+impl Assembly {
+    fn deadline(&self, expires: Instant) -> Instant {
+        self.times.map_or(expires, |(start, progress)| {
+            expires
+                .min(progress + STALL)
+                .min(start + Duration::from_secs(120))
+        })
+    }
+    fn accept(
+        &mut self,
+        channel: &mut Channel,
+        budget: Option<&memory::Budget>,
+        cipher: &[u8],
+    ) -> Result<Option<String>> {
+        if let Some(message) = channel.decode(cipher)? {
+            *self = Self::default();
+            return Ok(Some(message));
+        }
+        if self.times.is_none()
+            && let Some(budget) = budget
+        {
+            let mut lease = budget.lease();
+            lease.reserve(channel.total())?;
+            self.lease = Some(lease);
+        }
+        let now = Instant::now();
+        self.times.get_or_insert((now, now)).1 = now;
+        Ok(None)
     }
 }

@@ -205,7 +205,7 @@ pub(super) async fn upgrade(
 
 pub(super) async fn handshake(
     socket: &mut Socket,
-    state: &HttpState,
+    state: &Arc<HttpState>,
     host: RequestHost,
     connection: &mut rpc::Connection,
 ) -> Option<auth::Client> {
@@ -221,9 +221,7 @@ pub(super) async fn handshake(
             .and_then(|params| state.auth.client(state, params.session.as_deref()?, &host));
         let response = if let Some(client) = &client {
             let response = rpc::dispatch(state, client, connection, request).await;
-            if connection.hello {
-                client.record_connection(state);
-            }
+            client.record_connection(state, connection).await;
             response
         } else {
             rpc::Response {

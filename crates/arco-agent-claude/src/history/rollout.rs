@@ -33,17 +33,36 @@ impl MainFile {
     /// rows are parsed again from the start.
     pub(super) fn update(&mut self, file: &File, end: u64) -> io::Result<Vec<u8>> {
         let start = self.offset;
-        let mut marked = false;
-        let scanned = match &mut self.links {
-            Some(links) => scan_range(file, start, end, |line| links.add(line))?,
-            None => scan_range(file, start, end, |line| marked = marked || is_cut(line))?,
-        };
-        let (complete, rest) = if self.links.is_none() && (marked || is_cut(&scanned.1)) {
+        let mut from = start;
+        // Most histories contain no rewinds. Apply those rows in the same pass
+        // that checks for a cut. The first cut switches to link-aware replay.
+        let (complete, rest) = if let Some(links) = &mut self.links {
+            scan_range(file, start, end, |line| links.add(line))?
+        } else {
+            // An append can rewind a previous row. Inspect its small suffix
+            // before mutating the cached prefix so unrelated cuts keep it intact.
+            let mut events = Vec::new();
+            let mut marked = false;
+            let (complete, rest) = scan_range(file, start, end, |line| {
+                marked |= is_cut(line);
+                if start == 0 && !marked {
+                    self.transcript.row(line, None, &mut events);
+                }
+            })?;
+            if !marked && !is_cut(&rest) {
+                if start != 0 {
+                    scan_range(file, start, complete, |line| {
+                        self.transcript.row(line, None, &mut events)
+                    })?;
+                }
+                return self.commit_boundary(file, complete, rest, start);
+            }
+            if start == 0 {
+                self.transcript = HistoryTranscript::new();
+            }
             let mut links = Links::default();
             let scanned = scan_range(file, 0, end, |line| links.add(line))?;
             self.links = Some(links);
-            scanned
-        } else {
             scanned
         };
         let rewound = match &self.links {
@@ -55,7 +74,6 @@ impl MainFile {
                 links.rewound
             }
         };
-        let mut from = start;
         let transcript = &mut self.transcript;
         if transcript
             .rewound
@@ -70,9 +88,19 @@ impl MainFile {
         scan_range(file, from, complete, |line| {
             transcript.row(line, None, &mut events)
         })?;
+        self.commit_boundary(file, complete, rest, from)
+    }
+
+    fn commit_boundary(
+        &mut self,
+        file: &File,
+        complete: u64,
+        rest: Vec<u8>,
+        _from: u64,
+    ) -> io::Result<Vec<u8>> {
         #[cfg(test)]
         {
-            self.parsed_from = from;
+            self.parsed_from = _from;
         }
         let anchor = complete.min(ANCHOR);
         self.head = read_at(file, 0, anchor)?;
@@ -84,8 +112,10 @@ impl MainFile {
 
 impl Default for Cache {
     fn default() -> Self {
-        // The few most recent long sessions: a parsed state costs about its source size again.
-        Self::with_limits(3, 96 << 20, 1 << 20)
+        // The core owns materialized timelines. Avoid a second full copy of a
+        // transcript too large to fit its dormant session budget. Background
+        // append indexing has its own cache and admission policy.
+        Self::with_limits(3, 16 << 20, 1 << 20)
     }
 }
 

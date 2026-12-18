@@ -85,20 +85,24 @@ impl Thread {
         snapshot_seq: Option<u64>,
         defer: bool,
     ) -> Result<Option<ThreadItemsResult>> {
-        let summary = {
+        let (summary, view) = {
             let mut state = self.state.lock().unwrap();
             state.check_history_seq(snapshot_seq)?;
             if !state.paged_history {
                 return Ok(None);
             }
             state.last_access = Instant::now();
-            state.summary.clone()
+            (state.summary.clone(), state.history_view.clone())
         };
-        let Some(mut page) = self
-            .core()
-            .read_history_page(&summary, before, limit, defer)
-            .await
-        else {
+        let result = match view {
+            Some(view) => view.page(before, limit).await?,
+            None => {
+                self.core()
+                    .read_history_page(&summary, before, limit, defer)
+                    .await
+            }
+        };
+        let Some(mut page) = result else {
             return Ok(None);
         };
         let state = self.state.lock().unwrap();

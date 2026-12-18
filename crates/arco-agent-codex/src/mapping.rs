@@ -264,5 +264,5 @@ pub(crate) use tools::diffs;
 pub(crate) use tools::locations;
 pub(crate) use tools::notice;
 pub(crate) use tools::plan_steps;
-pub use tools::recorded_file_change;
 use tools::*;
+pub use tools::{recorded_file_change, recorded_image};

@@ -457,6 +457,8 @@ impl Auth {
             token_hash: device_token_hash(token),
             lan,
             details: RemoteDevice {
+                platform: None,
+                model: None,
                 id: id.to_owned(),
                 name: name.into(),
                 created_at: timestamp,

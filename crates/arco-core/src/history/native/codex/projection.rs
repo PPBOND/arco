@@ -187,6 +187,33 @@ impl RolloutProjection {
             return;
         }
         let ts = timestamp(&row["timestamp"]);
+        if matches!(
+            payload["type"].as_str(),
+            Some(
+                "image_generation_call"
+                    | "image_generation_end"
+                    | "view_image_tool_call"
+                    | "view_image_tool_call_end"
+            )
+        ) {
+            let generated = matches!(
+                payload["type"].as_str(),
+                Some("image_generation_call" | "image_generation_end")
+            );
+            let call_id = string(payload, "call_id")
+                .or_else(|| string(payload, "id"))
+                .unwrap_or_else(|| format!("{id}:{part}:{index}"));
+            let draft = ItemDraft {
+                id: call_id.clone(),
+                ts,
+                turn_id: string(payload, "turn_id").or_else(|| self.active_turn.clone()),
+                kind: ItemKind::ToolCall(arco_agent_codex::recorded_image(
+                    &call_id, generated, payload, false,
+                )),
+            };
+            upsert_rollout_item(&mut self.items, &mut self.positions, draft);
+            return;
+        }
         if row["type"] == "event_msg" && self.update_turn(payload, ts) {
             return;
         }
