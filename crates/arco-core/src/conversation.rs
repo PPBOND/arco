@@ -311,6 +311,7 @@ struct Route {
     projection: Option<Arc<RetainedProjection>>,
     gap: Option<String>,
     reviewed_access: Vec<String>,
+    inherited: BTreeMap<String, String>,
     earlier: Vec<String>,
     delivered: std::collections::HashSet<String>,
     root: String,
@@ -470,6 +471,7 @@ mod prefix;
 use prefix::{prior_prefixes, remember_prefix, strip_prior_handoffs, verified_prefix};
 
 use arco_agent_api::reviewed_access as access;
+mod permissions;
 mod sections;
 use sections::{anchor, automatic_allowance, command, excerpt, select_history, tool_evidence};
 
@@ -478,6 +480,13 @@ struct LiveOrigin {
     revision: (u64, u64, u64, u64, usize),
     pages: u8,
 }
+pub(crate) struct ChangedAccess {
+    target: Target,
+    cwd: Option<String>,
+    inherited: BTreeMap<String, String>,
+    access: Vec<String>,
+}
+
 struct HandoffCache {
     origin: Option<LiveOrigin>,
     allowance: u64,

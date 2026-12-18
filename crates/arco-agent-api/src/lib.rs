@@ -48,6 +48,7 @@ pub struct SubmissionTrace {
     writing: std::sync::atomic::AtomicBool,
     pub turn: std::sync::OnceLock<String>,
     pub target: std::sync::OnceLock<WriteTarget>,
+    pub changed_access: std::sync::OnceLock<Vec<String>>,
     pub restore_failed: std::sync::atomic::AtomicBool,
     pub reservation: std::sync::OnceLock<Arc<std::sync::atomic::AtomicU8>>,
     pub adapter_started: std::sync::OnceLock<std::time::Instant>,
@@ -610,7 +611,9 @@ pub trait Session: Send + Sync + 'static {
 }
 
 mod access;
+pub use access::TARGET_ACCESS_CHANGED;
 pub use access::gateway_origin;
+pub use access::is_access_option;
 pub use access::normalize_option_danger;
 pub use access::reviewed_access;
 pub use access::verify_reviewed_access;

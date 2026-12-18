@@ -29,7 +29,7 @@ impl Core {
         defer: bool,
     ) -> Result<(ThreadOpenResult, Arc<Thread>)> {
         self.check_thread_visible(id)?;
-        let (mut snapshot, thread) = if let Some(paged) = self.open_paged(id, limit, defer).await? {
+        let (snapshot, thread) = if let Some(paged) = self.open_paged(id, limit, defer).await? {
             paged
         } else {
             let thread = self.thread(id).await.inspect_err(|error| {
@@ -38,6 +38,16 @@ impl Core {
             })?;
             (thread.snapshot_with_page(limit, None, defer), thread)
         };
+        Ok((self.with_current_options(snapshot).await?, thread))
+    }
+
+    /// A history-only actor can predate agent detection or start with just a
+    /// page of items. Resolve the same versioned options for display and send
+    /// without installing cached values into a live session.
+    pub(crate) async fn with_current_options(
+        self: &Arc<Self>,
+        mut snapshot: ThreadOpenResult,
+    ) -> Result<ThreadOpenResult> {
         if !snapshot.thread.live
             && self
                 .detected_options_version(&snapshot.thread.agent_id)
@@ -57,7 +67,7 @@ impl Core {
             .map_err(internal)?;
         }
         arco_agent_api::normalize_option_danger(&mut snapshot.options);
-        Ok((snapshot, thread))
+        Ok(snapshot)
     }
 
     /// Takeover preparation must not fall through to Agent::read or prepare_options.

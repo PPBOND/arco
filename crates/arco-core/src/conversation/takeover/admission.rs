@@ -125,6 +125,7 @@ impl Core {
         let launch_cwd = source.thread.cwd.clone();
         let cost = reserve(context.unwrap_or_default(), blocks(&intent.content))?;
         let destination = route.destination.clone();
+        let inherited = route.inherited.clone();
         let original_account = self.target_account(&source.thread.agent_id).flatten();
         let (draft, body_hash) = encode_submission(&mut intent).await?;
         let operation = Operation {
@@ -155,6 +156,7 @@ impl Core {
                 destination,
                 expected,
                 reviewed,
+                inherited,
                 launch_cwd,
                 writer_wait,
                 admission,

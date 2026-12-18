@@ -73,6 +73,7 @@ fn dormant(id: &str, text_bytes: usize, used: Instant) -> Arc<Thread> {
     Arc::new(Thread {
         operations: AsyncMutex::new(()),
         route_gate: Default::default(),
+        changed_access: Default::default(),
         reservation: Default::default(),
         cancel_route: tokio::sync::watch::channel(0).0,
         state: Mutex::new(state),

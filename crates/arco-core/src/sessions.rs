@@ -88,6 +88,7 @@ pub(crate) struct Sessions(Mutex<HashMap<String, Arc<Thread>>>);
 pub(crate) struct Thread {
     pub(crate) operations: AsyncMutex<()>,
     pub(crate) route_gate: tokio::sync::RwLock<()>,
+    pub(crate) changed_access: Mutex<Option<Box<crate::conversation::ChangedAccess>>>,
     pub(crate) reservation: Arc<std::sync::atomic::AtomicU8>,
     pub(crate) cancel_route: tokio::sync::watch::Sender<u64>,
     state: Mutex<Timeline>,

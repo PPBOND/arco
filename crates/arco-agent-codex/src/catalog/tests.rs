@@ -1,6 +1,36 @@
 use super::*;
 
 #[test]
+fn live_sandbox_or_profile_takes_precedence_over_cached_defaults() {
+    let mut catalog = Catalog {
+        permissions: vec![
+            json!({"id":":workspace"}),
+            json!({"id":":danger-full-access"}),
+        ],
+        default_permissions: Some(":danger-full-access".into()),
+        default_sandbox: Some("danger-full-access".into()),
+        ..Default::default()
+    };
+    let current = |c: &Catalog, key: &str, value: &str, output: &str| {
+        c.options(&BTreeMap::from([(key.into(), value.into())]))
+            .into_iter()
+            .find(|o| o.id == output)
+            .unwrap()
+            .current_value
+    };
+    assert_eq!(
+        current(&catalog, "sandbox", "workspace-write", "permissions"),
+        ":workspace"
+    );
+    catalog.permissions.clear();
+    assert_eq!(
+        current(&catalog, "permissions", ":read-only", "sandbox"),
+        "read-only"
+    );
+    assert_eq!(current(&catalog, "permissions", "custom", "sandbox"), "");
+}
+
+#[test]
 fn manual_ids_cannot_override_native_models_or_claim_speed_tiers() {
     let mut catalog = Catalog {
         models: vec![json!({"id":"native","displayName":"Native"})],

@@ -1,5 +1,50 @@
 use super::*;
 
+#[cfg(all(feature = "acp", feature = "claude", feature = "codex"))]
+#[test]
+fn every_registered_agent_accepts_an_ordered_text_takeover() {
+    let root = tempfile::tempdir().unwrap();
+    let profile = codex_profile_id(root.path()).unwrap();
+    let mut settings = Settings::default();
+    settings
+        .custom_acp_agents
+        .push(arco_proto::rpc::CustomAcpAgent {
+            id: "custom-fixture".into(),
+            name: "Custom".into(),
+            command: "missing-fixture".into(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+        });
+    let registry = Registry::new(built_ins(
+        &settings,
+        &[],
+        &BTreeMap::from([(profile.clone(), root.path().to_owned())]),
+    ))
+    .unwrap();
+    let content = [
+        arco_proto::ContentBlock::Text {
+            text: format!(
+                "{}[\"Source\",\"User\",\"Context\"]\n\n",
+                arco_proto::conversation::HANDOFF_HEADER
+            ),
+        },
+        arco_proto::ContentBlock::Text {
+            text: "Continue".into(),
+        },
+    ];
+    let expected = ["codex", &profile, "claude", "custom-fixture"]
+        .into_iter()
+        .chain(ACP_BUILTINS.iter().map(|entry| entry.id));
+    for id in expected {
+        registry
+            .get(id)
+            .unwrap()
+            .validate_takeover(&content, root.path(), false)
+            .unwrap_or_else(|error| panic!("{id} refused the handoff: {error:?}"));
+    }
+    assert_eq!(registry.all().count(), ACP_BUILTINS.len() + 4);
+}
+
 #[cfg(all(test, feature = "acp"))]
 #[test]
 fn devin_respects_explicit_process_model() {

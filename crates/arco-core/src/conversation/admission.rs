@@ -143,6 +143,7 @@ impl Core {
         if !self.managed_thread(&s.thread.id) {
             return Ok(None);
         }
+        let s = self.with_current_options(s).await?;
         let context = occupancy(&s);
         let estimate = reserve_requests(
             context.unwrap_or_default(),

@@ -63,12 +63,7 @@ impl Catalog {
             catalog.default_service_tier = string(config, "service_tier");
             catalog.speed_disabled = config["features"]["fast_mode"] == false;
             catalog.default_permissions = string(config, "default_permissions").or_else(|| {
-                match catalog.default_sandbox.as_deref()? {
-                    "read-only" => Some(":read-only".into()),
-                    "workspace-write" => Some(":workspace".into()),
-                    "danger-full-access" => Some(":danger-full-access".into()),
-                    _ => None,
-                }
+                profile_for_sandbox(catalog.default_sandbox.as_deref()?).map(str::to_owned)
             });
         }
         catalog.approvals = requirements["allowedApprovalPolicies"].as_array().cloned();
@@ -216,6 +211,18 @@ impl Catalog {
             Some(choice(id, entry["name"].as_str().unwrap_or(id), None))
         });
         let permissions = self.permission_choices();
+        // Live settings can use the legacy sandbox spelling even with a profile catalogue.
+        let profile = match selected.get("sandbox") {
+            Some(value) => profile_for_sandbox(value),
+            None => self.default_permissions.as_deref(),
+        };
+        let sandbox = match selected.get("permissions").map(String::as_str) {
+            Some(":read-only") => Some("read-only"),
+            Some(":workspace") => Some("workspace-write"),
+            Some(":danger-full-access") => Some("danger-full-access"),
+            Some(_) => None,
+            None => self.default_sandbox.as_deref(),
+        };
         let approvals = self.approval_choices();
         let sandboxes = permissions
             .is_empty()
@@ -240,7 +247,7 @@ impl Catalog {
                 "Sandbox profile",
                 ConfigCategory::Mode,
                 selected,
-                self.default_permissions.as_deref(),
+                profile,
                 permissions.into_iter(),
             ),
             option(
@@ -256,7 +263,7 @@ impl Catalog {
                 "Sandbox",
                 ConfigCategory::Mode,
                 selected,
-                self.default_sandbox.as_deref(),
+                sandbox,
                 sandboxes,
             ),
         ]
@@ -376,6 +383,15 @@ impl Catalog {
             settings["reasoning_effort"] = json!(effort);
         }
         Ok(json!({"mode": mode, "settings": settings}))
+    }
+}
+
+fn profile_for_sandbox(mode: &str) -> Option<&'static str> {
+    match mode {
+        "read-only" => Some(":read-only"),
+        "workspace-write" => Some(":workspace"),
+        "danger-full-access" => Some(":danger-full-access"),
+        _ => None,
     }
 }
 

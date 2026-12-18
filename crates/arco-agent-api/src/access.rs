@@ -4,17 +4,19 @@ pub fn reviewed_access(options: &[arco_proto::ConfigOption]) -> Vec<String> {
     owned_access(options.to_vec())
 }
 
+pub fn is_access_option(o: &ConfigOption) -> bool {
+    o.category == ConfigCategory::Mode
+        || ["sandbox", "approval", "permission", "access", "bypass"]
+            .iter()
+            .any(|key| o.id.to_ascii_lowercase().contains(key))
+        || o.choices.iter().any(|c| c.danger)
+}
+
 pub(super) fn owned_access(mut options: Vec<arco_proto::ConfigOption>) -> Vec<String> {
     normalize_option_danger(&mut options);
     let mut result: Vec<_> = options
         .iter()
-        .filter(|o| {
-            o.category == ConfigCategory::Mode
-                || ["sandbox", "approval", "permission", "access", "bypass"]
-                    .iter()
-                    .any(|key| o.id.to_ascii_lowercase().contains(key))
-                || o.choices.iter().any(|c| c.danger)
-        })
+        .filter(|o| is_access_option(o))
         .map(|o| {
             let danger = o
                 .choices
@@ -32,16 +34,19 @@ pub(super) fn owned_access(mut options: Vec<arco_proto::ConfigOption>) -> Vec<St
     result
 }
 
+pub const TARGET_ACCESS_CHANGED: &str = "Target permissions changed. Review them again.";
+
 pub fn verify_reviewed_access(session: &dyn Session) -> Result<()> {
     REVIEWED_ACCESS
         .try_with(|expected| {
-            let options = session.current_options().unwrap_or_default();
-            if &owned_access(options) == expected {
+            let actual = owned_access(session.current_options().unwrap_or_default());
+            if &actual == expected {
                 Ok(())
             } else {
+                let _ = SUBMISSION_TRACE.try_with(|trace| trace.changed_access.set(actual));
                 Err(AgentError::new(
                     ErrorCode::BadRequest,
-                    "Target permissions changed. Review them again.",
+                    TARGET_ACCESS_CHANGED,
                 ))
             }
         })

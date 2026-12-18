@@ -45,6 +45,7 @@ impl Core {
             destination,
             expected,
             reviewed,
+            inherited,
             launch_cwd,
             writer_wait,
             admission,
@@ -54,6 +55,9 @@ impl Core {
         let trace = Arc::new(arco_agent_api::SubmissionTrace::default());
         let _ = trace.reservation.set(owner.reservation.clone());
         let _ = trace.target.set(expected);
+        let fresh = destination
+            .is_none()
+            .then(|| (intent.target.clone(), launch_cwd.clone(), inherited.clone()));
         if *TIMING {
             let _ = trace.adapter_started.set(std::time::Instant::now());
         }
@@ -64,12 +68,23 @@ impl Core {
                     reviewed,
                     arco_agent_api::SUBMISSION_REPLY.scope(
                         reply_tx,
-                        self.deliver_intent(cancelled, destination, launch_cwd, intent),
+                        self.deliver_intent(cancelled, destination, launch_cwd, intent, inherited),
                     ),
                 ),
             )
             .await;
         report_timing(&trace, writer_wait, admission);
+        // A new session has no destination snapshot to consult on the next preview.
+        if let Some((target, cwd, inherited)) = fresh {
+            *owner.changed_access.lock().unwrap() = trace.changed_access.get().map(|access| {
+                Box::new(super::super::ChangedAccess {
+                    target,
+                    cwd,
+                    inherited,
+                    access: access.clone(),
+                })
+            });
+        }
         let cancelled =
             cancelled || owner.reservation.load(std::sync::atomic::Ordering::Acquire) == 5;
         if stop.has_changed().unwrap_or(true)
@@ -92,13 +107,15 @@ impl Core {
         destination: Option<String>,
         launch_cwd: Option<String>,
         intent: Intent,
+        inherited: std::collections::BTreeMap<String, String>,
     ) -> Result<ThreadSummary> {
         if cancelled {
             Err(AgentError::new(ErrorCode::Busy, "Takeover cancelled"))
         } else if let Some(id) = destination.as_deref() {
-            self.resume_target(id, &intent).await
+            self.resume_target(id, &intent, &inherited).await
         } else {
             let mut options = intent.target.inference;
+            options.extend(inherited);
             options.insert(intent.target.option_id, intent.target.model);
             self.start_with_delivery(
                 ThreadStartParams {

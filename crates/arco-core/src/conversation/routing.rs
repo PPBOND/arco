@@ -192,6 +192,17 @@ impl Core {
         let source = &state.source;
         let route = &mut state.route;
         if native {
+            // Some providers reset mode or approvals when the model changes.
+            route.inherited = source
+                .options
+                .iter()
+                .filter(|o| {
+                    arco_agent_api::is_access_option(o)
+                        && !o.current_value.is_empty()
+                        && o.choices.iter().any(|c| c.value == o.current_value)
+                })
+                .map(|o| (o.id.clone(), o.current_value.clone()))
+                .collect();
             return Ok((
                 occupancy(source),
                 target_capacity(source, &intent.target.model),
@@ -206,12 +217,7 @@ impl Core {
             return Err(busy());
         }
         if source.thread.agent_id != intent.target.agent_id {
-            let dest_access = access(&dest.options);
-            if dest_access.is_empty() {
-                permissions.push("Target permissions unknown".into());
-            }
-            permissions.extend(dest_access.iter().map(|v| format!("Target · {v}")));
-            route.reviewed_access = dest_access;
+            route.review_permissions(source, &intent.target, &dest.options, permissions, false);
         }
         let used = occupancy(&dest);
         let capacity = target_capacity(&dest, &intent.target.model);
@@ -251,15 +257,25 @@ impl Core {
             prepare: Some(false),
         };
         let catalog = self.cached_catalogue(&params);
-        route.reviewed_access = access(&catalog.options);
-        permissions.extend(
-            route
-                .reviewed_access
-                .iter()
-                .map(|v| format!("Target default · {v}")),
-        );
-        if route.reviewed_access.is_empty() {
-            permissions.push("Target does not report permission controls".into())
+        let start = permissions.len();
+        route.review_permissions(source, &intent.target, &catalog.options, permissions, true);
+        if let Some(owner) = self.sessions.get(&intent.thread_id)
+            && let Some(observed) = owner.changed_access.lock().unwrap().as_ref()
+            && observed.target == intent.target
+            && observed.cwd == source.thread.cwd
+            && observed.inherited == route.inherited
+        {
+            permissions.truncate(start);
+            route.reviewed_access.clone_from(&observed.access);
+            permissions.extend(
+                observed
+                    .access
+                    .iter()
+                    .map(|v| format!("Target updated · {v}")),
+            );
+            if observed.access.is_empty() {
+                permissions.push("Target permissions unknown".into());
+            }
         }
     }
 

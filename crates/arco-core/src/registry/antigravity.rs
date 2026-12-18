@@ -150,6 +150,15 @@ fn merge_acp_record(record: &mut SessionRecord, native_activity: Option<i64>, ac
 
 #[async_trait]
 impl Agent for Antigravity {
+    fn validate_takeover(
+        &self,
+        content: &[arco_proto::ContentBlock],
+        cwd: &Path,
+        images: bool,
+    ) -> Result<()> {
+        self.acp.validate_takeover(content, cwd, images)
+    }
+
     fn id(&self) -> &str {
         self.acp.id()
     }
@@ -267,6 +276,41 @@ impl Agent for Antigravity {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn antigravity_validates_takeover_with_acp_before_starting_a_session() {
+        use arco_proto::ContentBlock;
+        let home = tempfile::tempdir().unwrap();
+        let spec = arco_agent_acp::SpawnSpec::new(home.path().join("missing-agy.exe"));
+        let agent = Antigravity::new(
+            AcpAgent::new("antigravity", "Antigravity", spec),
+            home.path().to_owned(),
+        );
+        let mut blocks = vec![
+            ContentBlock::Text {
+                text: format!(
+                    "{}[\"Codex\",\"User\",\"Context\"]\n\n",
+                    arco_proto::conversation::HANDOFF_HEADER
+                ),
+            },
+            ContentBlock::Text {
+                text: "Continue".into(),
+            },
+        ];
+        agent
+            .validate_takeover(&blocks, home.path(), false)
+            .unwrap();
+        blocks.push(ContentBlock::Image {
+            mime_type: "image/png".into(),
+            data: Some("AQID".into()),
+            uri: None,
+        });
+        let error = agent
+            .validate_takeover(&blocks, home.path(), false)
+            .unwrap_err();
+        assert_eq!(error.message, "ACP agent does not accept images");
+        agent.validate_takeover(&blocks, home.path(), true).unwrap();
+    }
 
     #[test]
     fn only_cli_records_inherit_protocol_resumability() {

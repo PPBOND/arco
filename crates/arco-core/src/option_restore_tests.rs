@@ -4,6 +4,8 @@ use arco_agent_api::{Agent, AgentOptions, EventSink, SessionPage, WireLog, async
 
 #[derive(Default)]
 struct OptionSession {
+    access: Vec<ConfigOption>,
+    sent: Mutex<Option<Vec<Vec<ContentBlock>>>>,
     selected: Mutex<BTreeMap<String, String>>,
     calls: Mutex<Vec<(String, String)>>,
     sink: Mutex<Option<EventSink>>,
@@ -54,6 +56,12 @@ impl OptionSession {
                 })
                 .collect(),
         })
+        .chain(self.access.iter().cloned().map(|mut option| {
+            if let Some(value) = selected.get(&option.id) {
+                option.current_value.clone_from(value);
+            }
+            option
+        }))
         .collect()
     }
 }
@@ -66,8 +74,14 @@ impl Session for OptionSession {
     fn current_options(&self) -> Option<Vec<ConfigOption>> {
         Some(self.options())
     }
-    async fn send(&self, _: Vec<ContentBlock>) -> Result<()> {
-        panic!("restoring options must not send a prompt")
+    async fn send(&self, content: Vec<ContentBlock>) -> Result<()> {
+        self.sent
+            .lock()
+            .unwrap()
+            .as_mut()
+            .expect("unexpected prompt")
+            .push(content);
+        Ok(())
     }
     async fn interrupt(&self) -> Result<()> {
         unreachable!()
@@ -79,6 +93,12 @@ impl Session for OptionSession {
             "unsupported choice reached native session"
         );
         self.calls.lock().unwrap().push((id.into(), value.into()));
+        if id == "model" && value == "standard-model" && !self.access.is_empty() {
+            self.selected
+                .lock()
+                .unwrap()
+                .insert("mode".into(), "default".into());
+        }
         self.selected
             .lock()
             .unwrap()
@@ -96,12 +116,17 @@ impl Session for OptionSession {
     }
 }
 
-struct OptionAgent(Arc<OptionSession>);
+struct OptionAgent(Arc<OptionSession>, &'static str);
 
 #[async_trait]
 impl Agent for OptionAgent {
+    fn validate_takeover(&self, content: &[ContentBlock], _: &Path, _: bool) -> Result<()> {
+        assert!(matches!(content, [ContentBlock::Text { .. }]));
+        Ok(())
+    }
+
     fn id(&self) -> &str {
-        "option-fixture"
+        self.1
     }
     async fn info(&self) -> AgentInfo {
         let mut info = crate::registry::disabled_info(self.id());
@@ -127,8 +152,15 @@ impl Agent for OptionAgent {
     async fn read(&self, _: &str, _: Option<&Path>) -> Result<Transcript> {
         Ok(Transcript::default())
     }
-    async fn start(&self, _: StartRequest, _: EventSink) -> Result<Arc<dyn Session>> {
-        unreachable!()
+    async fn start(&self, req: StartRequest, sink: EventSink) -> Result<Arc<dyn Session>> {
+        arco_agent_api::preparing_prompt();
+        *self.0.selected.lock().unwrap() = req.options;
+        arco_agent_api::verify_reviewed_access(self.0.as_ref())?;
+        arco_agent_api::claim_prompt(self.0.as_ref())?;
+        arco_agent_api::writing_prompt(None);
+        self.0.send(req.content).await?;
+        *self.0.sink.lock().unwrap() = Some(sink);
+        Ok(self.0.clone())
     }
     async fn attach(
         &self,
@@ -147,12 +179,225 @@ impl Agent for OptionAgent {
 }
 
 #[tokio::test]
+async fn takeover_inherits_access_and_requires_fresh_consent_on_live_drift() {
+    let option = |id: &str, current: &str, choices: &[&str]| -> ConfigOption {
+        serde_json::from_value(serde_json::json!({
+            "id":id, "name":id, "category":"mode", "currentValue":current,
+            "choices":choices.iter().map(|v| serde_json::json!({"value":v,"name":v})).collect::<Vec<_>>()
+        })).unwrap()
+    };
+    for drift in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let home = Home::open(root.path().join(".arco"), root.path().into()).unwrap();
+        let mut access = vec![
+            option("mode", "default", &["default", "plan"]),
+            option("permissions", ":read-only", &[":read-only", ":workspace"]),
+            option("approvalPolicy", "on-request", &["on-request", "never"]),
+        ];
+        if drift {
+            access.push(option("access", "restricted", &["restricted"]));
+        }
+        let session = Arc::new(OptionSession {
+            access,
+            sent: Mutex::new(Some(vec![])),
+            ..Default::default()
+        });
+        let agent = Arc::new(OptionAgent(session.clone(), "codex"));
+        let core = Core::new(home, Registry::new([agent as Arc<dyn Agent>]).unwrap());
+        let cwd = root.path().to_string_lossy().into_owned();
+        let mut summary = new_summary("antigravity", "source", "Fixture".into(), Some(cwd.clone()));
+        summary.live = true;
+        let mut source = Timeline::new(summary);
+        source.set_options(&[option("mode", "turbo", &["default", "turbo"])]);
+        core.sessions.insert(Arc::new(Thread::new(&core, source)));
+        core.agents(false).await;
+        let mut options = session.options();
+        options.retain(|o| o.id != "access");
+        core.remember_initial_options(
+            "codex",
+            root.path(),
+            AgentOptions {
+                options,
+                commands: vec![],
+            },
+        )
+        .await
+        .unwrap();
+        let target = core
+            .targets(&cwd)
+            .into_iter()
+            .find(|r| r.target.model == "standard-model")
+            .unwrap()
+            .target;
+        let mut intent: arco_proto::conversation::Intent =
+            serde_json::from_value(serde_json::json!({
+                "threadId":"antigravity:source","target":target,"clientMessageId":"first",
+                "content":[{"type":"text","text":"  Continue.  "}],"allowAccessChange":true
+            }))
+            .unwrap();
+        let preview = core.preview(intent.clone()).await.unwrap();
+        assert!(
+            preview
+                .access
+                .contains(&"Target inherited · approvalPolicy=never (elevated)".into())
+        );
+        intent.approval = Some(preview.digest);
+        if drift {
+            let error = core.takeover(intent.clone()).await.unwrap_err();
+            assert_eq!(error.message, arco_agent_api::TARGET_ACCESS_CHANGED);
+            assert!(session.sent.lock().unwrap().as_ref().unwrap().is_empty());
+            intent.client_message_id = "second".into();
+            let old = intent.approval.take();
+            let refreshed = core.preview(intent.clone()).await.unwrap();
+            assert!(
+                refreshed
+                    .access
+                    .contains(&"Target updated · access=restricted".into())
+            );
+            intent.approval = old;
+            assert!(core.takeover(intent.clone()).await.is_err());
+            intent.approval = Some(refreshed.digest);
+        }
+        core.takeover(intent.clone()).await.unwrap();
+        core.takeover(intent.clone()).await.unwrap();
+        assert_eq!(
+            session.sent.lock().unwrap().as_ref().unwrap(),
+            &[intent.content]
+        );
+        let applied = session.selected.lock().unwrap().clone();
+        assert_eq!(applied["permissions"], ":workspace");
+        assert_eq!(applied["approvalPolicy"], "never");
+        session.detach().await;
+    }
+}
+
+#[tokio::test]
+async fn dormant_direct_send_uses_the_model_shown_after_detection() {
+    exercise_dormant_send(None).await;
+}
+
+#[tokio::test]
+async fn dormant_takeover_accepts_the_displayed_model_and_an_explicit_switch() {
+    for model in ["fast-model", "standard-model"] {
+        exercise_dormant_send(Some(model)).await;
+    }
+}
+
+async fn exercise_dormant_send(selection: Option<&str>) {
+    let root = tempfile::tempdir().unwrap();
+    let home = Home::open(root.path().join(".arco"), root.path().into()).unwrap();
+    let session = Arc::new(OptionSession {
+        access: vec![
+            serde_json::from_value(serde_json::json!({
+                "id":"mode","name":"Mode","category":"mode","currentValue":"plan",
+                "choices":[{"value":"default","name":"Default"},{"value":"plan","name":"Plan"}]
+            }))
+            .unwrap(),
+        ],
+        ..Default::default()
+    });
+    *session.sent.lock().unwrap() = Some(Vec::new());
+    let agent = Arc::new(OptionAgent(session.clone(), "option-fixture"));
+    let core = Core::new(home, Registry::new([agent as Arc<dyn Agent>]).unwrap());
+    let agent_id = "option-fixture";
+    let cwd = root.path().to_string_lossy().into_owned();
+    let summary = new_summary(agent_id, "thread", "Fixture".into(), Some(cwd.clone()));
+    let id = summary.id.clone();
+    // The startup history reader can create this thread before detection finishes.
+    let thread = core
+        .sessions
+        .insert(Arc::new(Thread::new(&core, Timeline::new(summary))));
+    core.agents(false).await;
+    core.remember_initial_options(
+        agent_id,
+        root.path(),
+        AgentOptions {
+            options: session.options(),
+            commands: vec![],
+        },
+    )
+    .await
+    .unwrap();
+    let mut saved = session.options();
+    saved[0].current_value = "fast-model".into();
+    core.store
+        .set_thread_options(&id, core.detected_options_version(agent_id), &saved)
+        .unwrap();
+    core.home
+        .change_state(|state| {
+            state
+                .threads
+                .entry(id.clone())
+                .or_default()
+                .options
+                .insert("model".into(), "fast-model".into());
+        })
+        .unwrap();
+    core.set_policy(arco_proto::conversation::Policy {
+        thread_id: id.clone(),
+        limit: Some(1000000),
+        warning: None,
+        reset: false,
+    })
+    .await
+    .unwrap();
+    core.remember_explicit_settings(id.clone(), agent_id.into(), &saved)
+        .await
+        .unwrap();
+    let displayed = core.open_thread(&id, Some(1)).await.unwrap();
+    assert_eq!(displayed.options[0].current_value, "fast-model");
+    assert!(!thread.is_live());
+    let body = vec![ContentBlock::Text {
+        text: "  Continue exactly.  ".into(),
+    }];
+    if let Some(model) = selection {
+        let row = core
+            .targets(&cwd)
+            .into_iter()
+            .find(|row| row.target.model == model)
+            .unwrap();
+        let mut intent: arco_proto::conversation::Intent =
+            serde_json::from_value(serde_json::json!({
+                "threadId":id,"target":row.target,"clientMessageId":"preview","content":body
+            }))
+            .unwrap();
+        let preview = core.preview(intent.clone()).await.unwrap();
+        intent.client_message_id = "send".into();
+        intent.approval = Some(preview.digest);
+        intent.handoff = Some(preview.text);
+        core.takeover(intent.clone()).await.unwrap();
+        core.takeover(intent).await.unwrap();
+    } else {
+        let key = Some(("local".into(), "receipt".into()));
+        assert!(
+            thread
+                .send_inner(body.clone(), None, key.clone(), false)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !thread
+                .send_inner(body.clone(), None, key, false)
+                .await
+                .unwrap()
+        );
+    }
+    assert_eq!(
+        session.options()[0].current_value,
+        selection.unwrap_or("fast-model")
+    );
+    assert_eq!(session.sent.lock().unwrap().as_ref().unwrap(), &[body]);
+    assert_eq!(session.options()[2].current_value, "plan");
+    session.detach().await;
+}
+
+#[tokio::test]
 async fn resume_validates_each_saved_tier_after_the_model_and_keeps_unsupported_values() {
     for change_model in [false, true] {
         let root = tempfile::tempdir().unwrap();
         let home = Home::open(root.path().join(".arco"), root.path().into()).unwrap();
         let session = Arc::new(OptionSession::default());
-        let agent = Arc::new(OptionAgent(session.clone()));
+        let agent = Arc::new(OptionAgent(session.clone(), "option-fixture"));
         let core = Core::new(home, Registry::new([agent as Arc<dyn Agent>]).unwrap());
         core.agents(false).await;
         let summary = new_summary("option-fixture", "thread", "Fixture".into(), None);

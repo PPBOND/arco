@@ -37,6 +37,7 @@ struct DispatchPlan {
     destination: Option<String>,
     expected: WriteTarget,
     reviewed: Vec<String>,
+    inherited: std::collections::BTreeMap<String, String>,
     launch_cwd: Option<String>,
     writer_wait: u128,
     admission: u128,
@@ -152,6 +153,12 @@ impl Core {
             ..
         } = transfer;
         ensure_idle(current)?;
+        if access(&current.options) != access(&transfer.source.options) {
+            return Err(AgentError::new(
+                ErrorCode::Busy,
+                "Review refreshed context before sending",
+            ));
+        }
         if current.thread.cwd != source.thread.cwd
             || !self.valid_target(
                 current.thread.cwd.as_deref().unwrap_or_default(),
@@ -200,11 +207,13 @@ impl Core {
             .into_iter()
             .map(|v| format!("Source · {v}"))
             .collect::<Vec<_>>();
-        let target = access(&dest.options);
-        if target.is_empty() {
-            expected.push("Target permissions unknown".into());
-        }
-        expected.extend(target.into_iter().map(|v| format!("Target · {v}")));
+        Route::default().review_permissions(
+            current,
+            &intent.target,
+            &dest.options,
+            &mut expected,
+            false,
+        );
         let (window, used) = target_capacity(dest, &intent.target.model);
         let capacity_now =
             handoff_capacity(preview.available, window, used, blocks(&intent.content)).0;

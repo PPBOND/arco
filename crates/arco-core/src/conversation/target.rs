@@ -8,9 +8,10 @@ impl Core {
         self: &Arc<Self>,
         id: &str,
         p: &Intent,
+        inherited: &std::collections::BTreeMap<String, String>,
     ) -> Result<ThreadSummary> {
         let thread = self.thread(id).await?;
-        let snapshot = thread.snapshot(Some(1));
+        let snapshot = self.with_current_options(thread.snapshot(Some(1))).await?;
         ensure_idle(&snapshot)?;
         let option = snapshot
             .options
@@ -47,12 +48,17 @@ impl Core {
         } else {
             snapshot.options.clone()
         };
-        // Revalidate against the destination after switching models. Never accept access options.
-        for (key, value) in &p.target.inference {
+        // Only the core can supply access changes. Picker input remains inference-only.
+        for (key, value) in p.target.inference.iter().chain(inherited) {
+            let allowed = |o: &arco_proto::ConfigOption| {
+                if inherited.contains_key(key) {
+                    arco_agent_api::is_access_option(o)
+                } else {
+                    super::membership::inference_option(o)
+                }
+            };
             let Some(current) = options.iter().find(|o| {
-                &o.id == key
-                    && super::membership::inference_option(o)
-                    && o.choices.iter().any(|c| &c.value == value)
+                &o.id == key && allowed(o) && o.choices.iter().any(|c| &c.value == value)
             }) else {
                 self.restore_target_options(&thread, id, &restore).await?;
                 return Err(bad_request("Model setting no longer available"));
@@ -63,7 +69,7 @@ impl Core {
             let previous = snapshot
                 .options
                 .iter()
-                .find(|o| &o.id == key && super::membership::inference_option(o))
+                .find(|o| &o.id == key && allowed(o))
                 .cloned();
             let prior = previous.is_some();
             let previous = previous.unwrap_or_else(|| current.clone());
@@ -93,11 +99,16 @@ impl Core {
         if !options
             .iter()
             .any(|o| o.id == option.id && o.current_value == p.target.model)
-            || !p.target.inference.iter().all(|(key, value)| {
-                options
-                    .iter()
-                    .any(|o| &o.id == key && &o.current_value == value)
-            })
+            || !p
+                .target
+                .inference
+                .iter()
+                .chain(inherited)
+                .all(|(key, value)| {
+                    options
+                        .iter()
+                        .any(|o| &o.id == key && &o.current_value == value)
+                })
         {
             self.restore_target_options(&thread, id, &restore).await?;
             return Err(busy());
