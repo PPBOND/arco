@@ -191,6 +191,7 @@ struct Conversation {
     catalog_pending: bool,
     selected: String,
     restoring_thread: bool,
+    foreground_launch: bool,
     launch_began: Option<std::time::Instant>,
     generation: u64,
     opening: bool,
@@ -345,7 +346,9 @@ pub fn run() -> anyhow::Result<()> {
         std::thread::spawn(|| {
             assets::product();
         });
-        let (options, app) = (shell::options(), Conversation::default());
+        let (options, mut app) = (shell::options(), Conversation::default());
+        // CPUI builds the first frame before Windows reports the window as visible.
+        app.foreground_launch = true;
         startup_trace::process_mark("event-loop-handoff");
         let result = cpui::run(options, app);
         drop(Backend::take_early());

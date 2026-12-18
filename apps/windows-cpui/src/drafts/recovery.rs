@@ -225,15 +225,15 @@ impl Conversation {
         }
     }
 
-    // The local window waits for visibility. A previously opened computer
-    // has its own draft directory and may restore before its tab is shown.
+    // A tray launch waits for visibility. A foreground launch can read history
+    // while the first frame is prepared without marking the thread as read.
     fn can_restore_thread(&self) -> bool {
         #[cfg(windows)]
         let paired = self.guest.is_some();
         #[cfg(not(windows))]
         let paired = false;
         self.generation == 0
-            && (self.product.host.visible || paired)
+            && (self.foreground_launch || self.product.host.visible || paired)
             && self.product.ready
             && self.product.connected
             && !self.shutting_down()
@@ -381,6 +381,7 @@ impl Conversation {
         self.product.composer.drafts.loaded = true;
         // The catalogue request waits for drafts; send it now instead of on the next event.
         if self.product.catalogue.again {
+            self.restore_last_thread();
             self.refresh();
         }
     }

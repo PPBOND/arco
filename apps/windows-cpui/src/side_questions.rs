@@ -56,6 +56,7 @@ enum Row {
 struct Panel {
     chat: u64,
     thread: String,
+    previewing: bool,
     requested: bool,
     ended: bool,
     entries: Vec<Entry>,
@@ -75,6 +76,7 @@ impl Panel {
         Self {
             chat,
             thread,
+            previewing: false,
             requested: false,
             ended: false,
             entries,
@@ -217,7 +219,24 @@ impl Conversation {
     }
 
     pub(crate) fn side_open(&self) -> bool {
-        self.product.side_questions.panel.is_some()
+        let Some(panel) = &self.product.side_questions.panel else {
+            return false;
+        };
+        if panel.previewing {
+            #[cfg(windows)]
+            if self.browser_expanded() {
+                return false;
+            }
+            return !self.workspace.open;
+        }
+        true
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn pause_side_for_browser(&mut self) {
+        if let Some(panel) = &mut self.product.side_questions.panel {
+            panel.previewing = true;
+        }
     }
 
     pub(crate) fn open_side_chat(&mut self) {
@@ -228,10 +247,11 @@ impl Conversation {
         let side = &mut self.product.side_questions;
         if let Some(panel) = &mut side.panel {
             panel.focus = true;
-            return;
+            panel.previewing = false;
+        } else {
+            let panel = side.restore_panel(&self.selected);
+            side.panel = Some(Box::new(panel));
         }
-        let panel = side.restore_panel(&self.selected);
-        side.panel = Some(Box::new(panel));
         self.pause_workspace_for_side();
     }
 

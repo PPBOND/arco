@@ -23,6 +23,10 @@ impl Conversation {
     }
 
     pub(crate) fn side_ui(&mut self, ui: &mut Ui<'_>, wide: bool) {
+        // The main pane can open a preview earlier in this same frame.
+        if !self.side_open() {
+            return;
+        }
         let support = self.side_agent_kind();
         let fixed_available = support == Ok(AgentKind::Codex);
         let supported = support.is_ok();
@@ -32,6 +36,7 @@ impl Conversation {
         let Some(mut panel) = self.product.side_questions.panel.take() else {
             return;
         };
+        panel.previewing = false;
         let labels = words(&self.product.prefs);
         ui.global_key(("side-chat", panel.chat), |ui| {
             ui.column().fill().gap(0).overflow_hidden().children(|ui| {
@@ -208,6 +213,7 @@ impl Conversation {
         if actions.mode {
             panel.following = !panel.following;
         }
+        let current = panel.thread == self.selected;
         let question = actions.ask.then(|| panel.draft.trim().to_owned());
         self.product.side_questions.panel = Some(panel);
         if actions.close {
@@ -231,11 +237,23 @@ impl Conversation {
         } else if let Some(answer) = actions.quote {
             self.history_action(crate::history_actions::Action::Quote(answer));
         } else if let Some(link) = actions.link
+            && current
             && !self.web_link(ui, &link)
-            && reqwest::Url::parse(&link)
-                .is_ok_and(|url| matches!(url.scheme(), "http" | "https" | "mailto"))
         {
-            self.open_link_at(&link, String::new());
+            if crate::document::file_link(&link).is_some() {
+                // The file and browser panes share this slot. Keep the live fork while reading.
+                let mut panel = self.product.side_questions.panel.take().unwrap();
+                panel.previewing = true;
+                self.open_link(&link);
+                #[cfg(windows)]
+                if self.workspace.open {
+                    self.collapse_browser();
+                }
+                self.product.side_questions.panel = Some(panel);
+                ui.request_repaint();
+            } else {
+                self.open_link(&link);
+            }
         }
     }
 }

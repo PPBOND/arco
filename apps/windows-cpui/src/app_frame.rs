@@ -32,6 +32,7 @@ impl Conversation {
         let visible = app.is_window_visible(cpui::Window::MAIN)
             && !app.is_window_minimized(cpui::Window::MAIN);
         if self.product.host.visible != visible {
+            self.foreground_launch = false;
             if !visible {
                 self.product.authentication.focused = false;
                 self.inline_images.hidden();
@@ -228,6 +229,9 @@ impl App for Conversation {
         self.expire_sessions();
         self.poll_history(app.waker());
         self.poll_drafts(app.waker());
+        if self.awaiting_last_thread() {
+            self.restore_last_thread();
+        }
         #[cfg(windows)]
         self.poll_ssh();
         #[cfg(windows)]

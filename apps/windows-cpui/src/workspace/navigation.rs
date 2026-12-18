@@ -142,7 +142,9 @@ impl Conversation {
     }
     pub(crate) fn show_workspace_at(&mut self, tab: &str, cwd: String) {
         self.panel_picker = false;
-        self.close_side_chat();
+        if self.side_open() {
+            self.close_side_chat();
+        }
         self.close_child();
         let revision = self.workspace.revision + 1;
         let detail_revision = self.workspace.detail_revision + 1;

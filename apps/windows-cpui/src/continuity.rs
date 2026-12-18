@@ -147,6 +147,23 @@ impl Past {
 }
 
 impl Conversation {
+    pub(crate) fn title_owner<'a>(
+        &'a self,
+        thread: &'a arco_proto::ThreadSummary,
+    ) -> &'a arco_proto::ThreadSummary {
+        let root = self.product.continuity.logical.root(&thread.id);
+        if root == thread.id {
+            return thread;
+        }
+        self.product
+            .catalogue
+            .ids
+            .get(root)
+            .and_then(|&index| self.catalog.get(index))
+            .filter(|row| row.id == root)
+            .unwrap_or(thread)
+    }
+
     pub(crate) fn request_bindings(&mut self, ids: Vec<String>) {
         for chunk in ids.chunks(500) {
             self.rpc(
@@ -179,6 +196,30 @@ impl Conversation {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selected_member_keeps_the_root_title_without_changing_the_active_session() {
+        let mut app = crate::render_tests::conversation_fixture();
+        let mut root = app.product.thread.clone().unwrap();
+        root.id = "codex:original".into();
+        root.title = "Original topic".into();
+        app.product.continuity.logical.apply(Binding {
+            root: root.id.clone(),
+            active: app.selected.clone(),
+            revision: 1,
+            members: vec![root.id.clone(), app.selected.clone()],
+        });
+        assert_eq!(
+            app.title_owner(app.product.thread.as_ref().unwrap()).title,
+            "Parity fixture"
+        );
+        app.upsert(vec![root]);
+        let member = app.product.thread.as_ref().unwrap();
+        let owner = app.title_owner(member);
+        assert_eq!(owner.id, "codex:original");
+        assert_eq!(owner.title, "Original topic");
+        assert_eq!(app.selected, member.id);
+    }
 
     #[test]
     fn paging_one_segment_keeps_a_single_model_heading_and_source_order() {

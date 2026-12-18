@@ -2,11 +2,10 @@ use super::*;
 
 impl Conversation {
     pub(super) fn conversation_header(&mut self, ui: &mut Ui<'_>, width: f32) {
-        let title = self
-            .product
-            .thread
-            .as_ref()
-            .map_or_else(|| "Arco".into(), |t| single_line(&t.title));
+        let title = self.product.thread.as_ref().map_or_else(
+            || "Arco".into(),
+            |t| single_line(&self.title_owner(t).title),
+        );
         let sidebar = if self.product.prefs["sidebarCollapsed"] == true {
             48.
         } else {

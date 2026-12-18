@@ -40,9 +40,7 @@ impl Conversation {
         let already_visible = self.browser_open();
         self.panel_picker = false;
         if url.is_none() && already_visible {
-            if let Some(browser) = &mut self.browser {
-                browser.expanded = false;
-            }
+            self.collapse_browser();
         } else {
             let browser = self.reveal_browser();
             if browser.tabs.is_empty() || url.is_some() {
@@ -52,12 +50,18 @@ impl Conversation {
         ui.request_repaint();
     }
 
+    pub(crate) fn collapse_browser(&mut self) {
+        if let Some(browser) = &mut self.browser {
+            browser.expanded = false;
+        }
+    }
+
     /// Puts the browser in the right pane in place of the other tools, keeping its tabs. The
     /// frame that changed it lays the pane out next, as `sync_browser` asks for one.
     pub(super) fn reveal_browser(&mut self) -> &mut Browser {
         let zh = assets::language(&self.product.prefs).starts_with("zh");
         self.panel_picker = false;
-        self.close_side_chat();
+        self.pause_side_for_browser();
         if self.child.visible() {
             self.close_child();
         }
@@ -70,10 +74,14 @@ impl Conversation {
         browser
     }
 
+    pub(crate) fn browser_expanded(&self) -> bool {
+        self.browser.as_ref().is_some_and(|b| b.expanded)
+    }
+
     pub(crate) fn browser_open(&self) -> bool {
         !self.remote_active()
             && !self.panel_picker
-            && self.browser.as_ref().is_some_and(|b| b.expanded)
+            && self.browser_expanded()
             && self.product.settings_page.is_none()
             && !self.side_open()
             && !self.child.visible()

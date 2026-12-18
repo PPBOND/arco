@@ -191,11 +191,47 @@ fn restart_prepares_a_hidden_paired_computer_but_not_a_hidden_local_window() {
 }
 
 #[test]
+fn foreground_restart_opens_before_the_window_is_shown_even_when_drafts_arrive_late() {
+    use crate::backend::Command as Request;
+    let home = Fixture::new();
+    let (mut app, mut requests) = startup(&home.0);
+    app.product.host.visible = false;
+    app.foreground_launch = true;
+    app.product.composer.drafts.loaded = false;
+    app.initial_preferences(serde_json::json!({"prefs":{}}));
+    assert!(app.selected.is_empty());
+    app.draft_reply(Reply::Loaded(Load {
+        last_thread: "codex:recent".into(),
+        ..Default::default()
+    }));
+    assert_eq!(app.selected, "codex:recent");
+    assert!(!app.product.host.visible);
+    app.product.host.visible = true;
+    app.restore_last_thread();
+    let mut opens = 0;
+    let mut listed = false;
+    while let Ok(command) = requests.try_recv() {
+        match command {
+            Request::Open(_, _) => opens += 1,
+            Request::Catalog(_) => {
+                assert_eq!(opens, 1);
+                listed = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(listed);
+    assert_eq!(opens, 1);
+}
+
+#[test]
 fn restart_uses_embedded_preferences_and_opens_once_before_background_services() {
     use crate::backend::{Command as Request, Update};
     let home = Fixture::new();
     save_last_thread(&home.0, "codex:recent").unwrap();
     let (mut app, mut commands) = startup(&home.0);
+    app.foreground_launch = true;
+    app.product.host.visible = false;
     app.product.ready = false;
     app.product.connected = false;
     let info = arco_proto::rpc::AppInfo {

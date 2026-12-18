@@ -246,7 +246,7 @@ impl Conversation {
                 ui,
                 thread,
                 context,
-                (stable, active),
+                active,
                 (&icon, theme, indent),
                 &mut selected,
             );
@@ -273,7 +273,7 @@ impl Conversation {
         ui: &mut Ui<'_>,
         thread: &'a ThreadSummary,
         context: Option<&str>,
-        (stable, active): (&str, bool),
+        active: bool,
         (icon, theme, indent): (&cpui::Bitmap, cpui::Theme, f32),
         selected: &mut &'a str,
     ) -> (cpui::Response, bool) {
@@ -293,13 +293,7 @@ impl Conversation {
                 let state = model::mark(thread, &self.product.prefs);
                 row.children(|ui| {
                     ui.with_theme(theme, |ui| {
-                        let title = self
-                            .product
-                            .catalogue
-                            .ids
-                            .get(stable)
-                            .and_then(|&i| self.catalog.get(i))
-                            .map_or(&thread.title, |t| &t.title);
+                        let title = &self.title_owner(thread).title;
                         let item = ui
                             .sidebar_item(selected, thread.id.as_str(), title)
                             .icon(icon);
@@ -330,8 +324,12 @@ impl Conversation {
     fn thread_context(&mut self, ui: &mut Ui<'_>, thread: &ThreadSummary) {
         use assets::context_action as item;
         let available = !self.sidebar_pending("threadId", &thread.id);
-        if item(ui, "pencil", assets::t("thread.rename"), available, false) {
-            self.begin_rename(ui, "thread", &thread.id, &thread.title);
+        let owner = self.title_owner(thread);
+        let rename =
+            available && (owner.id == thread.id || !self.sidebar_pending("threadId", &owner.id));
+        if item(ui, "pencil", assets::t("thread.rename"), rename, false) {
+            let (id, title) = (owner.id.clone(), owner.title.clone());
+            self.begin_rename(ui, "thread", &id, &title);
         }
         if item(
             ui,

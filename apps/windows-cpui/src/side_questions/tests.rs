@@ -443,6 +443,131 @@ fn assert_side_layout(driver: &Driver<Fixture>, width: f32, label: &str, dark: b
 }
 
 #[test]
+fn answer_links_use_the_thread_directory_and_keep_the_live_side_chat() {
+    let (mut app, mut wire) = fixture("zh", false);
+    app.0.product.cwd = "C:/unrelated".into();
+    #[cfg(windows)]
+    app.0.open_link("index.html");
+    app.0.open_side_chat();
+    assert!(app.0.ask_side("Show results", None));
+    let (id, first) = question(&mut wire);
+    app.0.receive_reply(id, json!({"answer":
+        "[完整性能对照表](reports/full%20table.html#summary)\n\n[仍落后于 RocksDB 的项目清单](notes/items.md#L12)"
+    }));
+    app.0.product.side_questions.panel.as_mut().unwrap().draft = "下一条问题".into();
+    let mut d = Driver::with_size(app, 1440., 860.);
+    for _ in 0..4 {
+        d.frame();
+    }
+    crate::render_tests::save(&d.r, "side-local-links");
+    d.click(Role::Link, "仍落后于 RocksDB 的项目清单");
+    assert!(!d.app.0.side_open());
+    assert!(d.app.0.workspace.open);
+    assert_eq!(d.app.0.workspace.cwd, "C:/fixture/workspace");
+    assert_eq!(d.app.0.workspace.path, "notes/items.md");
+    assert_eq!(d.app.0.workspace.note_jump, Some(("source".into(), 12)));
+    for _ in 0..3 {
+        d.frame();
+    }
+    d.click(Role::Button, assets::t("common.close"));
+    for _ in 0..4 {
+        d.frame();
+    }
+    assert!(d.app.0.side_open());
+    #[cfg(windows)]
+    {
+        d.click(Role::Link, "完整性能对照表");
+        assert!(d.app.0.browser_open());
+        assert!(!d.app.0.side_open());
+        d.frame();
+        d.click(Role::Button, "收起浏览器");
+        assert!(d.app.0.side_open());
+    }
+    let panel = d.app.0.product.side_questions.panel.as_ref().unwrap();
+    assert_eq!(panel.draft, "下一条问题");
+    assert!(panel.requested && !panel.entries[0].archived);
+    assert!(
+        !rpcs(&mut wire)
+            .iter()
+            .any(|(_, m, _)| *m == "threads.closeSideChat")
+    );
+    assert!(d.app.0.ask_side("Follow up", None));
+    let (_, next) = question(&mut wire);
+    assert_eq!(next["chatId"], first["chatId"]);
+    assert_eq!(next["requireExisting"], true);
+}
+
+#[cfg(windows)]
+#[test]
+fn main_html_link_wins_over_the_side_pane_in_the_same_frame() {
+    let (mut app, mut wire) = fixture("en", false);
+    app.0.timeline.set(arco_proto::Item {
+        id: "main-report".into(),
+        ordinal: 4,
+        ts: None,
+        turn_id: None,
+        kind: arco_proto::ItemKind::AgentMessage {
+            text: "[Main report](reports/index.html)".into(),
+            streaming: false,
+        },
+    });
+    app.0.open_side_chat();
+    let mut d = Driver::with_size(app, 1440., 900.);
+    for _ in 0..4 {
+        d.frame();
+    }
+    d.click(Role::Link, "Main report");
+    d.frame();
+    assert!(d.app.0.browser_open() && !d.app.0.side_open());
+    d.click(Role::Button, "Hide browser");
+    assert!(d.app.0.side_open());
+    assert!(
+        !rpcs(&mut wire)
+            .iter()
+            .any(|(_, m, _)| *m == "threads.closeSideChat")
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn internal_browser_keeps_a_pending_side_reply_and_draft() {
+    let (mut app, mut wire) = fixture("en", false);
+    app.0.open_side_chat();
+    assert!(app.0.ask_side("First", None));
+    let (id, first) = question(&mut wire);
+    app.0.receive_reply(
+        id,
+        json!({"answer":"[Preview](http://localhost:4321/report)"}),
+    );
+    assert!(app.0.ask_side("Second", None));
+    let (pending, _) = question(&mut wire);
+    app.0.product.side_questions.panel.as_mut().unwrap().draft = "Unsent".into();
+    let mut d = Driver::with_size(app, 1440., 860.);
+    for _ in 0..4 {
+        d.frame();
+    }
+    d.click(Role::Link, "Preview");
+    assert!(d.app.0.browser_open() && !d.app.0.side_open());
+    d.app
+        .0
+        .receive_reply(pending, json!({"answer":"Second answer"}));
+    d.app.0.close_browser();
+    assert!(d.app.0.side_open());
+    let panel = d.app.0.product.side_questions.panel.as_ref().unwrap();
+    assert_eq!(panel.draft, "Unsent");
+    assert!(matches!(&panel.entries[1].state, Answer::Text(text) if text == "Second answer"));
+    assert!(
+        !rpcs(&mut wire)
+            .iter()
+            .any(|(_, m, _)| *m == "threads.closeSideChat")
+    );
+    assert!(d.app.0.ask_side("Third", None));
+    let (_, next) = question(&mut wire);
+    assert_eq!(next["chatId"], first["chatId"]);
+    assert_eq!(next["requireExisting"], true);
+}
+
+#[test]
 fn side_chat_resizes_and_keeps_only_text_after_close() {
     let (mut app, mut wire) = fixture("en", false);
     app.0.workspace.open = true;
@@ -486,10 +611,12 @@ fn side_chat_resizes_and_keeps_only_text_after_close() {
 }
 
 fn drag_divider(driver: &mut Driver<Fixture>, label: &str) {
+    driver.frame();
     let bar = driver.node(Role::Splitter, label);
     let (x, y) = crate::test_driver::center(&bar);
-    let original = split_width(1184., None);
-    assert!((x - 256. - original).abs() < 10.);
+    let zoom = driver.ctx.zoom();
+    let original = split_width(1440. / zoom - 256., None);
+    assert!((x - 256. - original).abs() < 2., "x={x}, zoom={zoom}");
     driver.ctx.input.pointer = Some((x, y));
     driver.ctx.input.pressed = true;
     driver.ctx.input.down = true;
