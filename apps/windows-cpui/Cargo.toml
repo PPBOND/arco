@@ -1,6 +1,6 @@
 [package]
 name = "arco-windows-cpui"
-version = "1.1.7"
+version = "1.1.8"
 edition = "2024"
 rust-version = "1.100"
 publish = false
@@ -14,6 +14,7 @@ base64 = "0.22"
 cpui = { path = "../../.orchestra/cpui-sdk/crates/cpui", features = ["gif", "jpeg", "webp", "audio-capture"] }
 csscolorparser = "0.7.2"
 futures-util = "0.3"
+html5ever = "0.40.1"
 imbl = "=7.0.2"
 latex-rust = { version = "=3.0.3", features = ["png"] }
 linkify = "0.10"
@@ -37,6 +38,7 @@ rtrb = "0.4.1"
 mermaid-svg = "=0.8.0"
 
 [target.'cfg(windows)'.dependencies]
+libloading = "0.8"
 arco-mobile = { path = "../../crates/arco-mobile" }
 stellar-agent-windows-identity = "=0.2.0-alpha.2"
 qrcodegen = "1.8"

@@ -66,7 +66,7 @@ function Invoke-ArcoUpgradeFixture {
 . (Join-Path $PSScriptRoot '../webview-loader.ps1')
 # Both fixtures use the same verified loader when linked dynamically.
 foreach ($program in @($OldExecutable, $NewExecutable)) {
-    if (Test-ArcoWebViewLoaderImport $program) {
+    if ((Get-ArcoImportedDll $program) -contains 'WebView2Loader.dll') {
         $dll = Resolve-ArcoWebViewLoader $program $WebView2Loader
         Copy-Item -LiteralPath $dll.FullName -Destination (Split-Path -Parent $app) -Force
     }

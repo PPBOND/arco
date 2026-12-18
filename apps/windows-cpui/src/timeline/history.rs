@@ -151,9 +151,9 @@ impl Timeline {
         let tool_summary = if let ItemKind::ToolCall(call) = &item.kind {
             Some(
                 prepared
-                    .as_ref()
-                    .and_then(|p| p.tool_summary)
-                    .unwrap_or_else(|| crate::tool_diff::counts(&call.content)),
+                    .as_mut()
+                    .and_then(|p| p.tool_summary.take())
+                    .unwrap_or_else(|| crate::tool_diff::summarize(&call.content)),
             )
         } else {
             None
@@ -161,7 +161,7 @@ impl Timeline {
         let metadata = crate::work_projection::Metadata::with_requests(
             &item,
             self.inline_requests,
-            tool_summary,
+            tool_summary.as_ref().map(|s| s.total),
         );
         let ordinal = item.ordinal;
         self.index_message(&item);
@@ -212,7 +212,7 @@ impl Timeline {
         &mut self,
         item: Item,
         prepared: Option<Prepared>,
-        tool_summary: Option<(u64, u64)>,
+        tool_summary: Option<crate::tool_diff::Summary>,
         metadata: crate::work_projection::Metadata,
         (start, end): (usize, usize),
     ) {
@@ -314,7 +314,7 @@ impl Timeline {
         &mut self,
         item: Item,
         prepared: Option<Prepared>,
-        tool_summary: Option<(u64, u64)>,
+        tool_summary: Option<crate::tool_diff::Summary>,
         suffix: imbl::Vector<Row>,
     ) {
         let ordinal = item.ordinal;
@@ -390,7 +390,7 @@ impl Timeline {
         id: String,
         ts: Option<i64>,
         mut call: arco_proto::ToolCall,
-        summary: (u64, u64),
+        summary: crate::tool_diff::Summary,
     ) {
         use std::collections::hash_map::Entry;
         self.tool_revision += 1;

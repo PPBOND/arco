@@ -8,7 +8,7 @@ pub(crate) enum Change {
     Delete,
     Hunk,
 }
-fn hunk_lengths(line: &str) -> Option<(u64, u64)> {
+pub(crate) fn hunk_lengths(line: &str) -> Option<(u64, u64)> {
     let mut ranges = line.strip_prefix("@@ ")?.split(' ');
     let old = ranges.next()?.strip_prefix('-')?;
     let new = ranges.next()?.strip_prefix('+')?;
@@ -179,6 +179,25 @@ fn visit_unified<'a>(text: &'a str, mut emit: impl FnMut(Change, &'a str)) {
         }
     }
 }
+#[derive(Default)]
+pub(crate) struct Summary {
+    pub total: (u64, u64),
+    pub parts: Vec<(usize, u64, u64)>,
+}
+
+pub(crate) fn summarize(content: &[ToolContent]) -> Summary {
+    let mut result = Summary::default();
+    for (index, part) in content.iter().enumerate() {
+        if matches!(part, ToolContent::Diff { .. }) {
+            let (add, del) = counts(std::slice::from_ref(part));
+            result.total.0 += add;
+            result.total.1 += del;
+            result.parts.push((index, add, del));
+        }
+    }
+    result
+}
+
 pub(crate) fn counts(content: &[ToolContent]) -> (u64, u64) {
     let (mut additions, mut deletions) = (0, 0);
     for block in content {

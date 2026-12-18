@@ -1,5 +1,70 @@
 use super::*;
 
+#[test]
+fn right_click_copy_matches_keyboard_across_chinese_paragraphs() {
+    use cpui::accesskit::Role;
+    let mut app = loaded(&[item(
+        1,
+        1,
+        ItemKind::AgentMessage {
+            text: "第一段内容从这里开始。\n\n第二段内容到这里结束。".into(),
+            streaming: false,
+        },
+    )]);
+    app.product.prefs["language"] = json!("zh");
+    let mut d = crate::test_driver::Driver::with_size(Page(app), 1000., 720.);
+    for _ in 0..8 {
+        d.frame();
+    }
+    let bounds = |needle: &str| {
+        d.nodes()
+            .into_iter()
+            .find(|(_, n)| n.value().is_some_and(|v| v.contains(needle)))
+            .unwrap()
+            .1
+            .bounds()
+            .unwrap()
+    };
+    let a = bounds("第一段");
+    let b = bounds("第二段");
+    d.ctx.input.pointer = Some((a.x0 as f32 + 1., a.y0 as f32 + 8.));
+    d.ctx.input.pressed = true;
+    d.ctx.input.down = true;
+    d.frame();
+    d.ctx.input.pointer = Some((b.x0 as f32 + 120., b.y0 as f32 + 8.));
+    d.frame();
+    d.ctx.input.down = false;
+    d.ctx.input.released = true;
+    d.frame();
+    d.ctx.input.keys.push(cpui::Key::Copy);
+    let keyboard = d
+        .frame()
+        .clipboard
+        .or(d.frame().clipboard)
+        .expect("keyboard copy");
+    assert!(
+        keyboard.contains("第一段") && keyboard.contains("第二段"),
+        "{keyboard}"
+    );
+    d.ctx.input.pointer = Some((b.x0 as f32 + 36., b.y0 as f32 + 8.));
+    d.ctx.input.secondary = true;
+    for _ in 0..6 {
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        d.frame();
+    }
+    let button = d.node(Role::MenuItem, "拷贝");
+    assert!(!button.is_disabled());
+    crate::render_tests::save(&d.r, "copy-selection");
+    let mut out = d.click_at(crate::test_driver::center(&button));
+    for _ in 0..6 {
+        if out.clipboard.is_some() {
+            break;
+        }
+        out = d.frame();
+    }
+    assert_eq!(out.clipboard.as_deref(), Some(keyboard.as_str()));
+}
+
 /// The frames the optimizations must leave identical: the tail, wheel positions up through the
 /// history and back, the middle of a glide, page steps, a rail jump, the jump back, an opened
 /// conversation and a finished stream. Deterministic: the frame clock is fixed.

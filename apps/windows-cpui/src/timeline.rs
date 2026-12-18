@@ -8,7 +8,7 @@ pub(crate) mod cache;
 pub(crate) struct Prepared {
     blocks: Vec<crate::document::PreparedBlock>,
     stream: Option<Stream>,
-    tool_summary: Option<(u64, u64)>,
+    tool_summary: Option<crate::tool_diff::Summary>,
     user_spans: Vec<(usize, usize, Vec<crate::user_message::Span>)>,
 }
 
@@ -52,7 +52,7 @@ pub(crate) fn prepare_history(item: &Item) -> Prepared {
         Prepared {
             blocks: Vec::new(),
             stream: None,
-            tool_summary: Some(crate::tool_diff::counts(&call.content)),
+            tool_summary: Some(crate::tool_diff::summarize(&call.content)),
             user_spans: Vec::new(),
         }
     } else {

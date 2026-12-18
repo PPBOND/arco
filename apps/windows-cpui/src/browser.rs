@@ -1,5 +1,7 @@
 //! Optional right-hand browser pane. Only a submitted URL creates a platform webview.
 pub(super) mod comments;
+#[cfg(all(target_env = "msvc", target_arch = "x86_64"))]
+mod loader;
 pub(super) mod mcp;
 #[cfg(test)]
 mod test_view;
@@ -596,6 +598,14 @@ impl Tab {
         if let Some(view) = &self.view {
             view.load_url(&url).map_err(|e| e.to_string())?;
         } else {
+            #[cfg(all(target_env = "msvc", target_arch = "x86_64"))]
+            if !loader::available() {
+                return Err(if assets::current_language().starts_with("zh") {
+                    "缺少或无法验证 WebView2Loader.dll，请使用完整安装包或解压完整便携包。"
+                } else {
+                    "WebView2Loader.dll is missing or invalid. Install Arco or extract the entire portable ZIP."
+                }.into());
+            }
             self.runtime_missing = wry::webview_version().is_err();
             if self.runtime_missing {
                 return Err("Microsoft Edge WebView2 Runtime unavailable".into());

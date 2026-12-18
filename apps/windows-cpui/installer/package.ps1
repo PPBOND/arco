@@ -21,13 +21,15 @@ $icon = Join-Path $PSScriptRoot '../../desktop/src-tauri/icons/icon.ico'
 $iconId = (Get-FileHash -LiteralPath $icon -Algorithm SHA256).Hash.Substring(0, 12).ToLowerInvariant()
 $defines = @("/DVERSION=$version", "/DOUTPUT=$installer", "/DPROGRAM=$standalone", "/DICON_ID=$iconId")
 . (Join-Path $PSScriptRoot 'webview-loader.ps1')
-$loader = $null
-if (Test-ArcoWebViewLoaderImport $program.FullName) {
-    $dll = Resolve-ArcoWebViewLoader $program.FullName $WebView2Loader
-    $loader = Join-Path $dir 'WebView2Loader.dll'
-    if ($dll.FullName -ne $loader) { Copy-Item -LiteralPath $dll.FullName -Destination $loader -Force }
-    $defines += "/DWEBVIEW2_LOADER=$loader"
+$imports = @(Get-ArcoImportedDll $program.FullName)
+$unexpected = $imports -match '^(vcruntime|msvcp)14.*\.dll$'
+if ($unexpected) {
+    throw "Unexpected Visual C++ runtime imports: $($unexpected -join ', ')"
 }
+$dll = Resolve-ArcoWebViewLoader $program.FullName $WebView2Loader
+$loader = Join-Path $dir 'WebView2Loader.dll'
+if ($dll.FullName -ne $loader) { Copy-Item -LiteralPath $dll.FullName -Destination $loader -Force }
+$defines += "/DWEBVIEW2_LOADER=$loader"
 Copy-Item -LiteralPath $program.FullName -Destination $standalone -Force
 if ($CertificateThumbprint) {
     if ($CertificateThumbprint -notmatch '^[a-fA-F0-9]{40}$') { throw 'Invalid signing certificate thumbprint.' }
@@ -45,12 +47,9 @@ $defines += "/DSIZE_KIB=$([Math]::Ceiling((Get-Item -LiteralPath $standalone).Le
 & $compiler /NOCONFIG /V3 @defines (Join-Path $PSScriptRoot 'Arco.nsi')
 if ($LASTEXITCODE -or !(Test-Path -LiteralPath $installer -PathType Leaf)) { throw 'NSIS build failed.' }
 if ($CertificateThumbprint) { Invoke-ArcoSignature $installer }
-$artifacts = @($installer, $standalone)
-if ($loader) {
-    $portable = Join-Path $dir "Arco-$version-windows-x64-portable.zip"
-    Compress-Archive -LiteralPath $standalone, $loader -DestinationPath $portable -Force
-    $artifacts += @($loader, $portable)
-}
+$portable = Join-Path $dir "Arco-$version-windows-x64-portable.zip"
+Compress-Archive -LiteralPath $standalone, $loader -DestinationPath $portable -Force
+$artifacts = @($installer, $standalone, $loader, $portable)
 $hashes = foreach ($file in $artifacts) {
     $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $file).Hash.ToLowerInvariant()
     "$hash  $([IO.Path]::GetFileName($file))"

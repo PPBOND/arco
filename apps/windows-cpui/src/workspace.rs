@@ -239,6 +239,9 @@ impl Workspace {
 
     fn begin_detail(&mut self, detail: Detail, path: String, old: Option<String>) {
         self.cache_review();
+        if self.path != path {
+            self.source = false;
+        }
         if matches!(detail, Detail::Commit(_)) && matches!(self.tab.as_str(), "history" | "graph") {
             self.side_hidden = false;
         }

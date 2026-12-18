@@ -21,6 +21,13 @@ mod desktop_state;
 mod quit;
 #[cfg(windows)]
 mod relay;
+#[cfg(all(
+    target_os = "windows",
+    target_arch = "x86_64",
+    target_env = "msvc",
+    not(target_feature = "crt-static")
+))]
+mod ucrt;
 mod web_links;
 mod host_runtime {
     pub use reqwest::Url;
@@ -365,6 +372,7 @@ mod conversation_view;
 mod events;
 mod lifecycle;
 mod navigation;
+mod turn_changes;
 pub(crate) use chrome_controls::single_line;
 use chrome_controls::*;
 mod code_blocks;

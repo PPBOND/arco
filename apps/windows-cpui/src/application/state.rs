@@ -182,6 +182,7 @@ pub(crate) struct WorktreeState {
 
 #[derive(Default)]
 pub(crate) struct Dialogs {
+    pub changes: Option<crate::turn_changes::Dialog>,
     pub confirm: Option<(&'static str, Value, String)>,
     pub confirm_shown: Option<(&'static str, Value, String)>,
     pub fields: HashMap<String, String>,

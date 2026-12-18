@@ -3,6 +3,89 @@ use crate::application::WorkspaceRequest;
 
 #[cfg(windows)]
 #[test]
+fn readme_html_renders_and_refreshes_in_place() {
+    struct Preview(Conversation);
+    impl cpui::App for Preview {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            self.0.source_ui(ui);
+        }
+    }
+    let mut app = Conversation::default();
+    app.workspace.open = true;
+    app.workspace.cwd = "C:/work".into();
+    app.workspace.tab = "files".into();
+    app.workspace.source = true;
+    app.read_file("README.md".into());
+    assert!(!app.workspace.source);
+    let doc = |title: &str| {
+        file(
+            "README.md",
+            FilePreviewContent::Text {
+                text: format!(
+                    "<h1 align=\"center\">{title}</h1>\n\n<p>Review <strong>changes</strong> &amp; <a href=\"docs/help.md\">help</a></p>\n\n<script>alert(1)</script>\n\n## Markdown\n\n`<b>literal</b>`\n\n<picture>\n<img src=\"docs/ui.png\" alt=\"UI\">\n</picture>"
+                ),
+                language: Some("markdown".into()),
+                truncated: false,
+            },
+        )
+    };
+    app.receive_reply(app.product.next, doc("First"));
+    assert_eq!(app.workspace.markdown_ranges[0], (1, 1));
+    assert!(app.workspace.markdown.iter().any(|b| matches!(b.content(),crate::document::Block::InlineImage {path,..} if path=="docs/ui.png")));
+    let mut d = crate::test_driver::Driver::with_size(Preview(app), 640., 520.);
+    let shown = |d: &crate::test_driver::Driver<Preview>| {
+        d.nodes()
+            .into_iter()
+            .filter_map(|(_, n)| n.value().or(n.label()).map(str::to_owned))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let first = shown(&d);
+    assert!(
+        first.contains("First") && first.contains("changes") && first.contains("<b>literal</b>"),
+        "{first}"
+    );
+    assert!(!first.contains("alert(1)") && !first.contains("<h1") && !first.contains("&amp;"));
+    d.node(cpui::accesskit::Role::Link, "help");
+    d.app.0.refresh_open_workspace();
+    let request = d.app.0.product.next;
+    d.app.0.receive_reply(request, doc("Updated"));
+    d.frame();
+    let after = shown(&d);
+    assert!(
+        after.contains("Updated") && !after.contains("First"),
+        "{after}"
+    );
+    crate::render_tests::save(&d.r, "readme-refreshed");
+    d.app.0.refresh_open_workspace();
+    let request = d.app.0.product.next;
+    d.app.0.receive_reply(
+        request,
+        file(
+            "README.md",
+            FilePreviewContent::Text {
+                text: include_str!("../../../../../README.md").to_owned(),
+                language: Some("markdown".into()),
+                truncated: false,
+            },
+        ),
+    );
+    for _ in 0..6 {
+        d.frame();
+    }
+    let readme = shown(&d);
+    assert!(
+        !readme.contains("<p align")
+            && !readme.contains("<img src")
+            && !readme.contains("<table")
+            && !readme.contains("download.svg"),
+        "{readme}"
+    );
+    crate::render_tests::save(&d.r, "readme-project");
+}
+
+#[cfg(windows)]
+#[test]
 fn markdown_drag_opens_one_comment_and_stages_it_in_the_original_draft() {
     use cpui::accesskit::Role;
     struct Page(Conversation);

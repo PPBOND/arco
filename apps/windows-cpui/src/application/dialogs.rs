@@ -7,6 +7,7 @@ impl Conversation {
         #[cfg(windows)]
         self.link_popups(ui);
         self.history_dialog(ui);
+        self.changes_dialog(ui);
         self.reply_dialog(ui);
         self.auth_dialog(ui);
         self.confirm_dialog(ui);

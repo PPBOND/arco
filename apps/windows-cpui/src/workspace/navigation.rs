@@ -27,7 +27,8 @@ impl Conversation {
         {
             return;
         }
-        if !ui.window_focused() || !self.product.connected {
+        // An editor in the foreground may be saving the Markdown we are previewing.
+        if !self.product.connected || (!ui.window_focused() && !self.workspace.markdown_open()) {
             return;
         }
         let root = self.workspace.status["root"]

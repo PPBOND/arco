@@ -45,6 +45,8 @@ struct RowPainter<'a> {
     clicked_link: &'a mut Option<String>,
     message_action: &'a mut Option<history_actions::Action>,
     group_toggle: &'a mut Option<u64>,
+    changes: &'a mut Option<crate::turn_changes::Dialog>,
+    local: bool,
 }
 
 impl Conversation {
@@ -70,6 +72,7 @@ impl Conversation {
             None
         };
         let caps = self.history_caps();
+        let local = self.local_changes_allowed();
         let cwd = thread_directory(&self.product.thread, &self.product.cwd);
         let group = self.selected.as_str();
         let tools = work_log::Tools {
@@ -119,6 +122,8 @@ impl Conversation {
             clicked_link: &mut events.clicked_link,
             message_action: &mut events.message_action,
             group_toggle: &mut events.group_toggle,
+            changes: &mut self.product.dialogs.changes,
+            local,
         };
         let zh = assets::language(&self.product.prefs).starts_with("zh");
         painter.show(ui, viewport, &self.product.continuity.past, zh, outgoing)
@@ -301,6 +306,15 @@ impl RowPainter<'_> {
         let arrived = self.arrivals.opacity(ui, ordinal);
         let padding = timeline_view::row_padding(visible, space);
         let draw = |ui: &mut Ui<'_>| {
+            if matches!(visible, work_projection::Visible::Item { .. })
+                && matches!(
+                    self.view.rows[position].block,
+                    crate::document::Block::TurnEnd
+                )
+            {
+                crate::turn_changes::card(ui, &mut self.view, ordinal, self.changes, self.local);
+                return None;
+            }
             self.view
                 .row_content(ui, index, visible, position, space, self.group_toggle)
         };

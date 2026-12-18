@@ -1,0 +1,77 @@
+diff --git a/crates/cpui/src/ui/text_menu.rs b/crates/cpui/src/ui/text_menu.rs
+index 48720a3..a2fff72 100644
+--- a/crates/cpui/src/ui/text_menu.rs
++++ b/crates/cpui/src/ui/text_menu.rs
+@@ -1,6 +1,7 @@
+ //! The edit menu a right click opens on a text input or selectable text.
+ 
+ use super::Ui;
++use crate::IconName;
+ use crate::context::EditCommand;
+ use crate::id::Id;
+ use crate::input::{Key, Shortcut};
+@@ -47,7 +48,16 @@ impl Ui<'_> {
+         if let Some(menu) = ctx.text_menu.as_mut().filter(|m| !m.editable) {
+             let target = menu.target;
+             let selection = ctx.text_selection.filter(|&(s, _)| s == target);
+-            menu.commands[1] = selection.is_some_and(|(_, c)| c.has_selection());
++            menu.commands[1] = selection.is_some_and(|(_, c)| c.has_selection())
++                || ctx.document_selection.is_some_and(|doc| {
++                    let range = doc.range();
++                    range.start != range.end
++                        && ctx.group_selectables.iter().any(|&(item, _, group, order)| {
++                            item == target
++                                && group == doc.group
++                                && (range.start.order..=range.end.order).contains(&order)
++                        })
++                });
+         }
+         let Some(menu) = ctx.text_menu else {
+             return;
+@@ -66,26 +76,38 @@ impl Ui<'_> {
+         let target = self.respond(menu.target);
+         let l = self.ctx.locale;
+         let items = [
+-            (EditCommand::Cut, l.cut, 'x'),
+-            (EditCommand::Copy, l.copy, 'c'),
+-            (EditCommand::Paste, l.paste, 'v'),
+-            (EditCommand::SelectAll, l.select_all, 'a'),
++            (EditCommand::Cut, l.cut, 'x', IconName::Scissors),
++            (EditCommand::Copy, l.copy, 'c', IconName::Copy),
++            (EditCommand::Paste, l.paste, 'v', IconName::Clipboard),
++            (
++                EditCommand::SelectAll,
++                l.select_all,
++                'a',
++                IconName::SquareCheck,
++            ),
+         ];
+         let (mut shown, mut chosen) = (false, None);
+-        self.with_theme(menu.theme, |ui| {
++        let mut theme = menu.theme;
++        theme.font_size = 13.0 * theme.text_scale;
++        theme.font_size_sm = 12.0 * theme.text_scale;
++        theme.row_height = 31.0 * theme.text_scale.max(1.0);
++        theme.radius = 11.0;
++        theme.radius_sm = 7.0;
++        theme.spacing = 9.0;
++        self.with_theme(theme, |ui| {
+             ui.key("cpui-text-menu", |ui| {
+                 ui.context_menu(&target).children(|ui| {
+                     shown = true;
+-                    for (command, text, key) in items {
++                    for (command, text, key, icon) in items {
+                         if !menu.editable
+                             && matches!(command, EditCommand::Cut | EditCommand::Paste)
+                         {
+                             continue;
+                         }
+-                        if command == EditCommand::SelectAll {
++                        if menu.editable && command == EditCommand::SelectAll {
+                             ui.menu_separator();
+                         }
+-                        let item = ui.menu_item(text).shortcut(Shortcut::command(key));
++                        let item = ui.menu_item(text).icon(icon).shortcut(Shortcut::command(key));
+                         if item.disabled(!menu.commands[command as usize]).clicked() {
+                             chosen = Some(command);
+                         }

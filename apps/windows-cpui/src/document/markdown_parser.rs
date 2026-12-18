@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "preview_html.rs"]
+mod preview_html;
+
 pub(super) fn markdown_impl<I>(
     text: &str,
     review: bool,
@@ -120,6 +123,8 @@ struct Renderer<'a, I> {
     image: Option<(String, String, Run)>,
     previews: Vec<(String, String)>,
     comment: bool,
+    html_code: bool,
+    hidden_tag: Option<html5ever::LocalName>,
     syntax: crate::syntax::Code,
     code_header: Option<usize>,
     table_start: Option<(usize, Vec<pulldown_cmark::Alignment>)>,
@@ -150,6 +155,8 @@ impl<'a, I> Renderer<'a, I> {
             image: None,
             previews: Vec::new(),
             comment: false,
+            html_code: false,
+            hidden_tag: None,
             syntax: crate::syntax::Code::new(""),
             code_header: None,
             table_start: None,
@@ -183,6 +190,19 @@ impl<'a, I> Renderer<'a, I> {
 
     fn event(&mut self, event: Event<'_>, text: &str, offset: std::ops::Range<usize>) {
         match event {
+            // Use the complete source range so tags split across lines stay intact.
+            Event::Start(Tag::HtmlBlock) if self.review => {
+                self.preview_html(&text[offset]);
+                self.end_paragraph(false);
+                self.hidden_tag = None;
+                self.html_code = false;
+                self.link = None;
+                self.italic = false;
+                self.strike = false;
+            }
+            Event::Html(_) if self.review => {}
+            Event::InlineHtml(s) if self.review => self.preview_html(&s),
+            _ if self.hidden_tag.is_some() => {}
             Event::Start(Tag::Image { dest_url, .. }) => {
                 self.image = Some((
                     dest_url.into_string(),
@@ -242,7 +262,7 @@ impl<'a, I> Renderer<'a, I> {
     fn text_run(&self, text: String, code: bool) -> Run {
         Run {
             text,
-            code,
+            code: code || self.html_code,
             bold: self.bold,
             italic: self.italic,
             strike: self.strike,

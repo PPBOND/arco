@@ -202,6 +202,17 @@ impl Projection {
         (start, next.map_or(u64::MAX, |n| n - 1))
     }
 
+    pub(crate) fn change_start(&self, end: u64) -> Option<u64> {
+        let (first, _) = self.bounds(end);
+        let stats = self.records.range(first, end);
+        (stats.edits > 0 || stats.additions > 0 || stats.deletions > 0).then_some(first)
+    }
+
+    pub(crate) fn belongs_to_turn(&self, ordinal: u64, end: u64) -> bool {
+        let turn = |at| self.records.get(at).and_then(|r| r.turn.as_deref());
+        !matches!((turn(ordinal), turn(end)), (Some(a), Some(b)) if a != b)
+    }
+
     pub(super) fn limit(&self, ordinal: u64) -> Option<u64> {
         let (start, end) = self.bounds(ordinal);
         let total = self.records.range(start, end);

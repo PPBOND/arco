@@ -186,7 +186,7 @@ Section "Uninstall"
   Delete "$INSTDIR\arco-desktop.exe"
   IfErrors 0 +2
     Abort "Arco is still in use."
-; Also remove a GNU loader left by an earlier installation.
+; The browser loader ships beside the executable.
   Delete "$INSTDIR\WebView2Loader.dll"
   Delete "$INSTDIR\licenses\cpui\LICENSE"
   Delete "$INSTDIR\licenses\cpui\NOTICE"

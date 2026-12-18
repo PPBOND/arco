@@ -8,6 +8,9 @@ impl Tool {
         let mut budget = crate::hot_sessions::Budget::new(limit);
         budget.add(std::mem::size_of::<Self>())?;
         crate::timeline::cache::tool_call(&mut budget, &self.call)?;
+        if let Some(summary) = self.summary.get() {
+            budget.add(summary.parts.capacity() * std::mem::size_of::<(usize, u64, u64)>())?;
+        }
         if let Some(clock) = &self.clock {
             budget.string(clock)?;
         }
@@ -32,7 +35,7 @@ impl Tool {
         }
     }
 
-    pub(crate) fn with_summary(call: ToolCall, summary: (u64, u64)) -> Self {
+    pub(crate) fn with_summary(call: ToolCall, summary: crate::tool_diff::Summary) -> Self {
         Self {
             summary: std::cell::OnceCell::from(summary),
             ..Self::new(call)
@@ -40,9 +43,25 @@ impl Tool {
     }
 
     pub fn summary(&self) -> (u64, u64) {
-        *self
-            .summary
-            .get_or_init(|| crate::tool_diff::counts(&self.call.content))
+        self.changes().total
+    }
+
+    pub(crate) fn changes(&self) -> &crate::tool_diff::Summary {
+        self.summary
+            .get_or_init(|| crate::tool_diff::summarize(&self.call.content))
+    }
+
+    pub(crate) fn show_diff(
+        &mut self,
+        ui: &mut Ui<'_>,
+        index: usize,
+        group: impl std::hash::Hash,
+        options: Options<'_>,
+    ) -> Option<String> {
+        self.prepare();
+        let mut result = ShowResult::default();
+        self.paint_part(ui, index, &group, options, &mut result);
+        result.open_file
     }
 
     pub fn caption(&self) -> &str {

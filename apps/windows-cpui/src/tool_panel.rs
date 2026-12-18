@@ -106,7 +106,7 @@ fn chunks(text: &str, limit: usize) -> Vec<Range<usize>> {
     spans
 }
 
-fn relative_path(path: &str, cwd: &str) -> String {
+pub(crate) fn relative_path(path: &str, cwd: &str) -> String {
     if cwd.is_empty() {
         return path.into();
     }

@@ -82,7 +82,17 @@ During an active Codex turn, Steer inserts a queued message into that turn. A de
 
 Older conversation segments use the same Markdown rendering and file links as current replies. Each segment shows its model once. Older messages remain read-only.
 
-## Markdown comments
+## Reviewing a turn
+
+After a turn ends, expand the changed files below its answer. Select a file to see the recorded patches or use **Review** to see them together. Counts add up the edits reported by completed tools, including repeated edits to the same file. Shell commands that report no diff contribute no files. Right-click a text selection to copy it across paragraphs.
+
+For a local conversation, **Undo** and **Commit & create PR** ask for confirmation. Arco verifies the recorded edits against HEAD and the current files using a temporary Git index. Staged edits to those paths or additional changes in the same files block the operation. Undo removes files added by the turn. Choose **Commit locally** to keep the commit on the current branch without publishing.
+
+Creating a PR requires an authenticated GitHub CLI, a GitHub origin and HEAD at the tip of its default branch. Arco switches to a new `arco/` branch, commits the verified paths, pushes that branch and opens a pull request. If publication fails after the commit, the local commit remains available.
+
+## Markdown preview and comments
+
+Open a Markdown file from a conversation link or the file tree. The preview follows saves to the open file. Use **Source** to see the original markup and the eye button to return to the preview. The native renderer supports common README HTML such as headings, links and emphasis. It does not run scripts, fetch remote images or apply arbitrary CSS.
 
 In a Markdown file preview, drag across a passage or hover over a block and click its comment icon. Save attaches the comment to the corresponding source lines and adds it to the open conversation's draft. The message stays unsent. If the document changes while you are commenting, reload the preview and check the line range before saving.
 
@@ -126,28 +136,30 @@ Only approve a trusted client on a page you intend to share. An approved client 
 
 ## Build from source
 
-Run the following commands from the repository root on the build host. Use Git, Node.js 24, pnpm 10, Rust 1.100 or newer and the Windows GNU x64 toolchain. Prepare the browser bundle before Cargo embeds it for remote access.
+Run the following commands from the repository root on the build host. Use Git, Node.js 24, pnpm 10, Rust 1.100 or newer and the Windows MSVC x64 toolchain. Prepare the browser bundle before Cargo embeds it for remote access.
 
 ```sh
 node apps/windows-cpui/prepare-sdk.mjs
 pnpm --dir apps/web install --frozen-lockfile
 pnpm --dir apps/web build
-cargo build --locked --release --target x86_64-pc-windows-gnu -p arco-desktop
+cargo build --locked --release --target x86_64-pc-windows-msvc -p arco-desktop
 ```
 
-The default product output is `target/x86_64-pc-windows-gnu/release/arco-desktop.exe`. Use this executable for startup, window, tray, SSH and installer checks. See [desktop packaging](../../docs/desktop.md#build).
+The default product output is `target/x86_64-pc-windows-msvc/release/arco-desktop.exe`. Use this executable for startup, window, tray, SSH and installer checks. See [desktop packaging](../../docs/desktop.md#build).
 
-MSVC links the WebView2 loader statically. For Windows GNU, place the x64 `WebView2Loader.dll` from the locked `webview2-com-sys` crate beside both the program and the native test executable. Cargo stages it in the dependency build output under `out/x64`. The packaging script also accepts `-WebView2Loader` with the path to this DLL. It checks its SHA-256 and includes it in the installer and portable ZIP when the executable imports it. Distribute the ZIP for GNU portable use.
+The x64 MSVC app loads the pinned Microsoft `WebView2Loader.dll` beside the executable only when opening a browser page. Both the loader and the Edge WebView2 Runtime can be absent at startup. When testing the browser, place the x64 DLL from `webview2-com-sys` under `out/x64` beside the native test executable. Windows GNU still imports the loader at startup.
+
+The x64 MSVC build resolves memory and exception helpers from the system Universal CRT on Windows 10 and 11. Packaging checks for Visual C++ runtime imports. The installer and portable ZIP include the verified loader from the Cargo build output. For cross-builds, copy it beside the EXE or pass its path with `-WebView2Loader`.
 
 ### Package on Windows
 
 Install NSIS 3 and run PowerShell 7 from the repository root. The executable must include Arco's product name and version. For a cross-build, copy the compiled executable to the packaging host first.
 
 ```powershell
-./apps/windows-cpui/installer/package.ps1 -Executable target/x86_64-pc-windows-gnu/release/arco-desktop.exe -MakeNsis "${env:ProgramFiles(x86)}/NSIS/makensis.exe"
+./apps/windows-cpui/installer/package.ps1 -Executable target/x86_64-pc-windows-msvc/release/arco-desktop.exe -MakeNsis "${env:ProgramFiles(x86)}/NSIS/makensis.exe"
 ```
 
-The script writes the standalone executable, per-user installer and SHA-256 checksums to `target/windows-bundle`. Pass `-OutputDirectory` to choose another directory. An optional `-CertificateThumbprint` enables Windows SDK Authenticode signing of the application, uninstaller and installer. The native resource build uses `windres` or the Windows SDK resource compiler.
+The script writes the executable, portable ZIP, per-user installer and SHA-256 checksums to `target/windows-bundle`. Pass `-OutputDirectory` to choose another directory. An optional `-CertificateThumbprint` enables Windows SDK Authenticode signing of the application, uninstaller and installer. The native resource build uses `windres` or the Windows SDK resource compiler.
 
 For an upgrade smoke test, use two Arco builds and a disposable directory.
 The harness uses a unique instance name and data directory. It exercises
@@ -159,7 +171,7 @@ the installer hooks without writing the user's uninstall or shortcut entries.
 
 ### SDK and product assets
 
-[prepare-sdk.mjs](prepare-sdk.mjs) pins [CPUI v0.3.0](https://github.com/DEEIX-AI/cpui/releases/tag/v0.3.0) at commit `6987c46fff839ce23111bcb3754d167e0b4d6978`. It applies the [upstream performance fixes](../../third_party/cpui/upstream-0.3.patch), [Arco integration](../../third_party/cpui/arco-0.3.patch), [caret painting](../../third_party/cpui/caret-0.3.patch), [initial sticky list measurements](../../third_party/cpui/sticky-list-0.3.patch), [link menus](../../third_party/cpui/link-menu-0.3.patch), [inline web references](../../third_party/cpui/reference-0.3.patch), [image paste](../../third_party/cpui/image-paste-0.3.patch), [formatting](../../third_party/cpui/format-0.3.patch) and [native child overlay bounds](../../third_party/cpui/overlay-bounds-0.3.patch) in order. The expected tree under `.orchestra/cpui-sdk` is `2ae886be2e58de85cad312dc16d39bf2aa8d71ca`. The SDK includes the CPUI 0.3 test harness for integration tests. The app tests retain their [direct frame driver](src/test_driver.rs) for precise input control.
+[prepare-sdk.mjs](prepare-sdk.mjs) pins [CPUI v0.3.0](https://github.com/DEEIX-AI/cpui/releases/tag/v0.3.0) at commit `6987c46fff839ce23111bcb3754d167e0b4d6978`. It applies the [upstream performance fixes](../../third_party/cpui/upstream-0.3.patch), [Arco integration](../../third_party/cpui/arco-0.3.patch), [caret painting](../../third_party/cpui/caret-0.3.patch), [initial sticky list measurements](../../third_party/cpui/sticky-list-0.3.patch), [link menus](../../third_party/cpui/link-menu-0.3.patch), [inline web references](../../third_party/cpui/reference-0.3.patch), [image paste](../../third_party/cpui/image-paste-0.3.patch), [formatting](../../third_party/cpui/format-0.3.patch) [native child overlay bounds](../../third_party/cpui/overlay-bounds-0.3.patch) and [document selection menus](../../third_party/cpui/selection-menu-0.3.patch) in order. The expected tree under `.orchestra/cpui-sdk` is `083af3e674b733be20205b0789fff13712e643aa`. The SDK includes the CPUI 0.3 test harness for integration tests. The app tests retain their [direct frame driver](src/test_driver.rs) for precise input control.
 
 A clean, recognized 0.1.4 SDK is moved to a sibling directory ending in `-previous` only after the replacement is verified. Keep this backup for rollback. On a mismatch, preserve the entire modified SDK before preparing a fresh one. To build an older release use a separate checkout with its own preparation script. The [notices](../../third_party/cpui/README.md) describe the patches and licenses.
 
@@ -172,7 +184,7 @@ Normal builds consume the checked-in [product assets](assets/product.json). Chan
 This directory has its own Cargo workspace and lockfile. Build the native library test harness separately from root workspace tests.
 
 ```sh
-cargo test --locked --release --no-run --target x86_64-pc-windows-gnu --manifest-path apps/windows-cpui/Cargo.toml --lib
+cargo test --locked --release --no-run --target x86_64-pc-windows-msvc --manifest-path apps/windows-cpui/Cargo.toml --lib
 ```
 
 Use the test executable path printed by Cargo. On Windows, set `$testExe` to the path of that executable and use PowerShell 7 to list or filter cases.
@@ -219,7 +231,7 @@ On a Linux x86-64 cross-build host, run these commands from the project root.
 
 ~~~sh
 export ARCO_SSH_PAYLOAD="$(sh apps/windows-cpui/build-ssh-helper.sh)"
-cargo build --release --locked --target x86_64-pc-windows-gnu -p arco-desktop
+cargo build --release --locked --target x86_64-pc-windows-msvc -p arco-desktop
 ~~~
 
 For native Windows builds, transfer arco-remote.gz and arco-remote.sha256
@@ -276,13 +288,13 @@ cargo test --locked -p arco-core --features codex --test websocket -- --codex-si
 Build the standalone executable on the build host using the native manifest.
 
 ```sh
-cargo build --locked --release --target x86_64-pc-windows-gnu --manifest-path apps/windows-cpui/Cargo.toml
+cargo build --locked --release --target x86_64-pc-windows-msvc --manifest-path apps/windows-cpui/Cargo.toml
 ```
 
 On Windows x64, pass the resulting executable to [start-demo.ps1](start-demo.ps1) from the repository root. Adjust the path if you copied it from another machine.
 
 ```powershell
-./apps/windows-cpui/start-demo.ps1 -Executable ./apps/windows-cpui/target/x86_64-pc-windows-gnu/release/arco-windows-cpui.exe
+./apps/windows-cpui/start-demo.ps1 -Executable ./apps/windows-cpui/target/x86_64-pc-windows-msvc/release/arco-windows-cpui.exe
 ```
 
 The script creates a disposable Codex profile, workspace and Arco home in a fresh temporary directory. Launching the executable directly uses the ordinary home unless you supply your own environment.

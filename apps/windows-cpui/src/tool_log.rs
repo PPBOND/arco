@@ -389,7 +389,7 @@ pub(crate) struct Tool {
     pub clock: Option<String>,
     pub duration: Option<String>,
     view: Option<Views>,
-    summary: std::cell::OnceCell<(u64, u64)>,
+    summary: std::cell::OnceCell<crate::tool_diff::Summary>,
     caption: std::cell::OnceCell<String>,
 }
 struct Views {

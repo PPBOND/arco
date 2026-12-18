@@ -62,6 +62,122 @@ fn item(n: u64, kind: ItemKind) -> Item {
 fn tool(n: u64) -> Item {
     item(n,ItemKind::ToolCall(serde_json::from_value(json!({"callId":n.to_string(),"kind":"execute","title":format!("command {n}"),"status":"completed","content":[],"locations":[],"childThreadIds":[]})).unwrap()))
 }
+
+#[test]
+fn completed_turn_groups_file_changes_and_keeps_other_turns_out() {
+    let mut f = fixture();
+    f.0.product.host.app_info = Some(arco_proto::rpc::AppInfo {
+        version: "test".into(),
+        protocol_version: 1,
+        platform: "windows".into(),
+        hostname: "fixture".into(),
+        home_dir: "C:/fixture".into(),
+        data_dir: "C:/fixture/.arco".into(),
+        remote_client: false,
+        relay_actions_v1: false,
+    });
+    for (n, path) in [
+        "src/main.rs",
+        "src/assets.rs",
+        "src/main.rs",
+        "docs/guide.md",
+        "src/ui.rs",
+        "src/worker.rs",
+        "failed.rs",
+        "different.rs",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let mut change = tool(n as u64 + 1);
+        if n == 7 {
+            change.turn_id = Some("elsewhere".into());
+        }
+        let ItemKind::ToolCall(call) = &mut change.kind else {
+            unreachable!()
+        };
+        call.kind = ToolKind::Edit;
+        if n == 6 {
+            call.status = ToolStatus::Failed;
+        }
+        call.content.push(arco_proto::ToolContent::Diff {
+            path: path.to_string(),
+            old_text: Some("previous".into()),
+            new_text: Some("updated".into()),
+            unified: None,
+        });
+        f.0.timeline.set(change);
+    }
+    f.0.timeline.set(item(
+        9,
+        ItemKind::AgentMessage {
+            text: "已更新相关文件。".into(),
+            streaming: false,
+        },
+    ));
+    let mut d = crate::test_driver::Driver::with_size(f, 1152., 720.);
+    assert!(!has(&d, "src/main.rs"));
+    d.app.0.timeline.set(item(
+        10,
+        ItemKind::TurnEnd {
+            stop_reason: arco_proto::StopReason::EndTurn,
+            usage: None,
+            duration_ms: Some(100),
+        },
+    ));
+    for _ in 0..5 {
+        d.frame();
+    }
+    d.node(Role::Button, "5 个文件有改动");
+    d.node(Role::Button, "提交并创建 PR");
+    d.node(Role::Button, "撤销更改");
+    crate::render_tests::save(&d.r, "turn-changes");
+    d.click(Role::Button, "再显示 2 个文件");
+    d.frame();
+    d.node(Role::Button, "src/worker.rs");
+    d.click(Role::Button, "src/main.rs");
+    for _ in 0..5 {
+        d.frame();
+    }
+    assert!(has(&d, "updated"));
+    d.app
+        .0
+        .product
+        .host
+        .app_info
+        .as_mut()
+        .unwrap()
+        .remote_client = true;
+    d.frame();
+    assert!(
+        !d.nodes()
+            .iter()
+            .any(|(_, node)| node.label() == Some("撤销更改"))
+    );
+    d.node(Role::Button, "查看");
+    d.app
+        .0
+        .product
+        .host
+        .app_info
+        .as_mut()
+        .unwrap()
+        .remote_client = false;
+    d.app.0.product.prefs["sidebarCollapsed"] = json!(true);
+    d.app.0.product.prefs["theme"] = json!("dark");
+    let mut d = crate::test_driver::Driver::with_size(d.app, 390., 750.);
+    for _ in 0..5 {
+        d.frame();
+    }
+    for title in ["撤销更改", "查看", "提交并创建 PR"] {
+        let b = d.node(Role::Button, title).bounds().unwrap();
+        assert!(b.x0 >= 0. && b.x1 <= 390. && b.y1 <= 750., "{title}: {b:?}");
+    }
+    crate::render_tests::save(&d.r, "turn-changes-narrow");
+    d.click(Role::Button, "5 个文件有改动");
+    d.frame();
+    assert!(!has(&d, "src/main.rs"));
+}
 fn has(d: &crate::test_driver::Driver<Fixture>, text: &str) -> bool {
     d.nodes()
         .iter()
