@@ -100,10 +100,10 @@ impl MenuView<'_> {
             } else {
                 state.page = Some(id.clone());
                 state.search.clear();
+                state.error.clear();
                 if state.prepared_for.as_ref().is_some_and(|p| p != id) {
                     state.request += 1;
                     state.loading = false;
-                    state.error.clear();
                     state.prepared_for = None;
                 }
             }
@@ -175,6 +175,12 @@ impl MenuView<'_> {
         if self.heading(ui, name, profile) {
             state.page = Some(String::new());
             state.search.clear();
+            state.error.clear();
+            if state.loading {
+                state.request += 1;
+                state.loading = false;
+                state.prepared_for = None;
+            }
         }
         ui.separator();
         if state.page.as_deref() != Some(page) {
@@ -184,18 +190,18 @@ impl MenuView<'_> {
             ui.text(assets::t("composer.needsSignIn")).text_sm().muted();
             return false;
         }
-        if state.error.is_empty() && models.is_empty() {
-            let tried = state.prepared_for.as_deref() == Some(page);
-            if !state.loading && !tried {
-                action.prepare = Some(page.to_owned());
-            }
+        let tried = state.prepared_for.as_deref() == Some(page);
+        if state.error.is_empty() && !state.loading && !tried {
+            action.prepare = Some(page.to_owned());
+        }
+        if !models.is_empty() {
+            self.models(ui, &mut state.search, &mark, models, action);
+        } else if state.error.is_empty() {
             if state.loading || !tried {
                 self.loading(ui, &mark);
             } else if retry_empty(ui, zh) {
                 action.prepare = Some(page.to_owned());
             }
-        } else if state.error.is_empty() {
-            self.models(ui, &mut state.search, &mark, models, action);
         }
         true
     }

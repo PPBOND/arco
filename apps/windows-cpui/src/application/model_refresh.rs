@@ -83,7 +83,14 @@ impl Conversation {
 #[test]
 fn refreshes_only_the_selected_model_once_before_delivery() {
     use crate::completions::Selection;
-    for scenario in ["send", "changed", "late", "edited", "missing"] {
+    for scenario in [
+        "send",
+        "earlier-source",
+        "changed",
+        "late",
+        "edited",
+        "missing",
+    ] {
         let mut app = crate::render_tests::conversation_fixture();
         let (backend, _commands) = crate::backend::Backend::recording();
         app.backend = Some(backend);
@@ -145,15 +152,26 @@ fn refreshes_only_the_selected_model_once_before_delivery() {
             assert_eq!(app.drafts[&id], "  Continue  ");
             continue;
         }
-        let answer = json!({"source":"antigravity · ?","destination":"codex-0123456789abcdef · Pro",
+        let mut answer = json!({"source":"antigravity · ?","destination":"codex-0123456789abcdef · Pro",
             "digest":"new","text":"context","tokens":4,"available":2000,"spent":0,"warning":false,
             "truncated":false,"resume":false,"requiresAccess":true,"enrolls":true,
             "access":["Target inherited · approvalPolicy=never (elevated)","Target inherited · mode=default",
-                "Target inherited · permissions=:workspace","Earlier source · codex · Pro"],
+                "Target inherited · permissions=:workspace"],
             "omissions":[],"sections":[]});
+        if scenario == "earlier-source" {
+            answer["access"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!("Earlier source · codex · Pro"));
+        }
         app.receive_reply(retry, answer.clone());
         app.receive_reply(retry, answer);
-        if scenario == "edited" {
+        if scenario == "earlier-source" {
+            app.send_draft();
+            assert_eq!(app.drafts[&id], "  Continue  ");
+            assert!(app.product.pending.is_empty());
+            assert!(app.product.continuity.routes[&id].send_error.is_some());
+        } else if scenario == "edited" {
             assert_eq!(app.drafts[&id], "Edited");
             assert!(app.product.pending_sends.is_empty());
         } else {
@@ -161,7 +179,8 @@ fn refreshes_only_the_selected_model_once_before_delivery() {
             assert!(
                 matches!(&app.product.pending[&app.product.next], Pending::Sent {
                 method: "conversations.submit", params, ..
-            } if params["approval"]=="new" && params["content"][0]["text"]=="  Continue  ")
+            } if params["approval"]=="new" && params["content"][0]["text"]=="  Continue  "
+                && params["currentSourceOnly"] == true && params["approvedSources"] == json!([]))
             );
         }
     }

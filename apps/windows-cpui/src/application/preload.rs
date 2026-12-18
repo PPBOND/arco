@@ -108,6 +108,36 @@ mod tests {
     }
 
     #[test]
+    fn switch_page_prepares_independently_and_discards_a_late_reply() {
+        let mut app = fixture();
+        let mut thread = crate::render_tests::conversation_fixture()
+            .product
+            .thread
+            .take()
+            .unwrap();
+        thread.cwd = Some(app.product.cwd.clone());
+        app.selected = thread.id.clone();
+        app.product.thread = Some(thread);
+        app.product.connected = true;
+        let since = app.product.preload.since.unwrap();
+        app.preload_next(since);
+        let preload = app.preload_request("claude", "C:/fixture", None).unwrap();
+        app.request_switch_targets(Some("claude".into()));
+        let prepare = app.product.next;
+        assert_ne!(preload, prepare);
+        assert!(matches!(
+            app.product.pending[&preload],
+            Pending::Suggestions(SuggestionsRequest::Preload(_))
+        ));
+        app.receive_reply(preload, options("opus"));
+        assert_eq!(app.product.next, prepare);
+        assert!(app.product.continuity.switch_menu.loading);
+        app.generation += 1;
+        app.receive_reply(prepare, options("fable"));
+        assert_eq!(app.product.next, prepare);
+    }
+
+    #[test]
     fn preloads_an_enabled_codex_profile_once() {
         let mut app = fixture();
         let mut profile = app.product.agents.pop().unwrap();

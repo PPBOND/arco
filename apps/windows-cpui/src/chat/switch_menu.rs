@@ -143,13 +143,6 @@ impl Conversation {
                 .get(&self.selected)
                 .map(|route| &route.target)
                 .filter(|target| target.agent_id == id);
-            if let Some(pending) = self.preload_request(&id, &cwd, target.map(|t| &t.model)) {
-                self.product.pending.insert(
-                    pending,
-                    Pending::Suggestions(SuggestionsRequest::PrepareSwitch(request)),
-                );
-                return;
-            }
             let selected = target.map(|target| json!({(target.option_id.clone()): target.model}));
             self.rpc(
                 "agents.options",

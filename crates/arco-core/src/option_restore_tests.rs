@@ -1,6 +1,7 @@
 use super::*;
 use crate::{home::Home, registry::Registry};
 use arco_agent_api::{Agent, AgentOptions, EventSink, SessionPage, WireLog, async_trait};
+use std::path::PathBuf;
 
 #[derive(Default)]
 struct OptionSession {
@@ -8,6 +9,8 @@ struct OptionSession {
     reject_plan_on_standard: bool,
     reset_approval_on_fast: bool,
     uncertain_delivery: bool,
+    block_option_save: Option<PathBuf>,
+    reject_model_restore: bool,
     sent: Mutex<Option<Vec<Vec<ContentBlock>>>>,
     selected: Mutex<BTreeMap<String, String>>,
     calls: Mutex<Vec<(String, String)>>,
@@ -102,6 +105,19 @@ impl Session for OptionSession {
             "unsupported choice reached native session"
         );
         self.calls.lock().unwrap().push((id.into(), value.into()));
+        if id == "model"
+            && let Some(path) = &self.block_option_save
+        {
+            if value == "standard-model" {
+                std::fs::rename(path, path.with_extension("before.json")).unwrap();
+                std::fs::create_dir(path).unwrap();
+            } else if self.reject_model_restore && path.is_dir() {
+                return Err(AgentError::new(
+                    ErrorCode::BadRequest,
+                    "Fixture refused rollback",
+                ));
+            }
+        }
         if self.reject_plan_on_standard
             && id == "mode"
             && value == "plan"
@@ -303,19 +319,26 @@ async fn takeover_inherits_access_and_requires_fresh_consent_on_live_drift() {
 
 #[tokio::test]
 async fn dormant_direct_send_uses_the_model_shown_after_detection() {
-    exercise_dormant_send(None, false).await;
+    exercise_dormant_send(None, None).await;
 }
 
 #[tokio::test]
 async fn dormant_takeover_accepts_the_displayed_model_and_an_explicit_switch() {
     for model in ["fast-model", "standard-model"] {
-        exercise_dormant_send(Some(model), false).await;
+        exercise_dormant_send(Some(model), None).await;
     }
 }
 
 #[tokio::test]
 async fn rejected_model_switch_restores_original_model_and_permission() {
-    exercise_dormant_send(Some("standard-model"), true).await;
+    exercise_dormant_send(Some("standard-model"), Some(SwitchFailure::Plan)).await;
+}
+
+#[tokio::test]
+async fn model_switch_save_failure_restores_live_options_and_rejects_receipt() {
+    for failure in [SwitchFailure::Save, SwitchFailure::Restore] {
+        exercise_dormant_send(Some("standard-model"), Some(failure)).await;
+    }
 }
 
 #[tokio::test]
@@ -438,11 +461,21 @@ async fn exercise_saved_approval(approval: Option<&str>, uncertain_delivery: boo
     assert_eq!(reopened[3].current_value, approval);
 }
 
-async fn exercise_dormant_send(selection: Option<&str>, reject_plan_on_standard: bool) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SwitchFailure {
+    Plan,
+    Save,
+    Restore,
+}
+
+async fn exercise_dormant_send(selection: Option<&str>, failure: Option<SwitchFailure>) {
     let root = tempfile::tempdir().unwrap();
     let home = Home::open(root.path().join(".arco"), root.path().into()).unwrap();
     let session = Arc::new(OptionSession {
-        reject_plan_on_standard,
+        reject_plan_on_standard: failure == Some(SwitchFailure::Plan),
+        block_option_save: matches!(failure, Some(SwitchFailure::Save | SwitchFailure::Restore))
+            .then(|| home.root().join("state.json")),
+        reject_model_restore: failure == Some(SwitchFailure::Restore),
         access: vec![
             serde_json::from_value(serde_json::json!({
                 "id":"mode","name":"Mode","category":"mode","currentValue":"plan",
@@ -503,7 +536,7 @@ async fn exercise_dormant_send(selection: Option<&str>, reject_plan_on_standard:
     let displayed = core.open_thread(&id, Some(1)).await.unwrap();
     assert_eq!(displayed.options[0].current_value, "fast-model");
     assert!(!thread.is_live());
-    if reject_plan_on_standard {
+    if failure.is_some() {
         thread.attach(None).await.unwrap();
         session.calls.lock().unwrap().clear();
     }
@@ -525,24 +558,40 @@ async fn exercise_dormant_send(selection: Option<&str>, reject_plan_on_standard:
         intent.client_message_id = "send".into();
         intent.approval = Some(preview.digest);
         intent.handoff = Some(preview.text);
-        if reject_plan_on_standard {
+        if let Some(failure) = failure {
+            let client_message_id = intent.client_message_id.clone();
             let error = core.takeover(intent).await.unwrap_err();
-            assert_eq!(error.message, "Fixture refused Plan");
+            let receipt = core
+                .receipt(client_message_id, thread.snapshot(Some(1)).thread)
+                .await;
+            assert_eq!(receipt.op.phase, arco_proto::conversation::Phase::Rejected);
+            assert!(session.sent.lock().unwrap().as_ref().unwrap().is_empty());
+            if failure == SwitchFailure::Restore {
+                assert!(error.message.contains("restoration failed"));
+                assert_eq!(session.options()[0].current_value, "standard-model");
+                session.detach().await;
+                return;
+            }
+            if failure == SwitchFailure::Save {
+                assert_eq!(error.code, ErrorCode::AgentUnavailable);
+                assert!(error.message.contains("Destination settings failed"));
+            } else {
+                assert_eq!(error.message, "Fixture refused Plan");
+            }
             let restored = core.open_thread(&id, Some(1)).await.unwrap();
             assert_eq!(restored.options[0].current_value, "fast-model");
             assert_eq!(restored.options[2].current_value, "plan");
             assert_eq!(session.options()[0].current_value, "fast-model");
             assert_eq!(session.options()[2].current_value, "plan");
-            assert!(session.sent.lock().unwrap().as_ref().unwrap().is_empty());
-            assert_eq!(
-                *session.calls.lock().unwrap(),
-                [
-                    ("model".into(), "standard-model".into()),
-                    ("mode".into(), "plan".into()),
-                    ("model".into(), "fast-model".into()),
-                    ("mode".into(), "plan".into()),
-                ]
-            );
+            let mut expected = vec![("model".into(), "standard-model".into())];
+            if failure == SwitchFailure::Plan {
+                expected.push(("mode".into(), "plan".into()));
+            }
+            expected.extend([
+                ("model".into(), "fast-model".into()),
+                ("mode".into(), "plan".into()),
+            ]);
+            assert_eq!(*session.calls.lock().unwrap(), expected);
             session.detach().await;
             return;
         }

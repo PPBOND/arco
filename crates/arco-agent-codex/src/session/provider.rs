@@ -151,20 +151,20 @@ impl Session for Live {
             None
         };
         let mut params = json!({"threadId": self.id});
-        let (mut selected, revision) = {
-            let mut state = self.state.lock().unwrap();
+        let (mut selected, revision, refreshed) = {
+            let state = self.state.lock().unwrap();
             check_open(&state)?;
-            if let Some(models) = models {
-                state
-                    .catalog
-                    .replace_models(models, &self.app.manual_models);
-            }
-            state.catalog.validate(option_id, value, &state.selected)?;
+            let refreshed = models.map(|models| {
+                let mut catalog = state.catalog.clone();
+                catalog.replace_models(models, &self.app.manual_models);
+                catalog
+            });
+            let catalog = refreshed.as_ref().unwrap_or(&state.catalog);
+            catalog.validate(option_id, value, &state.selected)?;
             if option_id == "mode" {
-                params["collaborationMode"] =
-                    state.catalog.collaboration(value, &state.selected)?;
+                params["collaborationMode"] = catalog.collaboration(value, &state.selected)?;
             }
-            (state.selected.clone(), state.settings_revision)
+            (state.selected.clone(), state.settings_revision, refreshed)
         };
         match option_id {
             "mode" => {}
@@ -188,7 +188,7 @@ impl Session for Live {
             _ => params[option_id] = json!(value),
         }
         self.app.call("thread/settings/update", params).await?;
-        self.publish_options(selected, option_id, value, revision)
+        self.publish_options(selected, option_id, value, revision, refreshed)
     }
 
     async fn respond(&self, request_id: &str, resolution: RequestResolution) -> Result<()> {
@@ -263,12 +263,27 @@ impl Live {
         option_id: &str,
         value: &str,
         revision: u64,
+        refreshed: Option<Catalog>,
     ) -> Result<Vec<ConfigOption>> {
         selected.insert(option_id.into(), value.into());
         let mut state = self.state.lock().unwrap();
         check_open(&state)?;
         if state.settings_revision != revision {
+            if let Some(catalog) = refreshed
+                && state
+                    .selected
+                    .get("model")
+                    .is_some_and(|model| model == value)
+            {
+                state.catalog = catalog;
+                let options = state.catalog.options(&state.selected);
+                self.emit(SessionEvent::Options(options.clone()));
+                return Ok(options);
+            }
             return Ok(state.catalog.options(&state.selected));
+        }
+        if let Some(catalog) = refreshed {
+            state.catalog = catalog;
         }
         if option_id == "model" {
             let options = state.catalog.options(&selected);

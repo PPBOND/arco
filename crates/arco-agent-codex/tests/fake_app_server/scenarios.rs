@@ -17,6 +17,14 @@ pub(super) async fn test_live_model_refresh() {
         })
     };
     assert!(!offers_new_model(&before));
+    assert!(session.set_option("model", "not-advertised").await.is_err());
+    assert_eq!(session.current_options().unwrap(), before);
+    let error = session
+        .set_option("model", "refused-model")
+        .await
+        .unwrap_err();
+    assert!(error.message.contains("Fixture refused"));
+    assert_eq!(session.current_options().unwrap(), before);
     let menu = agent.options(None, &BTreeMap::new()).await.unwrap();
     assert!(offers_new_model(&menu.options));
     let updated = session.set_option("model", "new-model").await.unwrap();

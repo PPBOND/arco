@@ -58,37 +58,48 @@ impl Core {
                 .unwrap_or_default()
         });
         let rollback = async |options: &[arco_proto::ConfigOption]| {
-            let live = if snapshot.thread.live || thread.is_live() {
-                self.restore_target_options(&thread, id, options, &previous_access)
-                    .await
-            } else {
-                Ok(())
-            };
             // A provider can restore a live value as a side effect, while the temporary
             // choice remains saved for the next attachment.
-            if self.home.read_state(|state| {
+            let persisted = if self.home.read_state(|state| {
                 state
                     .threads
                     .get(id)
                     .is_some_and(|overlay| overlay.options != saved)
             }) {
-                self.home
-                    .change_state(|state| {
-                        if let Some(overlay) = state.threads.get_mut(id) {
-                            overlay.options.clone_from(&saved);
-                        }
-                    })
-                    .map_err(|_| self.target_restore_failed())?;
+                self.home.change_state(|state| {
+                    if let Some(overlay) = state.threads.get_mut(id) {
+                        overlay.options.clone_from(&saved);
+                    }
+                })
+            } else {
+                Ok(())
+            };
+            if snapshot.thread.live || thread.is_live() {
+                self.restore_target_options(&thread, id, options, &previous_access)
+                    .await?;
             }
-            live
+            persisted.map_err(|_| self.target_restore_failed())
+        };
+        let apply = async |params| {
+            thread.apply_option(params, true).await.map_err(|error| {
+                if proven_rejection(error.code) {
+                    error
+                } else {
+                    AgentError::new(
+                        ErrorCode::AgentUnavailable,
+                        format!(
+                            "Destination settings failed before sending. {}",
+                            error.message
+                        ),
+                    )
+                }
+            })
         };
         let mut options = if changed || !snapshot.thread.live {
-            let applied = match thread.apply_option(change(p.target.model.clone())).await {
+            let applied = match apply(change(p.target.model.clone())).await {
                 Ok(applied) => applied,
                 Err(error) => {
-                    if proven_rejection(error.code) {
-                        rollback(&restore).await?;
-                    }
+                    rollback(&restore).await?;
                     return Err(error);
                 }
             };
@@ -122,27 +133,23 @@ impl Core {
             if &current.current_value == value {
                 continue;
             }
-            match thread
-                .apply_option(ThreadSetOptionParams {
-                    thread_id: id.into(),
-                    option_id: key.clone(),
-                    value: value.clone(),
-                })
-                .await
-            {
-                Ok(applied) => {
-                    if !inherited.contains_key(key) {
-                        if let Some(previous) =
-                            snapshot.options.iter().find(|o| &o.id == key && allowed(o))
-                        {
-                            restore.push(previous.clone());
-                        } else {
-                            // Restore model-specific controls before they disappear.
-                            restore.insert(0, current.clone());
-                        }
-                    }
-                    options = applied.options;
+            if !inherited.contains_key(key) {
+                if let Some(previous) = snapshot.options.iter().find(|o| &o.id == key && allowed(o))
+                {
+                    restore.push(previous.clone());
+                } else {
+                    // Restore model-specific controls before they disappear.
+                    restore.insert(0, current.clone());
                 }
+            }
+            match apply(ThreadSetOptionParams {
+                thread_id: id.into(),
+                option_id: key.clone(),
+                value: value.clone(),
+            })
+            .await
+            {
+                Ok(applied) => options = applied.options,
                 Err(error) => {
                     rollback(&restore).await?;
                     return Err(error);
@@ -203,7 +210,7 @@ impl Core {
                 value,
             };
             match thread
-                .apply_option(change(option.current_value.clone()))
+                .apply_option(change(option.current_value.clone()), false)
                 .await
             {
                 Ok(applied)

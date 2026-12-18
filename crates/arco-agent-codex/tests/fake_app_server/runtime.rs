@@ -97,6 +97,15 @@ impl<F: FnMut(Value)> Server<F> {
                 };
                 reply
             }
+            "thread/settings/update"
+                if self.scenario.as_deref() == Some("refresh-live-models")
+                    && params["model"] == "refused-model" =>
+            {
+                (self.send)(json!({"id":message["id"],"error":{
+                    "code":-32602,"message":"Fixture refused the advertised model"
+                }}));
+                return true;
+            }
             "thread/settings/update" => self.settings(params),
             "thread/unarchive" | "thread/delete" | "thread/fork" => {
                 self.saved_thread(method, params)
@@ -187,8 +196,14 @@ impl<F: FnMut(Value)> Server<F> {
             "model/list" => {
                 self.model_lists += 1;
                 if self.scenario.as_deref() == Some("refresh-live-models") {
+                    if self.model_lists == 2 {
+                        return json!({"data":[]});
+                    }
+                    if self.model_lists == 3 {
+                        return json!({"data":[fake_model("refused-model", true, "high")]});
+                    }
                     let mut models = vec![fake_model("fixture", true, "low")];
-                    if self.model_lists > 1 {
+                    if self.model_lists > 3 {
                         models.push(fake_model("new-model", false, "high"));
                     }
                     return json!({"data":models});

@@ -10,7 +10,7 @@ use crate::{
     unavailable,
 };
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Catalog {
     models: Vec<Value>,
     modes: Vec<Value>,

@@ -113,7 +113,7 @@ impl Thread {
             core.admit_model_change(snapshot, &params).await?;
         }
         let id = params.thread_id.clone();
-        let updated = self.apply_option_locked(params).await?;
+        let updated = self.apply_option_locked(params, true).await?;
         if member {
             let agent = self.state.lock().unwrap().summary.agent_id.clone();
             core.remember_explicit_settings(id, agent, &updated.options)
@@ -125,9 +125,10 @@ impl Thread {
     pub(crate) async fn apply_option(
         self: &Arc<Self>,
         params: ThreadSetOptionParams,
+        persist: bool,
     ) -> Result<OptionsResult> {
         let _operation = self.operations.lock().await;
-        self.apply_option_locked(params).await
+        self.apply_option_locked(params, persist).await
     }
 
     pub(crate) fn confirmed_options(&self) -> Vec<ConfigOption> {
@@ -140,6 +141,7 @@ impl Thread {
     async fn apply_option_locked(
         self: &Arc<Self>,
         params: ThreadSetOptionParams,
+        persist: bool,
     ) -> Result<OptionsResult> {
         let core = self.core();
         let (agent_id, live) = {
@@ -151,7 +153,9 @@ impl Thread {
         if !agent.resume_option_requires_detach(&params.option_id)
             && (live || !agent.resume_option_at_launch(&params.option_id))
         {
-            let session = self.attach_for(None, Some(&params.option_id)).await?;
+            let session = self
+                .attach_for(None, Some(&params.option_id), persist)
+                .await?;
             let result = core
                 .user_agent_call_on(&registry, &agent_id, || {
                     session.set_option(&params.option_id, &params.value)
@@ -159,16 +163,23 @@ impl Thread {
                 .await;
             match result {
                 Ok(options) => {
-                    Self::save_option(&core, &params.thread_id, &params.option_id, &params.value)?;
                     let generation = self.state.lock().unwrap().generation;
                     self.handle(generation, SessionEvent::Options(options.clone()));
+                    if persist {
+                        Self::save_option(
+                            &core,
+                            &params.thread_id,
+                            &params.option_id,
+                            &params.value,
+                        )?;
+                    }
                     return Ok(OptionsResult { options });
                 }
                 Err(error) if agent.retry_option_on_resume(&params.option_id, &error) => {}
                 Err(error) => return Err(error),
             }
         }
-        self.attach(Some((&params.option_id, &params.value)))
+        self.attach_for(Some((&params.option_id, &params.value)), None, persist)
             .await?;
         let options = self.state.lock().unwrap().options.clone();
         Ok(OptionsResult { options })

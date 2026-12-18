@@ -590,10 +590,15 @@ fn picker_switch_shows_model_details_and_keeps_inference_on_the_target() {
             {"id":"ultracode","name":"Ultracode","category":"other","currentValue":"false","choices":[{"name":"Off","value":"false"},{"name":"Ultracode","value":"true"}]}
         ]
     },{"agentId":"claude","account":"Claude Ultra","optionId":"model","model":"sonnet","label":"Sonnet","version":"fixture","description":"Sonnet 5.5 · Efficient"}]);
-    d.app.0.receive_reply(request, rows);
+    d.app.0.receive_reply(request, rows.clone());
     settle(&mut d);
     d.click(Role::Button, "Claude Code");
     settle(&mut d);
+    let prepare = rpcs(&mut rx)
+        .into_iter()
+        .find(|(_, method, params)| *method == "agents.options" && params["agentId"] == "claude")
+        .expect("refresh an existing catalogue");
+    assert_eq!(prepare.2["prepare"], true);
     assert!(has(&d, Role::Switch, "Fast mode"));
     assert!(has(&d, Role::Switch, "Ultracode"));
     save(&mut d, "picker-claude");
@@ -601,6 +606,19 @@ fn picker_switch_shows_model_details_and_keeps_inference_on_the_target() {
     settle(&mut d);
     d.click(Role::Switch, "Ultracode");
     settle(&mut d);
+    d.app.0.receive_reply(prepare.0, json!({"options":[]}));
+    let request = rpcs(&mut rx)
+        .into_iter()
+        .find(|(_, method, _)| *method == "conversations.targets")
+        .unwrap()
+        .0;
+    let mut rows = rows;
+    rows.as_array_mut().unwrap().push(json!({
+        "agentId":"claude","account":"Claude Ultra","optionId":"model","model":"new","label":"New Model","version":"fixture"
+    }));
+    d.app.0.receive_reply(request, rows);
+    settle(&mut d);
+    assert!(has(&d, Role::ListBoxOption, "New Model"));
     let target = &d.app.0.product.continuity.routes[&id].target;
     assert_eq!(target.inference["effort"], "low");
     assert_eq!(target.inference["ultracode"], "true");

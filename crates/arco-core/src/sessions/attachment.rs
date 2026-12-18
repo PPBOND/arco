@@ -118,13 +118,14 @@ impl Thread {
         self: &Arc<Self>,
         change: Option<(&str, &str)>,
     ) -> Result<Arc<dyn Session>> {
-        self.attach_for(change, None).await
+        self.attach_for(change, None, true).await
     }
 
     pub(super) async fn attach_for(
         self: &Arc<Self>,
         change: Option<(&str, &str)>,
         replacing: Option<&str>,
+        persist: bool,
     ) -> Result<Arc<dyn Session>> {
         let summary = match self.attachment_target(change)? {
             Attachment::Existing(session) => return Ok(session),
@@ -164,7 +165,7 @@ impl Thread {
         }
         let session = result?;
         let requested_options =
-            Self::verify_attachment(&core, &summary, session.as_ref(), change).await?;
+            Self::verify_attachment(&core, &summary, session.as_ref(), change, persist).await?;
         let restoration = Restoration {
             core: &core,
             registry: &registry,
@@ -239,6 +240,7 @@ impl Thread {
         summary: &ThreadSummary,
         session: &dyn Session,
         change: Option<(&str, &str)>,
+        persist: bool,
     ) -> Result<Option<Vec<ConfigOption>>> {
         if session.native_id() != summary.native_id {
             session.detach().await;
@@ -253,7 +255,7 @@ impl Thread {
                 session.detach().await;
                 return Err(bad_request(format!("Agent did not apply {id}={value}")));
             }
-            if let Err(error) = Self::save_option(core, &summary.id, id, value) {
+            if persist && let Err(error) = Self::save_option(core, &summary.id, id, value) {
                 session.detach().await;
                 return Err(error);
             }
