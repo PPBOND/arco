@@ -114,32 +114,21 @@ impl Thread {
                 "Resolve queued input before changing models",
             ));
         }
-        let prior = if changing_model {
+        if changing_model {
             arco_agent_api::normalize_option_danger(&mut snapshot.options);
-            let model = snapshot
-                .options
-                .iter()
-                .find(|option| is_model(option))
-                .cloned();
-            let access: Vec<_> = snapshot
-                .options
-                .iter()
-                .filter(|o| is_access_option(o))
-                .cloned()
-                .collect();
-            Some((
-                model,
-                access,
-                core.home.saved_thread_options(&params.thread_id),
-            ))
-        } else {
-            None
-        };
+        }
+        let saved_options =
+            changing_model.then(|| core.home.saved_thread_options(&params.thread_id));
         if member {
             core.admit_model_change(snapshot, &params).await?;
         }
+        let mut before = None;
         let updated = self
-            .apply_option_locked(params.clone(), !changing_model)
+            .apply_option_locked(
+                params.clone(),
+                !changing_model,
+                changing_model.then_some(&mut before),
+            )
             .await?;
         let saved = async {
             if changing_model {
@@ -154,14 +143,30 @@ impl Thread {
         }
         .await;
         if let Err(error) = saved {
-            if let Some((model, access, saved)) = prior {
+            if let Some(saved) = saved_options {
                 let persisted = core
                     .home
                     .restore_saved_thread_options(&params.thread_id, &saved);
-                let restored = self
-                    .restore_live_options_locked(&params.thread_id, model.as_slice(), &access)
-                    .await;
-                if model.is_none() || persisted.is_err() || restored.is_err() {
+                let prior = before.and_then(|mut options| {
+                    arco_agent_api::normalize_option_danger(&mut options);
+                    let model = options
+                        .iter()
+                        .find(|option| is_model(option) && !option.current_value.is_empty())?
+                        .clone();
+                    let access: Vec<_> = options.into_iter().filter(is_access_option).collect();
+                    access
+                        .iter()
+                        .all(|o| !o.current_value.is_empty())
+                        .then_some((model, access))
+                });
+                let restored = if let Some((model, access)) = prior {
+                    self.restore_live_options_locked(&params.thread_id, &[model], &access)
+                        .await
+                        .is_ok()
+                } else {
+                    false
+                };
+                if persisted.is_err() || !restored {
                     core.home
                         .log("Model or permission restoration failed after a settings save");
                     return Err(AgentError::new(ErrorCode::Busy, MODEL_RESTORE_FAILED));
@@ -177,7 +182,7 @@ impl Thread {
         params: ThreadSetOptionParams,
     ) -> Result<OptionsResult> {
         let _operation = self.operations.lock().await;
-        self.apply_option_locked(params, true).await
+        self.apply_option_locked(params, true, None).await
     }
 
     pub(crate) fn confirmed_options(&self) -> Vec<ConfigOption> {
@@ -219,6 +224,7 @@ impl Thread {
                             value: option.current_value.clone(),
                         },
                         false,
+                        None,
                     )
                     .await?
                     .options;
@@ -243,6 +249,7 @@ impl Thread {
         self: &Arc<Self>,
         params: ThreadSetOptionParams,
         persist: bool,
+        mut before: Option<&mut Option<Vec<ConfigOption>>>,
     ) -> Result<OptionsResult> {
         let core = self.core();
         let (agent_id, live) = {
@@ -257,6 +264,10 @@ impl Thread {
             let session = self
                 .attach_for(None, Some(&params.option_id), persist)
                 .await?;
+            if let Some(before) = before.take() {
+                // A dormant thread's catalogue can show defaults from another session.
+                *before = session.current_options();
+            }
             let result = core
                 .user_agent_call_on(&registry, &agent_id, || {
                     session.set_option(&params.option_id, &params.value)
@@ -279,6 +290,9 @@ impl Thread {
                 Err(error) if agent.retry_option_on_resume(&params.option_id, &error) => {}
                 Err(error) => return Err(error),
             }
+        }
+        if let Some(before) = before {
+            *before = self.session().and_then(|session| session.current_options());
         }
         self.attach_for(Some((&params.option_id, &params.value)), None, persist)
             .await?;

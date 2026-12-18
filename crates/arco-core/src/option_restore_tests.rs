@@ -11,6 +11,7 @@ struct OptionSession {
     uncertain_delivery: bool,
     block_option_save: Option<PathBuf>,
     reject_model_restore: bool,
+    hide_prior_options: bool,
     sent: Mutex<Option<Vec<Vec<ContentBlock>>>>,
     selected: Mutex<BTreeMap<String, String>>,
     calls: Mutex<Vec<(String, String)>>,
@@ -78,7 +79,11 @@ impl Session for OptionSession {
         "thread"
     }
     fn current_options(&self) -> Option<Vec<ConfigOption>> {
-        Some(self.options())
+        if self.hide_prior_options && self.calls.lock().unwrap().is_empty() {
+            None
+        } else {
+            Some(self.options())
+        }
     }
     async fn send(&self, content: Vec<ContentBlock>) -> Result<()> {
         self.sent
@@ -349,6 +354,16 @@ async fn ordinary_model_save_failure_rolls_back_or_reports_live_state() {
 }
 
 #[tokio::test]
+async fn dormant_model_menu_uses_the_attached_session_for_rollback() {
+    for failure in [
+        SwitchFailure::MenuDormantSave,
+        SwitchFailure::MenuDormantUnreported,
+    ] {
+        exercise_dormant_send(Some("standard-model"), Some(failure)).await;
+    }
+}
+
+#[tokio::test]
 async fn rejected_switch_keeps_original_approval_on_reattach() {
     for approval in [Some("on-request"), None] {
         exercise_saved_approval(approval, false).await;
@@ -475,15 +490,22 @@ enum SwitchFailure {
     Restore,
     MenuSave,
     MenuRestore,
+    MenuDormantSave,
+    MenuDormantUnreported,
 }
 
 async fn exercise_dormant_send(selection: Option<&str>, failure: Option<SwitchFailure>) {
     let root = tempfile::tempdir().unwrap();
     let home = Home::open(root.path().join(".arco"), root.path().into()).unwrap();
-    let ordinary = matches!(
+    let dormant_menu = matches!(
         failure,
-        Some(SwitchFailure::MenuSave | SwitchFailure::MenuRestore)
+        Some(SwitchFailure::MenuDormantSave | SwitchFailure::MenuDormantUnreported)
     );
+    let ordinary = dormant_menu
+        || matches!(
+            failure,
+            Some(SwitchFailure::MenuSave | SwitchFailure::MenuRestore)
+        );
     let session = Arc::new(OptionSession {
         reject_plan_on_standard: failure == Some(SwitchFailure::Plan),
         block_option_save: failure
@@ -493,6 +515,7 @@ async fn exercise_dormant_send(selection: Option<&str>, failure: Option<SwitchFa
             failure,
             Some(SwitchFailure::Restore | SwitchFailure::MenuRestore)
         ),
+        hide_prior_options: failure == Some(SwitchFailure::MenuDormantUnreported),
         access: vec![
             serde_json::from_value(serde_json::json!({
                 "id":"mode","name":"Mode","category":"mode","currentValue":"plan",
@@ -514,11 +537,21 @@ async fn exercise_dormant_send(selection: Option<&str>, failure: Option<SwitchFa
         .sessions
         .insert(Arc::new(Thread::new(&core, Timeline::new(summary))));
     core.agents(false).await;
+    let mut catalogue = session.options();
+    if dormant_menu {
+        session
+            .selected
+            .lock()
+            .unwrap()
+            .insert("model".into(), "fast-model".into());
+        catalogue[0].current_value = "fast-model".into();
+        catalogue[2].current_value = "default".into();
+    }
     core.remember_initial_options(
         agent_id,
         root.path(),
         AgentOptions {
-            options: session.options(),
+            options: catalogue,
             commands: vec![],
         },
     )
@@ -526,14 +559,16 @@ async fn exercise_dormant_send(selection: Option<&str>, failure: Option<SwitchFa
     .unwrap();
     let mut saved = session.options();
     saved[0].current_value = "fast-model".into();
-    core.store
-        .set_thread_options(&id, core.detected_options_version(agent_id), &saved)
-        .unwrap();
+    if !dormant_menu {
+        core.store
+            .set_thread_options(&id, core.detected_options_version(agent_id), &saved)
+            .unwrap();
+    }
     core.home
         .change_state(|state| {
             let options = &mut state.threads.entry(id.clone()).or_default().options;
             options.insert("model".into(), "fast-model".into());
-            if ordinary {
+            if ordinary && !dormant_menu {
                 options.insert("mode".into(), "plan".into());
             }
         })
@@ -552,7 +587,11 @@ async fn exercise_dormant_send(selection: Option<&str>, failure: Option<SwitchFa
     let displayed = core.open_thread(&id, Some(1)).await.unwrap();
     assert_eq!(displayed.options[0].current_value, "fast-model");
     assert!(!thread.is_live());
-    if failure.is_some() {
+    if dormant_menu {
+        assert!(core.store.thread_options(&id).unwrap().is_none());
+        assert_eq!(displayed.options[2].current_value, "default");
+        assert_eq!(session.options()[2].current_value, "plan");
+    } else if failure.is_some() {
         thread.attach(None).await.unwrap();
         session.calls.lock().unwrap().clear();
     }
@@ -566,7 +605,7 @@ async fn exercise_dormant_send(selection: Option<&str>, failure: Option<SwitchFa
             })
             .await
             .unwrap_err();
-        let expected = if session.reject_model_restore {
+        let expected = if session.reject_model_restore || session.hide_prior_options {
             assert_eq!(error.message, arco_agent_api::MODEL_RESTORE_FAILED);
             ("standard-model", "default")
         } else {
@@ -587,11 +626,31 @@ async fn exercise_dormant_send(selection: Option<&str>, failure: Option<SwitchFa
         }
         assert_eq!(core.home.saved_thread_options(&id), saved);
         assert!(session.sent.lock().unwrap().as_ref().unwrap().is_empty());
+        if session.hide_prior_options {
+            assert_eq!(
+                *session.calls.lock().unwrap(),
+                [("model".into(), "standard-model".into())]
+            );
+            session.detach().await;
+            return;
+        }
+        if dormant_menu {
+            assert_eq!(
+                *session.calls.lock().unwrap(),
+                [
+                    ("model".into(), "standard-model".into()),
+                    ("model".into(), "fast-model".into()),
+                    ("mode".into(), "plan".into()),
+                ]
+            );
+        }
         let path = session.block_option_save.as_ref().unwrap();
         std::fs::remove_dir(path).unwrap();
         std::fs::rename(path.with_extension("before.json"), path).unwrap();
         thread.detach(false).await.unwrap();
-        session.selected.lock().unwrap().clear();
+        if !dormant_menu {
+            session.selected.lock().unwrap().clear();
+        }
         thread.attach(None).await.unwrap();
         assert_eq!(session.options()[0].current_value, "fast-model");
         assert_eq!(session.options()[2].current_value, "plan");

@@ -126,9 +126,9 @@ fn the_model_picker_fits_a_narrow_window() {
 }
 
 #[test]
-fn live_model_menu_shows_confirmed_options_after_a_save_failure() {
+fn model_menu_shows_confirmed_options_after_a_save_failure() {
     use arco_proto::ThreadEvent;
-    for restored in [true, false] {
+    for (dormant, restored) in [(false, true), (false, false), (true, true)] {
         let (mut d, mut rx) = super::composer::existing_picker(true);
         let app = &mut d.app.0;
         let owner = app.selected.clone();
@@ -140,6 +140,10 @@ fn live_model_menu_shows_confirmed_options_after_a_save_failure() {
             .unwrap(),
         );
         let original = app.product.options.clone();
+        if dormant {
+            app.product.thread.as_mut().unwrap().live = false;
+            app.product.options[3].current_value = "default".into();
+        }
         d.click(Role::Button, "GPT-6.1-Sol High");
         settle(&mut d);
         d.click(Role::ListBoxOption, "GPT-6.1-Mini");
