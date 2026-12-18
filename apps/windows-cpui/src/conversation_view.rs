@@ -94,7 +94,8 @@ impl Conversation {
         let viewport = self.timeline_viewport((inset - 22.).max(20.));
         let mut actions = FrameActions::default();
         let response = ui.key(self.generation, |ui| {
-            ui.column().fill().children(|ui| {
+            // Wide rows must not increase the pane width used to center the next frame.
+            ui.row().fill().overflow_hidden().children(|ui| {
                 let (list, previous) = self.conversation_rows(ui, &viewport, &mut actions);
                 self.update_scroll(ui, &list, &viewport, previous);
                 list

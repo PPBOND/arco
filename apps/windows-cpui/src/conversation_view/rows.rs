@@ -153,7 +153,10 @@ impl RowPainter<'_> {
         // Rows after the timeline: the message being sent, then the working indicator.
         let tail = usize::from(outgoing.is_some()) + usize::from(working_since.is_some());
         // An opaque viewport lets CPUI reuse lines shifted by a whole pixel.
-        let viewport = cpui::Style::column().fill().bg(ui.theme().background);
+        let viewport = cpui::Style::column()
+            .fill()
+            .w(cpui::Sizing::Percent(1.))
+            .bg(ui.theme().background);
         let list = ui
             .list(items + tail)
             .estimated_row_height(40)

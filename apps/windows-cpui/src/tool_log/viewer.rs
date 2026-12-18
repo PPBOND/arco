@@ -250,7 +250,7 @@ impl Tool {
                 }
             }
             View::Image(image) => {
-                if crate::draw_picture(ui, image, false, 160., Some(224.)) {
+                if crate::inline_images::thumbnail(ui, image, assets::t("native.previewImage")) {
                     result.picture = Some(image.clone());
                 }
             }

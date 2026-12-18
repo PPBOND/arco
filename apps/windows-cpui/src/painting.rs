@@ -45,7 +45,7 @@ pub(super) fn code_header(ui: &mut Ui<'_>, language: &str, text: &str) {
                 .response();
             let font = cpui::Font::new(cpui::FontKind::Mono, ui.theme().text_size(12.));
             assets::tooltip_if_clipped(ui, &shown, label, font, shown.rect().w);
-            copy_code(ui, text, true);
+            copy_code(ui, text);
             ui.column()
                 .absolute()
                 .inset_x(0)
@@ -58,7 +58,7 @@ pub(super) fn code_header(ui: &mut Ui<'_>, language: &str, text: &str) {
     ui.column().w_fill().h(4).children(|_| {});
 }
 
-pub(super) fn copy_code(ui: &mut Ui<'_>, text: &str, tooltip: bool) {
+pub(super) fn copy_code(ui: &mut Ui<'_>, text: &str) {
     let copied = ui.local("copied", || None::<Instant>);
     let since = copied.map(|at| at.elapsed());
     let confirming = since.is_some_and(|since| since < std::time::Duration::from_millis(1200));
@@ -82,18 +82,14 @@ pub(super) fn copy_code(ui: &mut Ui<'_>, text: &str, tooltip: bool) {
         "common.copy"
     });
     let clicked = ui.with_theme(theme, |ui| {
-        let button = ui
-            .button(label)
+        ui.button(label)
             .icon(&icon)
             .icon_size(14.)
             .icon_only()
             .ghost()
-            .small();
-        if tooltip {
-            button.tooltip(label).clicked()
-        } else {
-            button.clicked()
-        }
+            .small()
+            .tooltip(label)
+            .clicked()
     });
     if clicked {
         ui.copy_text(text);

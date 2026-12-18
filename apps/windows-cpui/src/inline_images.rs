@@ -9,6 +9,39 @@ use std::{
 };
 
 pub(crate) type Key = (String, String);
+
+const WIDTH: f32 = 38.;
+const HEIGHT: f32 = 26.;
+
+pub(crate) fn thumbnail(ui: &mut cpui::Ui<'_>, picture: &RefCell<Picture>, label: &str) -> bool {
+    let surface = ui.theme().muted;
+    let (clicked, tile) = ui
+        .column()
+        .w(WIDTH)
+        .h(HEIGHT)
+        .bg(surface)
+        .rounded(4)
+        .overflow_hidden()
+        .items_center()
+        .justify_center()
+        .children_with_response(|ui| crate::draw_picture(ui, picture, false, HEIGHT, Some(WIDTH)));
+    ui.tooltip(&tile, label);
+    clicked || tile.clicked() && !picture.borrow().loading()
+}
+
+fn pending(ui: &mut cpui::Ui<'_>) {
+    ui.row()
+        .w(WIDTH)
+        .h(HEIGHT)
+        .items_center()
+        .justify_center()
+        .children(|ui| {
+            ui.spinner()
+                .size(14.)
+                .aria_label(crate::assets::t("common.loading"));
+        });
+}
+
 pub(crate) enum Preview {
     Link,
     Placeholder,
@@ -105,77 +138,72 @@ impl Images {
             .map(|loc| loc.path.as_str())
             .unwrap_or_default();
         if matches!(call.status, ToolStatus::Pending | ToolStatus::InProgress) {
-            ui.row().items_center().gap(8).children(|ui| {
-                ui.spinner().size(14.);
-                ui.text(assets::t("common.loading")).muted();
-            });
+            pending(ui);
             return None;
         }
+        let resolved;
+        let path = if path
+            .get(..5)
+            .is_some_and(|s| s.eq_ignore_ascii_case("file:"))
+        {
+            resolved = tool_file_url(path);
+            resolved.as_deref().unwrap_or_default()
+        } else {
+            path
+        };
         if !tool_path(path) || call.status != ToolStatus::Completed {
             ui.text(assets::t("native.imageUnavailable"))
                 .muted()
-                .text_sm();
+                .text_sm()
+                .w(WIDTH)
+                .truncate()
+                .tooltip(assets::t("native.imageUnavailable"));
             return None;
         }
         let key = (cwd.to_owned(), path.to_owned());
         self.tool_paths.insert(key.clone());
         let picture = self.get_local(cwd, path.to_owned());
-        let mut clicked = false;
         let failed = self
             .cache
             .get(&key)
             .is_some_and(|entry| entry.picture.is_none() && entry.retry.is_none());
-        ui.column().w_fill().gap(5).py(4).children(|ui| {
-            if let Some(pic) = &picture {
-                clicked = crate::draw_picture(ui, pic, false, 320., None);
-                let kind = if call.name.as_deref() == Some("imageGeneration") {
-                    Kind::Generated
-                } else {
-                    Kind::View
-                };
-                self.observe((ordinal, 0), kind, pic);
-            } else if failed || !self.online {
-                self.observed.push(Observation {
-                    row: (ordinal, 0),
-                    kind: Kind::View,
-                    signature: None,
-                });
-                ui.row().w_fill().items_center().gap(8).children(|ui| {
-                    ui.text(assets::t(if self.online {
-                        "native.imageUnavailable"
-                    } else {
-                        "native.reconnecting"
-                    }))
-                    .text_sm()
-                    .muted();
-                    if ui
-                        .button(assets::t("common.retry"))
-                        .small()
-                        .ghost()
-                        .disabled(!self.online)
-                        .clicked()
-                    {
-                        self.cache.remove(&key);
-                        ui.request_repaint_after(Duration::ZERO);
-                    }
-                });
+        if let Some(pic) = &picture {
+            let clicked = thumbnail(ui, pic, path);
+            let kind = if call.name.as_deref() == Some("imageGeneration") {
+                Kind::Generated
             } else {
-                ui.row()
-                    .w_fill()
-                    .h(76)
-                    .items_center()
-                    .justify_center()
-                    .children(|ui| {
-                        ui.spinner().size(16.);
-                    });
+                Kind::View
+            };
+            self.observe((ordinal, 0), kind, pic);
+            return clicked.then(|| pic.clone());
+        } else if failed || !self.online {
+            self.observed.push(Observation {
+                row: (ordinal, 0),
+                kind: Kind::View,
+                signature: None,
+            });
+            let message = assets::t(if self.online {
+                "native.imageUnavailable"
+            } else {
+                "native.reconnecting"
+            });
+            if ui
+                .button(assets::t("common.retry"))
+                .small()
+                .ghost()
+                .w(WIDTH)
+                .truncate()
+                .tooltip(format!("{message}\n{path}"))
+                .disabled(!self.online)
+                .clicked()
+            {
+                self.cache.remove(&key);
+                ui.request_repaint_after(Duration::ZERO);
             }
-            ui.text(crate::document::image_name(path))
-                .text_size(12.)
-                .muted()
-                .w_fill()
-                .truncate();
-        });
-        picture.filter(|_| clicked)
+        } else {
+            pending(ui);
+        }
+        None
     }
 
     #[cfg(test)]
@@ -430,6 +458,19 @@ pub(crate) fn is_image_tool(call: &arco_proto::ToolCall) -> bool {
         || call.kind == arco_proto::ToolKind::Read
             && call.title == "View image"
             && !call.locations.is_empty()
+}
+
+// Tool locations can be absolute, including on a host with a different OS.
+fn tool_file_url(path: &str) -> Option<String> {
+    let url = reqwest::Url::parse(path).ok()?;
+    if url.scheme() != "file" || url.host_str().is_some() {
+        return None;
+    }
+    let mut path = decode(url.path())?.replace('\\', "/");
+    if path.starts_with('/') && path.as_bytes().get(2..4) == Some(b":/") {
+        path.remove(0);
+    }
+    tool_path(&path).then_some(path)
 }
 
 fn tool_path(path: &str) -> bool {

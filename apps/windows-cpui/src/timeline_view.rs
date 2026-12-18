@@ -249,6 +249,48 @@ impl View<'_> {
                 if self.special_row(ui, message) {
                     return None;
                 }
+                if matches!(message.row.block, Block::Tool(_) | Block::Image(_))
+                    && let Some((pictures, more)) = self.projection.thumbnails(message.row.ordinal)
+                {
+                    let mut action = None;
+                    ui.row().gap(4).items_center().children(|ui| {
+                        for ordinal in pictures.into_iter().flatten() {
+                            let position = timeline::raw_position(self.rows, ordinal, 0);
+                            let row = &self.rows[position];
+                            let clicked = ui.key(ordinal, |ui| {
+                                if matches!(row.block, Block::Tool(_)) {
+                                    let (at, _) = self.tools.at(ordinal)?;
+                                    self.tools
+                                        .show(ui, at, self.projection, self.images)
+                                        .map(PaintAction::Picture)
+                                } else {
+                                    self.draw_item(
+                                        ui,
+                                        MessageRow {
+                                            row,
+                                            position,
+                                            preamble: false,
+                                        },
+                                    )
+                                }
+                            });
+                            if clicked.is_some() {
+                                action = clicked;
+                            }
+                        }
+                        if let Some((start, count)) = more {
+                            let label = if count == 0 {
+                                crate::assets::t("item.showLess").to_owned()
+                            } else {
+                                format!("+{count}")
+                            };
+                            if ui.button(label).small().ghost().clicked() {
+                                *toggle = Some(start);
+                            }
+                        }
+                    });
+                    return action;
+                }
                 if matches!(message.row.block, Block::Tool(_)) {
                     let (at, status) = self.tools.at(message.row.ordinal)?;
                     let marker = indented.then(|| {
@@ -364,7 +406,8 @@ impl View<'_> {
         if let Block::Image(picture) = &row.block
             && !self.projection.is_user(row.ordinal)
         {
-            let clicked = crate::draw_picture(ui, picture, false, 320., None);
+            let clicked =
+                inline_images::thumbnail(ui, picture, crate::assets::t("native.previewImage"));
             self.images.observe(
                 (row.ordinal, row.part),
                 work_projection::images::Kind::Generated,

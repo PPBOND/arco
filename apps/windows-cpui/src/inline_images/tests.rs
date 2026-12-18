@@ -338,6 +338,26 @@ fn only_visible_candidates_are_requested_with_two_active_reads_and_bounded_cache
 }
 
 #[test]
+fn tool_file_urls_keep_absolute_paths_but_reject_network_locations() {
+    assert_eq!(
+        tool_file_url("file:///C:/generated/a%201.png").as_deref(),
+        Some("C:/generated/a 1.png")
+    );
+    assert_eq!(
+        tool_file_url("file:///tmp/a.png").as_deref(),
+        Some("/tmp/a.png")
+    );
+    for path in [
+        "file://server/share/a.png",
+        "file:///%5Cserver/a.png",
+        "https://example.com/a.png",
+        "file:///tmp/a.svg",
+    ] {
+        assert!(tool_file_url(path).is_none(), "{path}");
+    }
+}
+
+#[test]
 fn only_raster_tool_paths_can_request_host_previews() {
     for s in [r"C:\generated\art 1.png", "/tmp/files/image.jpg", "a.webp"] {
         assert!(tool_path(s), "{s}");

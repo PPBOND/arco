@@ -74,12 +74,19 @@ impl Projection {
             } else {
                 self.refresh_containing(ordinal);
             }
-        } else if self
-            .spans
-            .floor(ordinal)
-            .is_some_and(|(_, s)| s.end >= ordinal)
+        } else if let Some((start, span)) =
+            self.spans.floor(ordinal).filter(|(_, s)| s.end >= ordinal)
         {
-            self.refresh_containing(ordinal);
+            if !span.work
+                && (span.images != record.image_tool
+                    || span.images
+                        && (!self.same_turn(start, record.turn.as_deref())
+                            || before.as_ref().is_some_and(|old| old.turn != record.turn)))
+            {
+                self.repartition(ordinal, Some(false));
+            } else {
+                self.refresh_containing(ordinal);
+            }
         } else {
             self.make_span(ordinal, ordinal, record.folded, false);
             self.merge(ordinal);
@@ -347,6 +354,7 @@ impl Projection {
             Span {
                 end,
                 work,
+                images: !work && self.records.get(start).is_some_and(|r| r.image_tool),
                 expanded,
                 live: false,
                 stats,
@@ -431,13 +439,17 @@ impl Projection {
         else {
             return;
         };
-        if !span.work {
+        if !span.work && !span.images {
             return;
         }
+        let turn = |n| self.records.get(n).and_then(|r| r.turn.as_deref());
+        let compatible = |n, other: &Span| {
+            span.work && other.work || span.images && other.images && turn(n) == turn(ordinal)
+        };
         if let Some((left, previous)) = start
             .checked_sub(1)
             .and_then(|n| self.spans.floor(n))
-            .filter(|(_, s)| s.work)
+            .filter(|(n, s)| compatible(*n, s))
             .map(|(n, s)| (n, s.clone()))
         {
             self.spans.remove(start);
@@ -448,14 +460,14 @@ impl Projection {
         if let Some((right, next)) = self
             .spans
             .next(start)
-            .filter(|(_, s)| s.work)
+            .filter(|(n, s)| compatible(*n, s))
             .map(|(n, s)| (n, s.clone()))
         {
             self.spans.remove(right);
             span.end = next.end;
             span.expanded |= next.expanded;
         }
-        self.make_span(start, span.end, true, span.expanded);
+        self.make_span(start, span.end, span.work, span.expanded);
     }
 
     pub(super) fn sync_live(&mut self) {
@@ -520,7 +532,9 @@ impl Projection {
                 preamble: false,
             });
         }
-        let raw = if span.header() {
+        let raw = if span.images {
+            self.records.rows_before(start) + span.skipped() + offset * THUMBS
+        } else if span.header() {
             if offset == 0 {
                 let stats = if span.live {
                     span.end
@@ -553,6 +567,27 @@ impl Projection {
         })
     }
 
+    // Each image tool owns exactly one raw row. Skip hidden records between images.
+    pub(crate) fn thumbnails(
+        &self,
+        ordinal: u64,
+    ) -> Option<([Option<u64>; THUMBS], Option<(u64, usize)>)> {
+        let (start, span) = self.spans.floor(ordinal)?;
+        if !span.images || ordinal > span.end {
+            return None;
+        }
+        let first = self.records.before(ordinal).items;
+        let images = std::array::from_fn(|i| {
+            self.records
+                .at_item(first + i)
+                .map(|(n, _)| n)
+                .filter(|n| *n <= span.end)
+        });
+        let toggle = (span.stats.items > THUMBS && (!span.expanded || start == ordinal))
+            .then_some((start, span.skipped()));
+        Some((images, toggle))
+    }
+
     pub(crate) fn last_work(&self) -> Option<u64> {
         self.records.total().work
     }
@@ -577,6 +612,10 @@ impl Projection {
                 .get(ordinal)
                 .map_or(0, |r| r.stats.rows.saturating_sub(1)),
         );
+        if span.images {
+            let offset = self.records.before(ordinal).items - self.records.before(start).items;
+            return base + offset.saturating_sub(span.skipped()) / THUMBS;
+        }
         if !span.header() {
             base + self.records.rows_before(ordinal) - self.records.rows_before(start) + part
         } else if span.expanded {
@@ -598,14 +637,18 @@ impl Projection {
         if self.records.get(ordinal).is_some_and(|r| r.hidden) {
             return false;
         }
-        self.spans
-            .floor(ordinal)
-            .is_some_and(|(_, s)| !s.header() || s.expanded || s.live && ordinal == s.end)
+        self.spans.floor(ordinal).is_some_and(|(start, s)| {
+            if s.images {
+                self.records.before(ordinal).items >= self.records.before(start).items + s.skipped()
+            } else {
+                !s.header() || s.expanded || s.live && ordinal == s.end
+            }
+        })
     }
 
     pub fn expand(&mut self, ordinal: u64) {
         if let Some((start, mut span)) = self.spans.floor(ordinal).map(|(n, s)| (n, s.clone()))
-            && span.header()
+            && (span.header() || span.images && span.stats.items > THUMBS)
         {
             span.expanded = true;
             self.spans.insert(start, span);
@@ -614,7 +657,7 @@ impl Projection {
 
     pub fn toggle(&mut self, start: u64) {
         if let Some(mut span) = self.spans.get(start).cloned()
-            && span.header()
+            && (span.header() || span.images && span.stats.items > THUMBS)
         {
             span.expanded = !span.expanded;
             self.spans.insert(start, span);

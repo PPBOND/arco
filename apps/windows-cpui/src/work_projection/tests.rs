@@ -2,6 +2,37 @@ use super::*;
 use arco_proto::{ContentBlock, StopReason, ToolCall};
 use std::collections::{BTreeMap, HashSet};
 #[test]
+fn thumbnails_page_by_three_and_split_at_inserted_messages_and_turns() {
+    let mut p = Projection::default();
+    for n in [1, 2, 4, 5, 6, 7] {
+        let mut image = tool(n, Some(if n == 7 { "next" } else { "turn" }));
+        if let ItemKind::ToolCall(call) = &mut image.kind {
+            call.name = Some("imageView".to_owned());
+        }
+        set(&mut p, &image);
+    }
+    assert_eq!(p.len(), 2);
+    assert_eq!(p.at(0).unwrap().anchor(), (4, 0));
+    assert!(!p.visible(2) && p.visible(4));
+    assert_eq!(
+        p.thumbnails(4).unwrap(),
+        ([Some(4), Some(5), Some(6)], Some((1, 2)))
+    );
+    p.toggle(1);
+    assert_eq!(p.len(), 3);
+    assert_eq!(p.position(4, 0), 0);
+    assert_eq!(p.position(5, 0), 1);
+    assert_eq!(p.at(1).unwrap().anchor(), (5, 0));
+    assert_eq!(p.thumbnails(5).unwrap().0, [Some(5), Some(6), None]);
+    p.toggle(1);
+    set(&mut p, &user(3, None));
+    assert_eq!(p.len(), 4);
+    assert_eq!(p.at(1).unwrap().anchor(), (3, 0));
+    assert_eq!(p.thumbnails(1).unwrap().0, [Some(1), Some(2), None]);
+    assert_eq!(p.position(7, 0), 3);
+}
+
+#[test]
 fn visible_rows_follow_insertions_and_height_changes_after_a_jump() {
     let mut p = Projection::default();
     for n in 1..=100 {

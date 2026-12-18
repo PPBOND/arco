@@ -121,7 +121,7 @@ impl Terminal {
                             crate::work_header::token("errorForeground")
                         });
                 }
-                crate::painting::copy_code(ui, command, false);
+                crate::painting::copy_code(ui, command);
             });
         ui.column().w_fill().h(1).bg(theme.border).children(|_| {});
     }

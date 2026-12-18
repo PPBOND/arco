@@ -147,10 +147,13 @@ impl Metadata {
         r.stats.deletions = deleted;
     }
 }
+const THUMBS: usize = 3;
+
 #[derive(Clone)]
 struct Span {
     end: u64,
     work: bool,
+    images: bool,
     expanded: bool,
     live: bool,
     stats: Totals,
@@ -158,13 +161,23 @@ struct Span {
     singleton_agent: bool,
 }
 impl Span {
+    fn skipped(&self) -> usize {
+        if self.images && !self.expanded {
+            self.stats.items.saturating_sub(THUMBS)
+        } else {
+            0
+        }
+    }
+
     fn header(&self) -> bool {
         self.work && (self.stats.items > 1 || self.singleton_agent)
     }
 }
 impl Measured for Span {
     fn measure(&self) -> Totals {
-        let rows = if !self.header() {
+        let rows = if self.images {
+            (self.stats.items - self.skipped()).div_ceil(THUMBS)
+        } else if !self.header() {
             self.stats.rows
         } else if self.expanded {
             1 + self.stats.rows

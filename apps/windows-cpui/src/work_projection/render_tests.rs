@@ -654,12 +654,38 @@ fn history_preserves_a_readable_reply_between_prompts_even_with_a_shared_turn_id
 }
 
 #[test]
+fn more_tool_images_expand_and_collapse_without_opening_a_preview() {
+    let mut app = fixture();
+    for i in 1..=5 {
+        let raw = json!({"callId":format!("call{i}"),"kind":"read","name":"imageView","title":"View image","status":"completed","content":[{"type":"image","mimeType":"image/png","data":test_diagram(80 + i as u32, false)}],"locations":[],"childThreadIds":[]});
+        app.0.timeline.set(item(
+            i,
+            ItemKind::ToolCall(serde_json::from_value(raw).unwrap()),
+        ));
+    }
+    let mut d = crate::test_driver::Driver::with_size(app, 760., 640.);
+    for (name, expected) in [("+2", 2), (crate::assets::t("item.showLess"), 1)] {
+        for _ in 0..4 {
+            d.frame();
+        }
+        d.click(Role::Button, name);
+        d.frame();
+        assert_eq!(d.app.0.timeline.projection.len(), expected);
+        assert!(
+            !d.nodes()
+                .iter()
+                .any(|(_, node)| node.role() == Role::Dialog)
+        );
+    }
+}
+
+#[test]
 fn generated_images_remain_visible_and_open_across_tool_groups() {
     use base64::{Engine, engine::general_purpose::STANDARD};
     let payload = STANDARD.encode(include_bytes!(
         "../../../desktop/src-tauri/icons/128x128.png"
     ));
-    let files = [test_diagram(144, false), test_diagram(144, true)];
+    let files = [test_diagram(144, false), diagram_png(2048, 341, true)];
     let mut app = fixture();
     let (backend, mut requests) = crate::backend::Backend::recording();
     app.0.backend = Some(backend);
@@ -672,8 +698,12 @@ fn generated_images_remain_visible_and_open_across_tool_groups() {
         if i == 2 {
             raw["content"] = json!([{"type":"image","mimeType":"image/png","data":payload}]);
         } else {
-            raw["locations"] =
-                json!([{"path":format!("C:/generated/drawing-{i}.png"),"line":null}]);
+            let path = if i == 1 {
+                "file:///C:/generated/drawing-1.png"
+            } else {
+                "C:/generated/drawing-0.png"
+            };
+            raw["locations"] = json!([{"path":path,"line":null}]);
         }
         items.push(item(
             i as u64 + 3,
@@ -700,7 +730,9 @@ fn generated_images_remain_visible_and_open_across_tool_groups() {
             if let crate::backend::Command::Rpc(id, method, params) = cmd {
                 assert_ne!(method, "workspace.inlineImage");
                 if method == "workspace.readFile" {
-                    assert!(fetched.insert(params["path"].as_str().unwrap().to_string()));
+                    let path = params["path"].as_str().unwrap();
+                    assert!(path.starts_with("C:/generated/"), "{path}");
+                    assert!(fetched.insert(path.to_string()));
                     let source = if params["path"].as_str().unwrap().ends_with("-0.png") {
                         &files[0]
                     } else {
@@ -731,21 +763,73 @@ fn generated_images_remain_visible_and_open_across_tool_groups() {
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
     assert_eq!(fetched.len(), 2);
-    let xs: Vec<_> = driver
+    // An oversized image initially measures against the window. It must not
+    // widen the conversation on each subsequent pass and push the input away.
+    for _ in 0..8 {
+        driver.frame();
+        let input = driver
+            .node(
+                Role::MultilineTextInput,
+                crate::assets::t("native.messageLabel"),
+            )
+            .bounds()
+            .unwrap();
+        let right = 1140. / f64::from(driver.ctx.zoom());
+        assert!(
+            input.x0 >= 0. && input.width() > 0. && input.x1 <= right,
+            "{input:?}"
+        );
+        let nodes = driver.nodes();
+        let body = nodes
+            .iter()
+            .find_map(|(_, node)| {
+                (node.value() == Some("Three images above")
+                    || node.label() == Some("Three images above"))
+                .then(|| node.bounds())
+                .flatten()
+            })
+            .expect("message below the images");
+        assert!(
+            body.x0 >= 0. && body.width() > 0. && body.x1 <= right,
+            "{body:?}"
+        );
+        for (_, node) in nodes.iter().filter(|(_, n)| {
+            n.role() == Role::Button && n.label() == Some(crate::assets::t("native.previewImage"))
+        }) {
+            let bounds = node.bounds().unwrap();
+            assert!(
+                bounds.x0 >= 0.
+                    && bounds.width() > 0.
+                    && bounds.x1 <= right
+                    && bounds.width() <= 39.
+                    && bounds.height() > 0.
+                    && bounds.height() <= 27.,
+                "{bounds:?}"
+            );
+        }
+    }
+    let mut previews: Vec<_> = driver
         .nodes()
         .into_iter()
         .filter(|(_, node)| {
             node.role() == Role::Button
                 && node.label() == Some(crate::assets::t("native.previewImage"))
         })
-        .map(|(_, node)| node.bounds().unwrap().x0)
+        .map(|(_, node)| node)
         .collect();
-    assert!(
-        xs.iter().all(|x| (*x - xs[0]).abs() < 2.),
-        "generated images must align: {xs:?}"
-    );
+    assert_eq!(previews.len(), 3);
+    previews.sort_by(|a, b| a.bounds().unwrap().x0.total_cmp(&b.bounds().unwrap().x0));
+    for pair in previews.windows(2) {
+        let a = pair[0].bounds().unwrap();
+        let b = pair[1].bounds().unwrap();
+        assert!(
+            a.x1 <= b.x0 && (a.y0 + a.y1 - b.y0 - b.y1).abs() < 4.,
+            "{a:?} {b:?}"
+        );
+    }
+    assert!(!has(&driver, "drawing-"));
     crate::render_tests::save(&driver.r, "codex-image-results");
-    driver.click(Role::Button, crate::assets::t("native.previewImage"));
+    driver.click_node(&previews[1]);
     for _ in 0..4 {
         driver.frame();
     }
@@ -755,12 +839,16 @@ fn generated_images_remain_visible_and_open_across_tool_groups() {
             .iter()
             .any(|(_, node)| node.role() == Role::Dialog)
     );
+    assert!(has(&driver, "2048 × 341"));
     crate::render_tests::save(&driver.r, "codex-image-zoom");
 }
 
 fn test_diagram(width: u32, variant: bool) -> String {
+    diagram_png(width, width * 3 / 4, variant)
+}
+
+fn diagram_png(width: u32, height: u32, variant: bool) -> String {
     use base64::{Engine, engine::general_purpose::STANDARD};
-    let height = width * 3 / 4;
     let mut png = Vec::new();
     {
         let mut e = png::Encoder::new(&mut png, width, height);
