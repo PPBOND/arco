@@ -116,3 +116,39 @@ test("streaming keeps the latest text synchronously and notifies once per frame"
     else globalThis.requestAnimationFrame = previous;
   }
 });
+
+import { foldedPreambleIds } from "../src/components/chat/foldedPreambles.ts";
+import { ProjectPages } from "../src/state/projectPages.ts";
+
+test("shared turn IDs and empty stream fragments cannot bury replies across prompts", () => {
+  const user = { type: "user_message", turnId: "same" };
+  const tool = { type: "tool_call" };
+  const text = (id) => ({ id, type: "agent_message", text: id, streaming: false });
+  const items = [user, text("first"), tool, user, text("intro"), tool, text("second"),
+    user, text("third"), tool, { ...text("empty"), streaming: true, text: "" }];
+  assert.deepEqual([...foldedPreambleIds(items, false)], ["intro"]);
+  assert.deepEqual([...foldedPreambleIds([user, text("progress"), tool, text("latest")], true)], []);
+});
+
+test("project requests deduplicate, drain after failures and drop obsolete filters", async () => {
+  const pages = new ProjectPages();
+  let release;
+  const wait = new Promise((resolve) => { release = resolve; });
+  const calls = [];
+  const read = (key) => pages.request(key, async (current) => {
+    calls.push(key);
+    await wait;
+    if (current()) calls.push(key + "-merged");
+  });
+  const tasks = ["a", "b", "c", "d", "e", "e"].map(read);
+  await Promise.resolve();
+  assert.deepEqual(calls, ["a", "b", "c", "d"]);
+  pages.reset();
+  tasks.push(read("fresh"));
+  release();
+  await Promise.all(tasks);
+  assert.deepEqual(calls, ["a", "b", "c", "d", "fresh", "fresh-merged"]);
+  await assert.rejects(pages.request("retry", async () => { throw Error("offline"); }));
+  await read("retry");
+  assert.equal(calls.at(-1), "retry-merged");
+});

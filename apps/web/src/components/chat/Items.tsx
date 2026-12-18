@@ -38,6 +38,7 @@ import { AgentIcon } from "../AgentIcon";
 import { Button } from "../ui/button";
 import { Tip } from "../ui/overlay";
 import { Kbd, Spinner } from "../ui/primitives";
+import { ImageResult, isImageResult } from "./ImageResult";
 import { ZoomableImage } from "../ui/ZoomableImage";
 import { ChildOutcome, exitCodeOf } from "./ChildOutcome";
 import { Markdown, StreamingMarkdown } from "./Markdown";
@@ -411,6 +412,7 @@ export const ToolCallRow = memo(function ToolCallRow({ item, threadId }: { item:
   const Icon = toolIcons[item.kind] ?? WrenchIcon;
   const unobservedBefore = useUnobservedBefore();
   const running = item.status === "in_progress" && item.ordinal > unobservedBefore;
+  if (isImageResult(item)) return <ImageResult item={item} />;
   const failed = item.status === "failed";
   const exitCode = failed ? exitCodeOf(item) : null;
   const expandable = item.content.length > 0 || item.input !== null || item.output !== null;

@@ -1,3 +1,5 @@
+import { isImageResult } from "./ImageResult";
+import { foldedPreambleIds } from "./foldedPreambles";
 import { ArrowDownIcon, FilePenIcon, GlobeIcon, LayersIcon, TerminalIcon } from "~/components/icons";
 import { Fragment, memo, type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ContentBlock, Item, ItemOf, RewindFilesResult } from "~/api/types";
@@ -89,55 +91,6 @@ function isStartupConfigNotice(text: string) {
   );
 }
 
-/**
- * Intermediate agent narration superseded by later work in the same turn. While a turn runs its
- * narration stays on the timeline as progress; it folds once the turn has ended.
- */
-function foldedPreambleIds(items: Item[], running: boolean): Set<string> {
-  const folded = new Set<string>();
-  const spans: Item[][] = [];
-  const seenTurnIds = new Set<string>();
-  let current: Item[] = [];
-  for (const item of items) {
-    if (item.type === "user_message") {
-      const opensTurn = !item.turnId || !seenTurnIds.has(item.turnId);
-      if (item.turnId) seenTurnIds.add(item.turnId);
-      if (opensTurn && current.length > 0) {
-        spans.push(current);
-        current = [item];
-      } else {
-        current.push(item);
-      }
-    } else {
-      current.push(item);
-      if (item.type === "turn_end") {
-        spans.push(current);
-        current = [];
-      }
-    }
-  }
-  if (current.length > 0) spans.push(current);
-
-  for (let s = 0; s < spans.length; s += 1) {
-    const span = spans[s]!;
-    if (running && s === spans.length - 1 && !span.some((it) => it.type === "turn_end")) continue;
-    let lastMsgIdx = -1;
-    let lastWorkIdx = -1;
-    for (let i = 0; i < span.length; i += 1) {
-      const it = span[i]!;
-      if (it.type === "agent_message" && (it.streaming || it.text.trim() !== "")) lastMsgIdx = i;
-      else if (it.type === "reasoning" || it.type === "tool_call") lastWorkIdx = i;
-    }
-    for (let i = 0; i < span.length; i += 1) {
-      const it = span[i]!;
-      if (it.type === "agent_message" && !it.streaming && i < lastWorkIdx && i < lastMsgIdx) {
-        folded.add(it.id);
-      }
-    }
-  }
-  return folded;
-}
-
 /** Intermediate work that folds into a group; everything else stays on the timeline. */
 function isFoldable(item: Item, preambles: Set<string>) {
   switch (item.type) {
@@ -146,7 +99,7 @@ function isFoldable(item: Item, preambles: Set<string>) {
     case "reasoning":
       return true;
     case "tool_call":
-      return item.childThreadIds.length === 0;
+      return !isImageResult(item) && item.childThreadIds.length === 0;
     case "notice":
       return item.level === "info" || (item.level === "warning" && isStartupConfigNotice(item.text));
     case "request":

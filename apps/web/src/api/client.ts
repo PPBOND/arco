@@ -1,4 +1,5 @@
 import { PROTOCOL_VERSION, type AuthApi, type Transport } from "./protocol";
+import { devicePlatform } from "./devicePlatform";
 import { getSession } from "./session";
 import { WsTransport, httpAuth, wsUrl } from "./ws";
 
@@ -17,7 +18,7 @@ export async function initClient() {
   } else {
     transport = new WsTransport(wsUrl(), () => {
       const session = getSession();
-      return { clientName: "arco-web", protocolVersion: PROTOCOL_VERSION, ...(session ? { session } : {}) };
+      return { clientName: "arco-web", devicePlatform: devicePlatform(), protocolVersion: PROTOCOL_VERSION, ...(session ? { session } : {}) };
     });
   }
 }

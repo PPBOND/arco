@@ -844,9 +844,13 @@ function LoadAllRow() {
 
 function MoreRow({ row, onToggle }: { row: Extract<SidebarRow, { kind: "more" }>; onToggle: (path: string) => void }) {
   const t = useT();
+  const loading = useStore((s) => s.loadingProjects.has(row.path));
+  const showLocal = !row.expanded && row.hidden > 0;
   return (
     <button
       type="button"
+      disabled={loading && !showLocal}
+      aria-busy={loading}
       onClick={() => {
         if (!row.expanded && row.hidden > 0) onToggle(row.path);
         else if (row.remote > 0) {
@@ -859,8 +863,9 @@ function MoreRow({ row, onToggle }: { row: Extract<SidebarRow, { kind: "more" }>
         row.flat ? "ps-3" : "ps-9",
       )}
     >
-      {!row.expanded && row.hidden > 0
-        ? t("sidebar.showMore", { n: row.hidden + row.remote })
+      {showLocal
+        ? t("sidebar.showMore", { n: row.hidden })
+        : loading ? t("common.loading")
         : row.remote > 0
           ? t("sidebar.loadMore", { n: row.remote })
           : t("sidebar.showLess")}

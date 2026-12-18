@@ -651,6 +651,11 @@ function childThreads(): { parent: MockThread; child: MockThread } {
   const start = now - 5 * HOUR;
   const childId = "codex:019a7c21-exec-review";
   const b = new Builder(start, "p");
+  if (typeof location !== "undefined" && new URLSearchParams(location.search).has("image-fixture")) {
+    b.user("Show the generated image and the saved file.")
+      .tool({ kind: "other", name: "imageGeneration", title: "Generated image", locations: [{path: "C:/generated/diagram.png", line: null}] })
+      .tool({ kind: "read", name: "imageView", title: "View image", locations: [{path: "C:/generated/second.png", line: null}] });
+  }
   b.user("Review the ACP adapter for anything that could inject text into the prompt. Ask Codex for a second opinion too.")
     .reasoning("I'll read the adapter, then run `codex exec` with a focused review prompt so the second opinion is independent.")
     .tool({
@@ -1309,8 +1314,10 @@ export const remote: RemoteStatus = {
   pairingExpiresAt: null,
   tailscale: { installed: true, running: true, dnsName: "arco.example.ts.net", httpsReady: true, serveUrl: "https://arco.example.ts.net:8443" },
   devices: [
-    { id: "dev-iphone", name: "Alex's iPhone", createdAt: now - 12 * DAY, lastSeenAt: now - 40 * MIN, current: false },
-    { id: "dev-ipad", name: "iPad Air", createdAt: now - 30 * DAY, lastSeenAt: now - 4 * DAY, current: false },
+    { id: "dev-iphone", platform: "ios", model: "iPhone 16 Pro", name: "Alex's iPhone", createdAt: now - 12 * DAY, lastSeenAt: now - 40 * MIN, current: false },
+    { id: "relay:demo01", name: "Relay demo01", platform: "android", model: "Pixel 9 Pro", createdAt: now - 10 * DAY, lastSeenAt: now - 12 * MIN, current: false },
+    { id: "dev-pc", name: "Studio PC", platform: "windows", createdAt: now - 6 * DAY, lastSeenAt: now - 2 * DAY, current: false },
+    { id: "dev-ipad", platform: "ios", name: "iPad Air", createdAt: now - 30 * DAY, lastSeenAt: now - 4 * DAY, current: false },
   ],
 };
 

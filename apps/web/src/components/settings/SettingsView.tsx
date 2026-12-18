@@ -6,6 +6,7 @@ import {
   CircleCheckIcon,
   DownloadIcon,
   ExternalLinkIcon,
+  GlobeIcon,
   InfoIcon,
   LogInIcon,
   MessageSquareIcon,
@@ -883,6 +884,65 @@ function PairingDetails({ pairing }: { pairing: Pairing }) {
   );
 }
 
+function PairedDevice({ device }: { device: import("~/api/bindings/RemoteDevice").RemoteDevice }) {
+  const t = useT();
+  const [confirm, setConfirm] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const platform = device.platform;
+  const os = platform === "ios" ? "iOS" : platform === "android" ? "Android" : platform === "windows" ? "Windows" : "";
+  const Icon = platform === "windows" ? MonitorIcon : platform === "web" ? GlobeIcon :
+    os || platform === "mobile" ? SmartphoneIcon : BroadcastIcon;
+  const code = device.id.startsWith("relay:") ? device.id.slice(6, 12) : "";
+  const generated = code && device.name === "Relay " + code;
+  const name = generated ? device.model || os || device.name : device.name;
+  const tag = generated && name !== device.name ? code : "";
+  const time = device.lastSeenAt ? t("settings.lastSeen", { time: relativeTime(device.lastSeenAt, t) }) : t("settings.neverSeen");
+  const detail = [os !== name && os, device.model !== name && device.model, time].filter(Boolean).join(" · ");
+  const revoke = async () => {
+    setBusy(true);
+    try {
+      const remote = await client().request("remote.revokeDevice", { deviceId: device.id });
+      useStore.setState({ remote });
+    } catch (error) {
+      toast.error(errorMessage(error));
+    } finally {
+      setBusy(false);
+      setConfirm(false);
+    }
+  };
+  return (
+    <div className="flex items-center gap-3 px-4 py-3">
+      <span className={cn("grid size-10 shrink-0 place-items-center rounded-xl",
+        platform === "android" ? "bg-emerald-500/10 text-emerald-600 dark:text-emerald-400" :
+        platform === "ios" ? "bg-violet-500/10 text-violet-600 dark:text-violet-400" :
+        platform === "windows" ? "bg-blue-500/10 text-blue-600 dark:text-blue-400" : "bg-muted text-muted-foreground")}>
+        <Icon className="size-5" />
+      </span>
+      <div className="min-w-0 flex-1">
+        <div className="flex items-center gap-2 text-sm font-medium">
+          <span className="truncate" title={name}>{name}</span>
+          {tag && <span className="font-mono text-xs text-muted-foreground">{tag}</span>}
+          {device.current && <Badge variant="info">{t("settings.thisDevice")}</Badge>}
+        </div>
+        <div className="mt-0.5 text-xs break-words text-muted-foreground">{detail}</div>
+      </div>
+      <Button size="xs" variant="ghost-muted" onClick={() => setConfirm(true)}>{t("settings.revoke")}</Button>
+      <Dialog open={confirm} onOpenChange={setConfirm}>
+        <DialogPopup className="max-w-sm">
+          <div className="flex flex-col gap-4 p-5">
+            <DialogTitle>{t("settings.revoke")}</DialogTitle>
+            <DialogDescription className="break-words">{[name, tag, detail].filter(Boolean).join(" · ")}</DialogDescription>
+            <div className="flex justify-end gap-2">
+              <Button variant="ghost" onClick={() => setConfirm(false)}>{t("common.cancel")}</Button>
+              <Button variant="destructive" disabled={busy} onClick={() => void revoke()}>{t("settings.revoke")}</Button>
+            </div>
+          </div>
+        </DialogPopup>
+      </Dialog>
+    </div>
+  );
+}
+
 function RemoteSection() {
   const t = useT();
   const remote = useStore((s) => s.remote);
@@ -1047,32 +1107,7 @@ function RemoteSection() {
         <SectionTitle title={t("settings.devices")} />
         <Group>
           {remote.devices.length === 0 ? <Row label={<span className="text-muted-foreground">{t("settings.noDevices")}</span>} /> : null}
-          {remote.devices.map((device) => (
-            <Row
-              key={device.id}
-              label={
-                <span className="flex items-center gap-2">
-                  <SmartphoneIcon className="size-4 text-muted-foreground" />
-                  {device.name}
-                  {device.current ? <Badge variant="info">{t("settings.thisDevice")}</Badge> : null}
-                </span>
-              }
-              hint={device.lastSeenAt ? t("settings.lastSeen", { time: relativeTime(device.lastSeenAt, t) }) : t("settings.neverSeen")}
-            >
-              <Button
-                size="xs"
-                variant="destructive-outline"
-                onClick={() =>
-                  void client()
-                    .request("remote.revokeDevice", { deviceId: device.id })
-                    .then((status) => useStore.setState({ remote: status }))
-                    .catch((error) => toast.error(errorMessage(error)))
-                }
-              >
-                {t("settings.revoke")}
-              </Button>
-            </Row>
-          ))}
+          {remote.devices.map((device) => <PairedDevice key={device.id} device={device} />)}
         </Group>
       </div>
     </section>

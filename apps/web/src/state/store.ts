@@ -1,3 +1,4 @@
+import { ProjectPages } from "./projectPages";
 import { create } from "zustand";
 import { shallow } from "zustand/shallow";
 import { authApi, client } from "~/api/client";
@@ -172,6 +173,7 @@ interface State {
   /** Per project: undefined = not paged yet, null = all of it loaded, string = more after this. */
   projectCursors: Record<string, string | null>;
   loadingMore: boolean;
+  loadingProjects: ReadonlySet<string>;
   /** Threads that finished while the user was looking elsewhere; cleared when the thread is opened. */
   unreadCompleted: Record<string, boolean>;
   /** Read-only Git summary per working directory, fetched when a thread opens or a turn ends. */
@@ -269,6 +271,7 @@ export const useStore = create<State>(() => ({
   threadsCursor: null,
   projectCursors: {},
   loadingMore: false,
+  loadingProjects: new Set<string>(),
   unreadCompleted: getStoredUnreadCompleted(),
   gitStatus: {},
   worktrees: {},
@@ -555,12 +558,25 @@ function handleEvent(event: ServerEvent) {
 const FIRST_PAGE = 500;
 const PROJECT_PAGE = 200;
 let threadsLoadGen = 0;
+const projectPages = new ProjectPages();
+let projectFilter = "";
+
+function mergePage(rows: ThreadSummary[], started: number) {
+  mergeSummaries(rows.filter((t) =>
+    (summaryRemovedAt.get(t.id) ?? 0) <= started && (summaryUpdatedAt.get(t.id) ?? 0) <= started));
+}
 
 async function loadThreads(sidebarReady?: Promise<void>) {
   const generation = ++threadsLoadGen;
   const startedVersion = summaryVersion;
   const api = client();
   const listParams = rootListParams();
+  const filter = JSON.stringify(listParams);
+  if (filter !== projectFilter) {
+    projectFilter = filter;
+    projectPages.reset();
+    set({ loadingProjects: new Set<string>(), projectCursors: {}, threadsCursor: null });
+  }
   const [page, active] = await Promise.all([
     api.request("threads.list", { ...listParams, limit: FIRST_PAGE }),
     api.request("threads.active", {}).catch((error: unknown) => {
@@ -1649,38 +1665,48 @@ export const actions = {
   async loadMoreThreads() {
     const cursor = get().threadsCursor;
     if (!cursor || get().loadingMore) return;
+    const generation = threadsLoadGen;
+    const started = summaryVersion;
     set({ loadingMore: true });
     try {
       const page = await client().request("threads.list", { ...rootListParams(), limit: FIRST_PAGE, cursor });
-      mergeSummaries(page.threads);
-      set({ threadsCursor: page.nextCursor });
+      if (generation !== threadsLoadGen) return;
+      mergePage(page.threads, started);
+      set({ threadsCursor: page.nextCursor === cursor ? null : page.nextCursor });
     } catch (error) {
-      toast.error(errorMessage(error));
+      if (generation === threadsLoadGen) toast.error(errorMessage(error));
     } finally {
       set({ loadingMore: false });
     }
   },
 
-  /** More threads of one project, independent of the flat list. */
-  async loadProjectThreads(path: string) {
-    const cursors = get().projectCursors;
-    if (cursors[path] === null || get().loadingMore) return;
-    set({ loadingMore: true });
-    try {
-      const cursor = cursors[path];
-      const page = await client().request("threads.list", {
-        projectPath: path,
-        ...rootListParams(),
-        limit: PROJECT_PAGE,
-        ...(cursor ? { cursor } : {}),
-      });
-      mergeSummaries(page.threads);
-      set({ projectCursors: { ...get().projectCursors, [path]: page.nextCursor } });
-    } catch (error) {
-      toast.error(errorMessage(error));
-    } finally {
-      set({ loadingMore: false });
-    }
+  loadProjectThreads(path: string) {
+    if (get().projectCursors[path] === null) return Promise.resolve();
+    const filter = projectFilter;
+    set({ loadingProjects: new Set(get().loadingProjects).add(path) });
+    return projectPages.request(path, async (current) => {
+      let cursor = get().projectCursors[path];
+      for (let pageIndex = 0; pageIndex < 4 && cursor !== null; pageIndex++) {
+        const started = summaryVersion;
+        const page = await client().request("threads.list", {
+          projectPath: path, ...rootListParams(), limit: PROJECT_PAGE, ...(cursor ? { cursor } : {}),
+        });
+        if (!current()) return;
+        const known = get().threads;
+        const overlap = page.threads.length > 0 && page.threads.every((t) => known[t.id]);
+        mergePage(page.threads, started);
+        cursor = page.nextCursor === cursor ? null : page.nextCursor;
+        set({ projectCursors: { ...get().projectCursors, [path]: cursor } });
+        if (!overlap) break;
+      }
+    }).catch((error: unknown) => {
+      if (filter === projectFilter) toast.error(errorMessage(error));
+    }).finally(() => {
+      if (filter !== projectFilter) return;
+      const loadingProjects = new Set(get().loadingProjects);
+      loadingProjects.delete(path);
+      set({ loadingProjects });
+    });
   },
 
   refreshAgents() {

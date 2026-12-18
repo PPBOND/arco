@@ -1,4 +1,5 @@
 import { useRef, useState } from "react";
+import { devicePlatform } from "~/api/devicePlatform";
 import { authApi } from "~/api/client";
 import { newPairingSession } from "~/api/session";
 import { useT } from "~/i18n";
@@ -8,11 +9,12 @@ import { ArcoMark } from "./ArcoMark";
 
 function defaultDeviceName() {
   const ua = navigator.userAgent;
-  if (/iPhone/.test(ua)) return "iPhone";
-  if (/iPad/.test(ua)) return "iPad";
-  if (/Android/.test(ua)) return "Android";
+  switch (devicePlatform()) {
+    case "ios": return /iPhone|iPod/.test(ua) ? "iPhone" : "iPad";
+    case "android": return "Android";
+    case "windows": return "Windows PC";
+  }
   if (/Mac/.test(ua)) return "Mac";
-  if (/Windows/.test(ua)) return "Windows PC";
   return "Browser";
 }
 

@@ -2,7 +2,7 @@ import { client } from "~/api/client";
 import { RpcFailure } from "~/api/protocol";
 
 type Listener = (src: string | null) => void;
-type Read = { cwd: string; path: string; listeners: Set<Listener>; started: boolean };
+type Read = { tool: boolean; cwd: string; path: string; listeners: Set<Listener>; started: boolean };
 const pending = new Map<string, Read>();
 const cache = new Map<string, { src: string; expires: number }>();
 const CACHE_LIMIT = 12 * 1024 * 1024;
@@ -11,7 +11,9 @@ let active = 0;
 
 async function readImage(read: Read) {
   const transport = client();
-  const request = () => transport.request("workspace.inlineImage", { cwd: read.cwd, path: read.path });
+  const request = () => read.tool
+    ? transport.request("workspace.readFile", { cwd: read.cwd, path: read.path }).then((file) => file.content)
+    : transport.request("workspace.inlineImage", { cwd: read.cwd, path: read.path });
   try {
     return await request();
   } catch (error) {
@@ -55,8 +57,8 @@ function drain() {
   }
 }
 
-export function loadInlineImage(cwd: string, path: string, listener: Listener) {
-  const key = JSON.stringify([cwd, path]);
+export function loadInlineImage(cwd: string, path: string, listener: Listener, tool = false) {
+  const key = JSON.stringify([tool, cwd, path]);
   const cached = cache.get(key);
   if (cached) {
     cache.delete(key);
@@ -69,7 +71,7 @@ export function loadInlineImage(cwd: string, path: string, listener: Listener) {
   }
   let read = pending.get(key);
   if (!read) {
-    read = { cwd, path, listeners: new Set(), started: false };
+    read = { tool, cwd, path, listeners: new Set(), started: false };
     pending.set(key, read);
   }
   read.listeners.add(listener);

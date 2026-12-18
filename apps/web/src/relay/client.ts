@@ -1,3 +1,4 @@
+import { devicePlatform } from "../api/devicePlatform";
 import type { Method, Params, Result } from "../api/protocol";
 import type { RelayThreadOpenResult } from "../api/bindings/RelayThreadOpenResult";
 import type { RelayRespondParams } from "../api/bindings/RelayRespondParams";
@@ -59,7 +60,7 @@ export class Client {
 
   private async hello(epoch: number) {
     try {
-      const info = await this.rpc("app.hello", { protocolVersion: 1, clientName: "Arco Web" });
+      const info = await this.rpc("app.hello", { protocolVersion: 1, clientName: "Arco Web", devicePlatform: devicePlatform() });
       if (!info.remoteClient || info.protocolVersion !== 1 || !info.relayActionsV1) throw Error();
       this.connected = true;
       this.worker.postMessage({type: "name", id: this.selected, name: info.hostname, initial: true, epoch});
