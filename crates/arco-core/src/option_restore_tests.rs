@@ -364,6 +364,16 @@ async fn dormant_model_menu_uses_the_attached_session_for_rollback() {
 }
 
 #[tokio::test]
+async fn dormant_takeover_restores_confirmed_mode_after_model_save_failure() {
+    for failure in [
+        SwitchFailure::TakeoverDormantSave,
+        SwitchFailure::TakeoverDormantUnreported,
+    ] {
+        exercise_dormant_send(Some("standard-model"), Some(failure)).await;
+    }
+}
+
+#[tokio::test]
 async fn rejected_switch_keeps_original_approval_on_reattach() {
     for approval in [Some("on-request"), None] {
         exercise_saved_approval(approval, false).await;
@@ -492,6 +502,8 @@ enum SwitchFailure {
     MenuRestore,
     MenuDormantSave,
     MenuDormantUnreported,
+    TakeoverDormantSave,
+    TakeoverDormantUnreported,
 }
 
 async fn exercise_dormant_send(selection: Option<&str>, failure: Option<SwitchFailure>) {
@@ -501,6 +513,11 @@ async fn exercise_dormant_send(selection: Option<&str>, failure: Option<SwitchFa
         failure,
         Some(SwitchFailure::MenuDormantSave | SwitchFailure::MenuDormantUnreported)
     );
+    let dormant = dormant_menu
+        || matches!(
+            failure,
+            Some(SwitchFailure::TakeoverDormantSave | SwitchFailure::TakeoverDormantUnreported)
+        );
     let ordinary = dormant_menu
         || matches!(
             failure,
@@ -515,7 +532,10 @@ async fn exercise_dormant_send(selection: Option<&str>, failure: Option<SwitchFa
             failure,
             Some(SwitchFailure::Restore | SwitchFailure::MenuRestore)
         ),
-        hide_prior_options: failure == Some(SwitchFailure::MenuDormantUnreported),
+        hide_prior_options: matches!(
+            failure,
+            Some(SwitchFailure::MenuDormantUnreported | SwitchFailure::TakeoverDormantUnreported)
+        ),
         access: vec![
             serde_json::from_value(serde_json::json!({
                 "id":"mode","name":"Mode","category":"mode","currentValue":"plan",
@@ -538,7 +558,7 @@ async fn exercise_dormant_send(selection: Option<&str>, failure: Option<SwitchFa
         .insert(Arc::new(Thread::new(&core, Timeline::new(summary))));
     core.agents(false).await;
     let mut catalogue = session.options();
-    if dormant_menu {
+    if dormant {
         session
             .selected
             .lock()
@@ -559,7 +579,7 @@ async fn exercise_dormant_send(selection: Option<&str>, failure: Option<SwitchFa
     .unwrap();
     let mut saved = session.options();
     saved[0].current_value = "fast-model".into();
-    if !dormant_menu {
+    if !dormant {
         core.store
             .set_thread_options(&id, core.detected_options_version(agent_id), &saved)
             .unwrap();
@@ -587,7 +607,7 @@ async fn exercise_dormant_send(selection: Option<&str>, failure: Option<SwitchFa
     let displayed = core.open_thread(&id, Some(1)).await.unwrap();
     assert_eq!(displayed.options[0].current_value, "fast-model");
     assert!(!thread.is_live());
-    if dormant_menu {
+    if dormant {
         assert!(core.store.thread_options(&id).unwrap().is_none());
         assert_eq!(displayed.options[2].current_value, "default");
         assert_eq!(session.options()[2].current_value, "plan");
@@ -685,10 +705,17 @@ async fn exercise_dormant_send(selection: Option<&str>, failure: Option<SwitchFa
             }))
             .unwrap();
         let preview = core.preview(intent.clone()).await.unwrap();
+        if dormant {
+            assert!(
+                !thread.is_live(),
+                "The takeover must still be dormant after preview"
+            );
+        }
         intent.client_message_id = "send".into();
         intent.approval = Some(preview.digest);
         intent.handoff = Some(preview.text);
         if let Some(failure) = failure {
+            let saved = core.home.saved_thread_options(&id);
             let client_message_id = intent.client_message_id.clone();
             let error = core.takeover(intent).await.unwrap_err();
             let receipt = core
@@ -696,13 +723,29 @@ async fn exercise_dormant_send(selection: Option<&str>, failure: Option<SwitchFa
                 .await;
             assert_eq!(receipt.op.phase, arco_proto::conversation::Phase::Rejected);
             assert!(session.sent.lock().unwrap().as_ref().unwrap().is_empty());
+            assert_eq!(core.home.saved_thread_options(&id), saved);
+            if failure == SwitchFailure::TakeoverDormantUnreported {
+                assert_eq!(error.code, ErrorCode::Busy);
+                assert!(error.message.contains("restoration failed"));
+                assert_eq!(session.options()[0].current_value, "standard-model");
+                assert_eq!(session.options()[2].current_value, "default");
+                assert_eq!(
+                    *session.calls.lock().unwrap(),
+                    [("model".into(), "standard-model".into())]
+                );
+                session.detach().await;
+                return;
+            }
             if failure == SwitchFailure::Restore {
                 assert!(error.message.contains("restoration failed"));
                 assert_eq!(session.options()[0].current_value, "standard-model");
                 session.detach().await;
                 return;
             }
-            if failure == SwitchFailure::Save {
+            if matches!(
+                failure,
+                SwitchFailure::Save | SwitchFailure::TakeoverDormantSave
+            ) {
                 assert_eq!(error.code, ErrorCode::AgentUnavailable);
                 assert!(error.message.contains("Destination settings failed"));
             } else {
@@ -722,6 +765,17 @@ async fn exercise_dormant_send(selection: Option<&str>, failure: Option<SwitchFa
                 ("mode".into(), "plan".into()),
             ]);
             assert_eq!(*session.calls.lock().unwrap(), expected);
+            if dormant {
+                let path = session.block_option_save.as_ref().unwrap();
+                std::fs::remove_dir(path).unwrap();
+                std::fs::rename(path.with_extension("before.json"), path).unwrap();
+                thread.detach(false).await.unwrap();
+                thread.attach(None).await.unwrap();
+                let reopened = session.options();
+                assert_eq!(reopened[0].current_value, "fast-model");
+                assert_eq!(reopened[2].current_value, "plan");
+                assert_eq!(core.home.saved_thread_options(&id), saved);
+            }
             session.detach().await;
             return;
         }

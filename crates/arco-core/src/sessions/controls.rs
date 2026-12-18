@@ -147,18 +147,9 @@ impl Thread {
                 let persisted = core
                     .home
                     .restore_saved_thread_options(&params.thread_id, &saved);
-                let prior = before.and_then(|mut options| {
-                    arco_agent_api::normalize_option_danger(&mut options);
-                    let model = options
-                        .iter()
-                        .find(|option| is_model(option) && !option.current_value.is_empty())?
-                        .clone();
-                    let access: Vec<_> = options.into_iter().filter(is_access_option).collect();
-                    access
-                        .iter()
-                        .all(|o| !o.current_value.is_empty())
-                        .then_some((model, access))
-                });
+                let prior = before
+                    .as_deref_mut()
+                    .and_then(|options| Self::model_rollback_options(options, &params.option_id));
                 let restored = if let Some((model, access)) = prior {
                     self.restore_live_options_locked(&params.thread_id, &[model], &access)
                         .await
@@ -180,16 +171,38 @@ impl Thread {
     pub(crate) async fn apply_option(
         self: &Arc<Self>,
         params: ThreadSetOptionParams,
+        before: Option<&mut Option<Vec<ConfigOption>>>,
     ) -> Result<OptionsResult> {
         let _operation = self.operations.lock().await;
-        self.apply_option_locked(params, true, None).await
+        self.apply_option_locked(params, true, before).await
+    }
+
+    pub(crate) fn reported_options(&self) -> Option<Vec<ConfigOption>> {
+        self.session().and_then(|session| session.current_options())
     }
 
     pub(crate) fn confirmed_options(&self) -> Vec<ConfigOption> {
-        let session = self.state.lock().unwrap().session.clone();
-        session
-            .and_then(|session| session.current_options())
+        self.reported_options()
             .unwrap_or_else(|| self.state.lock().unwrap().options.clone())
+    }
+
+    pub(crate) fn model_rollback_options(
+        options: &mut [ConfigOption],
+        id: &str,
+    ) -> Option<(ConfigOption, Vec<ConfigOption>)> {
+        arco_agent_api::normalize_option_danger(options);
+        let model = options.iter().find(|o| {
+            o.id == id && o.category == ConfigCategory::Model && !o.current_value.is_empty()
+        })?;
+        let access: Vec<_> = options
+            .iter()
+            .filter(|o| is_access_option(o))
+            .cloned()
+            .collect();
+        access
+            .iter()
+            .all(|o| !o.current_value.is_empty())
+            .then(|| (model.clone(), access))
     }
 
     pub(crate) async fn restore_live_options(
@@ -292,7 +305,7 @@ impl Thread {
             }
         }
         if let Some(before) = before {
-            *before = self.session().and_then(|session| session.current_options());
+            *before = self.reported_options();
         }
         self.attach_for(Some((&params.option_id, &params.value)), None, persist)
             .await?;

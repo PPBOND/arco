@@ -2,6 +2,7 @@ use super::{
     AgentError, Arc, ConfigCategory, Core, ErrorCode, Intent, Result, ThreadSetOptionParams,
     ThreadSummary, bad_request, busy, ensure_idle, proven_rejection,
 };
+use crate::sessions::Thread;
 use arco_agent_api::is_access_option;
 
 impl Core {
@@ -42,47 +43,61 @@ impl Core {
             option_id: option.id.clone(),
             value,
         };
-        let changed = option.current_value != p.target.model;
-        let mut restore = vec![option.clone()];
-        let previous_access: Vec<_> = snapshot
-            .options
-            .iter()
-            .filter(|o| is_access_option(o))
-            .cloned()
-            .collect();
+        let setting_error = |error: AgentError| {
+            if proven_rejection(error.code) {
+                error
+            } else {
+                AgentError::new(
+                    ErrorCode::AgentUnavailable,
+                    format!(
+                        "Destination settings failed before sending. {}",
+                        error.message
+                    ),
+                )
+            }
+        };
         let saved = self.home.saved_thread_options(id);
-        let rollback = async |options: &[arco_proto::ConfigOption]| {
+        let mut before = None;
+        let model_change = if option.current_value != p.target.model || !snapshot.thread.live {
+            Some(
+                thread
+                    .apply_option(change(p.target.model.clone()), Some(&mut before))
+                    .await,
+            )
+        } else {
+            before = thread.reported_options();
+            None
+        };
+        let model_applied = model_change.as_ref().is_some_and(|result| result.is_ok());
+        let prior = before
+            .as_deref_mut()
+            .and_then(|options| Thread::model_rollback_options(options, &option.id));
+        let mut restore = prior
+            .iter()
+            .map(|(model, _)| model.clone())
+            .collect::<Vec<_>>();
+        let mut touched = model_change.is_some();
+        let rollback = async |options: &[arco_proto::ConfigOption], touched: bool| {
             // A provider can restore a live value as a side effect, while the temporary
             // choice remains saved for the next attachment.
             let persisted = self.home.restore_saved_thread_options(id, &saved);
-            if snapshot.thread.live || thread.is_live() {
+            if touched
+                && (model_applied || before.is_some() || snapshot.thread.live || thread.is_live())
+            {
+                let (_, previous_access) =
+                    prior.as_ref().ok_or_else(|| self.target_restore_failed())?;
                 thread
-                    .restore_live_options(id, options, &previous_access)
+                    .restore_live_options(id, options, previous_access)
                     .await
                     .map_err(|_| self.target_restore_failed())?;
             }
             persisted.map_err(|_| self.target_restore_failed())
         };
-        let apply = async |params| {
-            thread.apply_option(params).await.map_err(|error| {
-                if proven_rejection(error.code) {
-                    error
-                } else {
-                    AgentError::new(
-                        ErrorCode::AgentUnavailable,
-                        format!(
-                            "Destination settings failed before sending. {}",
-                            error.message
-                        ),
-                    )
-                }
-            })
-        };
-        let mut options = if changed || !snapshot.thread.live {
-            let applied = match apply(change(p.target.model.clone())).await {
+        let mut options = if let Some(result) = model_change {
+            let applied = match result.map_err(setting_error) {
                 Ok(applied) => applied,
                 Err(error) => {
-                    rollback(&restore).await?;
+                    rollback(&restore, touched).await?;
                     return Err(error);
                 }
             };
@@ -91,7 +106,7 @@ impl Core {
                 .iter()
                 .any(|o| o.id == option.id && o.current_value == p.target.model)
             {
-                rollback(&restore).await?;
+                rollback(&restore, touched).await?;
                 return Err(busy());
             }
             applied.options
@@ -110,14 +125,14 @@ impl Core {
             let Some(current) = options.iter().find(|o| {
                 &o.id == key && allowed(o) && o.choices.iter().any(|c| &c.value == value)
             }) else {
-                rollback(&restore).await?;
+                rollback(&restore, touched).await?;
                 return Err(bad_request("Model setting no longer available"));
             };
             if &current.current_value == value {
                 continue;
             }
             if !inherited.contains_key(key) {
-                if let Some(previous) = snapshot.options.iter().find(|o| &o.id == key && allowed(o))
+                if let Some(previous) = before.iter().flatten().find(|o| &o.id == key && allowed(o))
                 {
                     restore.push(previous.clone());
                 } else {
@@ -125,16 +140,22 @@ impl Core {
                     restore.insert(0, current.clone());
                 }
             }
-            match apply(ThreadSetOptionParams {
-                thread_id: id.into(),
-                option_id: key.clone(),
-                value: value.clone(),
-            })
-            .await
+            touched = true;
+            match thread
+                .apply_option(
+                    ThreadSetOptionParams {
+                        thread_id: id.into(),
+                        option_id: key.clone(),
+                        value: value.clone(),
+                    },
+                    None,
+                )
+                .await
+                .map_err(setting_error)
             {
                 Ok(applied) => options = applied.options,
                 Err(error) => {
-                    rollback(&restore).await?;
+                    rollback(&restore, touched).await?;
                     return Err(error);
                 }
             }
@@ -153,13 +174,13 @@ impl Core {
                         .any(|o| &o.id == key && &o.current_value == value)
                 })
         {
-            rollback(&restore).await?;
+            rollback(&restore, touched).await?;
             return Err(busy());
         }
         let sent = Self::submit_target(&thread, p).await;
         if let Err(e) = sent {
             if proven_rejection(e.code) {
-                rollback(&restore).await?;
+                rollback(&restore, touched).await?;
             }
             return Err(e);
         }
