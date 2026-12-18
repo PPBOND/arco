@@ -204,6 +204,71 @@ fn model_menu_shows_confirmed_options_after_a_save_failure() {
 }
 
 #[test]
+fn model_save_error_preserves_options_confirmed_during_the_request() {
+    use arco_proto::ThreadEvent;
+    for confirmation_first in [true, false] {
+        let (mut d, mut rx) = super::composer::existing_picker(true);
+        let app = &mut d.app.0;
+        let owner = app.selected.clone();
+        app.product.thread.as_mut().unwrap().live = false;
+        app.product.options.push(
+            serde_json::from_value(json!({
+                "id":"mode","name":"Mode","category":"mode","currentValue":"default",
+                "choices":[{"value":"default","name":"Default"},{"value":"plan","name":"Plan"}]
+            }))
+            .unwrap(),
+        );
+        let mut applied = app.product.options.clone();
+        applied[0].current_value = "gpt-6.1-mini".into();
+        let mut restored = applied.clone();
+        restored[3].current_value = "plan".into();
+
+        d.click(Role::Button, "GPT-6.1-Sol High");
+        settle(&mut d);
+        d.click(Role::ListBoxOption, "GPT-6.1-Mini");
+        settle(&mut d);
+        let request = rpcs(&mut rx)
+            .into_iter()
+            .find(|(_, method, _)| *method == "threads.setOption")
+            .unwrap();
+        assert_eq!(
+            request.2,
+            json!({"threadId":owner,"optionId":"model","value":"gpt-6.1-mini"})
+        );
+        assert_eq!(d.app.0.product.options[0].current_value, "gpt-6.1-mini");
+
+        let app = &mut d.app.0;
+        let confirm = |app: &mut Conversation| {
+            for options in [&applied, &restored] {
+                app.event(
+                    app.seq + 1,
+                    ThreadEvent::Options {
+                        options: options.clone(),
+                    },
+                );
+            }
+        };
+        if confirmation_first {
+            confirm(app);
+        } else {
+            app.change_option("reasoning_effort", "low");
+        }
+        let message = "Fixture could not save settings";
+        app.reject_reply(request.0, "internal".into(), message.into());
+        if !confirmation_first {
+            assert_eq!(app.product.options[0].current_value, "gpt-6.1-sol");
+            assert_eq!(app.product.options[1].current_value, "low");
+            confirm(app);
+        }
+        settle(&mut d);
+        assert_eq!(d.app.0.product.options, restored);
+        assert!(has(&d, Role::Button, "GPT-6.1-Mini High"));
+        assert_eq!(d.app.0.status, message);
+        assert_eq!(d.app.0.drafts[&owner], "  继续上一步  ");
+    }
+}
+
+#[test]
 fn an_effort_without_a_model_option_keeps_its_control() {
     let (mut app, _commands) = fixture(false, "zh");
     picker_options(&mut app);

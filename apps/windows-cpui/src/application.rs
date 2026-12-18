@@ -177,11 +177,12 @@ pub struct OptionChange {
     cwd: String,
     option: ConfigOption,
     value: String,
-    /// The value shown before this change, restored when the agent refuses it.
+    /// The value shown before this change.
     previous: String,
     model: String,
     generation: u64,
     revision: u64,
+    snapshot_revision: u64,
 }
 #[derive(Clone)]
 pub enum ToolLoad {
@@ -227,6 +228,7 @@ pub struct Product {
     pub agents: Vec<AgentInfo>,
     pub(crate) codex_profiles: crate::settings::agents::CodexProfiles,
     pub options: Vec<ConfigOption>,
+    pub(crate) options_snapshot_revision: u64,
     pub(crate) model_catalog: crate::chat::ModelCatalog,
     pub commands: Vec<SlashCommand>,
     pub queue: Vec<QueuedMessage>,
@@ -277,6 +279,7 @@ impl Default for Product {
             agents: Vec::new(),
             codex_profiles: Default::default(),
             options: Vec::new(),
+            options_snapshot_revision: 0,
             model_catalog: Default::default(),
             commands: Vec::new(),
             queue: Vec::new(),

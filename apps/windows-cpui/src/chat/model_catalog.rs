@@ -27,6 +27,7 @@ impl crate::application::Product {
     pub(crate) fn replace_options(&mut self, options: Vec<arco_proto::ConfigOption>) {
         self.model_catalog = ModelCatalog::default();
         self.options = options;
+        self.options_snapshot_revision += 1;
     }
 }
 

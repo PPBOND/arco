@@ -71,8 +71,7 @@ impl Conversation {
             self.product.cwd.clone()
         }
     }
-    /// Shows `value` for option `id` at once and asks the agent for it; a refusal restores the
-    /// value shown before.
+    /// Shows the requested option value while the agent confirms it.
     pub(crate) fn change_option(&mut self, id: &str, value: &str) {
         if self.read_only_thread().is_some() {
             return;
@@ -130,6 +129,7 @@ impl Conversation {
                     model,
                     generation: self.generation,
                     revision,
+                    snapshot_revision: self.product.options_snapshot_revision,
                 }),
             );
         }
@@ -162,8 +162,8 @@ impl Conversation {
         }
     }
     pub(super) fn restore_option(&mut self, change: &OptionChange) {
-        if let Some(option) =
-            self.product.options.iter_mut().find(|option| {
+        if self.product.options_snapshot_revision == change.snapshot_revision
+            && let Some(option) = self.product.options.iter_mut().find(|option| {
                 option.id == change.option.id && option.current_value == change.value
             })
         {
