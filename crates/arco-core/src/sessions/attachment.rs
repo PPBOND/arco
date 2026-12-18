@@ -218,13 +218,7 @@ impl Thread {
         summary: &ThreadSummary,
         change: Option<(&str, &str)>,
     ) -> BTreeMap<String, String> {
-        let mut saved = core.home.read_state(|state| {
-            state
-                .threads
-                .get(&summary.id)
-                .map(|overlay| overlay.options.clone())
-                .unwrap_or_default()
-        });
+        let mut saved = core.home.saved_thread_options(&summary.id);
         if crate::history::is_codex(&summary.agent_id) && saved.contains_key("permissions") {
             saved.remove("sandbox");
         }

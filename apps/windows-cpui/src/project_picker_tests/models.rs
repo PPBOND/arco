@@ -126,6 +126,80 @@ fn the_model_picker_fits_a_narrow_window() {
 }
 
 #[test]
+fn live_model_menu_shows_confirmed_options_after_a_save_failure() {
+    use arco_proto::ThreadEvent;
+    for restored in [true, false] {
+        let (mut d, mut rx) = super::composer::existing_picker(true);
+        let app = &mut d.app.0;
+        let owner = app.selected.clone();
+        app.product.options.push(
+            serde_json::from_value(json!({
+                "id":"mode","name":"Mode","category":"mode","currentValue":"plan",
+                "choices":[{"value":"default","name":"Default"},{"value":"plan","name":"Plan"}]
+            }))
+            .unwrap(),
+        );
+        let original = app.product.options.clone();
+        d.click(Role::Button, "GPT-6.1-Sol High");
+        settle(&mut d);
+        d.click(Role::ListBoxOption, "GPT-6.1-Mini");
+        settle(&mut d);
+        let request = rpcs(&mut rx)
+            .into_iter()
+            .find(|(_, method, _)| *method == "threads.setOption")
+            .unwrap();
+        assert_eq!(
+            request.2,
+            json!({"threadId":owner,"optionId":"model","value":"gpt-6.1-mini"})
+        );
+        let mut applied = original.clone();
+        applied[0].current_value = "gpt-6.1-mini".into();
+        applied[3].current_value = "default".into();
+        let app = &mut d.app.0;
+        app.event(
+            app.seq + 1,
+            ThreadEvent::Options {
+                options: applied.clone(),
+            },
+        );
+        if restored {
+            app.event(
+                app.seq + 1,
+                ThreadEvent::Options {
+                    options: original.clone(),
+                },
+            );
+        }
+        let message = if restored {
+            "Fixture could not save settings"
+        } else {
+            arco_agent_api::MODEL_RESTORE_FAILED
+        };
+        app.reject_reply(
+            request.0,
+            if restored { "internal" } else { "busy" }.into(),
+            message.into(),
+        );
+        settle(&mut d);
+        assert_eq!(
+            d.app.0.product.options,
+            if restored { original } else { applied }
+        );
+        assert_eq!(d.app.0.status, message);
+        assert!(has(
+            &d,
+            Role::Button,
+            if restored {
+                "GPT-6.1-Sol High"
+            } else {
+                "GPT-6.1-Mini High"
+            }
+        ));
+        assert_eq!(d.app.0.drafts[&owner], "  继续上一步  ");
+    }
+}
+
+#[test]
 fn an_effort_without_a_model_option_keeps_its_control() {
     let (mut app, _commands) = fixture(false, "zh");
     picker_options(&mut app);

@@ -342,6 +342,13 @@ async fn model_switch_save_failure_restores_live_options_and_rejects_receipt() {
 }
 
 #[tokio::test]
+async fn ordinary_model_save_failure_rolls_back_or_reports_live_state() {
+    for failure in [SwitchFailure::MenuSave, SwitchFailure::MenuRestore] {
+        exercise_dormant_send(Some("standard-model"), Some(failure)).await;
+    }
+}
+
+#[tokio::test]
 async fn rejected_switch_keeps_original_approval_on_reattach() {
     for approval in [Some("on-request"), None] {
         exercise_saved_approval(approval, false).await;
@@ -466,16 +473,26 @@ enum SwitchFailure {
     Plan,
     Save,
     Restore,
+    MenuSave,
+    MenuRestore,
 }
 
 async fn exercise_dormant_send(selection: Option<&str>, failure: Option<SwitchFailure>) {
     let root = tempfile::tempdir().unwrap();
     let home = Home::open(root.path().join(".arco"), root.path().into()).unwrap();
+    let ordinary = matches!(
+        failure,
+        Some(SwitchFailure::MenuSave | SwitchFailure::MenuRestore)
+    );
     let session = Arc::new(OptionSession {
         reject_plan_on_standard: failure == Some(SwitchFailure::Plan),
-        block_option_save: matches!(failure, Some(SwitchFailure::Save | SwitchFailure::Restore))
+        block_option_save: failure
+            .is_some_and(|f| f != SwitchFailure::Plan)
             .then(|| home.root().join("state.json")),
-        reject_model_restore: failure == Some(SwitchFailure::Restore),
+        reject_model_restore: matches!(
+            failure,
+            Some(SwitchFailure::Restore | SwitchFailure::MenuRestore)
+        ),
         access: vec![
             serde_json::from_value(serde_json::json!({
                 "id":"mode","name":"Mode","category":"mode","currentValue":"plan",
@@ -514,12 +531,11 @@ async fn exercise_dormant_send(selection: Option<&str>, failure: Option<SwitchFa
         .unwrap();
     core.home
         .change_state(|state| {
-            state
-                .threads
-                .entry(id.clone())
-                .or_default()
-                .options
-                .insert("model".into(), "fast-model".into());
+            let options = &mut state.threads.entry(id.clone()).or_default().options;
+            options.insert("model".into(), "fast-model".into());
+            if ordinary {
+                options.insert("mode".into(), "plan".into());
+            }
         })
         .unwrap();
     core.set_policy(arco_proto::conversation::Policy {
@@ -539,6 +555,61 @@ async fn exercise_dormant_send(selection: Option<&str>, failure: Option<SwitchFa
     if failure.is_some() {
         thread.attach(None).await.unwrap();
         session.calls.lock().unwrap().clear();
+    }
+    if ordinary {
+        let saved = core.home.saved_thread_options(&id);
+        let error = thread
+            .set_option(ThreadSetOptionParams {
+                thread_id: id.clone(),
+                option_id: "model".into(),
+                value: selection.unwrap().into(),
+            })
+            .await
+            .unwrap_err();
+        let expected = if session.reject_model_restore {
+            assert_eq!(error.message, arco_agent_api::MODEL_RESTORE_FAILED);
+            ("standard-model", "default")
+        } else {
+            assert_eq!(error.code, ErrorCode::Internal);
+            ("fast-model", "plan")
+        };
+        for options in [
+            session.options(),
+            core.open_thread(&id, Some(1)).await.unwrap().options,
+        ] {
+            assert_eq!(
+                (
+                    options[0].current_value.as_str(),
+                    options[2].current_value.as_str()
+                ),
+                expected
+            );
+        }
+        assert_eq!(core.home.saved_thread_options(&id), saved);
+        assert!(session.sent.lock().unwrap().as_ref().unwrap().is_empty());
+        let path = session.block_option_save.as_ref().unwrap();
+        std::fs::remove_dir(path).unwrap();
+        std::fs::rename(path.with_extension("before.json"), path).unwrap();
+        thread.detach(false).await.unwrap();
+        session.selected.lock().unwrap().clear();
+        thread.attach(None).await.unwrap();
+        assert_eq!(session.options()[0].current_value, "fast-model");
+        assert_eq!(session.options()[2].current_value, "plan");
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let reopened = thread.snapshot(Some(1));
+                if reopened.options[0].current_value == "fast-model"
+                    && reopened.options[2].current_value == "plan"
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("attached settings must reach the thread snapshot");
+        session.detach().await;
+        return;
     }
     let body = vec![ContentBlock::Text {
         text: "  Continue exactly.  ".into(),

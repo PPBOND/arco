@@ -594,11 +594,38 @@ fn picker_switch_shows_model_details_and_keeps_inference_on_the_target() {
     settle(&mut d);
     d.click(Role::Button, "Claude Code");
     settle(&mut d);
-    let prepare = rpcs(&mut rx)
-        .into_iter()
-        .find(|(_, method, params)| *method == "agents.options" && params["agentId"] == "claude")
-        .expect("refresh an existing catalogue");
-    assert_eq!(prepare.2["prepare"], true);
+    let prepare = |rx: &mut _| {
+        let requests: Vec<_> = rpcs(rx)
+            .into_iter()
+            .filter(|(_, method, params)| {
+                *method == "agents.options" && params["agentId"] == "claude"
+            })
+            .collect();
+        let [request] = requests.as_slice() else {
+            panic!("expected one Claude refresh: {requests:?}")
+        };
+        assert_eq!(request.2["prepare"], true);
+        request.0
+    };
+    let first = prepare(&mut rx);
+    d.app
+        .0
+        .reject_reply(first, "busy".into(), "Fixture refresh failed".into());
+    settle(&mut d);
+    assert!(has(&d, Role::ListBoxOption, "Fable"));
+    d.click(Role::Button, t("common.retry"));
+    settle(&mut d);
+    let retry = prepare(&mut rx);
+    d.app
+        .0
+        .reject_reply(retry, "busy".into(), "Fixture retry failed".into());
+    settle(&mut d);
+    d.click(Role::Button, "返回智能体");
+    settle(&mut d);
+    d.click(Role::Button, "Claude Code");
+    settle(&mut d);
+    let reopened = prepare(&mut rx);
+    assert!(has(&d, Role::ListBoxOption, "Fable"));
     assert!(has(&d, Role::Switch, "Fast mode"));
     assert!(has(&d, Role::Switch, "Ultracode"));
     save(&mut d, "picker-claude");
@@ -606,7 +633,7 @@ fn picker_switch_shows_model_details_and_keeps_inference_on_the_target() {
     settle(&mut d);
     d.click(Role::Switch, "Ultracode");
     settle(&mut d);
-    d.app.0.receive_reply(prepare.0, json!({"options":[]}));
+    d.app.0.receive_reply(reopened, json!({"options":[]}));
     let request = rpcs(&mut rx)
         .into_iter()
         .find(|(_, method, _)| *method == "conversations.targets")

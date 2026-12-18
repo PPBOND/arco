@@ -409,6 +409,36 @@ impl Home {
         Ok(result)
     }
 
+    pub(crate) fn saved_thread_options(&self, id: &str) -> BTreeMap<String, String> {
+        self.read_state(|state| {
+            state
+                .threads
+                .get(id)
+                .map(|overlay| overlay.options.clone())
+                .unwrap_or_default()
+        })
+    }
+
+    pub(crate) fn restore_saved_thread_options(
+        &self,
+        id: &str,
+        saved: &BTreeMap<String, String>,
+    ) -> Result<()> {
+        if self.read_state(|state| {
+            state
+                .threads
+                .get(id)
+                .is_some_and(|overlay| &overlay.options != saved)
+        }) {
+            self.change_state(|state| {
+                if let Some(overlay) = state.threads.get_mut(id) {
+                    overlay.options.clone_from(saved);
+                }
+            })?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn update_settings<T>(
         &self,
         patch: serde_json::Value,

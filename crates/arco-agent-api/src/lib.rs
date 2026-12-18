@@ -24,6 +24,9 @@ pub mod process;
 pub mod wirelog;
 
 pub type Result<T> = std::result::Result<T, AgentError>;
+pub const MODEL_RESTORE_FAILED: &str =
+    "Model or permission restoration failed. Check the live settings before sending.";
+
 tokio::task_local! {
     /// Set only while Core is submitting a managed prompt. Native adapters must
     /// capture this decision before handing a response to a background task.

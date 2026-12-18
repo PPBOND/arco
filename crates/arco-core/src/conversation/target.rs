@@ -50,38 +50,21 @@ impl Core {
             .filter(|o| is_access_option(o))
             .cloned()
             .collect();
-        let saved = self.home.read_state(|state| {
-            state
-                .threads
-                .get(id)
-                .map(|overlay| overlay.options.clone())
-                .unwrap_or_default()
-        });
+        let saved = self.home.saved_thread_options(id);
         let rollback = async |options: &[arco_proto::ConfigOption]| {
             // A provider can restore a live value as a side effect, while the temporary
             // choice remains saved for the next attachment.
-            let persisted = if self.home.read_state(|state| {
-                state
-                    .threads
-                    .get(id)
-                    .is_some_and(|overlay| overlay.options != saved)
-            }) {
-                self.home.change_state(|state| {
-                    if let Some(overlay) = state.threads.get_mut(id) {
-                        overlay.options.clone_from(&saved);
-                    }
-                })
-            } else {
-                Ok(())
-            };
+            let persisted = self.home.restore_saved_thread_options(id, &saved);
             if snapshot.thread.live || thread.is_live() {
-                self.restore_target_options(&thread, id, options, &previous_access)
-                    .await?;
+                thread
+                    .restore_live_options(id, options, &previous_access)
+                    .await
+                    .map_err(|_| self.target_restore_failed())?;
             }
             persisted.map_err(|_| self.target_restore_failed())
         };
         let apply = async |params| {
-            thread.apply_option(params, true).await.map_err(|error| {
+            thread.apply_option(params).await.map_err(|error| {
                 if proven_rejection(error.code) {
                     error
                 } else {
@@ -187,57 +170,6 @@ impl Core {
             ));
         }
         Ok(thread.snapshot(Some(1)).thread)
-    }
-
-    async fn restore_target_options(
-        &self,
-        thread: &Arc<crate::sessions::Thread>,
-        id: &str,
-        options: &[arco_proto::ConfigOption],
-        access: &[arco_proto::ConfigOption],
-    ) -> Result<()> {
-        let mut current = thread.confirmed_options();
-        for option in options.iter().chain(access) {
-            if current
-                .iter()
-                .any(|o| o.id == option.id && o.current_value == option.current_value)
-            {
-                continue;
-            }
-            let change = |value: String| ThreadSetOptionParams {
-                thread_id: id.into(),
-                option_id: option.id.clone(),
-                value,
-            };
-            match thread
-                .apply_option(change(option.current_value.clone()), false)
-                .await
-            {
-                Ok(applied)
-                    if applied
-                        .options
-                        .iter()
-                        .any(|o| o.id == option.id && o.current_value == option.current_value) =>
-                {
-                    current = applied.options;
-                }
-                _ => return Err(self.target_restore_failed()),
-            }
-        }
-        let current = thread.confirmed_options();
-        if arco_agent_api::reviewed_access(&current) != arco_agent_api::reviewed_access(access)
-            || options
-                .iter()
-                .filter(|o| o.category == ConfigCategory::Model)
-                .any(|option| {
-                    !current
-                        .iter()
-                        .any(|o| o.id == option.id && o.current_value == option.current_value)
-                })
-        {
-            return Err(self.target_restore_failed());
-        }
-        Ok(())
     }
 
     fn target_restore_failed(&self) -> AgentError {

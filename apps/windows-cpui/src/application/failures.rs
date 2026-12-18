@@ -301,7 +301,9 @@ impl Conversation {
         }
         self.product.option_edits.remove(&key);
         if change.generation == self.generation && change.thread == self.selected {
-            self.restore_option(&change);
+            if message != arco_agent_api::MODEL_RESTORE_FAILED {
+                self.restore_option(&change);
+            }
             self.status = if code == "not_resumable" {
                 assets::t("composer.readOnly").to_owned()
             } else {

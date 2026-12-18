@@ -3,6 +3,8 @@ use super::{
     ServerEvent, SessionEvent, Thread, ThreadEvent, ThreadRespondParams, ThreadSetOptionParams,
     ThreadStatus, ThreadSummary, bad_request, not_found, remove_incompatible_option,
 };
+use arco_agent_api::{MODEL_RESTORE_FAILED, is_access_option, reviewed_access};
+use arco_proto::ConfigCategory;
 
 impl Thread {
     pub(crate) async fn interrupt(&self) -> Result<()> {
@@ -97,27 +99,75 @@ impl Thread {
         let core = self.core();
         let member = core.membership_ready(&params.thread_id).await;
         let _operation = self.operations.lock().await;
+        let is_model =
+            |o: &ConfigOption| o.id == params.option_id && o.category == ConfigCategory::Model;
+        let mut snapshot = self.snapshot(Some(1));
+        if snapshot.thread.live {
+            snapshot.options = self.confirmed_options();
+        } else {
+            snapshot = core.with_current_options(snapshot).await?;
+        }
+        let changing_model = params.option_id == "model" || snapshot.options.iter().any(is_model);
+        if member && changing_model && !snapshot.queue.is_empty() {
+            return Err(AgentError::new(
+                ErrorCode::Busy,
+                "Resolve queued input before changing models",
+            ));
+        }
+        let prior = if changing_model {
+            arco_agent_api::normalize_option_danger(&mut snapshot.options);
+            let model = snapshot
+                .options
+                .iter()
+                .find(|option| is_model(option))
+                .cloned();
+            let access: Vec<_> = snapshot
+                .options
+                .iter()
+                .filter(|o| is_access_option(o))
+                .cloned()
+                .collect();
+            Some((
+                model,
+                access,
+                core.home.saved_thread_options(&params.thread_id),
+            ))
+        } else {
+            None
+        };
         if member {
-            let snapshot = self.snapshot(Some(1));
-            if !snapshot.queue.is_empty()
-                && (params.option_id == "model"
-                    || snapshot.options.iter().any(|o| {
-                        o.id == params.option_id && o.category == arco_proto::ConfigCategory::Model
-                    }))
-            {
-                return Err(AgentError::new(
-                    ErrorCode::Busy,
-                    "Resolve queued input before changing models",
-                ));
-            }
             core.admit_model_change(snapshot, &params).await?;
         }
-        let id = params.thread_id.clone();
-        let updated = self.apply_option_locked(params, true).await?;
-        if member {
-            let agent = self.state.lock().unwrap().summary.agent_id.clone();
-            core.remember_explicit_settings(id, agent, &updated.options)
-                .await?;
+        let updated = self
+            .apply_option_locked(params.clone(), !changing_model)
+            .await?;
+        let saved = async {
+            if changing_model {
+                Self::save_option(&core, &params.thread_id, &params.option_id, &params.value)?;
+            }
+            if member {
+                let agent = self.state.lock().unwrap().summary.agent_id.clone();
+                core.remember_explicit_settings(params.thread_id.clone(), agent, &updated.options)
+                    .await?;
+            }
+            Ok(())
+        }
+        .await;
+        if let Err(error) = saved {
+            if let Some((model, access, saved)) = prior {
+                let persisted = core
+                    .home
+                    .restore_saved_thread_options(&params.thread_id, &saved);
+                let restored = self
+                    .restore_live_options_locked(&params.thread_id, model.as_slice(), &access)
+                    .await;
+                if model.is_none() || persisted.is_err() || restored.is_err() {
+                    core.home
+                        .log("Model or permission restoration failed after a settings save");
+                    return Err(AgentError::new(ErrorCode::Busy, MODEL_RESTORE_FAILED));
+                }
+            }
+            return Err(error);
         }
         Ok(updated)
     }
@@ -125,10 +175,9 @@ impl Thread {
     pub(crate) async fn apply_option(
         self: &Arc<Self>,
         params: ThreadSetOptionParams,
-        persist: bool,
     ) -> Result<OptionsResult> {
         let _operation = self.operations.lock().await;
-        self.apply_option_locked(params, persist).await
+        self.apply_option_locked(params, true).await
     }
 
     pub(crate) fn confirmed_options(&self) -> Vec<ConfigOption> {
@@ -136,6 +185,58 @@ impl Thread {
         session
             .and_then(|session| session.current_options())
             .unwrap_or_else(|| self.state.lock().unwrap().options.clone())
+    }
+
+    pub(crate) async fn restore_live_options(
+        self: &Arc<Self>,
+        id: &str,
+        options: &[ConfigOption],
+        access: &[ConfigOption],
+    ) -> Result<()> {
+        let _operation = self.operations.lock().await;
+        self.restore_live_options_locked(id, options, access).await
+    }
+
+    async fn restore_live_options_locked(
+        self: &Arc<Self>,
+        id: &str,
+        options: &[ConfigOption],
+        access: &[ConfigOption],
+    ) -> Result<()> {
+        let matches = |current: &[ConfigOption], option: &ConfigOption| {
+            current
+                .iter()
+                .any(|o| o.id == option.id && o.current_value == option.current_value)
+        };
+        let mut current = self.confirmed_options();
+        for option in options.iter().chain(access) {
+            if !matches(&current, option) {
+                current = self
+                    .apply_option_locked(
+                        ThreadSetOptionParams {
+                            thread_id: id.into(),
+                            option_id: option.id.clone(),
+                            value: option.current_value.clone(),
+                        },
+                        false,
+                    )
+                    .await?
+                    .options;
+                if !matches(&current, option) {
+                    return Err(bad_request(MODEL_RESTORE_FAILED));
+                }
+            }
+        }
+        let current = self.confirmed_options();
+        if reviewed_access(&current) != reviewed_access(access)
+            || options
+                .iter()
+                .filter(|o| o.category == ConfigCategory::Model)
+                .any(|o| !matches(&current, o))
+        {
+            return Err(bad_request(MODEL_RESTORE_FAILED));
+        }
+        Ok(())
     }
 
     async fn apply_option_locked(

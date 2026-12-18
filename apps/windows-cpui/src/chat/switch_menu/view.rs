@@ -175,12 +175,12 @@ impl MenuView<'_> {
         if self.heading(ui, name, profile) {
             state.page = Some(String::new());
             state.search.clear();
-            state.error.clear();
-            if state.loading {
+            if state.loading || !state.error.is_empty() {
                 state.request += 1;
                 state.loading = false;
                 state.prepared_for = None;
             }
+            state.error.clear();
         }
         ui.separator();
         if state.page.as_deref() != Some(page) {
