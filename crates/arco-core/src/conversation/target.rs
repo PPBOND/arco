@@ -5,7 +5,7 @@ use super::{
 use arco_agent_api::is_access_option;
 
 impl Core {
-    pub(super) async fn resume_target(
+    pub(crate) async fn resume_target(
         self: &Arc<Self>,
         id: &str,
         p: &Intent,
@@ -50,13 +50,44 @@ impl Core {
             .filter(|o| is_access_option(o))
             .cloned()
             .collect();
+        let saved = self.home.read_state(|state| {
+            state
+                .threads
+                .get(id)
+                .map(|overlay| overlay.options.clone())
+                .unwrap_or_default()
+        });
+        let rollback = async |options: &[arco_proto::ConfigOption]| {
+            let live = if snapshot.thread.live || thread.is_live() {
+                self.restore_target_options(&thread, id, options, &previous_access)
+                    .await
+            } else {
+                Ok(())
+            };
+            // A provider can restore a live value as a side effect, while the temporary
+            // choice remains saved for the next attachment.
+            if self.home.read_state(|state| {
+                state
+                    .threads
+                    .get(id)
+                    .is_some_and(|overlay| overlay.options != saved)
+            }) {
+                self.home
+                    .change_state(|state| {
+                        if let Some(overlay) = state.threads.get_mut(id) {
+                            overlay.options.clone_from(&saved);
+                        }
+                    })
+                    .map_err(|_| self.target_restore_failed())?;
+            }
+            live
+        };
         let mut options = if changed || !snapshot.thread.live {
             let applied = match thread.apply_option(change(p.target.model.clone())).await {
                 Ok(applied) => applied,
                 Err(error) => {
-                    if snapshot.thread.live && proven_rejection(error.code) {
-                        self.restore_target_options(&thread, id, &restore, &previous_access)
-                            .await?;
+                    if proven_rejection(error.code) {
+                        rollback(&restore).await?;
                     }
                     return Err(error);
                 }
@@ -66,8 +97,7 @@ impl Core {
                 .iter()
                 .any(|o| o.id == option.id && o.current_value == p.target.model)
             {
-                self.restore_target_options(&thread, id, &restore, &previous_access)
-                    .await?;
+                rollback(&restore).await?;
                 return Err(busy());
             }
             applied.options
@@ -86,8 +116,7 @@ impl Core {
             let Some(current) = options.iter().find(|o| {
                 &o.id == key && allowed(o) && o.choices.iter().any(|c| &c.value == value)
             }) else {
-                self.restore_target_options(&thread, id, &restore, &previous_access)
-                    .await?;
+                rollback(&restore).await?;
                 return Err(bad_request("Model setting no longer available"));
             };
             if &current.current_value == value {
@@ -115,8 +144,7 @@ impl Core {
                     options = applied.options;
                 }
                 Err(error) => {
-                    self.restore_target_options(&thread, id, &restore, &previous_access)
-                        .await?;
+                    rollback(&restore).await?;
                     return Err(error);
                 }
             }
@@ -135,15 +163,13 @@ impl Core {
                         .any(|o| &o.id == key && &o.current_value == value)
                 })
         {
-            self.restore_target_options(&thread, id, &restore, &previous_access)
-                .await?;
+            rollback(&restore).await?;
             return Err(busy());
         }
         let sent = Self::submit_target(&thread, p).await;
         if let Err(e) = sent {
             if proven_rejection(e.code) {
-                self.restore_target_options(&thread, id, &restore, &previous_access)
-                    .await?;
+                rollback(&restore).await?;
             }
             return Err(e);
         }

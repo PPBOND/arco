@@ -6,6 +6,8 @@ use arco_agent_api::{Agent, AgentOptions, EventSink, SessionPage, WireLog, async
 struct OptionSession {
     access: Vec<ConfigOption>,
     reject_plan_on_standard: bool,
+    reset_approval_on_fast: bool,
+    uncertain_delivery: bool,
     sent: Mutex<Option<Vec<Vec<ContentBlock>>>>,
     selected: Mutex<BTreeMap<String, String>>,
     calls: Mutex<Vec<(String, String)>>,
@@ -82,6 +84,12 @@ impl Session for OptionSession {
             .as_mut()
             .expect("unexpected prompt")
             .push(content);
+        if self.uncertain_delivery {
+            return Err(AgentError::new(
+                ErrorCode::DeliveryUnknown,
+                "Fixture lost receipt",
+            ));
+        }
         Ok(())
     }
     async fn interrupt(&self) -> Result<()> {
@@ -114,6 +122,12 @@ impl Session for OptionSession {
                 .lock()
                 .unwrap()
                 .insert("mode".into(), "default".into());
+        }
+        if self.reset_approval_on_fast && id == "model" && value == "fast-model" {
+            self.selected
+                .lock()
+                .unwrap()
+                .insert("approvalPolicy".into(), "on-request".into());
         }
         self.selected
             .lock()
@@ -302,6 +316,126 @@ async fn dormant_takeover_accepts_the_displayed_model_and_an_explicit_switch() {
 #[tokio::test]
 async fn rejected_model_switch_restores_original_model_and_permission() {
     exercise_dormant_send(Some("standard-model"), true).await;
+}
+
+#[tokio::test]
+async fn rejected_switch_keeps_original_approval_on_reattach() {
+    for approval in [Some("on-request"), None] {
+        exercise_saved_approval(approval, false).await;
+    }
+}
+
+#[tokio::test]
+async fn uncertain_switch_keeps_applied_model_and_approval() {
+    exercise_saved_approval(Some("on-request"), true).await;
+}
+
+async fn exercise_saved_approval(approval: Option<&str>, uncertain_delivery: bool) {
+    let root = tempfile::tempdir().unwrap();
+    let home = Home::open(root.path().join(".arco"), root.path().into()).unwrap();
+    let session = Arc::new(OptionSession {
+        reject_plan_on_standard: !uncertain_delivery,
+        reset_approval_on_fast: true,
+        uncertain_delivery,
+        access: serde_json::from_value(serde_json::json!([
+            {"id":"mode","name":"Mode","category":"mode","currentValue":"default","choices":[
+                {"value":"default","name":"Default"},{"value":"plan","name":"Plan"}]},
+            {"id":"approvalPolicy","name":"Approval","category":"mode","currentValue":"on-request","choices":[
+                {"value":"on-request","name":"On request"},{"value":"never","name":"Never"}]}
+        ])).unwrap(),
+        sent: Mutex::new(Some(vec![])),
+        ..Default::default()
+    });
+    let agent = Arc::new(OptionAgent(session.clone(), "option-fixture"));
+    let core = Core::new(home, Registry::new([agent as Arc<dyn Agent>]).unwrap());
+    let cwd = root.path().to_string_lossy().into_owned();
+    let summary = new_summary(
+        "option-fixture",
+        "thread",
+        "Fixture".into(),
+        Some(cwd.clone()),
+    );
+    let id = summary.id.clone();
+    let thread = core
+        .sessions
+        .insert(Arc::new(Thread::new(&core, Timeline::new(summary))));
+    core.agents(false).await;
+    core.remember_initial_options(
+        "option-fixture",
+        root.path(),
+        AgentOptions {
+            options: session.options(),
+            commands: vec![],
+        },
+    )
+    .await
+    .unwrap();
+    let mut saved = BTreeMap::from([
+        ("model".into(), "fast-model".into()),
+        ("unavailable-option".into(), "retained".into()),
+    ]);
+    if let Some(approval) = approval {
+        saved.insert("approvalPolicy".into(), approval.into());
+    }
+    core.home
+        .change_state(|state| {
+            state
+                .threads
+                .entry(id.clone())
+                .or_default()
+                .options
+                .clone_from(&saved);
+        })
+        .unwrap();
+    thread.attach(None).await.unwrap();
+    session.calls.lock().unwrap().clear();
+    let target = core
+        .targets(&cwd)
+        .into_iter()
+        .find(|r| r.target.model == "standard-model")
+        .unwrap()
+        .target;
+    let intent = serde_json::from_value(serde_json::json!({
+        "threadId":id,"target":target,"clientMessageId":"approval-on-reattach",
+        "content":[{"type":"text","text":"Continue."}]
+    }))
+    .unwrap();
+    let inherited = BTreeMap::from([
+        ("approvalPolicy".into(), "never".into()),
+        ("mode".into(), "plan".into()),
+    ]);
+    let error = {
+        let _gate = thread.route_gate.write().await;
+        core.resume_target(&id, &intent, &inherited)
+            .await
+            .unwrap_err()
+    };
+    let (model, approval) = if uncertain_delivery {
+        assert_eq!(error.code, ErrorCode::DeliveryUnknown);
+        saved.extend(inherited);
+        saved.insert("model".into(), "standard-model".into());
+        ("standard-model", "never")
+    } else {
+        assert_eq!(error.message, "Fixture refused Plan");
+        ("fast-model", "on-request")
+    };
+    let live = session.options();
+    assert_eq!(live[0].current_value, model);
+    assert_eq!(live[3].current_value, approval);
+    assert_eq!(
+        session.sent.lock().unwrap().as_ref().unwrap().len(),
+        usize::from(uncertain_delivery)
+    );
+    assert_eq!(
+        core.home
+            .read_state(|state| state.threads[&id].options.clone()),
+        saved
+    );
+    thread.detach(false).await.unwrap();
+    thread.attach(None).await.unwrap();
+    let reopened = session.options();
+    assert_eq!(reopened[0].current_value, model);
+    assert_eq!(reopened[3].current_value, approval);
 }
 
 async fn exercise_dormant_send(selection: Option<&str>, reject_plan_on_standard: bool) {
