@@ -19,7 +19,11 @@ fn main() {
 
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("gnu") {
         // MinGW's automatic exports can exhaust the PE export ordinal table.
-        println!("cargo:rustc-link-arg-cdylib=-Wl,--exclude-all-symbols");
+        let direct = std::env::var_os("RUSTC_LINKER").is_some_and(|linker| {
+            std::path::Path::new(&linker).file_stem() == Some(std::ffi::OsStr::new("rust-lld"))
+        });
+        let prefix = if direct { "" } else { "-Wl," };
+        println!("cargo:rustc-link-arg-cdylib={prefix}--exclude-all-symbols");
     }
 
     if cfg!(not(target_os = "windows"))

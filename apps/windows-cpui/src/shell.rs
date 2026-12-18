@@ -11,6 +11,8 @@ use windows::core::w;
 
 const TRAY_FALLBACK: std::time::Duration = std::time::Duration::from_secs(2);
 
+mod maximize;
+
 pub enum Event {
     Show,
     Quit,
@@ -28,9 +30,9 @@ pub fn track_main(ui: &cpui::Ui<'_>) {
         && let RawWindowHandle::Win32(window) = handle.as_raw()
         && MAIN_HWND.replace(window.hwnd.get()) != window.hwnd.get()
     {
-        crate::activation::disable_window_transitions(windows::Win32::Foundation::HWND(
-            window.hwnd.get() as _,
-        ));
+        let hwnd = windows::Win32::Foundation::HWND(window.hwnd.get() as _);
+        crate::activation::disable_window_transitions(hwnd);
+        maximize::install(hwnd);
     }
 }
 pub fn focused() -> bool {
