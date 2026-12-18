@@ -215,7 +215,7 @@ mod tests {
         };
         // An alias of the profile's directory names the same account.
         assert_eq!(resolve(&settings, Some(&added.join("."))), primary);
-        let profiles = configured(&settings, &[primary.clone()]);
+        let profiles = configured(&settings, std::slice::from_ref(&primary));
         assert_eq!(profiles.keys().collect::<Vec<_>>(), [&id]);
         assert_eq!(resolve(&settings, Some(&other)), other);
         assert_eq!(resolve(&settings, None), primary);

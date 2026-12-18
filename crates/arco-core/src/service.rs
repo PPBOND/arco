@@ -389,7 +389,7 @@ impl Core {
     pub(crate) async fn history_read_generation(&self) -> u64 {
         loop {
             let generation = self.history_edit_generation.load(Ordering::Acquire);
-            if generation % 2 == 0 {
+            if generation.is_multiple_of(2) {
                 return generation;
             }
             drop(self.history_edits.read().await);
