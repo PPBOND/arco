@@ -114,12 +114,14 @@ impl Conversation {
         &mut self,
         ui: &mut Ui<'_>,
         selected: &str,
+        sent: usize,
     ) -> (bool, Option<String>) {
         let Some(reviews) = self
             .product
             .composer
             .reviews
             .get(selected)
+            .and_then(|notes| notes.get(sent..))
             .filter(|notes| !notes.is_empty())
         else {
             return (false, None);

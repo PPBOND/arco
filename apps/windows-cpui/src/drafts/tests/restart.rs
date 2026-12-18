@@ -166,3 +166,68 @@ fn invalid_last_thread_does_not_block_real_drafts() {
         assert!(state.blocked.is_empty());
     }
 }
+
+#[cfg(windows)]
+#[test]
+fn restart_prepares_a_hidden_paired_computer_but_not_a_hidden_local_window() {
+    let home = Fixture::new();
+    save_last_thread(&home.0, "codex:paired").unwrap();
+    let (mut app, mut commands) = startup(&home.0);
+    app.product.host.visible = false;
+    app.restore_last_thread();
+    assert!(app.selected.is_empty());
+    let mut guest = Conversation::sample_computer("test", "remote", &home.0, app);
+    guest.restore_last_thread();
+    assert_eq!(guest.selected, "codex:paired");
+    guest.product.host.visible = true;
+    guest.restore_last_thread();
+    let mut opens = 0;
+    while let Ok(command) = commands.try_recv() {
+        if matches!(command, crate::backend::Command::Open(..)) {
+            opens += 1;
+        }
+    }
+    assert_eq!(opens, 1);
+}
+
+#[test]
+fn restart_uses_embedded_preferences_and_opens_once_before_background_services() {
+    use crate::backend::{Command as Request, Update};
+    let home = Fixture::new();
+    save_last_thread(&home.0, "codex:recent").unwrap();
+    let (mut app, mut commands) = startup(&home.0);
+    app.product.ready = false;
+    app.product.connected = false;
+    let info = arco_proto::rpc::AppInfo {
+        version: "1".into(),
+        protocol_version: arco_proto::PROTOCOL_VERSION,
+        platform: "windows".into(),
+        hostname: "local".into(),
+        home_dir: "C:/fixture".into(),
+        data_dir: "C:/fixture/.arco".into(),
+        remote_client: false,
+        relay_actions_v1: false,
+    };
+    app.update_model(Update::DesktopReady(
+        info,
+        serde_json::json!({"prefs":{"language":"zh"}}),
+    ));
+    app.restore_last_thread();
+    assert_eq!(app.product.prefs["language"], "zh");
+    assert_eq!(app.selected, "codex:recent");
+    let mut opens = 0;
+    while let Ok(command) = commands.try_recv() {
+        match command {
+            Request::Open(_, id) => {
+                assert_eq!(id, "codex:recent");
+                opens += 1;
+            }
+            Request::Catalog(_) | Request::Rpc(_, "agents.list" | "settings.get", _) => {
+                assert_eq!(opens, 1)
+            }
+            Request::Rpc(_, "prefs.get", _) => panic!("repeated local preference fetch"),
+            _ => {}
+        }
+    }
+    assert_eq!(opens, 1);
+}

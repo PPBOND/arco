@@ -258,3 +258,70 @@ use viewport::*;
 mod narrow;
 #[path = "conversation_layout_tests/scrolling.rs"]
 mod scrolling;
+
+#[test]
+fn conversation_columns_scale_with_text_and_shrink_without_forgetting_a_drag() {
+    let mut app = Conversation::default();
+    app.product.prefs = json!({});
+    assert_eq!(app.column_target(), 728.);
+    app.product.prefs["chatWidth"] = json!("wide");
+    assert_eq!(app.column_target(), 1088.);
+    app.product.prefs["chatFontSize"] = json!(15.);
+    assert_eq!(app.column_target(), 1160.);
+    app.product.prefs["chatColumnWidth"] = json!(900);
+    assert_eq!(app.column_margin(640.), 42.);
+    assert_eq!(app.column_margin(1600.), 350.);
+    app.pref("chatWidth", json!("standard"));
+    assert!(app.product.prefs["chatColumnWidth"].is_null());
+    assert_eq!(app.column_target(), 776.);
+}
+
+#[test]
+fn conversation_columns_follow_either_edge_and_reset_without_touching_the_sidebar() {
+    let mut d = driver(fixture(false, 1.), 1440., 850.);
+    let handles = |d: &Driver<Page>| {
+        let mut handles = d
+            .nodes()
+            .into_iter()
+            .filter(|(_, n)| {
+                n.role() == Role::Slider && n.label() == Some(assets::t("settings.chatWidth"))
+            })
+            .map(|(_, n)| middle(n.bounds().unwrap()))
+            .collect::<Vec<_>>();
+        handles.sort_by(|a, b| a.0.total_cmp(&b.0));
+        assert_eq!(handles.len(), 2);
+        handles
+    };
+    let width = |d: &Driver<Page>| text(d, FIRST).bounds().unwrap().width();
+    assert!((width(&d) - 728.).abs() < 3., "{:?}", width(&d));
+    for i in [0, 1] {
+        let (x, y) = handles(&d)[i];
+        let to = x + if i == 0 { -40. } else { 40. };
+        d.ctx.input.pointer = Some((x, y));
+        d.ctx.input.pressed = true;
+        d.ctx.input.down = true;
+        d.frame();
+        d.ctx.input.pointer = Some((to, y));
+        d.frame();
+        d.ctx.input.down = false;
+        d.ctx.input.released = true;
+        d.frame();
+        d.frame();
+        assert_eq!(d.app.conversation.column_target(), 808.);
+        assert!((width(&d) - 808.).abs() < 3.);
+        d.key(cpui::Key::Home);
+        d.frame();
+        assert_eq!(d.app.conversation.column_target(), 728.);
+    }
+    let at = handles(&d)[1];
+    d.click_at(at);
+    d.key(cpui::Key::Right);
+    d.frame();
+    assert_eq!(d.app.conversation.column_target(), 776.);
+    let at = handles(&d)[1];
+    d.click_at(at);
+    d.click_at(at);
+    d.frame();
+    assert_eq!(d.app.conversation.column_target(), 728.);
+    assert!(d.app.conversation.product.prefs["sidebarWidth"].is_null());
+}

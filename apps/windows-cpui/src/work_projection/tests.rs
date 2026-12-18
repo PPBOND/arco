@@ -131,17 +131,11 @@ fn set(p: &mut Projection, item: &Item) {
     p.set(item.ordinal, Metadata::new(item), rows(item));
 }
 fn reference(items: &BTreeMap<u64, Item>, running: bool) -> (HashSet<u64>, Vec<(u8, u64, usize)>) {
-    let mut turn_ids = HashSet::new();
     let mut turns = Vec::new();
     let mut current = Vec::new();
     for item in items.values().filter(|i| !Metadata::new(i).hidden) {
         if matches!(item.kind, ItemKind::UserMessage { .. }) {
-            let opens = item
-                .turn_id
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .is_none_or(|turn| turn_ids.insert(turn));
-            if opens && !current.is_empty() {
+            if !current.is_empty() {
                 turns.push(std::mem::take(&mut current));
             }
         }
@@ -163,7 +157,7 @@ fn reference(items: &BTreeMap<u64, Item>, running: bool) -> (HashSet<u64>, Vec<(
         {
             continue;
         }
-        let answer=turn.iter().rposition(|i|matches!(&i.kind,ItemKind::AgentMessage{text,streaming}if *streaming||!text.trim().is_empty()));
+        let answer=turn.iter().rposition(|i|matches!(&i.kind,ItemKind::AgentMessage{text,streaming:false}if !text.trim().is_empty()));
         let work = turn
             .iter()
             .rposition(|i| matches!(i.kind, ItemKind::ToolCall(_) | ItemKind::Reasoning { .. }));
@@ -310,11 +304,16 @@ fn prepending_long_same_turn_history_revisits_only_new_candidate_intervals() {
         "{} candidate visits",
         p.reclassified
     );
-    assert!(
-        p.len() < 1000,
-        "collapsed work should stay grouped: {}",
-        p.len()
-    );
+    // Each of the 300 prompts retains its own last reply plus at most two
+    // collapsed work groups. No expansion proportional to the 30,000 items.
+    for start in (0..30_000).step_by(100) {
+        let last = (start + 1..start + 100).rev().find(|n| n % 3 == 0).unwrap();
+        assert!(
+            p.visible(last),
+            "last reply after prompt {start} disappeared"
+        );
+    }
+    assert!(p.len() <= 4 * 300, "work groups fragmented: {}", p.len());
 }
 #[test]
 fn live_steps_and_same_turn_steers_do_not_hide_the_current_work() {

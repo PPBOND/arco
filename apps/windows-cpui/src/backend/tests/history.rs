@@ -1,6 +1,46 @@
 use super::*;
 
 #[tokio::test]
+async fn project_and_global_pages_can_finish_out_of_order_on_direct_and_relay_connections() {
+    for mut driver in [ChannelDriver::new(), ChannelDriver::relay()] {
+        let mut app = crate::Conversation::default();
+        let (backend, mut commands) = Backend::recording();
+        app.backend = Some(backend);
+        app.product.connected = true;
+        app.product.catalogue.cursor = Some("global".into());
+        app.more_catalogue();
+        app.load_project_group("C:/work");
+        for _ in 0..2 {
+            driver.commands.send(commands.try_recv().unwrap()).unwrap();
+        }
+        let history = driver.request().await;
+        let project = driver.request().await;
+        assert_eq!(history["params"]["cursor"], "global");
+        assert_eq!(project["params"]["projectPath"], "C:/work");
+        assert_eq!(project["method"], "threads.list");
+        driver.reply(
+            project["id"].as_u64().unwrap(),
+            json!({"threads":[open_snapshot("earlier")["thread"]],"nextCursor":"more"}),
+        );
+        app.update_model(driver.update().await);
+        let scope = crate::catalogue::Scope::Project("C:/work".into());
+        assert!(app.product.catalogue.ids.contains_key("earlier"));
+        assert!(app.catalog_pending);
+        driver.reply(
+            history["id"].as_u64().unwrap(),
+            json!({"threads":[],"nextCursor":null}),
+        );
+        app.update_model(driver.update().await);
+        assert!(!app.catalog_pending && app.product.catalogue.cursor.is_none());
+        assert_eq!(
+            app.product.catalogue.pages[&scope].cursor.as_deref(),
+            Some("more")
+        );
+        driver.finish().await;
+    }
+}
+
+#[tokio::test]
 async fn malformed_history_replies_keep_their_generation_and_catalog_errors_separate() {
     let mut driver = ChannelDriver::new();
     driver.subscriptions(&["fixture"]);

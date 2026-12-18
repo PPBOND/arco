@@ -149,15 +149,30 @@ impl Conversation {
             receipt.clone(),
             (text.clone(), reviews.clone(), replies.clone()),
         );
-        let draft_owner = thread.clone();
+        if !attachments.is_empty() {
+            self.product
+                .composer
+                .attachments
+                .thumbnails
+                .invalidate(&thread);
+        }
         self.product.pending_sends.insert(thread.clone());
         self.show_outgoing(&thread, method, &params);
+        // Worktree creation can finish after the user has changed the draft.
+        let cleared_text = self.drafts.get(&thread) == Some(&text);
+        if cleared_text {
+            self.drafts.remove(&thread);
+        }
+        // dispatch_draft_rpc flushes this revision before sending. Do not
+        // schedule a second autosave of the same pending body afterwards.
+        self.mark_draft(&thread);
         self.rpc(
             method,
             params.clone(),
             Pending::Sent {
                 thread,
                 text,
+                cleared_text,
                 attachments,
                 reviews,
                 replies,
@@ -166,7 +181,6 @@ impl Conversation {
                 generation: self.generation,
             },
         );
-        self.mark_draft(&draft_owner);
     }
 
     /// Shows the message at the end of an idle conversation at once. Before an agent echoes it,
@@ -625,6 +639,7 @@ impl Conversation {
             Pending::Sent {
                 thread: thread.clone(),
                 text,
+                cleared_text: false,
                 attachments,
                 reviews,
                 replies,

@@ -320,6 +320,9 @@ impl App for Conversation {
             return;
         }
         self.render(ui);
+        if !self.opening && !self.awaiting_last_thread() {
+            self.launch_began = None;
+        }
         self.draft_timer(ui);
         self.trace_startup_frame();
     }

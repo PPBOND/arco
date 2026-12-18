@@ -100,6 +100,7 @@ fn takeover_file_round_trip_keeps_destination_and_exact_body() {
             target: Some(serde_json::from_value(target).unwrap()),
             text: "newer draft".into(),
             attempt: Some(Attempt {
+                image_slots: vec![],
                 method: "conversations.submit".to_owned(),
                 params: params.clone(),
                 text: "sent".into(),

@@ -58,6 +58,7 @@ pub(crate) fn prepare_history(item: &Item) -> Prepared {
     } else {
         let blocks = match &item.kind {
             ItemKind::AgentMessage { text, .. } => crate::document::prepare_answer(text),
+            ItemKind::UserMessage { content } => crate::document::prepare_history_user(content),
             kind => crate::document::prepare(kind.clone()),
         };
         let mut user_spans = Vec::new();
@@ -90,7 +91,7 @@ fn detach(block: Block) -> crate::document::PreparedBlock {
             let crate::document::Picture::Encoded { mime, data } = image else {
                 unreachable!("history preparation never decodes images")
             };
-            Block::Image((mime, data))
+            Block::Image(crate::document::PreparedImage::Owned(mime, data))
         }
         Block::Paragraph(runs, size) => Block::Paragraph(runs, size),
         Block::User(text) => Block::User(text),

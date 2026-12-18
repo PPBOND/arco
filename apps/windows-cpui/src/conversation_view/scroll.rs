@@ -52,6 +52,23 @@ impl Conversation {
             self.timeline.rail.follow_reading();
         }
         older |= self.restore_scroll(ui, list, viewport, jump, anchor, offset);
+        // Read the viewport against the rows just painted. Only then collapse
+        // duplicate previews, preserving the reader's first visible message.
+        if self
+            .timeline
+            .projection
+            .reconcile_images(&mut self.inline_images.observed)
+        {
+            if !jump
+                && !ui.is_scrolled_to_end(list)
+                && self.restore.is_none()
+                && self.pinned.is_none()
+                && let Some((ordinal, part)) = anchor
+            {
+                self.restore = Some((ordinal, part, offset));
+            }
+            ui.request_repaint_after(std::time::Duration::ZERO);
+        }
         if jump {
             return;
         }

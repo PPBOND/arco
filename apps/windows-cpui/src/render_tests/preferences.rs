@@ -110,8 +110,10 @@ fn notification_controls_share_the_card_trailing_edge() {
     assert!(mode.y0 > 48. && mode.y1 < badge.y0 && badge.y1 < 400.);
     let nav = bounds("提醒与通知", cpui::accesskit::Role::Link);
     assert!(nav.x1 < 240. && mode.x0 > nav.x1);
+    // Accessibility bounds use layout units, before interface zoom.
     // The centered column ends 16 px inside the card plus its border.
-    let end = (1424. + 229. + 756.) * 0.5 - 26. - 17.;
+    let viewport = 1424. / f64::from(context.zoom());
+    let end = (viewport + 229. + 756.) * 0.5 - 26. - 17.;
     assert!((mode.x1 - end).abs() < 1., "{mode:?}");
     save(&target, "notifications-reference-geometry");
 }

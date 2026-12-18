@@ -217,6 +217,56 @@ fn send_child_updates(app: &mut Conversation) {
     );
 }
 #[test]
+fn directory_retry_keeps_loaded_children_and_retries_only_the_failed_cursor() {
+    let mut app = app();
+    app.open_children("parent".into());
+    let epoch = app.child.epoch;
+    app.receive_reply(
+        app.product.next,
+        json!({"threads":[summary("first",Some("parent"))],"nextCursor":"second-page"}),
+    );
+    app.child_earlier();
+    app.reject_reply(app.product.next, "busy".into(), "busy".into());
+    let (backend, mut commands) = crate::backend::Backend::recording();
+    app.backend = Some(backend);
+    app.retry_child_read();
+    app.child_earlier();
+    let Command::Rpc(request, "threads.list", params) = commands.try_recv().unwrap() else {
+        panic!("directory read expected")
+    };
+    assert!(commands.try_recv().is_err());
+    assert_eq!(params["parentId"], "parent");
+    assert_eq!(params["cursor"], "second-page");
+    assert!(app.child.error.is_empty() && app.child.loading);
+    assert_eq!(epoch, app.child.epoch);
+    app.receive_reply(
+        request,
+        json!({"threads":[summary("second",Some("parent"))],"nextCursor":"second-page"}),
+    );
+    assert!(app.child.cursor.is_none() && !app.child.loading);
+    assert_eq!(app.child.directory.members.len(), 2);
+}
+
+#[test]
+fn child_history_retry_preserves_the_snapshot_and_scroll_context() {
+    let mut app = app();
+    app.child.id = "child".into();
+    app.child.history_before = Some(30);
+    app.child.snapshot_seq = 73;
+    app.child_earlier();
+    app.reject_reply(app.product.next, "busy".into(), "busy".into());
+    let (backend, mut commands) = crate::backend::Backend::recording();
+    app.backend = Some(backend);
+    app.retry_child_read();
+    let Command::Rpc(_, "threads.items", params) = commands.try_recv().unwrap() else {
+        panic!("history page expected")
+    };
+    assert_eq!(params["before"], 30);
+    assert_eq!(params["snapshotSeq"], 73);
+    assert!(app.child.error.is_empty() && app.child.loading);
+}
+
+#[test]
 fn directory_resync_replaces_members_and_drops_late_pages() {
     let mut app = app();
     app.open_children("parent".into());

@@ -307,7 +307,7 @@ impl Conversation {
             .unwrap_or_default();
         (thread, quote)
     }
-    pub(crate) fn composer_replies(&mut self, ui: &mut Ui<'_>, selected: &str) {
+    pub(crate) fn composer_replies(&mut self, ui: &mut Ui<'_>, selected: &str, sent: usize) {
         let replies = self
             .product
             .composer
@@ -319,7 +319,7 @@ impl Conversation {
         if !replies.is_empty() {
             ui.scroll().w_fill().max_h(128).children(|ui| {
                 ui.row().w_fill().gap(6).flex_wrap().children(|ui| {
-                    for reply in &replies {
+                    for reply in replies.iter().skip(sent) {
                         let (chip, close) = ui.key(&reply.id, |ui| {
                             crate::review::chip(
                                 ui,

@@ -78,7 +78,7 @@ impl Conversation {
         }
     }
 
-    fn initial_preferences(&mut self, value: Value) {
+    pub(crate) fn initial_preferences(&mut self, value: Value) {
         self.receive_preferences(take_field(value, "prefs"));
         self.product
             .notices
@@ -96,6 +96,11 @@ impl Conversation {
             && let Some(target) = crate::remote_project::link::target()
         {
             self.new_thread(Some(target.path.clone()));
+        }
+        // Give the selected history page priority over catalogue, model
+        // discovery and worktree reads. Late drafts use the frame fallback.
+        if !self.drafts_loading() {
+            self.restore_last_thread();
         }
         self.restore_new_target();
         self.restore_unread();

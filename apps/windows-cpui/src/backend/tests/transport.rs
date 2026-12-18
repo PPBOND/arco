@@ -384,7 +384,10 @@ async fn check_desktop_delivery(core: Arc<arco_core::Core>) {
                 while !(connected && projects.is_some() && rejected.is_some() && navigated) {
                     for update in received.try_iter() {
                         match update {
-                            Update::Connected(_) => {
+                            Update::DesktopReady(info, prefs) => {
+                                assert!(!info.remote_client);
+                                assert!(prefs.get("prefs").is_some());
+                                assert!(!connected, "duplicate initial connection");
                                 connected = true;
                                 commands
                                     .send(Command::Rpc(1, "projects.list", json!({})))
@@ -604,4 +607,24 @@ fn hidden_mailbox_parks_until_work_without_sliding_its_deadline() {
     backend.resume_foreground();
     assert!(backend.ready_to_drain(now));
     assert!(schedule.borrow().is_none());
+}
+
+#[test]
+fn wire_replies_decode_the_original_utf8_range_with_guards_and_nulls() {
+    let text = r#"{"extra":"你好","result": {"thread":{"id":"abc"},"incarnation":"once","turnId":null,"pendingActions":[],"answer":"a\"文"} , "id":42}"#;
+    let Received::Reply(reply) = WireReply::parse(text.into()).unwrap() else {
+        panic!()
+    };
+    assert_eq!(reply.id(), Some(42));
+    assert_eq!(reply.opened_thread().as_deref(), Some("abc"));
+    assert_eq!(
+        reply.relay_actions().unwrap().incarnation.as_deref(),
+        Some("once")
+    );
+    assert_eq!(reply.result::<Value>().unwrap()["answer"], "a\"文");
+    let Received::Reply(reply) = WireReply::parse(r#"{"id":1,"result":null}"#.into()).unwrap()
+    else {
+        panic!()
+    };
+    assert!(reply.result::<Value>().unwrap().is_null());
 }

@@ -101,18 +101,26 @@ pub(crate) fn is_running(status: ToolStatus, ordinal: u64, cutoff: Option<u64>) 
     status == ToolStatus::InProgress && cutoff.is_none_or(|end| ordinal > end)
 }
 impl Tools<'_> {
-    pub fn show(
-        &mut self,
-        ui: &mut Ui<'_>,
-        ordinal: u64,
-        projection: &crate::work_projection::Projection,
-    ) -> Option<Rc<RefCell<Picture>>> {
+    pub(crate) fn at(&self, ordinal: u64) -> Option<(usize, ToolStatus)> {
         let at = self
             .rows
             .binary_search_by(|(order, _)| order.cmp(&ordinal))
             .ok()?;
+        Some((at, self.tools.get(&self.rows[at].1)?.call.status))
+    }
+    pub fn show(
+        &mut self,
+        ui: &mut Ui<'_>,
+        at: usize,
+        projection: &crate::work_projection::Projection,
+        images: &mut crate::inline_images::Images,
+    ) -> Option<Rc<RefCell<Picture>>> {
+        let ordinal = self.rows[at].0;
         let id = &self.rows[at].1;
         let tool = self.tools.get_mut(id)?;
+        if crate::inline_images::is_image_tool(&tool.call) {
+            return images.tool_row(ui, self.cwd, &tool.call, ordinal);
+        }
         let state = if let Some(state) = self.disclosures.get_mut(id) {
             state
         } else {
@@ -194,9 +202,12 @@ pub(crate) fn working(ui: &mut Ui<'_>, inset: f32, since: std::time::Instant) {
         .items_center()
         .gap(7. * scale)
         .children(|ui| {
-            crate::work_header::pulse(ui, 16. * scale);
+            crate::work_header::running_ring(ui, 16. * scale);
             if lang == "zh" {
-                ui.text("处理中").font_medium().text_size(13.);
+                ui.text("处理中")
+                    .font_medium()
+                    .text_size(13.)
+                    .text_color(theme.foreground.mix(theme.muted_foreground, 0.28));
             }
             ui.text(label.as_str())
                 .text_size(12.5)

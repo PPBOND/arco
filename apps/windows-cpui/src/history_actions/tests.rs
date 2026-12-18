@@ -250,7 +250,7 @@ fn empty_and_streaming_turns_do_not_offer_an_empty_answer_copy() {
     assert!(!index.has_answer(3, &Default::default()));
 }
 #[test]
-fn folded_preambles_without_a_final_answer_do_not_offer_answer_copy() {
+fn interrupted_empty_stream_cannot_hide_the_last_readable_answer() {
     let mut timeline = crate::timeline::Timeline::default();
     for item in [
         user(1, "a"),
@@ -283,9 +283,9 @@ fn folded_preambles_without_a_final_answer_do_not_offer_answer_copy() {
     ] {
         timeline.set(item);
     }
-    assert!(timeline.projection.is_preamble(2));
-    assert!(!timeline.actions.has_answer(5, &timeline.projection));
-    assert!(timeline.actions.answer(5, &timeline.projection).is_empty());
+    assert!(!timeline.projection.is_preamble(2));
+    assert!(timeline.actions.has_answer(5, &timeline.projection));
+    assert_eq!(timeline.actions.answer(5, &timeline.projection), "answer 2");
 }
 #[test]
 fn the_last_settled_message_before_work_remains_a_copyable_answer_at_turn_end() {

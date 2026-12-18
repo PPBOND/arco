@@ -169,6 +169,76 @@ fn shoot(gallery: &mut Gallery, width: f32, height: f32, name: &str) {
 }
 
 #[test]
+fn relay_device_list_displays_platforms_and_keeps_actions_bound_to_the_right_device() {
+    use cpui::accesskit::Role;
+    let home = tempfile::tempdir().unwrap();
+    let now = super::unix_millis();
+    let setup = |lang, dark| {
+        let mut app = app(lang, dark, 1.);
+        app.product.host.app_info.as_mut().unwrap().data_dir = home.path().to_string_lossy().into();
+        app.product.host.remote = json!({
+            "relayProfileId":"studio","relaySavedId":"studio","relayOrigin":"https://relay.example.org:50000",
+            "relayOnline":true,"relayRegistrationMs":34,"devices":[
+                {"id":"relay:A3m9Tf","name":"Relay A3m9Tf","platform":"android","model":"Pixel 9 Pro","lastSeenAt":now-90_000},
+                {"id":"relay:F8xd6B","name":"Relay F8xd6B","platform":"ios","model":"iPhone 16 Pro","lastSeenAt":now-3_600_000},
+                {"id":"relay:N6cs2Q","name":"Relay N6cs2Q","platform":"windows","lastSeenAt":now-86_400_000},
+                {"id":"relay:old123","name":"Relay old123","createdAt":now-172_800_000}
+            ]
+        });
+        app.product.settings_page = Some("remote".into());
+        Gallery { app, open: vec![] }
+    };
+    for (lang, dark, width, name) in [
+        ("zh", false, 1080., "devices-light"),
+        ("zh", true, 1080., "devices-dark"),
+        ("en", false, 450., "devices-narrow"),
+    ] {
+        let mut gallery = setup(lang, dark);
+        if width < 600. {
+            gallery.app.product.prefs["deviceAliases"] = json!({"relay:A3m9Tf":"This is a very long device label that should never overlap the menu"});
+        }
+        shoot(&mut gallery, width, 850., name);
+    }
+    let mut d = crate::test_driver::Driver::with_size(setup("zh", false), 1080., 850.);
+    for _ in 0..6 {
+        d.frame();
+    }
+    let open = |d: &mut crate::test_driver::Driver<Gallery>, label: &str| {
+        d.click(Role::Button, label);
+        for _ in 0..4 {
+            d.frame();
+        }
+    };
+    open(&mut d, "设备操作 · Pixel 9 Pro · A3m9Tf");
+    d.click(Role::MenuItem, "设置备注");
+    for _ in 0..5 {
+        d.frame();
+    }
+    d.type_text("Travel");
+    d.click(Role::Button, "保存");
+    for _ in 0..6 {
+        d.frame();
+    }
+    assert_eq!(
+        d.app.app.product.prefs["deviceAliases"]["relay:A3m9Tf"],
+        "Travel"
+    );
+    open(&mut d, "设备操作 · iPhone 16 Pro · F8xd6B");
+    d.click(Role::MenuItem, "撤销访问");
+    let (method, args, detail) = d
+        .app
+        .app
+        .product
+        .dialogs
+        .confirm
+        .as_ref()
+        .expect("confirmation");
+    assert_eq!(*method, "remote.revokeDevice");
+    assert_eq!(args["deviceId"], "relay:F8xd6B");
+    assert!(detail.contains("iPhone") && detail.contains("F8xd6B"));
+}
+
+#[test]
 fn relay_offscreen_local_host_and_controller() {
     use arco_mobile::{Entry, View};
     let deadline = std::time::SystemTime::now()

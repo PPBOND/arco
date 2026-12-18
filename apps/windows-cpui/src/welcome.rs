@@ -196,6 +196,33 @@ fn tile_text(ui: &mut Ui<'_>, label: &str) {
 
 impl Conversation {
     pub(crate) fn launch_progress(&mut self, ui: &mut Ui<'_>, restoring: bool) {
+        // This is a paint deadline only. History and input never wait for it.
+        // Keep chrome and the composer stable during a normal one-frame open.
+        let since = *self
+            .launch_began
+            .get_or_insert_with(std::time::Instant::now);
+        let remaining = std::time::Duration::from_millis(180).saturating_sub(since.elapsed());
+        if !remaining.is_zero() && self.status.is_empty() {
+            ui.request_repaint_after(remaining);
+            ui.column().fill().center().children(|ui| {
+                if !restoring {
+                    assets::arco_mark(ui, 40.);
+                } else if let Some(preview) = self.opening_preview() {
+                    ui.text(preview)
+                        .w_fill()
+                        .line_clamp(2)
+                        .muted()
+                        .text_align(cpui::Align::Center);
+                }
+            });
+            return;
+        }
+        if crate::startup_trace::enabled() {
+            static SHOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !SHOWN.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                crate::startup_trace::process_mark("launch-progress-shown");
+            }
+        }
         let label = if restoring {
             words(assets::language(&self.product.prefs), true).2
         } else {
@@ -426,4 +453,31 @@ impl Conversation {
             })
         })
     }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn startup_progress_skips_fast_opens_but_shows_slow_reads_and_errors() {
+    use crate::test_driver::Driver;
+    struct Fixture(Conversation);
+    impl cpui::App for Fixture {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            self.0.launch_progress(ui, true);
+        }
+    }
+    let mut d = Driver::new(Fixture(Conversation::default()));
+    let visible = |d: &Driver<Fixture>, text: &str| {
+        d.nodes()
+            .iter()
+            .any(|(_, n)| n.value() == Some(text) || n.label() == Some(text))
+    };
+    let label = words(assets::language(&d.app.0.product.prefs), true).2;
+    assert!(!visible(&d, label));
+    d.app.0.launch_began = Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
+    d.frame();
+    assert!(visible(&d, label));
+    d.app.0.launch_began = None;
+    d.app.0.status = "Fixture failure".into();
+    d.frame();
+    assert!(visible(&d, "Fixture failure"));
 }

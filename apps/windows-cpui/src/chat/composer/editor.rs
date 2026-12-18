@@ -1,7 +1,7 @@
 use super::{ComposerFrame, ContentBlock, Conversation, Key, Ui, assets};
 impl Conversation {
     pub(super) fn show_attachments(&mut self, ui: &mut Ui<'_>, frame: &mut ComposerFrame) {
-        if frame.attachments.is_empty() {
+        if frame.attachments.len() <= frame.sent_attachments {
             return;
         }
         ui.row()
@@ -11,8 +11,15 @@ impl Conversation {
             .gap(8)
             .flex_wrap()
             .children(|ui| {
+                // Thumbnails are generated in order for the visible draft.
+                // The hidden prefix belongs to the previous submission.
                 let mut images = 0;
-                for (i, attachment) in frame.attachments.iter().enumerate() {
+                for (i, attachment) in frame
+                    .attachments
+                    .iter()
+                    .enumerate()
+                    .skip(frame.sent_attachments)
+                {
                     ui.key(("attachment", i), |ui| {
                         ui.row().gap(2).items_center().children(|ui| {
                             if let ContentBlock::Image {

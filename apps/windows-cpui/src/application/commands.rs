@@ -176,6 +176,10 @@ impl Conversation {
     pub(crate) fn initialize(&mut self) {
         self.reset_mcp_transport();
         self.fetch("prefs.get", json!({}), "prefs");
+        self.initialize_services();
+    }
+
+    pub(crate) fn initialize_services(&mut self) {
         self.fetch("settings.get", json!({}), "settings");
         self.fetch("agents.list", json!({}), "agents");
         self.fetch("projects.list", json!({}), "projects");

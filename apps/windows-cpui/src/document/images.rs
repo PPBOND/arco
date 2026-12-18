@@ -1,9 +1,29 @@
 use super::*;
 
 impl Picture {
+    pub(crate) fn signature(
+        &self,
+    ) -> Option<std::sync::Arc<crate::work_projection::images::Signature>> {
+        match self {
+            Self::Preview(p) => Some(p.signature.clone()),
+            Self::History(image) => image.signature(),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn pending_decode(&self) -> bool {
+        match self {
+            Self::History(image) => image.pending(),
+            Self::Loading(..) => true,
+            _ => false,
+        }
+    }
+
     pub(crate) fn memory_usage(&self) -> usize {
         match self {
+            Self::History(image) => image.memory_usage(),
             Self::Encoded { data, .. } => data.capacity(),
+            Self::Preview(p) => p.bytes(),
             Self::Still(bitmap) => {
                 let (w, h) = bitmap.size();
                 w as usize * h as usize * 4
@@ -21,12 +41,18 @@ impl Picture {
     }
 
     pub(crate) fn loading(&self) -> bool {
+        if let Self::History(image) = self {
+            return image.loading();
+        }
         matches!(self, Self::Encoded { .. } | Self::Loading(_, None))
     }
 
     /// How soon to look at a loading picture again: the decoder wakes the window when it
     /// finishes, so only a picture it turned away while busy needs to try again.
     pub(crate) fn retry(&self) -> Option<Duration> {
+        if let Self::History(image) = self {
+            return image.retry();
+        }
         matches!(self, Self::Encoded { .. }).then_some(Duration::from_millis(50))
     }
 
@@ -35,6 +61,9 @@ impl Picture {
         now: Instant,
         waker: cpui::Waker,
     ) -> Option<(Bitmap, Option<Duration>)> {
+        if let Self::History(image) = self {
+            return image.frame(now, waker);
+        }
         if matches!(self, Self::Encoded { .. }) {
             let Self::Encoded { mime, data } = std::mem::replace(self, Self::Invalid) else {
                 unreachable!()
@@ -56,6 +85,7 @@ impl Picture {
                 image_worker::Poll::Waiting => {}
                 image_worker::Poll::Ready(image) => {
                     *self = match image {
+                        Some(image_worker::Decoded::Preview(p)) => Self::Preview(p),
                         Some(image_worker::Decoded::Still(bitmap)) => Self::Still(bitmap),
                         Some(image_worker::Decoded::Playing(gif)) => {
                             let next = now + gif.delay().unwrap_or_default();
@@ -84,6 +114,7 @@ impl Picture {
 
     fn current_frame(&mut self, now: Instant) -> Option<(Bitmap, Option<Duration>)> {
         match self {
+            Self::Preview(p) => Some((p.bitmap.clone(), None)),
             Self::Still(bitmap) => Some((bitmap.clone(), None)),
             Self::Playing(gif, next) => Some((
                 gif.bitmap().clone(),
@@ -102,13 +133,28 @@ pub fn blocks(kind: ItemKind) -> Vec<Block> {
     prepare(kind).into_iter().map(localize).collect()
 }
 
+pub(crate) fn localize_user(
+    block: PreparedBlock,
+    owner: &std::sync::Arc<arco_proto::Item>,
+) -> Block {
+    match block {
+        Block::Image(PreparedImage::Attachment(index)) => Block::Image(Rc::new(RefCell::new(
+            Picture::History(history_images::HistoryImage::new(owner.clone(), index)),
+        ))),
+        block => localize(block),
+    }
+}
+
 pub(crate) fn localize(block: PreparedBlock) -> Block {
     match block {
         Block::Markup { layout, block } => Block::Markup {
             layout,
             block: Box::new(localize(*block)),
         },
-        Block::Image((mime, data)) => {
+        Block::Image(PreparedImage::Attachment(_)) => {
+            unreachable!("history image requires an owner")
+        }
+        Block::Image(PreparedImage::Owned(mime, data)) => {
             Block::Image(Rc::new(RefCell::new(Picture::Encoded { mime, data })))
         }
         Block::Paragraph(runs, size) => Block::Paragraph(runs, size),

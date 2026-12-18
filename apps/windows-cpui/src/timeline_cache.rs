@@ -76,7 +76,7 @@ fn block(budget: &mut Budget, mut block: &Block) -> Option<()> {
             let picture = picture.try_borrow().ok()?;
             // An encoded image is plain data and is counted as such: one above the first screen
             // stays encoded until it is scrolled into view.
-            if matches!(&*picture, crate::document::Picture::Loading(..)) {
+            if picture.pending_decode() {
                 return None;
             }
             budget.add(picture.memory_usage())?;

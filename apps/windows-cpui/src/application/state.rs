@@ -37,7 +37,7 @@ pub(crate) struct StopRequest {
 }
 
 /// What a send shows at the end of its conversation before the agent's copy of it arrives.
-/// The draft keeps its text until delivery is confirmed, so a failed send loses nothing.
+/// The pending request retains the original text for recovery.
 pub(crate) struct Outgoing {
     /// The sent blocks in their order.
     pub blocks: Vec<ContentBlock>,
@@ -143,6 +143,9 @@ pub(crate) struct Catalogue {
     pub started: u64,
     pub changes: HashMap<String, u64>,
     pub pages: HashMap<crate::catalogue::Scope, crate::catalogue::Page>,
+    pub history_added: Option<usize>,
+    pub project_filter: Option<serde_json::Value>,
+    pub project_queue: std::collections::VecDeque<crate::catalogue::Scope>,
 }
 
 pub(crate) struct Sidebar {
@@ -231,8 +234,7 @@ mod tests {
         app.product.catalogue.pages.insert(
             scope.clone(),
             crate::catalogue::Page {
-                pending: true,
-                revision: 2,
+                status: crate::catalogue::PageStatus::Loading(2),
                 ..Default::default()
             },
         );
@@ -245,7 +247,7 @@ mod tests {
             }),
         );
         app.reject_reply(1, "stale".into(), "old page".into());
-        assert!(app.product.catalogue.pages[&scope].pending);
+        assert!(app.product.catalogue.pages[&scope].pending());
         assert!(!app.product.pending.contains_key(&1));
     }
 }

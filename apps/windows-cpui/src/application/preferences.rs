@@ -181,6 +181,9 @@ impl Conversation {
             _ => value,
         };
         let mut patch = serde_json::Map::from_iter([(key.to_owned(), value)]);
+        if key == "chatWidth" && !self.product.prefs["chatColumnWidth"].is_null() {
+            patch.insert("chatColumnWidth".into(), Value::Null);
+        }
         if key == "fontScale" {
             patch.insert("chatFontSize".into(), Value::Null);
         }

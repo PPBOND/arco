@@ -51,6 +51,7 @@ fn a_send_receipt_removes_only_the_attachments_it_carried() {
         Pending::Sent {
             thread: "a".into(),
             text: String::new(),
+            cleared_text: false,
             attachments: vec![image("A")],
             reviews: vec![],
             replies: vec![],
@@ -319,6 +320,7 @@ fn pending(thread: &str) -> Pending {
     Pending::Sent {
         thread: thread.into(),
         text: format!("draft {thread}"),
+        cleared_text: false,
         attachments: Vec::new(),
         reviews: Vec::new(),
         replies: Vec::new(),

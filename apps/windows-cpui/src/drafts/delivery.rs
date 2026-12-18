@@ -117,7 +117,7 @@ pub(super) fn announce_load(
 }
 
 impl Worker {
-    pub(super) fn start(root: PathBuf, waker: cpui::Waker) -> Self {
+    pub(crate) fn start(root: PathBuf, waker: cpui::Waker) -> Self {
         let (tx, commands) = mpsc::channel();
         let (replies, rx) = mpsc::channel();
         let join = thread::Builder::new()

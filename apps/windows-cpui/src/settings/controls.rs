@@ -121,7 +121,7 @@ impl Conversation {
     }
 
     pub(super) fn ui_zoom_control(&mut self, ui: &mut Ui<'_>) {
-        let mut value = self.product.prefs["uiZoom"].as_f64().unwrap_or(1.);
+        let mut value = assets::ui_zoom(&self.product.prefs);
 
         let label = assets::t("native.uiZoom");
         row(ui, "native.uiZoom", None, |ui| {

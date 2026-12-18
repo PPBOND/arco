@@ -181,7 +181,7 @@ impl Timeline {
             )
         {
             let before = self.rows.len();
-            self.insert_blocks(ordinal, item.kind, prepared, true);
+            self.insert_blocks(item, prepared, true);
             self.projection
                 .set(ordinal, metadata, self.rows.len() - before);
             return;
@@ -233,10 +233,12 @@ impl Timeline {
     }
 
     fn update_message_actions(&mut self, item: &Item, prepared: Option<&Prepared>) {
-        self.actions.set_prepared(
-            item,
-            prepared.map(|p| p.blocks.as_slice()).unwrap_or_default(),
-        );
+        if !matches!(item.kind, ItemKind::UserMessage { .. }) {
+            self.actions.set_prepared(
+                item,
+                prepared.map(|p| p.blocks.as_slice()).unwrap_or_default(),
+            );
+        }
         self.rail.set(item);
         if self
             .rows
@@ -350,7 +352,7 @@ impl Timeline {
                 text,
                 streaming: true,
             } => return self.insert_stream(ordinal, item.id, text, prepared, suffix),
-            kind => self.insert_blocks(ordinal, kind, prepared, false),
+            _ => self.insert_blocks(item, prepared, false),
         }
         self.rows.append(suffix);
     }
@@ -387,14 +389,26 @@ impl Timeline {
         ordinal: u64,
         id: String,
         ts: Option<i64>,
-        call: arco_proto::ToolCall,
+        mut call: arco_proto::ToolCall,
         summary: (u64, u64),
     ) {
         use std::collections::hash_map::Entry;
         self.tool_revision += 1;
-        let title = call.title.clone();
+        let block = if crate::inline_images::is_image_tool(&call)
+            && let [arco_proto::ToolContent::Image { mime_type, data }] =
+                call.content.as_mut_slice()
+            && !data.is_empty()
+        {
+            crate::document::HistoryImage::generated(
+                std::mem::take(mime_type),
+                std::mem::take(data),
+            )
+        } else {
+            Block::Tool(call.title.clone())
+        };
         let mut tool = crate::tool_log::Tool::with_summary(call, summary);
         tool.clock = ts.filter(|ts| *ts != 0).map(crate::tool_log::clock);
+        tool.duration = crate::tool_terminal::duration(&tool.call, ts);
         match self.tools.entry(id) {
             Entry::Vacant(slot) => {
                 let at = self
@@ -412,7 +426,7 @@ impl Timeline {
         self.rows.push_back(Row {
             ordinal,
             part: 0,
-            block: Block::Tool(title),
+            block,
         });
     }
     fn insert_stream(
@@ -448,22 +462,29 @@ impl Timeline {
             self.stream_delta(&id, &text);
         }
     }
-    fn insert_blocks(
-        &mut self,
-        ordinal: u64,
-        kind: ItemKind,
-        prepared: Option<Prepared>,
-        prepend: bool,
-    ) {
-        let answer = matches!(kind, ItemKind::AgentMessage { .. });
-        let mut parts: Vec<Block> = prepared
-            .map(|p| {
-                p.blocks
-                    .into_iter()
-                    .map(crate::document::localize)
-                    .collect()
-            })
-            .unwrap_or_else(|| blocks(kind));
+    fn insert_blocks(&mut self, item: Item, prepared: Option<Prepared>, prepend: bool) {
+        let ordinal = item.ordinal;
+        let answer = matches!(item.kind, ItemKind::AgentMessage { .. });
+        let mut parts: Vec<Block> = if let ItemKind::UserMessage { content } = &item.kind {
+            let parts = prepared
+                .map(|p| p.blocks)
+                .unwrap_or_else(|| crate::document::prepare_history_user(content));
+            let owner = std::sync::Arc::new(item);
+            self.actions.set_user(owner.clone());
+            parts
+                .into_iter()
+                .map(|part| crate::document::localize_user(part, &owner))
+                .collect()
+        } else {
+            prepared
+                .map(|p| {
+                    p.blocks
+                        .into_iter()
+                        .map(crate::document::localize)
+                        .collect()
+                })
+                .unwrap_or_else(|| blocks(item.kind))
+        };
         if answer {
             let open = &self.code_open;
             crate::document::fold_code(&mut parts, |index| open.contains(&(ordinal, index)));

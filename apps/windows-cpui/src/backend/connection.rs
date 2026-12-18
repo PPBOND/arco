@@ -22,10 +22,19 @@ pub(super) async fn run(
     let core_started = Instant::now();
     let handle = crate::core_host::start().await?;
     trace_lifecycle(trace, "core-started", Some(core_started));
+    // Start the single draft owner as soon as the embedded home is known,
+    // in parallel with the handshake and native window creation.
+    let drafts = handle.embedded_core.upgrade().map(|core| {
+        Box::new(crate::drafts::Worker::start(
+            core.home.root().join("native-drafts-v1"),
+            mailbox.waker.clone(),
+        ))
+    });
     mailbox
         .post(Update::Core(
             handle.embedded_core,
             tokio::runtime::Handle::current(),
+            drafts,
         ))
         .await;
     let url = handle.url;
@@ -183,7 +192,7 @@ async fn open_computer<'a>(
     let hello = client
         .call(
             "app.hello",
-            json!({"clientName":"Arco","protocolVersion":arco_proto::PROTOCOL_VERSION}),
+            json!({"clientName":"Arco","devicePlatform":"windows","protocolVersion":arco_proto::PROTOCOL_VERSION}),
         )
         .await
         .map_err(|_| Failure::HostUnavailable)?;
@@ -351,6 +360,7 @@ pub(super) async fn connections(
     mailbox: &Mailbox,
     visible: bool,
 ) -> Result<()> {
+    let mut first_desktop = matches!(endpoint, Endpoint::Desktop(_));
     loop {
         if commands.is_closed() && commands.is_empty() {
             return Ok(());
@@ -362,7 +372,7 @@ pub(super) async fn connections(
             let info = client
                 .call(
                     "app.hello",
-                    json!({"clientName":"Arco","protocolVersion":1,"session":session}),
+                    json!({"clientName":"Arco","devicePlatform":std::env::consts::OS,"protocolVersion":1,"session":session}),
                 )
                 .await?;
             client
@@ -375,7 +385,14 @@ pub(super) async fn connections(
             );
             let info: arco_proto::rpc::AppInfo = info.result()?;
             client.remote_history = info.remote_client;
-            mailbox.post(Update::Connected(info)).await;
+            // Use the authenticated in-process stream while the first window
+            // is being built. Never serialize another RTT on network paths.
+            if std::mem::take(&mut first_desktop) && !info.remote_client {
+                let prefs=client.call("prefs.get",json!({})).await?.result::<Value>()?;
+                mailbox.post(Update::DesktopReady(info,prefs)).await;
+            } else {
+                mailbox.post(Update::Connected(info)).await;
+            }
             client.serve(commands).await
         }
         .await;

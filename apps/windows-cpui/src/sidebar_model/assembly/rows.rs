@@ -66,13 +66,15 @@ impl RowBuilder<'_, '_> {
                 thread.id == app.selected || Some(thread.id.as_str()) == selected_parent
             })
             .map_or(0, |index| index + 1);
-        let limit = if expanded {
-            list.len()
-        } else {
-            PAGE.max(selected)
-        };
+        let limit = if expanded { list.len() } else { PAGE };
         self.track_peers(list, slot, selected, expanded, limit);
-        for thread in list.iter().take(limit) {
+        // Keep a distant selection visible without forcing its entire prefix to stay open.
+        let extra = (selected > limit).then(|| &list[selected - 1]);
+        for thread in list
+            .iter()
+            .take(limit - usize::from(extra.is_some()))
+            .chain(extra)
+        {
             push_thread(
                 out,
                 thread,
@@ -83,7 +85,7 @@ impl RowBuilder<'_, '_> {
                 app,
             );
         }
-        if list.len() > limit || expanded {
+        if list.len() > PAGE {
             out.push(Row::More(
                 key.into(),
                 list.len().saturating_sub(limit),
@@ -150,6 +152,7 @@ impl RowBuilder<'_, '_> {
             open,
             group.list.len(),
             group.state,
+            group.running,
         ));
         if !open {
             return;
@@ -165,7 +168,7 @@ impl RowBuilder<'_, '_> {
         } else {
             (&[][..], group.list.as_slice())
         };
-        if group.list.is_empty() {
+        if group.list.is_empty() && group.page.is_none() {
             out.push(Row::Empty(
                 group.path.clone(),
                 assets::text(
@@ -180,29 +183,18 @@ impl RowBuilder<'_, '_> {
             ));
         }
         self.flat(out, normal, &group.path, 2, true);
-        self.remote_page(out, group, &key);
-        self.automated(out, group, automated);
-    }
-
-    fn remote_page(&self, out: &mut Vec<Row>, group: &Group<'_>, key: &str) {
-        let stats = &self.catalog.stats[key];
-        let remote = if self.catalog.filters.filtered() || !stats.unfetched {
-            0
-        } else {
-            group.total.saturating_sub(stats.loaded)
-        };
-        if remote > 0 || stats.has_next {
+        if let Some(info) = group.page {
             let scope = Scope::Project(group.path.clone());
-            // Project expansion and project paging are independent actions on
-            // the same row. Child pagination always belongs to its own thread.
+
             if let Some(Row::More(path, _, true, next)) = out.last_mut()
                 && *path == group.path
             {
-                *next = Some((scope, remote));
+                *next = Some((scope, info));
             } else {
-                out.push(Row::Remote(scope, remote, 2, true));
+                out.push(Row::Remote(scope, info, 2, true));
             }
         }
+        self.automated(out, group, automated);
     }
     fn automated(&self, out: &mut Vec<Row>, group: &Group<'_>, automated: &[&ThreadSummary]) {
         let app = self.catalog.app;

@@ -5,7 +5,152 @@ use std::time::Instant;
 #[path = "session_navigation_tests.rs"]
 mod tests;
 
+// Move the cached state directly. Never copy timelines or keep an extra
+// snapshot for a refresh of the current conversation.
+#[allow(clippy::large_enum_variant)]
+enum Restore {
+    Current,
+    Cold,
+    Cached(hot_sessions::State),
+}
+
 impl Conversation {
+    pub(super) fn reopen(&mut self) {
+        self.activate_thread(self.selected.clone(), true);
+    }
+
+    pub(super) fn open(&mut self, id: String) {
+        self.activate_thread(id, false);
+    }
+
+    pub(super) fn activate_thread(&mut self, id: String, refresh: bool) {
+        if id.is_empty() {
+            return;
+        }
+        if !refresh {
+            self.restoring_thread = false;
+        }
+        if !refresh && id == self.selected && (self.snapshot_ready || self.opening) {
+            self.product.settings_page = None;
+            return;
+        }
+        let source = self.leave_thread(id);
+        self.restore_thread(source);
+        self.pinned = None;
+        self.invalidate_completions();
+        self.sync_subscriptions();
+        if self.opening {
+            self.request(Command::Open(self.generation, self.selected.clone()));
+        } else if self.product.connected
+            && self.product.options.is_empty()
+            && self
+                .product
+                .thread
+                .as_ref()
+                .is_some_and(|t| t.resumable || t.live)
+        {
+            self.load_options(false);
+        }
+    }
+
+    fn restore_thread(&mut self, source: Restore) {
+        self.product.continuity.inactive_route = None;
+        if self
+            .core
+            .upgrade()
+            .is_some_and(|core| core.may_be_managed(&self.selected))
+        {
+            self.request_past();
+            self.rpc(
+                "conversations.activeMember",
+                serde_json::json!({"threadId":self.selected}),
+                crate::application::Pending::ActiveMember(self.selected.clone(), self.generation),
+            );
+        }
+        self.product.thread = self
+            .product
+            .catalogue
+            .ids
+            .get(&self.selected)
+            .and_then(|&at| self.catalog.get(at))
+            .cloned();
+        self.opening = true;
+        self.restore = match source {
+            Restore::Current => self.bookmarks.get(&self.selected).copied(),
+            Restore::Cold => {
+                self.bookmarks.remove(&self.selected);
+                self.clear_session_snapshot();
+                None
+            }
+            Restore::Cached(state) => {
+                self.bookmarks.remove(&self.selected);
+                self.opening = state.dirty.is_some();
+                let anchor = state.tail_anchor.filter(|_| !self.opening);
+                self.restore_session(state);
+                anchor
+            }
+        };
+        self.timeline
+            .projection
+            .set_running(crate::work_projection::running(
+                self.product.thread.as_ref(),
+            ));
+        self.open_error = None;
+        if self.opening {
+            self.snapshot_ready = false;
+            self.seq = 0;
+            self.snapshot_seq = 0;
+            self.history_before = None;
+            self.has_more = false;
+        }
+        self.loading = false;
+        self.pending.clear();
+        if self.product.connected {
+            self.status.clear();
+        }
+    }
+
+    fn leave_thread(&mut self, id: String) -> Restore {
+        let source = if id != self.selected {
+            self.close_side_chat();
+            self.reset_child();
+            self.workspace.open = false;
+            let (cached, _) = self.recent.take(&id, Instant::now());
+            self.retain_current_session();
+            cached.map_or(Restore::Cold, Restore::Cached)
+        } else {
+            Restore::Current
+        };
+        self.cancel_main_history();
+        self.close_find();
+        self.product.finder.results = Default::default();
+        #[cfg(windows)]
+        self.cancel_voice();
+        self.product.settings_page = None;
+        if self.product.host.visible {
+            self.clear_unread(&id);
+        }
+        #[cfg(windows)]
+        if let Some(shell) = &self.shell {
+            shell.remove_notification(&id);
+        }
+        self.generation += 1;
+        self.arrivals.clear();
+        self.product.tools.raw.clear();
+        self.product.new_thread_open = false;
+        self.selected = id;
+        self.product.continuity.past = Default::default();
+        source
+    }
+
+    pub(super) fn fail_open(&mut self, message: &str) {
+        self.cancel_main_history();
+        if std::mem::take(&mut self.opening) {
+            self.open_error = Some(message.to_owned());
+            self.pending.clear();
+        }
+    }
+
     pub(crate) fn sync_subscriptions(&self) {
         let mut ids = Vec::with_capacity(self.recent.ids().size_hint().0 + 2);
         ids.extend(self.recent.ids().map(str::to_owned));

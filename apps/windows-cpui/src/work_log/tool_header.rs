@@ -85,22 +85,48 @@ fn render(
     }
     .tool(
         ui,
-        command,
         |ui| {
-            caption_label(ui, caption, failed);
+            let short = tool.caption();
+            if command && !short.is_empty() {
+                command_label(ui, short, tool.call.status, running);
+            } else {
+                caption_label(ui, caption, failed);
+            }
         },
         |ui| {
             change_counts(ui, summary);
-            status(ui, tool.call.status, command, running, exit);
+            status(ui, tool.call.status, tool.duration.as_deref());
         },
     );
     (response, kind)
 }
+fn command_label(ui: &mut Ui<'_>, short: &str, status: ToolStatus, running: bool) {
+    let theme = ui.theme();
+    let label = match (assets::current_language(), status) {
+        ("zh", ToolStatus::Completed | ToolStatus::Failed) => "运行了",
+        ("zh-Hant", ToolStatus::Completed | ToolStatus::Failed) => "執行了",
+        ("en", ToolStatus::Completed | ToolStatus::Failed) => "Ran",
+        _ if running => assets::t("status.running"),
+        _ => assets::t("custom.command"),
+    };
+    ui.row().w_fill().items_center().gap(7).children(|ui| {
+        ui.text(label)
+            .text_size(13.)
+            .text_color(theme.foreground.mix(theme.muted_foreground, 0.12));
+        ui.text(short)
+            .mono()
+            .text_size(12.5)
+            .text_color(theme.muted_foreground.mix(theme.foreground, 0.16))
+            .w_fill()
+            .truncate();
+    });
+}
+
 fn caption_label(ui: &mut Ui<'_>, caption: &str, failed: bool) {
     let ink = ui.theme().foreground.mix(ui.theme().background, 0.16);
     ui.text(caption)
-        .text_size(14.)
-        .line_height(21.)
+        .text_size(13.)
+        .line_height(20.)
         .text_color(if failed {
             crate::work_header::token("errorForeground")
         } else {
@@ -126,6 +152,18 @@ fn description<'a>(
     exit: Option<i32>,
 ) -> std::borrow::Cow<'a, str> {
     let mut hint = std::borrow::Cow::Borrowed(title);
+    if tool.call.kind == ToolKind::Execute && !tool.caption().is_empty() {
+        hint.to_mut().push_str(" · ");
+        hint.to_mut().push_str(tool.caption());
+    }
+    if tool.call.status == ToolStatus::Completed {
+        hint.to_mut().push_str(" · ");
+        hint.to_mut().push_str(assets::t("notify.finished"));
+    }
+    if let Some(time) = &tool.duration {
+        hint.to_mut().push_str(" · ");
+        hint.to_mut().push_str(time);
+    }
     if running {
         hint.to_mut().push_str(" · ");
         hint.to_mut().push_str(assets::t("status.running"));
@@ -170,48 +208,36 @@ fn change_counts(ui: &mut Ui<'_>, summary: (u64, u64)) {
         .tabular_nums(true);
     }
 }
-fn status(ui: &mut Ui<'_>, status: ToolStatus, command: bool, running: bool, exit: Option<i32>) {
-    match status {
-        ToolStatus::Completed if command => {
-            let scale = ui.theme().text_scale;
-            let color = crate::work_header::token("successForeground");
-            let check = assets::icon_color_at(ui, "check", false, color, 14. * scale);
-            ui.image(&check).size(14. * scale, 14. * scale);
-            ui.text(assets::t("notify.finished")).text_size(12.).muted();
+fn status(ui: &mut Ui<'_>, status: ToolStatus, duration: Option<&str>) {
+    let theme = ui.theme();
+    if status == ToolStatus::Completed {
+        if let Some(time) = duration {
+            ui.text(time).text_size(11.5).tabular_nums(true).muted();
         }
-        ToolStatus::InProgress if running && command => {
-            ui.text(assets::t("status.running")).text_size(12.).muted();
-        }
-        ToolStatus::Pending => {
-            ui.text(assets::t("item.pending"))
-                .text_size(12.)
-                .text_color(crate::work_header::token("warningForeground"));
-        }
-        ToolStatus::Cancelled => {
-            ui.text(assets::t("item.stop.cancelled"))
-                .text_size(12.)
-                .muted();
-        }
-        ToolStatus::Failed => {
-            if let Some(code) = exit {
-                ui.text(assets::t("item.exitCode").replace("{code}", &code.to_string()))
-                    .text_size(12.)
-                    .text_color(crate::work_header::token("errorForeground"));
-            }
-            let scale = ui.theme().text_scale;
-            let icon = assets::icon_color_at(
-                ui,
-                "x",
-                false,
-                crate::work_header::token("error"),
-                12. * scale,
-            );
-            ui.image(&icon)
-                .size(12. * scale, 12. * scale)
-                .aria_label(assets::t("item.failed"));
-        }
-        _ => {}
+        return;
     }
+    let (label, ink) = match status {
+        ToolStatus::Pending => (
+            assets::t("item.pending"),
+            crate::work_header::token("warningForeground"),
+        ),
+        ToolStatus::Cancelled => (assets::t("item.stop.cancelled"), theme.muted_foreground),
+        ToolStatus::Failed => (
+            assets::t("item.failed"),
+            crate::work_header::token("errorForeground"),
+        ),
+        _ => return,
+    };
+    ui.row()
+        .items_center()
+        .gap(4)
+        .px(5)
+        .py(1)
+        .rounded(5)
+        .bg(ink.alpha(0.09))
+        .children(|ui| {
+            ui.text(label).text_size(11.5).text_color(ink);
+        });
 }
 pub(super) fn details(
     ui: &mut Ui<'_>,

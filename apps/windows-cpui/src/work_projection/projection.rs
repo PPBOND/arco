@@ -4,6 +4,7 @@ impl Projection {
     pub(crate) fn cache_bytes(&self, limit: usize) -> Option<usize> {
         let mut budget = crate::hot_sessions::Budget::new(limit);
         budget.add(std::mem::size_of::<Self>())?;
+        budget.add(self.pictures.bytes())?;
         self.records.try_for_each(|record| {
             budget.add(2048)?;
             if let Some(turn) = &record.turn {
@@ -25,6 +26,11 @@ impl Projection {
     pub fn set(&mut self, ordinal: u64, mut record: Metadata, rows: usize) {
         record.stats.rows = if record.hidden { 0 } else { rows };
         let before = self.records.get(ordinal).cloned();
+        if !self.pictures.empty()
+            && (before.is_some() || record.user || record.end || record.settled)
+        {
+            self.pictures.invalidate(ordinal);
+        }
         if let Some(old) = before.as_ref().filter(|old| !old.hidden) {
             record.folded = old.folded;
             // A text-only replacement is already in the timeline. It cannot
@@ -157,6 +163,9 @@ impl Projection {
             return;
         }
         self.running = running;
+        if !self.pictures.empty() {
+            self.pictures.dirty = true;
+        }
         if let Some((last, _)) = self.records.floor(u64::MAX) {
             self.refresh_turn(last);
         }
@@ -240,24 +249,22 @@ impl Projection {
     }
 
     pub(super) fn change_user(&mut self, ordinal: u64, turn: Option<&str>, insert: bool) {
+        // Turn IDs track live steering, but history can reuse one ID across
+        // multiple prompts. Never fold an answer across a user-visible prompt.
         if let Some(turn) = turn {
-            let users = self.users.entry(turn.to_owned()).or_default();
-            let before = users.first().map(|(n, _)| n);
             if insert {
-                users.insert(ordinal, User);
-            } else {
+                self.users
+                    .entry(turn.to_owned())
+                    .or_default()
+                    .insert(ordinal, User);
+            } else if let Some(users) = self.users.get_mut(turn) {
                 users.remove(ordinal);
-            }
-            let after = users.first().map(|(n, _)| n);
-            if before != after {
-                if let Some(n) = after {
-                    self.insert_boundary(n, true);
-                }
-                if let Some(n) = before {
-                    self.remove_boundary(n, true);
+                if users.first().is_none() {
+                    self.users.remove(turn);
                 }
             }
-        } else if insert {
+        }
+        if insert {
             self.insert_boundary(ordinal, true);
         } else {
             self.remove_boundary(ordinal, true);
@@ -320,7 +327,10 @@ impl Projection {
         let start = self.records.at_item(before).unwrap().0;
         let end = self.records.at_item(before + stats.items - 1).unwrap().0;
         let last_rows = self.records.get(end).map_or(0, |r| r.stats.rows);
-        let singleton_agent = self.records.get(start).is_some_and(|r| r.agent);
+        let singleton_agent = self
+            .records
+            .get(start)
+            .is_some_and(|r| r.agent || r.image_tool);
         self.spans.insert(
             start,
             Span {
@@ -349,7 +359,10 @@ impl Projection {
             .records
             .floor(span.end)
             .map_or(0, |(_, r)| r.stats.rows);
-        span.singleton_agent = self.records.get(start).is_some_and(|r| r.agent);
+        span.singleton_agent = self
+            .records
+            .get(start)
+            .is_some_and(|r| r.agent || r.image_tool);
         self.spans.insert(start, span);
     }
 
@@ -443,6 +456,9 @@ impl Projection {
                 .filter(|(_, s)| s.work)
                 .and_then(|(start, s)| {
                     let record = self.records.get(s.end)?;
+                    if record.image_tool {
+                        return None;
+                    }
                     let suffix = s
                         .end
                         .checked_add(1)

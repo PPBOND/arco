@@ -12,6 +12,14 @@ impl Conversation {
             let list = self.render_child_rows(ui, &group, action);
             action.older |= self.child.scroll_history(ui, &list, self.product.connected);
         });
+        if self
+            .child
+            .timeline
+            .projection
+            .reconcile_images(&mut self.inline_images.observed)
+        {
+            ui.request_repaint_after(std::time::Duration::ZERO);
+        }
         self.child
             .timeline
             .sync_document_selection(ui, ("conversation", group.as_str()));

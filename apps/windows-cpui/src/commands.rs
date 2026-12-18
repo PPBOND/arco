@@ -116,11 +116,7 @@ impl Conversation {
         if !self.ssh.open {
             self.ssh.footer = ssh::Footer::Workspace;
         }
-        let max = match self.product.prefs["chatWidth"].as_str() {
-            Some("wide") => 960.,
-            Some("full") => width,
-            _ => 736.,
-        };
+        let max = self.column_target();
         let git = matches!(self.workspace.tab.as_str(), "changes" | "history" | "graph");
         let key = if git {
             "gitChatWidth"
@@ -188,11 +184,7 @@ impl Conversation {
         #[cfg(windows)]
         {
             // A horizontal workspace split takes over the footer in desktop_content.
-            let max = match self.product.prefs["chatWidth"].as_str() {
-                Some("wide") => 960.,
-                Some("full") => f32::INFINITY,
-                _ => 736.,
-            };
+            let max = self.column_target();
             self.ssh.footer = if !self.ssh.open
                 && !self.panel_picker
                 && !self.browser_open()
@@ -259,6 +251,7 @@ impl Conversation {
     }
 
     pub(super) fn render(&mut self, ui: &mut Ui<'_>) {
+        let before = self.product.next;
         self.expire_sessions();
         if let Some(expiry) = self.recent.next_expiry() {
             ui.request_repaint_after(expiry.saturating_duration_since(Instant::now()));
@@ -270,6 +263,7 @@ impl Conversation {
         let collapsed = self.sidebar_collapsed(ui);
         self.navigation_panels(ui, collapsed);
         self.desktop_overlays(ui);
+        crate::document::finish_history_frame();
         #[cfg(windows)]
         let terminal_focused = self.ssh.open && self.ssh.focused;
         #[cfg(not(windows))]
@@ -293,6 +287,11 @@ impl Conversation {
         #[cfg(windows)]
         if self.browser.is_some() {
             self.sync_browser(ui);
+        }
+        // A control can start a request after its row was painted. Show the
+        // pending state on the next frame, without waiting for a reply.
+        if self.product.next != before {
+            ui.request_repaint();
         }
         appearance::paint_grain(
             ui,
@@ -334,10 +333,7 @@ impl Conversation {
         ui.set_appearance(assets::appearance(prefs));
         ui.set_locale(assets::locale(prefs));
         assets::set_current(prefs, ui.theme().is_dark());
-        let zoom = self.product.prefs["uiZoom"]
-            .as_f64()
-            .unwrap_or(1.)
-            .clamp(0.8, 1.5) as f32;
+        let zoom = assets::ui_zoom(&self.product.prefs) as f32;
         if (ui.zoom() - zoom).abs() > 0.001 {
             ui.set_zoom(zoom);
         }
@@ -414,7 +410,7 @@ impl Conversation {
         if self.product.connected {
             for key in requests {
                 self.rpc(
-                    "workspace.inlineImage",
+                    self.inline_images.method(&key),
                     serde_json::json!({"cwd":key.0,"path":key.1}),
                     application::Pending::InlineImage(key),
                 );

@@ -13,6 +13,9 @@ struct ComposerFrame {
     selected: String,
     draft: String,
     attachments: Vec<ContentBlock>,
+    sent_attachments: usize,
+    sent_reviews: usize,
+    sent_replies: usize,
     composer_input: Option<cpui::Response>,
     draft_changed: bool,
     image_added: bool,
@@ -89,7 +92,29 @@ impl Conversation {
             can_cancel,
             ..Default::default()
         };
-        let rows = layout::max_rows(ui, height, !frame.attachments.is_empty());
+        // Keep the submitted chips in the saved draft until delivery settles.
+        // New additions follow them and remain editable while waiting.
+        if self.product.pending_sends.contains(&frame.selected) {
+            for pending in self.product.pending.values() {
+                if let Pending::Sent {
+                    thread,
+                    attachments,
+                    reviews,
+                    replies,
+                    params,
+                    ..
+                } = pending
+                    && thread == &frame.selected
+                    && params["recoverOnly"] != true
+                {
+                    frame.sent_attachments = attachments.len();
+                    frame.sent_reviews = reviews.len();
+                    frame.sent_replies = replies.len();
+                    break;
+                }
+            }
+        }
+        let rows = layout::max_rows(ui, height, frame.attachments.len() > frame.sent_attachments);
         self.composer_tray(ui, inset, rows, &mut frame);
         self.commit_composer(ui, frame);
     }
@@ -175,19 +200,22 @@ impl Conversation {
             .composer
             .replies
             .get(&frame.selected)
-            .is_some_and(|replies| !replies.is_empty());
+            .is_some_and(|replies| replies.len() > frame.sent_replies);
         if has_replies {
             ui.column()
                 .w_fill()
                 .px(12)
                 .pt(12)
-                .children(|ui| self.composer_replies(ui, &frame.selected));
+                .children(|ui| self.composer_replies(ui, &frame.selected, frame.sent_replies));
         }
-        let (has_reviews, removed) = self.review_notes(ui, &frame.selected);
+        let (has_reviews, removed) = self.review_notes(ui, &frame.selected, frame.sent_reviews);
         frame.remove_review = removed;
         self.show_attachments(ui, frame);
         let (has_text, side_command) = self.draft_editor(ui, frame, rows);
-        let has_content = has_text || !frame.attachments.is_empty() || has_reviews || has_replies;
+        let has_content = has_text
+            || frame.attachments.len() > frame.sent_attachments
+            || has_reviews
+            || has_replies;
         self.composer_toolbar(ui, frame, has_content, side_command);
     }
 

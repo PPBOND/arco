@@ -77,9 +77,14 @@ impl Conversation {
             Pending::EditQueue {
                 thread, content, ..
             } => self.restore_draft(&thread, content),
-            Pending::InlineImage(key) => self
-                .inline_images
-                .finish(key, serde_json::from_value(value).ok()),
+            Pending::InlineImage(key) => {
+                let mut payload = value;
+                if let Some(content) = payload.get_mut("content") {
+                    payload = content.take();
+                }
+                self.inline_images
+                    .finish(key, serde_json::from_value(payload).ok());
+            }
             Pending::Data(key, generation, revision) => {
                 self.reply_data(key, generation, revision, value)
             }

@@ -1,6 +1,26 @@
 use super::*;
 
 #[test]
+fn a_pending_send_keeps_the_original_on_disk_and_new_input_on_failure() {
+    let mut app = Conversation::default();
+    app.product.connected = true;
+    let (backend, _outbound) = crate::backend::Backend::recording();
+    app.backend = Some(backend);
+    let commands = recording_writer(&mut app);
+    app.selected = "chat".into();
+    app.drafts.insert("chat".into(), "first".into());
+    app.send_draft();
+    let id = app.product.next;
+    assert!(app.drafts.get("chat").is_none_or(String::is_empty));
+    let saved = written_patch(&commands, app.product.composer.drafts.latest["chat"]);
+    assert_eq!(saved.text, "first");
+    assert_eq!(saved.attempt.unwrap().text, "first");
+    app.drafts.insert("chat".into(), "next".into());
+    app.reject_reply(id, "not_sent".into(), "offline".into());
+    assert_eq!(app.drafts["chat"], "first\n\nnext");
+}
+
+#[test]
 fn destructive_rpc_waits_for_its_durable_intent_and_discards_late_acks() {
     let mut app = Conversation::default();
     let (backend, mut outbound) = crate::backend::Backend::recording();
@@ -63,6 +83,7 @@ fn a_durable_send_keeps_its_receipt_and_file_hints_then_dispatches_once() {
         Pending::Sent {
             thread: "chat".into(),
             text: "review @spec.txt".into(),
+            cleared_text: false,
             attachments: Vec::new(),
             reviews: Vec::new(),
             replies: Vec::new(),
@@ -189,6 +210,7 @@ fn a_disconnect_ends_a_send_still_waiting_for_its_draft_write() {
         Pending::Sent {
             thread: "chat".into(),
             text: "held".into(),
+            cleared_text: false,
             attachments: Vec::new(),
             reviews: Vec::new(),
             replies: Vec::new(),
@@ -226,6 +248,7 @@ fn held_send(app: &mut Conversation, params: serde_json::Value) -> (u64, u64) {
         Pending::Sent {
             thread: "chat".into(),
             text: "held".into(),
+            cleared_text: false,
             attachments: Vec::new(),
             reviews: Vec::new(),
             replies: Vec::new(),

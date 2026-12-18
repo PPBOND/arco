@@ -9,18 +9,25 @@ mod filter_tests;
 #[path = "sidebar_model.rs"]
 pub(crate) mod model;
 
+#[derive(Clone, Copy)]
+pub struct PageInfo {
+    count: usize,
+    pending: bool,
+    failed: bool,
+}
+
 #[derive(Clone)]
 pub enum Row {
     Heading(String),
-    Project(String, String, bool, usize, Option<model::Mark>),
+    Project(String, String, bool, usize, Option<model::Mark>, bool),
     Thread(Box<ThreadSummary>, usize, u8, Option<String>, bool),
     More(
         String,
         usize,
         bool,
-        Option<(crate::catalogue::Scope, usize)>,
+        Option<(crate::catalogue::Scope, PageInfo)>,
     ),
-    Remote(crate::catalogue::Scope, usize, u8, bool),
+    Remote(crate::catalogue::Scope, PageInfo, u8, bool),
     Section(String, String, usize, bool),
     Empty(String, String, bool),
     LoadOlder,
@@ -68,7 +75,7 @@ fn thread_mark(ui: &mut Ui<'_>, mark: model::Mark) {
         .items_center()
         .justify_center()
         .children(|ui| match mark {
-            model::Mark::Running => crate::work_header::pulse(ui, 12.),
+            model::Mark::Running => crate::work_header::running_ring(ui, 13.),
             model::Mark::Error => {
                 let color = crate::work_header::token("errorForeground");
                 let image = assets::icon_color_at(ui, "circle-alert", false, color, 14.);
@@ -83,6 +90,7 @@ fn project_button(
     ui: &mut Ui<'_>,
     name: &str,
     state: Option<model::Mark>,
+    running: bool,
     hover: cpui::Color,
 ) -> cpui::Response {
     const INSET: f32 = 6.;
@@ -111,8 +119,18 @@ fn project_button(
                 });
             });
     });
-    if let Some(state) = state {
-        ui.aria_description(&response, mark_label(state));
+    match (state, running) {
+        (Some(mark), true) => ui.aria_description(
+            &response,
+            format!(
+                "{} · {}",
+                mark_label(mark),
+                mark_label(model::Mark::Running)
+            ),
+        ),
+        (Some(mark), false) => ui.aria_description(&response, mark_label(mark)),
+        (None, true) => ui.aria_description(&response, mark_label(model::Mark::Running)),
+        _ => {}
     }
     let room = (response.rect().w - 2. * INSET - ICON - GAP).min(NAME_MAX);
     let font = cpui::Font::ui(theme.font_size).weight(cpui::FontWeight::SEMIBOLD);
@@ -122,7 +140,7 @@ fn project_button(
     response
 }
 
-/// A collapsed project's most urgent state, as one dot before its count.
+/// An alert can coexist with the running ring on a busy project.
 fn project_mark(ui: &mut Ui<'_>, mark: model::Mark) {
     let token = match mark {
         model::Mark::Input => "warning",
@@ -141,6 +159,7 @@ enum PageAction {
     Expand(usize),
     Collapse,
     Fetch(usize),
+    Retry,
     History,
 }
 
@@ -174,7 +193,13 @@ impl PageAction {
         ui.column().w_fill().disabled(disabled).children(|ui| {
             let response = ui.action_row(&full, None, |ui, r| {
                 let hot = !disabled && (r.hovered() || r.focused());
-                let ink = if hot { theme.foreground } else { quiet };
+                let ink = if !enabled {
+                    quiet.alpha(0.55)
+                } else if hot {
+                    theme.foreground
+                } else {
+                    quiet
+                };
                 ui.row()
                     .w_fill()
                     .h(28)
@@ -195,7 +220,9 @@ impl PageAction {
                         );
                     });
             });
-            if !disabled && (global || caption != full) {
+            if !enabled {
+                ui.tooltip(&response, assets::t("conn.lost"));
+            } else if !pending && (global || caption != full) {
                 ui.tooltip(&response, &full);
             }
             response.clicked() && !disabled
@@ -223,6 +250,7 @@ impl PageAction {
             ),
             Self::Collapse => ("arrow-up", "sidebar.showLess", 0, "收起", "收起", "Less"),
             Self::Fetch(n) => ("arrow-down", "sidebar.loadMore", n, "加载", "載入", "Load"),
+            Self::Retry => ("refresh-cw", "common.retry", 0, "重试", "重試", "Retry"),
             Self::History => (
                 "history",
                 "sidebar.loadOlder",
@@ -280,7 +308,7 @@ impl Conversation {
         &mut self,
         ui: &mut Ui<'_>,
         local: Option<(&str, usize)>,
-        remote: Option<(&crate::catalogue::Scope, usize)>,
+        remote: Option<(&crate::catalogue::Scope, PageInfo)>,
         nested: bool,
     ) {
         let lang = assets::language(&self.product.prefs);
@@ -320,16 +348,20 @@ impl Conversation {
                 if paired {
                     ui.column().w(1).h(13).bg(rule).children(|_| {});
                 }
-                if let Some((scope, count)) = remote {
-                    let pending = self
-                        .product
-                        .catalogue
-                        .pages
-                        .get(scope)
-                        .is_some_and(|p| p.pending);
-                    if PageAction::Fetch(count).control(ui, lang, pending, self.product.connected) {
+                if let Some((scope, info)) = remote {
+                    let action = if info.failed {
+                        PageAction::Retry
+                    } else {
+                        PageAction::Fetch(info.count)
+                    };
+                    if action.control(ui, lang, info.pending, self.product.connected) {
                         match scope {
-                            crate::catalogue::Scope::Project(path) => self.load_project_group(path),
+                            crate::catalogue::Scope::Project(path) => {
+                                // A fetched page must be visible even if the first five rows
+                                // were already present. A later collapse wins over a late reply.
+                                self.product.sidebar.expanded.insert(path.clone());
+                                self.load_project_group(path);
+                            }
                             _ => self.load_page(scope.clone(), false),
                         }
                     }

@@ -7,6 +7,7 @@ mod header;
 mod rows;
 #[path = "conversation_view/scroll.rs"]
 mod scroll;
+mod width;
 
 #[derive(Default)]
 struct FrameActions {
@@ -36,7 +37,10 @@ impl Conversation {
         // but must not fall back to the whole window for its first layout.
         let width = ui.available_width();
         ui.scoped_key(("primary-conversation", self.generation), |ui| {
-            self.conversation_inner(ui, width)
+            self.conversation_inner(ui, width);
+            if !self.selected.is_empty() || self.product.new_thread_open {
+                self.column_grips(ui, width);
+            }
         });
     }
 
@@ -73,13 +77,7 @@ impl Conversation {
         self.status_toast(ui);
         // Keep the timeline's initial row measurements independent of composer
         // geometry. Its scroll anchors include the estimated offscreen prefix.
-        let timeline_width = ui.available_width();
-        let max = match self.product.prefs["chatWidth"].as_str() {
-            Some("wide") => 960.,
-            Some("full") => f32::INFINITY,
-            _ => 736.,
-        };
-        let inset = ((timeline_width - max) * 0.5).max(20.);
+        let inset = self.column_margin(width);
         if self.selected.is_empty() {
             self.new_view(ui);
             return;
@@ -89,7 +87,11 @@ impl Conversation {
             return;
         }
         self.update_find_reveal();
-        let viewport = self.timeline_viewport(inset);
+        // Timeline rows include 20 px on the left and 24 px on the right
+        // for actions and the scroll rail. Count these inside the gutters.
+        // Never let a selection drag end on the timeline rail or cover the
+        // jump button in a narrow split. The composer has no rail of its own.
+        let viewport = self.timeline_viewport((inset - 22.).max(20.));
         let mut actions = FrameActions::default();
         let response = ui.key(self.generation, |ui| {
             ui.column().fill().children(|ui| {
@@ -103,7 +105,7 @@ impl Conversation {
         if let Some(range) = ui.take_selection_copy(("conversation", &self.selected)) {
             ui.copy_text(self.timeline.selection_text(range));
         }
-        self.composer(ui, ((width - max) * 0.5).max(20.));
+        self.composer(ui, inset);
     }
 
     fn update_find_reveal(&mut self) {

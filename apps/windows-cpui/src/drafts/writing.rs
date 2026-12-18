@@ -43,14 +43,22 @@ pub(super) fn save(
         };
         let mut images = draft.transaction_images.clone();
         if let Some(attempt) = &mut stored.attempt {
+            // Hash on the draft worker, never in the input or paint handler.
+            for (index, blob) in &attempt.image_slots {
+                attempt.params["content"][*index]["uri"] =
+                    format!("{IMAGE_REF}{}", blob.hash()).into();
+            }
             compact_attempt(attempt, &mut images);
         }
         for edit in &mut stored.queued_edits {
             compact_edit(edit, &mut images);
         }
         for blob in images {
-            write_blob(&dir, blob.hash(), &blob.data, serial)?;
-            hashes.push(blob.hash().into());
+            let hash = blob.hash();
+            if !hashes.iter().any(|stored| stored == hash) {
+                write_blob(&dir, hash, &blob.data, serial)?;
+                hashes.push(hash.into());
+            }
         }
         &stored
     } else {

@@ -19,12 +19,7 @@ impl Conversation {
     }
     pub(crate) fn new_view(&mut self, ui: &mut Ui<'_>) {
         let width = ui.available_width();
-        let maximum = match self.product.prefs["chatWidth"].as_str() {
-            Some("wide") => 960.,
-            Some("full") => width,
-            _ => 736.,
-        };
-        let inset = ((width - maximum) * 0.5).max(20.);
+        let inset = self.column_margin(width);
         ui.column()
             .fill()
             .justify_center()

@@ -1,8 +1,18 @@
 use super::*;
 
 impl Conversation {
+    fn sidebar_pending(&self, field: &str, id: &str) -> bool {
+        self.product.pending.values().any(|pending| {
+            matches!(pending, crate::application::Pending::Action {
+                method: "threads.update" | "threads.fork" | "threads.detach" | "threads.setDeleted"
+                    | "projects.update" | "projects.remove" | "projects.archiveThreads",
+                params, ..
+            } if params[field] == id)
+        })
+    }
+
     pub(super) fn sidebar_project(&mut self, ui: &mut Ui<'_>, entry: &Row, hover: cpui::Color) {
-        let Row::Project(path, name, open, count, state) = entry else {
+        let Row::Project(path, name, open, count, state, running) = entry else {
             return;
         };
         ui.row()
@@ -29,10 +39,26 @@ impl Conversation {
                     .button(format!("{}: {name}", assets::t("sidebar.projects")))
                     .size(12, 12)
                     .response();
-                let state = state.filter(|_| !open);
-                let response = project_button(ui, name, state, hover);
-                if let Some(state) = state {
-                    project_mark(ui, state);
+                let alert = state.filter(|m| {
+                    *m != model::Mark::Running
+                        && (!*open
+                            || *running && matches!(m, model::Mark::Input | model::Mark::Error))
+                });
+                let response = project_button(ui, name, alert, *running, hover);
+                if !*running && self.sidebar_pending("path", path) {
+                    ui.spinner()
+                        .size(13.)
+                        .aria_label(assets::t("common.loading"));
+                }
+                if let Some(alert) = alert {
+                    project_mark(ui, alert);
+                }
+                if *running {
+                    ui.row()
+                        .w(20)
+                        .h(16)
+                        .items_center()
+                        .children(|ui| crate::work_header::running_ring(ui, 14.));
                 }
                 // Keep the targets alive when the pointer leaves the shrinking title
                 // for a button or for the dropdown anchored to it.
@@ -128,6 +154,10 @@ impl Conversation {
             );
         }
         ui.menu_separator();
+        if self.sidebar_pending("path", path) {
+            ui.menu_item(assets::t("common.loading")).disabled(true);
+            return;
+        }
         if item(ui, "pencil", assets::t("thread.rename"), true, false) {
             self.begin_rename(ui, "project", path, name);
         }
@@ -191,7 +221,6 @@ impl Conversation {
     ) {
         let RowColors {
             selection,
-            default,
             item_hover,
             ..
         } = colors;
@@ -212,9 +241,6 @@ impl Conversation {
             theme.radius_sm = 8.;
             theme.spacing = 9.5;
             theme.muted = if active { selection } else { item_hover };
-            if active && default {
-                theme.foreground = theme.foreground.mix(theme.accent, 0.52);
-            }
             let indent = thread_indent(ui, nested, depth);
             let (response, toggle) = self.thread_content(
                 ui,
@@ -286,6 +312,11 @@ impl Conversation {
                             ui.text(context).text_size(12.).muted().truncate().w(84);
                         }
                         toggle = self.child_toggle(ui, thread);
+                        if self.sidebar_pending("threadId", &thread.id) {
+                            ui.spinner()
+                                .size(13.)
+                                .aria_label(assets::t("common.loading"));
+                        }
                         if let Some(state) = state {
                             thread_mark(ui, state);
                         }
@@ -298,8 +329,8 @@ impl Conversation {
 
     fn thread_context(&mut self, ui: &mut Ui<'_>, thread: &ThreadSummary) {
         use assets::context_action as item;
-        let idle = self.product.connected && !crate::work_projection::running(Some(thread));
-        if item(ui, "pencil", assets::t("thread.rename"), true, false) {
+        let available = !self.sidebar_pending("threadId", &thread.id);
+        if item(ui, "pencil", assets::t("thread.rename"), available, false) {
             self.begin_rename(ui, "thread", &thread.id, &thread.title);
         }
         if item(
@@ -310,7 +341,7 @@ impl Conversation {
             } else {
                 "thread.pin"
             }),
-            true,
+            available,
             false,
         ) {
             self.action(
@@ -330,7 +361,7 @@ impl Conversation {
             } else {
                 "thread.archive"
             }),
-            true,
+            available,
             false,
         ) {
             self.action(
@@ -338,10 +369,12 @@ impl Conversation {
                 json!({"threadId":thread.id,"archived":!thread.archived}),
             );
         }
-        self.thread_actions(ui, thread, idle);
+        self.thread_actions(ui, thread, available);
     }
-    fn thread_actions(&mut self, ui: &mut Ui<'_>, thread: &ThreadSummary, idle: bool) {
+    fn thread_actions(&mut self, ui: &mut Ui<'_>, thread: &ThreadSummary, available: bool) {
         use assets::context_action as item;
+        let idle =
+            available && self.product.connected && !crate::work_projection::running(Some(thread));
         let can_fork = idle
             && thread.resumable
             && self
@@ -383,12 +416,12 @@ impl Conversation {
         ) {
             self.action("threads.detach", json!({"threadId":thread.id}));
         }
-        self.thread_removal(ui, thread);
+        self.thread_removal(ui, thread, available);
     }
-    fn thread_removal(&mut self, ui: &mut Ui<'_>, thread: &ThreadSummary) {
+    fn thread_removal(&mut self, ui: &mut Ui<'_>, thread: &ThreadSummary, available: bool) {
         use assets::context_action as item;
         ui.menu_separator();
-        if item(ui, "trash-2", assets::t("thread.delete"), true, true) {
+        if item(ui, "trash-2", assets::t("thread.delete"), available, true) {
             self.product.dialogs.confirm = Some((
                 "threads.setDeleted",
                 json!({"threadId":thread.id,"deleted":true}),

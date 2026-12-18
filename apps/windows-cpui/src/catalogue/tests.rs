@@ -92,7 +92,7 @@ fn rebuilt_project_pages_do_not_reuse_request_identity() {
         app.product.catalogue.pages[&scope].cursor.as_deref(),
         Some("new")
     );
-    assert!(!app.product.catalogue.pages[&scope].pending);
+    assert!(!app.product.catalogue.pages[&scope].pending());
 }
 #[test]
 fn persisted_unread_completion_is_looked_up_by_id_even_beyond_the_catalogue() {
@@ -184,4 +184,131 @@ fn initial_catalogue_waits_for_persisted_filters_without_index_events() {
     assert_eq!(query.include_internal, Some(true));
     assert_eq!(query.sources, Some(vec![arco_proto::ThreadSource::Exec]));
     assert_eq!(query.agent_ids, Some(vec!["a".into(), "b".into()]));
+}
+
+#[test]
+fn full_project_window_queues_the_click_once_and_drains_after_failure() {
+    let mut app = Conversation::default();
+    app.product.connected = true;
+    for path in ["a", "b", "c", "d", "e", "e"] {
+        app.load_project_group(path);
+    }
+    assert_eq!(app.product.next, 4);
+    assert_eq!(app.product.catalogue.project_queue.len(), 1);
+    app.reject_reply(1, "busy".into(), "busy".into());
+    assert_eq!(app.product.next, 5);
+    assert_eq!(
+        app.product.catalogue.pages[&Scope::Project("e".into())].status,
+        PageStatus::Loading(5)
+    );
+    assert!(app.product.catalogue.project_queue.is_empty());
+}
+
+#[test]
+fn refresh_preserves_inflight_and_queued_reads_but_filter_changes_discard_both() {
+    let mut app = Conversation::default();
+    app.product.connected = true;
+    for path in ["a", "b", "c", "d", "e"] {
+        app.load_project_group(path);
+    }
+    app.reset_catalogue(vec![], 0);
+    assert_eq!(app.product.catalogue.project_queue.len(), 1);
+    app.receive_reply(
+        1,
+        json!({"threads":[summary("older", ThreadStatus::Idle)],"nextCursor":null}),
+    );
+    assert!(app.product.catalogue.ids.contains_key("older"));
+    assert_eq!(app.product.next, 5);
+    app.load_project_group("f");
+    app.product.prefs = json!({"filters":{"agentIds":["other"]}});
+    app.reset_catalogue(vec![], app.product.catalogue.clock);
+    app.receive_reply(
+        2,
+        json!({"threads":[summary("stale", ThreadStatus::Idle)],"nextCursor":null}),
+    );
+    assert!(app.product.catalogue.pages.is_empty());
+    assert!(app.product.catalogue.project_queue.is_empty());
+    assert!(app.catalog.is_empty());
+}
+
+#[test]
+fn disconnected_project_and_history_clicks_are_safe_to_retry() {
+    let mut app = Conversation::default();
+    app.product.catalogue.cursor = Some("older".into());
+    app.load_project_group("a");
+    app.more_catalogue();
+    assert!(!app.catalog_pending && app.product.catalogue.pages.is_empty());
+    app.product.connected = true;
+    app.load_project_group("a");
+    app.more_catalogue();
+    assert!(
+        app.catalog_pending && app.product.catalogue.pages[&Scope::Project("a".into())].pending()
+    );
+    app.receive_reply(1, json!({"bad":"reply"}));
+    assert!(app.product.catalogue.pages[&Scope::Project("a".into())].failed());
+    app.load_project_group("a");
+    assert_eq!(app.product.next, 2);
+}
+
+#[test]
+fn duplicate_project_pages_advance_and_stop_on_a_repeated_cursor() {
+    let mut app = Conversation::default();
+    app.product.connected = true;
+    let known = summary("known", ThreadStatus::Idle);
+    app.upsert(vec![known.clone()]);
+    let scope = Scope::Project("C:/repo".into());
+    app.load_project_group("C:/repo");
+    let reply = json!({"threads":[known],"nextCursor":"older"});
+    app.receive_reply(1, reply.clone());
+    assert_eq!(app.product.next, 2);
+    assert!(app.product.catalogue.pages[&scope].pending());
+    app.receive_reply(2, reply);
+    assert_eq!(app.product.next, 2);
+    let page = &app.product.catalogue.pages[&scope];
+    assert!(!page.pending() && page.cursor.is_none());
+    assert_eq!(app.catalog.len(), 1);
+}
+
+#[test]
+fn project_load_includes_subfolders_and_skips_pinned_or_hidden_siblings() {
+    let mut app = Conversation::default();
+    app.product.connected = true;
+    let items = ["C:/repo", "C:/repo/src", "C:/repo/tools", "C:/repo/docs"];
+    app.product.catalogue.projects = items
+        .iter()
+        .enumerate()
+        .map(|(i, path)| {
+            serde_json::from_value(json!({
+                "path":path,"name":path,"exists":true,"added":true,"pinned":i==2,"hidden":i==3,
+                "threadCount":1,"rootThreadCount":1,"lastActivityAt":1,"lastRootActivityAt":1
+            }))
+            .unwrap()
+        })
+        .collect();
+    for folder in &items[1..] {
+        app.product.worktrees.cache.replace(
+            folder,
+            0,
+            arco_proto::rpc::WorktreesResult {
+                is_repo: true,
+                main_root: Some(items[0].into()),
+                worktrees: vec![arco_proto::rpc::WorktreeInfo {
+                    path: items[0].into(),
+                    branch: Some("main".into()),
+                    head: None,
+                    is_main: true,
+                    is_current: true,
+                    detached: false,
+                }],
+            },
+        );
+    }
+    app.load_project_group(items[0]);
+    assert_eq!(app.product.catalogue.pages.len(), 2);
+    assert!(
+        app.product
+            .catalogue
+            .pages
+            .contains_key(&Scope::Project(items[1].into()))
+    );
 }

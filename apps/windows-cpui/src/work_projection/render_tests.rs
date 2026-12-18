@@ -411,7 +411,10 @@ fn assert_command_bounds(d: &crate::test_driver::Driver<Pane>, width: f32, comma
     }));
     let [first, second] = commands.map(|c| d.node(Role::Button, c).bounds().unwrap());
     assert!(
-        first.height() >= 36. && second.y0 - first.y1 >= 4.,
+        first.height() >= 30.
+            && first.height() <= 36.
+            && second.y0 >= first.y1 - 0.5
+            && second.y0 - first.y1 <= 2.,
         "{first:?}, {second:?}"
     );
     let edit = d.node(Role::Button, "退回编辑").bounds().unwrap();
@@ -493,3 +496,409 @@ fn expanded_work_groups_keep_a_virtual_window_and_fit_large_text() {
 
 #[path = "render_tests/grouping.rs"]
 mod grouping;
+
+#[test]
+fn history_preserves_a_readable_reply_between_prompts_even_with_a_shared_turn_id() {
+    let mut items = Vec::new();
+    // No turn_end rows, the same native turn throughout. Previously the first
+    // two responses disappeared into the work group before the third answer.
+    for n in 0..3 {
+        let at = 1 + n * 4;
+        items.push(item(
+            at,
+            ItemKind::UserMessage {
+                content: vec![arco_proto::ContentBlock::Text {
+                    text: format!("问题 {}：请检查这一项。", n + 1),
+                }],
+            },
+        ));
+        items.push(item(
+            at + 1,
+            ItemKind::AgentMessage {
+                text: format!("第 {} 条回复：检查结果保留在正文里。", n + 1),
+                streaming: false,
+            },
+        ));
+        items.push(tool(at + 2));
+        items.push(tool(at + 3));
+    }
+    let f = opened_fixture(items, false);
+    let mut d = crate::test_driver::Driver::with_size(f, 1152., 940.);
+    for _ in 0..8 {
+        d.frame();
+    }
+    for n in 0..3 {
+        assert!(
+            has(&d, &format!("第 {} 条回复", n + 1)),
+            "hidden answer {n}"
+        );
+        assert!(!has(&d, &format!("command {}", 3 + n * 4)));
+    }
+    crate::render_tests::save(&d.r, "history-readable-replies");
+}
+
+#[test]
+fn generated_images_remain_visible_and_open_across_tool_groups() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let payload = STANDARD.encode(include_bytes!(
+        "../../../desktop/src-tauri/icons/128x128.png"
+    ));
+    let files = [test_diagram(144, false), test_diagram(144, true)];
+    let mut app = fixture();
+    let (backend, mut requests) = crate::backend::Backend::recording();
+    app.0.backend = Some(backend);
+    let mut items = vec![tool(1), tool(2)];
+    for (i, kind) in ["imageGeneration", "imageView", "imageGeneration"]
+        .iter()
+        .enumerate()
+    {
+        let mut raw = json!({"callId":format!("call{i}"),"kind":"read","name":kind,"title":if i==1 {"View image"} else {"Generated image"},"status":"completed","input":null,"output":null,"content":[],"locations":[],"childThreadIds":[]});
+        if i == 2 {
+            raw["content"] = json!([{"type":"image","mimeType":"image/png","data":payload}]);
+        } else {
+            raw["locations"] =
+                json!([{"path":format!("C:/generated/drawing-{i}.png"),"line":null}]);
+        }
+        items.push(item(
+            i as u64 + 3,
+            ItemKind::ToolCall(serde_json::from_value(raw).unwrap()),
+        ));
+    }
+    items.push(tool(6));
+    items.push(item(
+        7,
+        ItemKind::AgentMessage {
+            text: "Three images above".to_owned(),
+            streaming: false,
+        },
+    ));
+    for v in items {
+        app.0.timeline.set(v)
+    }
+    let mut driver = crate::test_driver::Driver::with_size(app, 1140., 1070.);
+    let mut fetched = std::collections::BTreeSet::new();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        driver.frame();
+        while let Ok(cmd) = requests.try_recv() {
+            if let crate::backend::Command::Rpc(id, method, params) = cmd {
+                assert_ne!(method, "workspace.inlineImage");
+                if method == "workspace.readFile" {
+                    assert!(fetched.insert(params["path"].as_str().unwrap().to_string()));
+                    let source = if params["path"].as_str().unwrap().ends_with("-0.png") {
+                        &files[0]
+                    } else {
+                        &files[1]
+                    };
+                    driver.app.0.receive_reply(
+                        id,
+                        json!({"content":{"kind":"image","base64":source,"mimeType":"image/png"}}),
+                    );
+                }
+            }
+        }
+        let n = driver
+            .nodes()
+            .iter()
+            .filter(|(_, node)| {
+                node.role() == Role::Button
+                    && node.label() == Some(crate::assets::t("native.previewImage"))
+            })
+            .count();
+        if n == 3 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "expected three previews, got {n}, files {fetched:?}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert_eq!(fetched.len(), 2);
+    let xs: Vec<_> = driver
+        .nodes()
+        .into_iter()
+        .filter(|(_, node)| {
+            node.role() == Role::Button
+                && node.label() == Some(crate::assets::t("native.previewImage"))
+        })
+        .map(|(_, node)| node.bounds().unwrap().x0)
+        .collect();
+    assert!(
+        xs.iter().all(|x| (*x - xs[0]).abs() < 2.),
+        "generated images must align: {xs:?}"
+    );
+    crate::render_tests::save(&driver.r, "codex-image-results");
+    driver.click(Role::Button, crate::assets::t("native.previewImage"));
+    for _ in 0..4 {
+        driver.frame();
+    }
+    assert!(
+        driver
+            .nodes()
+            .iter()
+            .any(|(_, node)| node.role() == Role::Dialog)
+    );
+    crate::render_tests::save(&driver.r, "codex-image-zoom");
+}
+
+fn test_diagram(width: u32, variant: bool) -> String {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let height = width * 3 / 4;
+    let mut png = Vec::new();
+    {
+        let mut e = png::Encoder::new(&mut png, width, height);
+        e.set_color(png::ColorType::Rgb);
+        e.set_depth(png::BitDepth::Eight);
+        let mut data = Vec::<u8>::new();
+        for y in 0..height {
+            for x in 0..width {
+                let (a, b) = (x * 24 / width, y * 24 / height);
+                let color = if (3..21).contains(&a) && (4..9).contains(&b) {
+                    if variant {
+                        [141, 79, 200]
+                    } else {
+                        [49, 96, 218]
+                    }
+                } else if ((3..11).contains(&a) || (13..21).contains(&a)) && (14..20).contains(&b) {
+                    [43, 158, 140]
+                } else if (8..16).contains(&a)
+                    && (9..14).contains(&b)
+                    && (b == 11 || a == 11 || a == 12)
+                {
+                    [93, 112, 132]
+                } else {
+                    [239, 244, 250]
+                };
+                data.extend(color);
+            }
+        }
+        e.write_header().unwrap().write_image_data(&data).unwrap();
+    }
+    STANDARD.encode(png)
+}
+
+#[test]
+fn generated_images_keep_only_the_delivered_picture_and_recover_on_failure() {
+    // Optional local replay. Only paired fixture files are read, never a session store.
+    let fixture_image = |key: &str, width| {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        std::env::var_os(key)
+            .map(|path| STANDARD.encode(std::fs::read(path).unwrap()))
+            .unwrap_or_else(|| test_diagram(width, false))
+    };
+    let original = fixture_image("ARCO_TEST_ORIGINAL_PNG", 384);
+    let check = fixture_image("ARCO_TEST_CHECK_PNG", 192);
+    let mut app = fixture();
+    let (backend, mut requests) = crate::backend::Backend::recording();
+    app.0.backend = Some(backend);
+    for (ordinal, name, path) in [
+        (3, "imageGeneration", "C:/generated/exec.png"),
+        (6, "imageView", "C:/tmp/check.png"),
+    ] {
+        app.0.timeline.set(tool(ordinal - 2));
+        app.0.timeline.set(tool(ordinal - 1));
+        let raw = json!({"callId":ordinal.to_string(),"kind":"read","name":name,"title":"Image","status":"completed","content":[],"locations":[{"path":path,"line":null}],"childThreadIds":[]});
+        app.0.timeline.set(item(
+            ordinal,
+            ItemKind::ToolCall(serde_json::from_value(raw).unwrap()),
+        ));
+    }
+    app.0.timeline.set(tool(7));
+    app.0.timeline.set(item(
+        8,
+        ItemKind::AgentMessage {
+            text: "[高清原图](delivery.png)".into(),
+            streaming: false,
+        },
+    ));
+    let mut d = crate::test_driver::Driver::with_size(app, 1140., 1070.);
+    let mut fetched = std::collections::HashSet::new();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let count = |d: &crate::test_driver::Driver<Fixture>| {
+        d.nodes()
+            .iter()
+            .filter(|(_, node)| {
+                node.role() == Role::Button
+                    && node.label() == Some(crate::assets::t("native.previewImage"))
+            })
+            .count()
+    };
+    loop {
+        d.frame();
+        while let Ok(cmd) = requests.try_recv() {
+            if let crate::backend::Command::Rpc(
+                id,
+                "workspace.inlineImage" | "workspace.readFile",
+                params,
+            ) = cmd
+            {
+                let path = params["path"].as_str().unwrap();
+                assert!(fetched.insert(path.to_owned()));
+                let payload = if path.ends_with("check.png") {
+                    &check
+                } else {
+                    &original
+                };
+                d.app.0.receive_reply(
+                    id,
+                    json!({"content":{"kind":"image","base64":payload,"mimeType":"image/png"}}),
+                );
+            }
+        }
+        if fetched.len() == 3
+            && d.app.0.timeline.projection.pictures.folded.len() == 2
+            && count(&d) == 1
+        {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{} previews, files {fetched:?}",
+            count(&d)
+        );
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    for _ in 0..6 {
+        d.frame();
+    }
+    assert_eq!(count(&d), 1);
+    assert!(has(&d, "高清原图"));
+    crate::render_tests::save(&d.r, "one-delivered-image");
+    d.click(Role::Button, crate::assets::t("native.previewImage"));
+    d.frame();
+    assert!(
+        d.nodes()
+            .iter()
+            .any(|(_, node)| node.role() == Role::Dialog)
+    );
+    let p = &mut d.app.0.timeline.projection;
+    let row = p.pictures.known.keys().find(|k| k.0 == 8).copied().unwrap();
+    let mut removed = vec![images::Observation {
+        row,
+        kind: images::Kind::Reply,
+        signature: None,
+    }];
+    assert!(p.reconcile_images(&mut removed));
+    assert_eq!(
+        p.pictures.folded.iter().copied().collect::<Vec<_>>(),
+        vec![6]
+    );
+}
+
+#[test]
+fn command_timeline_only_opens_details_on_click() {
+    use crate::test_driver::Driver;
+    use arco_proto::{ToolContent, ToolStatus};
+    let cmds = [
+        "Get-Content apps/windows-cpui/src/tool_terminal.rs | Select-Object -First 100",
+        "git status --short",
+        "rg -n private-query src",
+        "cargo test --workspace",
+        "cargo check --locked",
+    ];
+    for (width, dark, name) in [
+        (760., false, "light"),
+        (760., true, "dark"),
+        (390., false, "narrow"),
+    ] {
+        let mut app = fixture().0;
+        app.product.prefs["theme"] = json!(if dark { "dark" } else { "light" });
+        for (i, cmd) in cmds.iter().enumerate() {
+            let mut row = tool(i as u64 + 1);
+            row.ts = Some(1_700_000_000_000);
+            let ItemKind::ToolCall(call) = &mut row.kind else {
+                unreachable!()
+            };
+            call.title = cmd.to_string();
+            call.input =
+                Some(json!({"completedAtMs":1_700_000_000_000i64+[468,35,122,2600,1077][i]}));
+            if i == 2 {
+                call.status = ToolStatus::Failed;
+            }
+            call.content.push(ToolContent::Terminal {
+                command: Some(cmd.to_string()),
+                cwd: None,
+                output: if i == 2 {
+                    "No matches".into()
+                } else {
+                    "Done".into()
+                },
+                output_deferred: None,
+                exit_code: Some(if i == 2 { 1 } else { 0 }),
+            });
+            app.timeline.set(row);
+        }
+        app.timeline.set(item(
+            6,
+            ItemKind::AgentMessage {
+                text: "检查完成，已核对更改和测试结果。".into(),
+                streaming: false,
+            },
+        ));
+        let mut d = Driver {
+            r: cpui::Offscreen::with_fonts(
+                width,
+                575.,
+                1.25,
+                &crate::assets::fonts(&app.product.prefs),
+            )
+            .unwrap(),
+            ctx: cpui::Context::new(crate::assets::theme(&app.product.prefs, dark)),
+            app: Pane(app),
+        };
+        for _ in 0..4 {
+            d.frame();
+        }
+        let header = d
+            .nodes()
+            .into_iter()
+            .find(|(_, n)| {
+                n.role() == Role::Button && n.label().is_some_and(|s| s.starts_with("已执行 5 步"))
+            })
+            .unwrap()
+            .1;
+        d.click_node(&header);
+        for _ in 0..5 {
+            d.frame();
+        }
+        let b = d.node(Role::Button, cmds[0]).bounds().unwrap();
+        assert!(b.x1 <= width as f64 && b.height() >= 30.);
+        let start = std::time::Instant::now();
+        d.ctx.input.pointer = Some(((b.x0 + 60.) as f32, ((b.y0 + b.y1) * 0.5) as f32));
+        for n in [0, 900, 1300] {
+            d.ctx.input.time = Some(start + std::time::Duration::from_millis(n));
+            d.frame();
+        }
+        let nodes = d.nodes();
+        assert!(!nodes.iter().any(|(_, n)| n.role() == Role::Tooltip));
+        assert!(!nodes.iter().any(
+            |(_, n)| n.value().is_some_and(|s| s.contains("private-query")
+                || s.contains("Select-Object")
+                || s == "已完成")
+        ));
+        crate::render_tests::save(&d.r, &format!("commands-{name}"));
+        // A disclosure exposes one button rather than separate text nodes.
+        let description = |cmd: &str| {
+            d.node(Role::Button, cmd)
+                .description()
+                .unwrap_or_default()
+                .to_owned()
+        };
+        assert!(
+            description(cmds[0]).contains("468ms"),
+            "{}",
+            description(cmds[0])
+        );
+        assert!(description(cmds[1]).contains("git status"));
+        assert!(description(cmds[2]).contains(crate::assets::t("item.failed")));
+        assert!(!description(cmds[2]).contains("private-query"));
+        d.click(Role::Button, cmds[0]);
+        for _ in 0..4 {
+            d.frame();
+        }
+        assert_eq!(d.node(Role::Button, cmds[0]).is_expanded(), Some(true));
+        assert!(d.nodes().iter().any(|(_, n)| n.value() == Some(cmds[0])));
+        crate::render_tests::save(&d.r, &format!("commands-{name}-open"));
+    }
+}

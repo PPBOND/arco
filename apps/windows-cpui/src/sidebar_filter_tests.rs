@@ -27,6 +27,46 @@ impl App for Paging {
 }
 
 #[test]
+fn sidebar_marks_pending_changes_until_success_or_failure() {
+    let mut app = sidebar_fixture("en", false);
+    let (backend, _requests) = crate::backend::Backend::recording();
+    app.backend = Some(backend);
+    let thread = app.product.thread.as_ref().unwrap().id.clone();
+    let mut d = Driver::with_size(Paging(app, false), 280., 720.);
+    let busy = |d: &Driver<Paging>| {
+        d.nodes().iter().any(|(_, node)| {
+            node.role() == Role::ProgressIndicator && node.label() == Some(t("common.loading"))
+        })
+    };
+    for _ in 0..4 {
+        d.frame();
+    }
+    assert!(!busy(&d));
+    d.app
+        .0
+        .action("threads.update", json!({"threadId":thread,"pinned":true}));
+    let id = d.app.0.product.next;
+    d.frame();
+    assert!(busy(&d));
+    crate::render_tests::save(&d.r, "sidebar-pending");
+    d.app
+        .0
+        .reject_reply(id, "rejected".into(), "offline".into());
+    d.frame();
+    assert!(!busy(&d));
+    d.app.0.action(
+        "projects.update",
+        json!({"path":"C:/fixture/workspace","hidden":true}),
+    );
+    let id = d.app.0.product.next;
+    d.frame();
+    assert!(busy(&d));
+    d.app.0.receive_reply(id, json!({}));
+    d.frame();
+    assert!(!busy(&d));
+}
+
+#[test]
 fn sidebar_paging_groups_the_project_and_keeps_global_history_separate() {
     for (width, lang, dark) in [(256., "zh", false), (220., "zh", true), (256., "en", false)] {
         let app = sidebar_fixture(lang, dark);
@@ -55,24 +95,110 @@ fn sidebar_paging_groups_the_project_and_keeps_global_history_separate() {
             "{a:?} {b:?} {c:?}"
         );
         assert!(b.x1 <= f64::from(width) && c.x1 <= f64::from(width));
-        d.click(Role::Button, &load);
-        d.frame();
-        assert!(
-            d.app
-                .0
-                .product
-                .catalogue
-                .pages
-                .get(&crate::catalogue::Scope::Project(path.into()))
-                .is_some_and(|p| p.pending)
-        );
-        assert!(!d.app.0.catalog_pending);
         d.click(Role::Button, history);
         d.frame();
         assert!(d.app.0.catalog_pending);
         d.click(Role::Button, &show);
         d.frame();
         assert!(d.app.0.product.sidebar.expanded.contains(path));
+        assert!(d.app.0.product.catalogue.pages.is_empty());
+    }
+}
+
+#[test]
+fn loading_two_older_threads_reveals_all_rows_and_retries_without_duplicate_reads() {
+    for remote in [false, true] {
+        let mut app = sidebar_fixture("zh", false);
+        let path = "C:/fixture/workspace";
+        app.catalog.truncate(29);
+        app.product.catalogue.ids.retain(|_, at| *at < 29);
+        app.product.catalogue.projects[0].root_thread_count = 31;
+        app.product.catalogue.projects[0].thread_count = 31;
+        app.product.catalogue.cursor = None;
+        if let Some(info) = app.product.host.app_info.as_mut() {
+            info.remote_client = remote;
+        }
+        let (backend, mut commands) = crate::backend::Backend::recording();
+        app.backend = Some(backend);
+        let fonts = assets::fonts(&app.product.prefs);
+        let mut d = Driver {
+            r: Offscreen::with_fonts(336., 1390., 1., &fonts).unwrap(),
+            ctx: Context::new(Theme {
+                motion: 0.,
+                ..assets::theme(&app.product.prefs, false)
+            }),
+            app: Paging(app, false),
+        };
+        let settle = |d: &mut Driver<Paging>| {
+            for _ in 0..4 {
+                d.frame();
+            }
+        };
+        settle(&mut d);
+        let count = |d: &Driver<Paging>| {
+            d.nodes()
+                .iter()
+                .filter(|(_, n)| n.role() == Role::Link)
+                .count()
+        };
+        assert_eq!(count(&d), 5);
+        let load = t("sidebar.loadMore").replace("{n}", "2");
+        d.node(Role::Button, &t("sidebar.showMore").replace("{n}", "24"));
+        crate::render_tests::save(&d.r, "sidebar-29");
+        d.click(Role::Button, &load);
+        settle(&mut d);
+        assert_eq!(count(&d), 29);
+        let request = |commands: &mut tokio::sync::mpsc::UnboundedReceiver<Command>| {
+            let Command::Rpc(id, "threads.list", query) = commands.try_recv().unwrap() else {
+                panic!("missing project request")
+            };
+            assert_eq!(query["projectPath"], path);
+            assert!(commands.try_recv().is_err());
+            id
+        };
+        let mut id = request(&mut commands);
+        let pending = d.node(Role::Button, t("common.loading"));
+        assert!(pending.is_disabled());
+        d.click_node(&pending);
+        assert!(commands.try_recv().is_err());
+        if remote {
+            d.app.0.reject_reply(id, "busy".into(), "busy".into());
+            settle(&mut d);
+            d.click(Role::Button, t("common.retry"));
+            id = request(&mut commands);
+            d.click(Role::Button, t("sidebar.showLess"));
+            settle(&mut d);
+            assert_eq!(count(&d), 5);
+        }
+        let older: Vec<_> = (1..=2)
+            .map(|i| {
+                let mut thread = d.app.0.catalog[0].clone();
+                thread.id = format!("codex:older-{i}");
+                thread.native_id = format!("older-{i}");
+                thread.title = format!("Earlier session {i}");
+                thread.updated_at = i;
+                thread
+            })
+            .collect();
+        d.app
+            .0
+            .receive_reply(id, json!({"threads":older,"nextCursor":null}));
+        settle(&mut d);
+        if remote {
+            assert_eq!(count(&d), 5, "a late reply must respect a manual collapse");
+            d.click(Role::Button, &t("sidebar.showMore").replace("{n}", "26"));
+            settle(&mut d);
+        }
+        assert_eq!(count(&d), 31);
+        assert!(!d.nodes().iter().any(|(_, n)| n.label() == Some(&load)));
+        crate::render_tests::save(&d.r, "sidebar-31");
+        d.click(Role::Link, "Earlier session 1");
+        assert_eq!(d.app.0.selected, "codex:older-1");
+        settle(&mut d);
+        d.click(Role::Button, t("sidebar.showLess"));
+        settle(&mut d);
+        assert_eq!(count(&d), 5);
+        d.node(Role::Link, "Earlier session 1");
     }
 }
 
@@ -353,5 +479,58 @@ fn the_filters_dialog_ends_at_its_footer() {
                 "{width}: {label} {chip:?}"
             );
         }
+    }
+}
+
+#[test]
+fn project_running_ring_survives_expansion_and_other_alerts_until_the_last_job_finishes() {
+    use arco_proto::ThreadStatus;
+    for dark in [false, true] {
+        let mut app = sidebar_fixture("zh", dark);
+        let mut first = app.catalog[0].clone();
+        let mut second = app.catalog[1].clone();
+        let mut third = app.catalog[2].clone();
+        first.status = ThreadStatus::Running;
+        second.status = ThreadStatus::Running;
+        third.status = ThreadStatus::AwaitingInput;
+        app.upsert(vec![first.clone(), second.clone(), third.clone()]);
+        let mut d = Driver {
+            r: Offscreen::with_fonts(268., 540., 1.25, &assets::fonts(&app.product.prefs)).unwrap(),
+            ctx: Context::new(assets::theme(&app.product.prefs, dark)),
+            app: Paging(app, dark),
+        };
+        let desc = |d: &Driver<Paging>| {
+            d.node(Role::Button, "workspace")
+                .description()
+                .unwrap_or_default()
+                .to_owned()
+        };
+        for _ in 0..5 {
+            d.frame();
+        }
+        assert!(desc(&d).contains(t("status.running")), "{}", desc(&d));
+        assert!(desc(&d).contains(t("status.awaiting_input")));
+        let name = if dark { "dark" } else { "light" };
+        crate::render_tests::save(&d.r, &format!("project-running-{name}"));
+        d.click(Role::Button, "workspace");
+        d.ctx.input.pointer = None;
+        for _ in 0..4 {
+            d.frame();
+        }
+        assert_eq!(
+            d.app.0.product.prefs["projectExpanded"]["C:/fixture/workspace"],
+            false
+        );
+        assert!(desc(&d).contains(t("status.running")));
+        crate::render_tests::save(&d.r, &format!("project-running-{name}-closed"));
+        first.status = ThreadStatus::Idle;
+        d.app.0.upsert(vec![first]);
+        d.frame();
+        assert!(desc(&d).contains(t("status.running")));
+        second.status = ThreadStatus::Idle;
+        d.app.0.upsert(vec![second]);
+        d.frame();
+        assert!(!desc(&d).contains(t("status.running")));
+        assert!(desc(&d).contains(t("status.awaiting_input")));
     }
 }

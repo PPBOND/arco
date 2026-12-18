@@ -187,6 +187,9 @@ impl Conversation {
                     if at == count {
                         if loading {
                             ui.spinner();
+                        } else if self.child.error_kind == Some(ErrorKind::Directory) {
+                            // The header owns the retry. Don't also claim the list is empty.
+                            return;
                         } else if more {
                             action.older = ui
                                 .button(assets::t("sidebar.loadOlder"))
@@ -309,7 +312,7 @@ impl Conversation {
             return;
         }
         if retry {
-            self.reload_child();
+            self.retry_child_read();
             return;
         }
         if let Some(ordinal) = toggle {

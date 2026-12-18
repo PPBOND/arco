@@ -301,11 +301,14 @@ impl Conversation {
                 ui,
                 "chatWidth",
                 "settings.chatWidth",
-                "standard",
+                if self.product.prefs["chatWidth"] == "full" {
+                    "wide"
+                } else {
+                    "standard"
+                },
                 &[
                     ("standard", "settings.chatWidth.standard"),
                     ("wide", "settings.chatWidth.wide"),
-                    ("full", "settings.chatWidth.full"),
                 ],
             );
             row_divider(ui);

@@ -4,6 +4,7 @@ fn exit_send() -> Pending {
     Pending::Sent {
         thread: "owner".into(),
         text: "send intent".into(),
+        cleared_text: false,
         attachments: Vec::new(),
         reviews: Vec::new(),
         replies: Vec::new(),
@@ -256,6 +257,7 @@ fn snapshot(app: &mut Conversation, commands: &mpsc::Receiver<Command>, thread: 
 
 fn attempt(thread: &str, receipt: &str) -> Attempt {
     Attempt {
+        image_slots: vec![],
         method: if thread.is_empty() {
             "threads.start"
         } else {

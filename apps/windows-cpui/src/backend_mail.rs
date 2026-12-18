@@ -86,6 +86,7 @@ fn weight(update: &Update) -> usize {
         Update::Opened(..) | Update::Earlier(..) => return 0,
         Update::More(threads, cursor, _) => payload_size(&(threads, cursor)),
         Update::Connected(info) => payload_size(info),
+        Update::DesktopReady(info, prefs) => payload_size(&(info, prefs)),
         Update::Notify(info) => payload_size(info),
         Update::Reply(_, value) => payload_size(value),
         Update::Rejected(_, code, msg)

@@ -124,7 +124,7 @@ impl Computer {
 /// Window appearance, layout and this PC's terminals. They belong to this PC, so every computer
 /// shown in the window follows the local view, and none of them is stored on a computer.
 /// Preferences about a computer's own threads stay with that computer.
-const SHARED: [&str; 29] = [
+const SHARED: [&str; 30] = [
     "theme",
     "themeId",
     "customThemes",
@@ -138,6 +138,7 @@ const SHARED: [&str; 29] = [
     "paperGrain",
     "codeWrap",
     "chatWidth",
+    "chatColumnWidth",
     "workspaceChatWidth",
     "sidebarCollapsed",
     "sidebarWidth",

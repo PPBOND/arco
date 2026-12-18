@@ -1,4 +1,5 @@
 use crate::document::Picture;
+use crate::work_projection::images::{Kind, Observation};
 use arco_proto::rpc::FilePreviewContent;
 use std::{
     cell::RefCell,
@@ -23,11 +24,13 @@ struct Entry {
 }
 #[derive(Default)]
 pub(crate) struct Images {
+    pub(crate) observed: Vec<Observation>,
     cache: HashMap<Key, Entry>,
     active: HashMap<Key, u8>,
     wanted: Vec<(Key, u8)>,
     seen: HashSet<Key>,
     visible: HashSet<Key>,
+    tool_paths: HashSet<Key>,
     previous: HashSet<Key>,
     online: bool,
     clock: u64,
@@ -35,8 +38,10 @@ pub(crate) struct Images {
 }
 impl Images {
     pub(crate) fn begin(&mut self, online: bool) {
+        self.observed.clear();
         self.wanted.clear();
         self.seen.clear();
+        self.tool_paths.clear();
         std::mem::swap(&mut self.previous, &mut self.visible);
         self.visible.clear();
         self.online = online;
@@ -47,6 +52,130 @@ impl Images {
         };
         self.get_local(cwd, path)
             .map_or(Preview::Placeholder, Preview::Picture)
+    }
+
+    pub(crate) fn method(&self, key: &Key) -> &'static str {
+        if self.tool_paths.contains(key) {
+            "workspace.readFile"
+        } else {
+            "workspace.inlineImage"
+        }
+    }
+
+    pub(crate) fn observe(&mut self, row: (u64, usize), kind: Kind, picture: &RefCell<Picture>) {
+        let pic = picture.borrow();
+        if !pic.loading() {
+            self.observed.push(Observation {
+                row,
+                kind,
+                signature: pic.signature(),
+            });
+        }
+    }
+
+    pub(crate) fn observe_reply(&mut self, row: (u64, usize), cwd: &str, path: &str) {
+        let Some(path) = local_path(cwd, path) else {
+            return;
+        };
+        if let Some(entry) = self.cache.get(&(cwd.into(), path)) {
+            if let Some(picture) = entry.picture.clone() {
+                self.observe(row, Kind::Reply, &picture);
+            } else if entry.retry.is_none() {
+                self.observed.push(Observation {
+                    row,
+                    kind: Kind::Reply,
+                    signature: None,
+                });
+            }
+        }
+    }
+
+    pub(crate) fn tool_row(
+        &mut self,
+        ui: &mut cpui::Ui<'_>,
+        cwd: &str,
+        call: &arco_proto::ToolCall,
+        ordinal: u64,
+    ) -> Option<Rc<RefCell<Picture>>> {
+        use crate::assets;
+        use arco_proto::ToolStatus;
+        let path = call
+            .locations
+            .first()
+            .map(|loc| loc.path.as_str())
+            .unwrap_or_default();
+        if matches!(call.status, ToolStatus::Pending | ToolStatus::InProgress) {
+            ui.row().items_center().gap(8).children(|ui| {
+                ui.spinner().size(14.);
+                ui.text(assets::t("common.loading")).muted();
+            });
+            return None;
+        }
+        if !tool_path(path) || call.status != ToolStatus::Completed {
+            ui.text(assets::t("native.imageUnavailable"))
+                .muted()
+                .text_sm();
+            return None;
+        }
+        let key = (cwd.to_owned(), path.to_owned());
+        self.tool_paths.insert(key.clone());
+        let picture = self.get_local(cwd, path.to_owned());
+        let mut clicked = false;
+        let failed = self
+            .cache
+            .get(&key)
+            .is_some_and(|entry| entry.picture.is_none() && entry.retry.is_none());
+        ui.column().w_fill().gap(5).py(4).children(|ui| {
+            if let Some(pic) = &picture {
+                clicked = crate::draw_picture(ui, pic, false, 320., None);
+                let kind = if call.name.as_deref() == Some("imageGeneration") {
+                    Kind::Generated
+                } else {
+                    Kind::View
+                };
+                self.observe((ordinal, 0), kind, pic);
+            } else if failed || !self.online {
+                self.observed.push(Observation {
+                    row: (ordinal, 0),
+                    kind: Kind::View,
+                    signature: None,
+                });
+                ui.row().w_fill().items_center().gap(8).children(|ui| {
+                    ui.text(assets::t(if self.online {
+                        "native.imageUnavailable"
+                    } else {
+                        "native.reconnecting"
+                    }))
+                    .text_sm()
+                    .muted();
+                    if ui
+                        .button(assets::t("common.retry"))
+                        .small()
+                        .ghost()
+                        .disabled(!self.online)
+                        .clicked()
+                    {
+                        self.cache.remove(&key);
+                        ui.request_repaint_after(Duration::ZERO);
+                    }
+                });
+            } else {
+                ui.row()
+                    .w_fill()
+                    .h(76)
+                    .items_center()
+                    .justify_center()
+                    .children(|ui| {
+                        ui.spinner().size(16.);
+                    });
+            }
+            ui.text(crate::document::image_name(path))
+                .text_size(12.)
+                .muted()
+                .w_fill()
+                .truncate();
+        });
+        picture.filter(|_| clicked)
     }
 
     #[cfg(test)]
@@ -183,9 +312,9 @@ impl Images {
         }
         let now = Instant::now();
         self.cache.retain(|key, entry| {
-            (entry.picture.is_some() && self.visible.contains(key))
-                || entry.retry.is_some()
-                || entry.expires > now
+            entry.expires > now
+                || ((entry.picture.is_some() || entry.retry.is_some())
+                    && self.visible.contains(key))
         });
         self.bytes = 0;
         for entry in self.cache.values_mut() {
@@ -200,12 +329,15 @@ impl Images {
         if self.cache.len() <= 64 && self.bytes <= BUDGET {
             return;
         }
+        // A visible original can exceed the budget by itself. Do not allocate
+        // and sort its path every frame. Keep the hard entry limit as well.
         let mut oldest: Vec<_> = self
             .cache
             .iter()
+            .filter(|(key, _)| self.cache.len() > 64 || !self.visible.contains(*key))
             .map(|(key, entry)| (self.visible.contains(key), entry.used, key.clone()))
             .collect();
-        oldest.sort_by_key(|(visible, used, _)| (*visible, *used));
+        oldest.sort_unstable_by_key(|(visible, used, _)| (*visible, *used));
         for (visible, _, key) in oldest {
             if self.cache.len() <= 64 && (self.bytes <= BUDGET || visible) {
                 break;
@@ -289,6 +421,37 @@ pub(crate) fn local_path(cwd: &str, href: &str) -> Option<String> {
     let path = parts.join("/");
     let ext = path.rsplit('.').next()?.to_ascii_lowercase();
     matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp").then_some(path)
+}
+
+/// Only image items produced by the adapter qualify for the host's file
+/// preview route. Markdown keeps its more restrictive project-local policy.
+pub(crate) fn is_image_tool(call: &arco_proto::ToolCall) -> bool {
+    matches!(call.name.as_deref(), Some("imageGeneration" | "imageView"))
+        || call.kind == arco_proto::ToolKind::Read
+            && call.title == "View image"
+            && !call.locations.is_empty()
+}
+
+fn tool_path(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    if path.len() > 4096
+        || path.chars().any(char::is_control)
+        || path.starts_with('\\')
+        || path.starts_with("//")
+        || path.split(['/', '\\']).any(|s| s == "..")
+        || path.contains(['?', '#'])
+    {
+        return false;
+    }
+    if path.contains(':')
+        && !(bytes[0].is_ascii_alphabetic()
+            && bytes.get(1) == Some(&b':')
+            && matches!(bytes.get(2), Some(b'/' | b'\\'))
+            && !path[2..].contains(':'))
+    {
+        return false;
+    }
+    candidate(path)
 }
 
 pub(crate) fn candidate(href: &str) -> bool {

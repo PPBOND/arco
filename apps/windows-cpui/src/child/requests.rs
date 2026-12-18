@@ -32,6 +32,14 @@ impl Conversation {
         self.reload_child();
     }
 
+    pub(super) fn retry_child_read(&mut self) {
+        match self.child.error_kind {
+            Some(ErrorKind::Directory) => self.child_directory_page(),
+            Some(ErrorKind::History) if self.child.history_before.is_some() => self.child_earlier(),
+            _ => self.reload_child(),
+        }
+    }
+
     pub(crate) fn reload_child(&mut self) {
         self.history.cancel(crate::history_load::Lane::Child);
         if let Some(parent) = self.child.list.clone() {
@@ -232,7 +240,9 @@ impl Conversation {
                 for thread in &page.threads {
                     self.child.directory.members.insert(thread.id.clone());
                 }
-                self.child.cursor = page.next_cursor;
+                self.child.cursor = page
+                    .next_cursor
+                    .filter(|next| Some(next) != self.child.cursor.as_ref());
                 self.upsert_page(page.threads, started);
                 self.child.directory.revision = None;
             }

@@ -1,4 +1,4 @@
-use super::{Row, path_key};
+use super::{PageInfo, Row, path_key};
 use crate::{
     Conversation, assets,
     catalogue::{Scope, needs_attention},
@@ -175,8 +175,9 @@ struct Group<'a> {
     exists: bool,
     selected: bool,
     latest: i64,
-    total: usize,
+    page: Option<PageInfo>,
     state: Option<Mark>,
+    running: bool,
     list: Vec<&'a ThreadSummary>,
 }
 
@@ -191,7 +192,7 @@ fn push_thread(
 ) {
     enum Visit<'a> {
         Thread(&'a ThreadSummary, usize),
-        More(&'a str, usize),
+        More(&'a str, PageInfo),
     }
     let mut stack = vec![Visit::Thread(thread, 0)];
     let mut seen = HashSet::new();
@@ -210,22 +211,25 @@ fn push_thread(
                     .map_or(&[][..], Vec::as_slice);
                 let scope = Scope::Children(thread.id.clone());
                 let page = app.product.catalogue.pages.get(&scope);
-                if page.is_some_and(|page| page.cursor.is_some())
-                    || page.is_none() && thread.child_count as usize > list.len()
-                {
+                let remaining = (thread.child_count as usize).saturating_sub(list.len());
+                let pending = page.is_some_and(|p| p.pending());
+                let failed = page.is_some_and(|p| p.failed());
+                let show_more = failed
+                    || pending && !list.is_empty()
+                    || page.is_some_and(|p| p.cursor.is_some())
+                    || page.is_none() && remaining > 0;
+                if show_more {
                     stack.push(Visit::More(
                         &thread.id,
-                        (thread.child_count as usize).saturating_sub(list.len()),
+                        PageInfo {
+                            count: remaining,
+                            pending,
+                            failed,
+                        },
                     ));
                 }
-                if list.is_empty() {
-                    push_empty_children(
-                        out,
-                        thread,
-                        slot,
-                        app,
-                        page.is_some_and(|page| page.pending),
-                    );
+                if list.is_empty() && !show_more {
+                    push_empty_children(out, thread, slot, app, pending);
                 }
                 for child in list.iter().rev() {
                     stack.push(Visit::Thread(child, depth + 1));

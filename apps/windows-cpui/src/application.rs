@@ -42,6 +42,7 @@ pub enum Pending {
     Sent {
         thread: String,
         text: String,
+        cleared_text: bool,
         attachments: Vec<ContentBlock>,
         reviews: Vec<crate::review::Draft>,
         replies: Vec<crate::replies::Reply>,

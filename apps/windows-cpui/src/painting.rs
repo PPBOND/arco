@@ -45,7 +45,7 @@ pub(super) fn code_header(ui: &mut Ui<'_>, language: &str, text: &str) {
                 .response();
             let font = cpui::Font::new(cpui::FontKind::Mono, ui.theme().text_size(12.));
             assets::tooltip_if_clipped(ui, &shown, label, font, shown.rect().w);
-            copy_code(ui, text);
+            copy_code(ui, text, true);
             ui.column()
                 .absolute()
                 .inset_x(0)
@@ -58,7 +58,7 @@ pub(super) fn code_header(ui: &mut Ui<'_>, language: &str, text: &str) {
     ui.column().w_fill().h(4).children(|_| {});
 }
 
-fn copy_code(ui: &mut Ui<'_>, text: &str) {
+pub(super) fn copy_code(ui: &mut Ui<'_>, text: &str, tooltip: bool) {
     let copied = ui.local("copied", || None::<Instant>);
     let since = copied.map(|at| at.elapsed());
     let confirming = since.is_some_and(|since| since < std::time::Duration::from_millis(1200));
@@ -82,14 +82,18 @@ fn copy_code(ui: &mut Ui<'_>, text: &str) {
         "common.copy"
     });
     let clicked = ui.with_theme(theme, |ui| {
-        ui.button(label)
+        let button = ui
+            .button(label)
             .icon(&icon)
             .icon_size(14.)
             .icon_only()
             .ghost()
-            .small()
-            .tooltip(label)
-            .clicked()
+            .small();
+        if tooltip {
+            button.tooltip(label).clicked()
+        } else {
+            button.clicked()
+        }
     });
     if clicked {
         ui.copy_text(text);
@@ -446,6 +450,10 @@ fn attachment(ui: &mut Ui<'_>, pic: &Rc<RefCell<Picture>>) -> Option<PaintAction
     let (width, height) = frame
         .as_ref()
         .map(|(bitmap, _)| bitmap.size())
+        .or_else(|| match &*pic.borrow() {
+            Picture::History(image) => image.size(),
+            _ => None,
+        })
         .unwrap_or((224, 20));
     let limit = (ui.available_width() - 2.).clamp(1., 224.);
     let factor = (limit / width.max(1) as f32)

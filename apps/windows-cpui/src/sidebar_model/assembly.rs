@@ -29,10 +29,13 @@ struct Filters<'a> {
 
 #[derive(Default)]
 struct ProjectStats {
+    running: bool,
     total: usize,
     loaded: usize,
     has_next: bool,
     unfetched: bool,
+    pending: bool,
+    failed: bool,
 }
 
 #[derive(Default)]
@@ -121,17 +124,8 @@ impl<'a> Catalog<'a> {
     fn new(app: &'a Conversation) -> Self {
         let filters = Filters::new(app);
         let mut parents: HashMap<String, (String, String)> = HashMap::new();
-        for (main, key, label) in app.product.worktrees.cache.members() {
-            let Some(root) = app.project_by_key(main) else {
-                continue;
-            };
-            if key != main
-                && !app
-                    .project_by_key(key)
-                    .is_some_and(|project| project.pinned || project.hidden != root.hidden)
-            {
-                parents.insert(key.to_owned(), (main.to_owned(), label.to_owned()));
-            }
+        for (main, key, label) in app.grouped_projects() {
+            parents.insert(key.to_owned(), (main.to_owned(), label.to_owned()));
         }
         let stats = project_stats(app, &parents, filters.internal);
         let home = app
@@ -200,6 +194,22 @@ impl<'a> Catalog<'a> {
         // A project can have thousands of sessions with the same raw directory.
         let mut directories = HashMap::new();
         for thread in &app.catalog {
+            let raw = thread.cwd.as_deref().unwrap_or("");
+            let key = directories
+                .entry(raw)
+                .or_insert_with(|| {
+                    let path = path_key(raw);
+                    parents.get(&path).map_or(path, |(main, _)| main.clone())
+                })
+                .as_str();
+            // Project totals count native sessions, even when several share one logical row.
+            // The default count excludes archived, internal and child sessions.
+            if (self.filters.internal
+                || thread.parent.is_none() && !thread.internal && !thread.archived)
+                && let Some(stats) = self.stats.get_mut(key)
+            {
+                stats.loaded += 1;
+            }
             if let Some(group) = app.product.continuity.logical.by_id.get(&thread.id) {
                 if thread.id != group.active
                     && app.product.catalogue.ids.contains_key(&group.active)
@@ -210,6 +220,15 @@ impl<'a> Catalog<'a> {
                     continue;
                 }
             }
+            // Aggregate at catalogue rebuild time, before child and page
+            // folding. Keep running independent of a higher-priority alert.
+            if thread.status == ThreadStatus::Running
+                && !thread.archived
+                && self.filters.accepts(thread)
+                && let Some(stats) = self.stats.get_mut(key)
+            {
+                stats.running = true;
+            }
             if let Some(parent) = &thread.parent {
                 groups
                     .children
@@ -217,17 +236,6 @@ impl<'a> Catalog<'a> {
                     .or_default()
                     .push(thread);
                 continue;
-            }
-            let raw = thread.cwd.as_deref().unwrap_or("");
-            let key = directories
-                .entry(raw)
-                .or_insert_with(|| {
-                    let path = path_key(raw);
-                    parents.get(&path).map_or(path, |(main, _)| main.clone())
-                })
-                .as_str();
-            if let Some(stats) = self.stats.get_mut(key) {
-                stats.loaded += 1;
             }
             collect_thread(&mut groups, &self.filters, app, thread, key);
         }
@@ -265,7 +273,6 @@ impl<'a> Catalog<'a> {
             self.place_project(
                 groups,
                 group,
-                &key,
                 (now, days, cutoff),
                 project.pinned || project.thread_count == 0 && !self.filters.scoped,
             );
@@ -331,7 +338,18 @@ impl<'a> Catalog<'a> {
             .unwrap_or(0);
         let selected = key == self.selected_path && !app.selected.is_empty();
         let state = list.iter().filter_map(|thread| mark(thread, prefs)).min();
-        let total = self.stats[key].total;
+        let stats = &self.stats[key];
+        let count = if stats.unfetched && !self.filters.filtered() {
+            stats.total.saturating_sub(stats.loaded)
+        } else {
+            0
+        };
+        let page =
+            (count > 0 || stats.pending || stats.failed || stats.has_next).then_some(PageInfo {
+                count,
+                pending: stats.pending,
+                failed: stats.failed,
+            });
         Group {
             path: project.path.clone(),
             name: project.name.clone(),
@@ -339,8 +357,9 @@ impl<'a> Catalog<'a> {
             exists: project.exists,
             selected,
             latest,
-            total,
+            page,
             state,
+            running: stats.running,
             list,
         }
     }
@@ -349,16 +368,13 @@ impl<'a> Catalog<'a> {
         &self,
         groups: &mut Groups<'a>,
         group: Group<'a>,
-        key: &str,
         (now, days, cutoff): (i64, i64, Option<i64>),
         manual: bool,
     ) {
         let selected = group.selected;
-        let busy = group.state.is_some();
+        let busy = group.running || group.state.is_some();
         let latest = group.latest;
-        let stats = &self.stats[key];
-        let remote = !self.filters.filtered() && stats.unfetched && group.total > stats.loaded;
-        if group.list.is_empty() && !manual && !busy && !selected && !remote {
+        if group.list.is_empty() && !manual && !busy && !selected && group.page.is_none() {
             return;
         }
         if group.pinned || busy || selected {
@@ -405,7 +421,9 @@ fn project_stats(
             .pages
             .get(&Scope::Project(project.path.clone()));
         entry.has_next |= page.is_some_and(|p| p.cursor.is_some());
-        entry.unfetched |= page.is_none_or(|p| !p.started || p.cursor.is_some());
+        entry.pending |= page.is_some_and(|p| p.pending());
+        entry.failed |= page.is_some_and(|p| p.failed());
+        entry.unfetched |= page.is_none_or(|p| !p.exhausted());
     }
     stats
 }

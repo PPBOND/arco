@@ -147,16 +147,29 @@ impl Conversation {
         if self.product.composer.drafts.worker.is_none()
             && let Some(root) = self.draft_root()
         {
-            self.product.composer.drafts.load_error.clear();
-            self.product.composer.drafts.shutdown_barrier = None;
-            self.product.composer.drafts.stopped = false;
-            self.product.composer.drafts.read_started = true;
-            let worker = Worker::start(root, waker);
-            let _ = worker.tx.send(Command::Claim(
-                self.product.composer.drafts.known.iter().cloned().collect(),
-            ));
-            self.product.composer.drafts.worker = Some(worker);
+            self.attach_drafts(Worker::start(root, waker));
         }
+        self.receive_drafts();
+        self.remember_thread(false);
+        self.flush_drafts(false);
+    }
+
+    pub(crate) fn attach_drafts(&mut self, worker: Worker) {
+        let state = &mut self.product.composer.drafts;
+        debug_assert!(state.worker.is_none());
+        state.load_error.clear();
+        state.shutdown_barrier = None;
+        state.stopped = false;
+        state.read_started = true;
+        if !state.known.is_empty() {
+            let _ = worker
+                .tx
+                .send(Command::Claim(state.known.iter().cloned().collect()));
+        }
+        state.worker = Some(worker);
+    }
+
+    pub(crate) fn receive_drafts(&mut self) {
         let mut replies = Vec::new();
         let mut stopped = false;
         if let Some(worker) = &self.product.composer.drafts.worker {
@@ -187,8 +200,6 @@ impl Conversation {
             self.product.composer.drafts.stopped = true;
             self.draft_reply(Reply::LoadStatus("The draft writer stopped.".into()));
         }
-        self.remember_thread(false);
-        self.flush_drafts(false);
     }
 
     /// Save only a settled main selection. A failed open, a child inspector,
@@ -214,24 +225,26 @@ impl Conversation {
         }
     }
 
-    /// Run after startup messages and notification clicks. Opening or starting
-    /// a conversation advances generation, so late reads never steal navigation.
-    pub(crate) fn restore_last_thread(&mut self) {
-        // A paired computer's view opens its last conversation while hidden, so showing it later
-        // is immediate.
+    // The local window waits for visibility. A previously opened computer
+    // has its own draft directory and may restore before its tab is shown.
+    fn can_restore_thread(&self) -> bool {
         #[cfg(windows)]
-        let hidden = self.guest.is_some();
+        let paired = self.guest.is_some();
         #[cfg(not(windows))]
-        let hidden = false;
-        if self.generation != 0
-            || (!self.product.host.visible && !hidden)
-            || !self.product.ready
-            || !self.product.connected
-            || self.shutting_down()
-            || !self.selected.is_empty()
-            || self.product.new_thread_open
-            || self.product.settings_page.is_some()
-        {
+        let paired = false;
+        self.generation == 0
+            && (self.product.host.visible || paired)
+            && self.product.ready
+            && self.product.connected
+            && !self.shutting_down()
+            && self.selected.is_empty()
+            && !self.product.new_thread_open
+            && self.product.settings_page.is_none()
+    }
+
+    /// A navigation advances generation, so late replies cannot take focus.
+    pub(crate) fn restore_last_thread(&mut self) {
+        if !self.can_restore_thread() {
             return;
         }
         let id = &self.product.composer.drafts.last_thread;
@@ -257,15 +270,7 @@ impl Conversation {
 
     pub(crate) fn finish_restore(&mut self, id: String) {
         self.restoring_thread = false;
-        if self.generation != 0
-            || self.shutting_down()
-            || self.product.new_thread_open
-            || !self.selected.is_empty()
-            || self.product.settings_page.is_some()
-        {
-            return;
-        }
-        if !self.product.connected || !self.product.host.visible {
+        if !self.can_restore_thread() {
             return;
         }
         self.open(id);

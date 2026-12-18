@@ -67,9 +67,64 @@ enum Received {
     Other,
 }
 
-/// A reply parsed only once its command knows the result type.
+/// Route large replies without allocating a Value tree for the entire history.
+/// The result slice shares the WebSocket message until typed decoding finishes.
+struct WireReply {
+    id: Option<u64>,
+    error: Option<Value>,
+    text: tokio_tungstenite::tungstenite::Utf8Bytes,
+    result: Option<std::ops::Range<usize>>,
+}
+
+impl WireReply {
+    fn raw(&self) -> &str {
+        self.result
+            .clone()
+            .and_then(|range| self.text.get(range))
+            .unwrap_or("null")
+    }
+
+    fn parse(text: tokio_tungstenite::tungstenite::Utf8Bytes) -> Result<Received> {
+        #[derive(serde::Deserialize)]
+        struct Header<'a> {
+            id: Option<u64>,
+            error: Option<Value>,
+            event: Option<serde::de::IgnoredAny>,
+            #[serde(borrow)]
+            result: Option<&'a serde_json::value::RawValue>,
+        }
+        let event = |source: &str| {
+            serde_json::from_str(source).map_or(Received::Other, |e| Received::Event(Arc::new(e)))
+        };
+        if text.starts_with(r#"{"event":"#) {
+            return Ok(event(&text));
+        }
+        let Header {
+            id,
+            error,
+            event: tag,
+            result,
+        } = serde_json::from_str(&text)?;
+        if tag.is_some() {
+            return Ok(event(&text));
+        }
+        let result = result.map(|value| {
+            // Borrowed RawValue is a contiguous substring of this exact UTF-8 input.
+            let raw = value.get();
+            let start = raw.as_ptr() as usize - text.as_ptr() as usize;
+            start..start + raw.len()
+        });
+        Ok(Received::Reply(Reply::Json(Self {
+            id,
+            error,
+            text,
+            result,
+        })))
+    }
+}
+
 enum Reply {
-    Json(Value),
+    Json(WireReply),
     /// The result is either the JSON text the core produced or, for history, the value itself.
     Desktop(DesktopReply),
 }
@@ -77,14 +132,14 @@ enum Reply {
 impl Reply {
     fn id(&self) -> Option<u64> {
         match self {
-            Self::Json(packet) => packet["id"].as_u64(),
+            Self::Json(packet) => packet.id,
             Self::Desktop(reply) => Some(reply.id()),
         }
     }
 
     fn error(&self) -> Option<RpcError> {
         match self {
-            Self::Json(packet) => packet.get("error").map(|error| RpcError {
+            Self::Json(packet) => packet.error.as_ref().map(|error| RpcError {
                 code: error["code"].as_str().unwrap_or("internal").into(),
                 message: error["message"].as_str().unwrap_or("Request failed").into(),
             }),
@@ -101,7 +156,7 @@ impl Reply {
 
     fn result<T: serde::de::DeserializeOwned>(self) -> Result<T> {
         Ok(match self {
-            Self::Json(mut packet) => serde_json::from_value(packet["result"].take())?,
+            Self::Json(packet) => serde_json::from_str(packet.raw())?,
             Self::Desktop(DesktopReply::Json(reply)) => {
                 serde_json::from_str(reply.result().unwrap_or("null"))?
             }
@@ -134,14 +189,7 @@ impl Reply {
         let Self::Json(packet) = self else {
             return None;
         };
-        let result = &packet["result"];
-        let pending = result.get("pendingActions")?;
-        serde_json::from_value(json!({
-            "incarnation": result["incarnation"],
-            "turnId": result["turnId"],
-            "pendingActions": pending,
-        }))
-        .ok()
+        serde_json::from_str(packet.raw()).ok()
     }
 
     fn opened_thread(&self) -> Option<String> {
@@ -154,10 +202,9 @@ impl Reply {
             id: String,
         }
         match self {
-            Self::Json(packet) => packet
-                .pointer("/result/thread/id")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
+            Self::Json(packet) => serde_json::from_str::<Opened>(packet.raw())
+                .ok()
+                .map(|v| v.thread.id),
             Self::Desktop(DesktopReply::Json(reply)) => {
                 serde_json::from_str::<Opened>(reply.result()?)
                     .ok()
@@ -276,9 +323,14 @@ pub enum Command {
 
 pub enum Update {
     Connected(arco_proto::rpc::AppInfo),
+    DesktopReady(arco_proto::rpc::AppInfo, Value),
     Disconnected(String),
     ThreadFailed(u64, String, String),
-    Core(std::sync::Weak<Core>, tokio::runtime::Handle),
+    Core(
+        std::sync::Weak<Core>,
+        tokio::runtime::Handle,
+        Option<Box<crate::drafts::Worker>>,
+    ),
     Badge(u32),
     Language(Option<String>),
     Notify(arco_proto::rpc::NotifyParams),

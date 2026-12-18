@@ -67,8 +67,7 @@ fn send_marker(bench: &mut Bench, text: &str) -> (String, u64) {
     (thread, app.product.next)
 }
 
-/// Accessibility nodes outside the composer that show `text`. The composer keeps the draft
-/// until the receipt, so it is left out.
+/// Accessibility nodes outside the composer that show `text`.
 fn shown_outside_composer(bench: &Bench, text: &str) -> usize {
     use cpui::accesskit::Role;
     bench
@@ -125,7 +124,7 @@ fn a_sent_message_shows_at_once_until_the_agent_copy_replaces_it() {
         let (note, bubble) = (bounds("Sending…"), bounds("outgoing-marker"));
         assert!(note.y0 >= bubble.y1 - 1., "{note:?} {bubble:?}");
         let app = bench.conversation();
-        assert_eq!(app.drafts[&thread], "outgoing-marker");
+        assert!(app.drafts.get(&thread).is_none_or(String::is_empty));
         let copy = user_item(40, "outgoing-marker");
         app.event(app.seq + 1, ThreadEvent::ItemAdded { item: copy });
         if receipt_with_copy {
@@ -373,6 +372,7 @@ fn a_message_with_only_a_file_waits_for_its_own_copy() {
     assert!(app.product.pending_sends.contains(&thread));
     bench.frame();
     assert!(bench.label_visible("Sending… · 1 attachment"));
+    assert!(!bench.label_visible("plan.md"));
     let app = bench.conversation();
     let other = user_item(40, "from-the-browser");
     app.event(app.seq + 1, ThreadEvent::ItemAdded { item: other });
@@ -391,8 +391,7 @@ fn a_message_with_only_a_file_waits_for_its_own_copy() {
     assert!(!bench.label_visible("Sending…"));
 }
 
-/// A long paragraph without line breaks still leaves the note in view and the composer where
-/// it was, because the outgoing bubble stops at the folded height.
+/// The folded outgoing bubble leaves the note in view as the editor shrinks.
 #[test]
 fn a_long_paragraph_keeps_the_note_in_view_of_an_empty_conversation() {
     use cpui::accesskit::Role;
@@ -418,7 +417,8 @@ fn a_long_paragraph_keeps_the_note_in_view_of_an_empty_conversation() {
     let (_, request) = send_marker(&mut bench, &paragraph);
     bench.frame();
     assert!(bench.label_visible("Sending…"));
-    assert_eq!(composer(&bench), before);
+    let cleared = composer(&bench);
+    assert!(cleared.height() < before.height());
     // The note comes before the bubble, so it stays wholly above the composer.
     let note = bench
         .ctx
@@ -431,7 +431,7 @@ fn a_long_paragraph_keeps_the_note_in_view_of_an_empty_conversation() {
         })
         .and_then(|(_, node)| node.bounds())
         .unwrap();
-    assert!(note.y1 <= before.y0, "{note:?} {before:?}");
+    assert!(note.y1 <= cleared.y0, "{note:?} {cleared:?}");
     bench
         .conversation()
         .reject_reply(request, "not_sent".into(), "unavailable".into());
@@ -450,7 +450,10 @@ fn enter_in_the_composer_shows_the_message_in_the_next_frame() {
     }
     d.click(Role::MultilineTextInput, assets::t("native.messageLabel"));
     d.type_text("typed-marker");
-    d.key(Key::Enter);
+    d.ctx.input.keys.push(Key::Enter);
+    let output = d.frame();
+    let editor = d.node(Role::MultilineTextInput, assets::t("native.messageLabel"));
+    assert!(output.repaint || editor.value().unwrap_or_default().is_empty());
     let sends = d
         .app
         .0
@@ -461,7 +464,11 @@ fn enter_in_the_composer_shows_the_message_in_the_next_frame() {
         .count();
     assert_eq!(sends, 1);
     assert!(d.app.0.product.pending_sends.contains(&thread));
+    let request = d.app.0.product.next;
     d.frame();
+    let editor = d.node(Role::MultilineTextInput, assets::t("native.messageLabel"));
+    assert!(editor.value().unwrap_or_default().is_empty());
+    crate::render_tests::save(&d.r, "composer-awaiting-receipt");
     let shown = d.ctx.accessibility().nodes.iter().any(|(_, node)| {
         (node.label().is_some_and(|label| label.contains("Sending…"))
             || node.value().is_some_and(|value| value.contains("Sending…")))
@@ -470,6 +477,10 @@ fn enter_in_the_composer_shows_the_message_in_the_next_frame() {
                 .is_some_and(|bounds| bounds.y1 > 48. && bounds.y0 < f64::from(HEIGHT))
     });
     assert!(shown);
+    d.type_text("typed-marker");
+    d.app.0.receive_reply(request, json!({}));
+    d.frame();
+    assert_eq!(d.app.0.drafts[&thread], "typed-marker");
 }
 
 /// One send at the end of a long conversation, as the window sees it: the `send_draft` call,

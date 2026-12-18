@@ -56,10 +56,26 @@ impl Conversation {
             }
             Pending::Sent {
                 thread,
+                mut text,
+                cleared_text,
                 method,
                 params,
                 ..
-            } => self.delivery_failure(thread, method, params, &code, message),
+            } => {
+                self.product
+                    .composer
+                    .attachments
+                    .thumbnails
+                    .invalidate(&thread);
+                if cleared_text && !text.is_empty() {
+                    if let Some(next) = self.drafts.get(&thread).filter(|s| !s.is_empty()) {
+                        text.push_str("\n\n");
+                        text.push_str(next);
+                    }
+                    self.drafts.insert(thread.clone(), text);
+                }
+                self.delivery_failure(thread, method, params, &code, message);
+            }
             Pending::EditQueue {
                 thread, content, ..
             } => {
@@ -322,17 +338,18 @@ impl Conversation {
         revision: u64,
         message: String,
     ) {
-        let Some(page) = self
+        if !self
             .product
             .catalogue
             .pages
             .get_mut(&scope)
-            .filter(|page| page.revision == revision)
-        else {
+            .is_some_and(|page| page.complete(revision, false))
+        {
+            self.pump_project_pages();
             return;
-        };
-        page.pending = false;
+        }
         self.product.sidebar.dirty = true;
+        self.pump_project_pages();
         self.show_failure(message);
     }
 

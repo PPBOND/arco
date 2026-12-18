@@ -184,6 +184,7 @@ struct Conversation {
     catalog_pending: bool,
     selected: String,
     restoring_thread: bool,
+    launch_began: Option<std::time::Instant>,
     generation: u64,
     opening: bool,
     open_error: Option<String>,

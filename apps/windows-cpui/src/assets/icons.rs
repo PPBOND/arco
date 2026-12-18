@@ -74,7 +74,9 @@ pub(crate) fn arco_mark(ui: &mut Ui<'_>, size: f32) {
 }
 
 pub fn project_folder(ui: &mut Ui<'_>, size: f32) {
-    let icon = icon_color_at(ui, "project-folder", false, Color::hex(0), size);
+    let theme = ui.theme();
+    let ink = theme.muted_foreground.mix(theme.foreground, 0.22);
+    let icon = icon_color_at(ui, "folder", false, ink, size);
     ui.image(&icon).size(size, size);
 }
 
@@ -262,6 +264,18 @@ pub(super) fn raster_icon(key: &IconKey) -> Bitmap {
     let name = name.as_str();
     let source = if matches!(kind, IconKind::Agent | IconKind::SidebarAgent) {
         product()["agents"][name][if dark { "dark" } else { "light" }].as_str()
+    } else if name == "device-android" {
+        Some(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><path d="M2 17a10 10 0 0 1 20 0z"/><path d="m6 5 2 3.5m10-3.5-2 3.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/><circle cx="7.6" cy="13" r="1.15" fill="white"/><circle cx="16.4" cy="13" r="1.15" fill="white"/></svg>"#,
+        )
+    } else if name == "device-ios" {
+        Some(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><rect x="5.5" y="2" width="13" height="20" rx="3.5"/><path d="M10.6 5h2.8M10 19h4"/></svg>"#,
+        )
+    } else if name == "device-windows" {
+        Some(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><path d="M3 3h8.25v8.25H3zm9.75 0H21v8.25h-8.25zM3 12.75h8.25V21H3zm9.75 0H21V21h-8.25z"/></svg>"#,
+        )
     } else if name == "device-laptop" {
         Some(
             r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4.5" width="16" height="12.5" rx="1.8"/><path d="M4 17l-2.5 2c0 .8.7 1.2 1.5 1.2h18c.8 0 1.5-.4 1.5-1.2L20 17"/></svg>"#,

@@ -58,19 +58,62 @@ impl State {
         self.latest.insert(key.to_owned(), self.next);
         self.next
     }
+}
 
-    fn capture_attempt(&mut self, key: &str, draft: &mut Saved) {
-        if let Some(attempt) = &mut draft.attempt {
-            let mut images = Vec::new();
-            compact_attempt(attempt, &mut images);
-            draft.transaction_images.extend(images.iter().cloned());
-            self.attempts.insert(
-                key.to_owned(),
-                Captured {
-                    value: attempt.clone(),
-                    images,
-                },
-            );
+// A pending request normally contains the very same images as the draft.
+// Copy only the small JSON fields. Keep an independent image when restoring
+// an older receipt, or when a different draft replaced an attachment.
+impl Attempt {
+    fn capture(
+        method: &str,
+        params: &Value,
+        images: &[Arc<Blob>],
+        text: String,
+        reviews: Vec<crate::review::Draft>,
+        replies: Vec<crate::replies::Reply>,
+    ) -> Self {
+        let mut image_slots = Vec::new();
+        let mut fields = serde_json::Map::new();
+        for (key, value) in params.as_object().into_iter().flatten() {
+            if key != "content" || !value.is_array() {
+                fields.insert(key.clone(), value.clone());
+                continue;
+            }
+            let mut parts = Vec::new();
+            for part in value.as_array().unwrap() {
+                if method != "conversations.submit" && part["type"] == "text" {
+                    continue;
+                }
+                if part["type"] == "image"
+                    && let Some(data) = part["data"].as_str()
+                {
+                    let blob = images
+                        .get(image_slots.len())
+                        .filter(|b| b.data == data)
+                        .cloned()
+                        .unwrap_or_else(|| Blob::new(data.to_owned()));
+                    image_slots.push((parts.len(), blob));
+                    parts.push(Value::Object(
+                        part.as_object()
+                            .unwrap()
+                            .iter()
+                            .filter(|(k, _)| k.as_str() != "data")
+                            .map(|(k, v)| (k.clone(), v.clone()))
+                            .collect(),
+                    ));
+                } else {
+                    parts.push(part.clone());
+                }
+            }
+            fields.insert(key.clone(), Value::Array(parts));
+        }
+        Self {
+            image_slots,
+            method: method.to_owned(),
+            params: Value::Object(fields),
+            text,
+            reviews,
+            replies,
         }
     }
 }
@@ -220,17 +263,35 @@ impl Conversation {
                 draft.queued_edits.push(capture.value);
             }
             let pending = sends.get(key.as_str()).copied();
+            // A restart before the receipt must still show the unconfirmed message.
+            if draft.text.is_empty()
+                && let Some(Pending::Sent {
+                    cleared_text: true,
+                    text,
+                    ..
+                }) = pending
+            {
+                draft.text.clone_from(text);
+            }
             if !self.restore_cached_attempt(&key, pending, &mut draft) {
                 self.product.composer.drafts.attempts.remove(&key);
                 draft.attempt = if let Some(pending) = pending {
-                    Self::pending_attempt(pending)
+                    Self::pending_attempt(pending, &draft.images)
                 } else {
                     self.recovery_attempt(&key, &draft)
                 };
-                self.product
-                    .composer
-                    .drafts
-                    .capture_attempt(&key, &mut draft);
+                if let Some(attempt) = &draft.attempt {
+                    self.product
+                        .composer
+                        .drafts
+                        .attempts
+                        .insert(key.clone(), attempt.clone());
+                }
+            }
+            if let Some(attempt) = &draft.attempt {
+                draft
+                    .transaction_images
+                    .extend(attempt.image_slots.iter().map(|(_, image)| image.clone()));
             }
             let revision = self.product.composer.drafts.begin_write(&key);
             patches.push((key, Patch { revision, draft }));
@@ -282,17 +343,14 @@ impl Conversation {
         let Some(cached) = self.product.composer.drafts.attempts.get(key) else {
             return false;
         };
-        if cached.value.params["clientMessageId"].as_str() != Some(receipt) {
+        if cached.params["clientMessageId"].as_str() != Some(receipt) {
             return false;
         }
-        draft.attempt = Some(cached.value.clone());
-        draft
-            .transaction_images
-            .extend(cached.images.iter().cloned());
+        draft.attempt = Some(cached.clone());
         true
     }
 
-    fn pending_attempt(pending: &Pending) -> Option<Attempt> {
+    fn pending_attempt(pending: &Pending, images: &[Arc<Blob>]) -> Option<Attempt> {
         let Pending::Sent {
             text,
             attachments,
@@ -306,21 +364,18 @@ impl Conversation {
             return None;
         };
 
-        let mut params = params.clone();
-        if let Some(content) = params["content"].as_array_mut() {
-            if *method != "conversations.submit" {
-                content.retain(|part| part["type"] != "text");
-            }
-        } else {
-            params["content"] = serde_json::to_value(attachments).unwrap_or_default();
-        }
-        Some(Attempt {
-            method: (*method).into(),
+        let mut attempt = Attempt::capture(
+            method,
             params,
-            text: text.clone(),
-            reviews: reviews.clone(),
-            replies: replies.clone(),
-        })
+            images,
+            text.clone(),
+            reviews.clone(),
+            replies.clone(),
+        );
+        if !params["content"].is_array() {
+            attempt.params["content"] = serde_json::to_value(attachments).unwrap_or_default();
+        }
+        Some(attempt)
     }
 
     fn recovery_attempt(&self, key: &str, draft: &Saved) -> Option<Attempt> {
@@ -336,19 +391,14 @@ impl Conversation {
                     draft.replies.clone(),
                 )
             });
-        let mut params = params.clone();
-        if let Some(content) = params["content"].as_array_mut()
-            && *method != "conversations.submit"
-        {
-            content.retain(|part| part["type"] != "text");
-        }
-        Some(Attempt {
-            method: (*method).into(),
+        Some(Attempt::capture(
+            method,
             params,
+            &draft.images,
             text,
             reviews,
             replies,
-        })
+        ))
     }
 
     fn saved_draft(

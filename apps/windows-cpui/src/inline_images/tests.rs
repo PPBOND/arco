@@ -336,3 +336,35 @@ fn only_visible_candidates_are_requested_with_two_active_reads_and_bounded_cache
         assert!(images.bytes <= BUDGET);
     }
 }
+
+#[test]
+fn only_raster_tool_paths_can_request_host_previews() {
+    for s in [r"C:\generated\art 1.png", "/tmp/files/image.jpg", "a.webp"] {
+        assert!(tool_path(s), "{s}");
+    }
+    for s in [
+        r"\\host\image.png",
+        "https://external/img.png",
+        "../a.png",
+        "a.png:stream.png",
+        "secret.txt",
+        "a.svg",
+        "file:///hidden.jpg",
+    ] {
+        assert!(!tool_path(s), "{s}");
+    }
+}
+
+#[test]
+fn an_expired_retry_leaves_with_the_viewport() {
+    let mut images = Images::default();
+    images.begin(true);
+    images.get("C:/work", "old.png");
+    let key = images.requests().pop().unwrap();
+    images.failed(key.clone(), true);
+    images.cache.get_mut(&key).unwrap().expires = Instant::now() - Duration::from_millis(1);
+    images.begin(true);
+    assert!(images.requests().is_empty());
+    assert!(images.cache.is_empty());
+    assert!(images.retry_after().is_none());
+}

@@ -167,7 +167,9 @@ fn passive_latency_tracks_only_the_latest_successful_control_on_this_circuit() {
     let mut relay = Relay::new("desktop".into());
     let latency = relay.latency.clone();
     assert_eq!(latency.millis(), None);
-    let reply = Reply::Json(json!({"id":2,"result":{}}));
+    let Received::Reply(reply) = WireReply::parse(r#"{"id":2,"result":{}}"#.into()).unwrap() else {
+        unreachable!()
+    };
     relay.sent_control(1);
     relay.sent_control(2);
     relay.received_control(1, &reply);
@@ -177,7 +179,12 @@ fn passive_latency_tracks_only_the_latest_successful_control_on_this_circuit() {
     let measured = latency.millis().unwrap();
     assert!(measured >= 150);
     relay.sent_control(3);
-    relay.received_control(3, &Reply::Json(json!({"id":3,"error":{"code":"busy"}})));
+    let Received::Reply(error) =
+        WireReply::parse(r#"{"id":3,"error":{"code":"busy"}}"#.into()).unwrap()
+    else {
+        unreachable!()
+    };
+    relay.received_control(3, &error);
     assert_eq!(latency.millis(), Some(measured));
     latency.clear();
     assert_eq!(relay.latency.millis(), None);

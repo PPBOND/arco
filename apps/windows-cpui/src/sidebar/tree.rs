@@ -7,7 +7,6 @@ struct RowColors {
     hover: cpui::Color,
     selection: cpui::Color,
     item_hover: cpui::Color,
-    default: bool,
 }
 
 impl Conversation {
@@ -51,6 +50,20 @@ impl Conversation {
         if let Some([path]) = ui.file_dialog_result(ADD_PROJECT) {
             self.product.cwd = path.to_string_lossy().into_owned();
             self.action("projects.add", json!({"path":self.product.cwd}));
+        }
+        if let Some(count) = self.product.catalogue.history_added.take() {
+            let message = match (assets::language(&self.product.prefs), count) {
+                ("zh", 0) => "本页会话均已加载".to_owned(),
+                ("zh", n) => format!("已加载 {n} 条更早的会话"),
+                ("zh-Hant", 0) => "本頁對話均已載入".to_owned(),
+                ("zh-Hant", n) => format!("已載入 {n} 條較早的對話"),
+                ("en", 0) => "All sessions on this page were already loaded".to_owned(),
+                ("en", 1) => "Loaded 1 earlier session".to_owned(),
+                ("en", n) => format!("Loaded {n} earlier sessions"),
+                (_, n) => format!("{} · +{n}", assets::t("sidebar.loadOlder")),
+            };
+            ui.toast(&message)
+                .duration(std::time::Duration::from_secs(3));
         }
         self.rebuild_sidebar();
         if let Some(expiry) = self.product.sidebar.expires {
@@ -122,15 +135,15 @@ impl Conversation {
             )
         } else if ui.theme().is_dark() {
             (
-                cpui::Color::hex(0x1e2128),
-                cpui::Color::hex(0x2b303a),
-                cpui::Color::hex(0x253e60),
+                cpui::Color::hex(0x161616),
+                cpui::Color::hex(0x222222),
+                cpui::Color::hex(0x313131),
             )
         } else {
             (
-                cpui::Color::hex(0xf1f4f9),
-                cpui::Color::hex(0xe6ebf3),
-                cpui::Color::hex(0xd9e8ff),
+                cpui::Color::hex(0xf6f6f6),
+                cpui::Color::hex(0xeeeeee),
+                cpui::Color::hex(0xe5e5e5),
             )
         };
         // CPUI sidebar items apply half the muted fill on hover.
@@ -141,7 +154,6 @@ impl Conversation {
                 selection,
                 item_hover,
                 hover,
-                default,
             },
         )
     }

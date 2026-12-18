@@ -171,17 +171,21 @@ impl Conversation {
     pub(super) fn update_model(&mut self, update: Update) {
         match update {
             Update::Connected(info) => {
-                self.connected(info);
+                self.connected(info, None);
             }
+            Update::DesktopReady(info, prefs) => self.connected(info, Some(prefs)),
             Update::Disconnected(message) => {
                 self.disconnected(message);
             }
             Update::ThreadFailed(g, code, message) if g == self.generation => {
                 self.open_error(code, message);
             }
-            Update::Core(core, runtime) => {
+            Update::Core(core, runtime, drafts) => {
                 self.core = core;
                 self.core_runtime = Some(runtime);
+                if let Some(worker) = drafts {
+                    self.attach_drafts(*worker);
+                }
                 self.draft_warmup = None;
             }
             Update::Badge(count) => self.product.host.badge = count,
@@ -296,7 +300,7 @@ impl Conversation {
         }
     }
 
-    fn connected(&mut self, info: arco_proto::rpc::AppInfo) {
+    fn connected(&mut self, info: arco_proto::rpc::AppInfo, initial: Option<serde_json::Value>) {
         // A circuit that dropped and came back reaches the same core. Its session replicas were
         // marked dirty on the way down, so each shows its last content at once and reopens in
         // the background, as a hot switch does. Another core or version starts empty.
@@ -321,6 +325,8 @@ impl Conversation {
         self.product.tools.raw.dirty = true;
         self.product.notices.reset_transport();
         self.product.connected = true;
+        // A previous transport cannot complete outstanding project reads.
+        self.product.catalogue.project_filter = None;
         self.product.host.app_info = Some(info);
         #[cfg(windows)]
         if let Some(guest) = self.guest.as_deref_mut() {
@@ -334,13 +340,22 @@ impl Conversation {
             self.product.ready = false;
         }
         self.product.new_options = Default::default();
-        self.initialize();
+        let reopening = !self.selected.is_empty();
+        if let Some(prefs) = initial {
+            self.supersede_fetch("prefs");
+            self.receive_drafts();
+            self.reset_mcp_transport();
+            self.initial_preferences(prefs);
+            self.initialize_services();
+        } else {
+            self.initialize();
+        }
         self.fetch(
             "app.presence",
             serde_json::json!({"visible":self.product.host.visible}),
             "ignore",
         );
-        if !self.selected.is_empty() {
+        if reopening && !self.selected.is_empty() {
             self.reopen();
         }
         self.reload_child();
@@ -414,6 +429,8 @@ impl Conversation {
         threads: Vec<arco_proto::ThreadSummary>,
     ) {
         self.catalog_pending = false;
+        let cursor =
+            cursor.filter(|next| reset || self.product.catalogue.cursor.as_ref() != Some(next));
         // The global paging control can change even if every summary was prefetched.
         self.product.sidebar.dirty |= self.product.catalogue.cursor.is_some() != cursor.is_some();
         self.product.catalogue.cursor = cursor;
@@ -422,7 +439,9 @@ impl Conversation {
             self.reset_catalogue(threads, self.product.catalogue.started);
             self.restore_unread();
         } else {
+            let before = self.catalog.len();
             self.upsert_page(threads, self.product.catalogue.started);
+            self.product.catalogue.history_added = Some(self.catalog.len().saturating_sub(before));
         }
         if self.product.catalogue.again {
             self.refresh();

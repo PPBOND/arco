@@ -84,6 +84,59 @@ fn scene(width: f32, dark: bool) -> Driver<Activity> {
 }
 
 #[test]
+fn running_ring_animates_without_moving_the_label_or_waking_after_completion() {
+    struct Waiting(Option<Instant>);
+    impl App for Waiting {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            if let Some(since) = self.0 {
+                work_log::working(ui, 0., since);
+            }
+        }
+    }
+    for dark in [false, true] {
+        let prefs = serde_json::json!({"language":"zh","themeId":"default","theme":if dark {"dark"}else{"light"}});
+        assets::set_current(&prefs, dark);
+        let mut d = Driver {
+            ctx: Context::new(assets::theme(&prefs, dark)),
+            r: Offscreen::with_fonts(165., 40., 2., &assets::fonts(&prefs)).unwrap(),
+            app: Waiting(Some(Instant::now() - Duration::from_secs(20))),
+        };
+        let start = Instant::now();
+        let mut frames = Vec::new();
+        let mut bounds = None;
+        for step in 0..3 {
+            d.ctx.input.time = Some(start + Duration::from_millis(step * 500));
+            let output = d.frame();
+            assert!(!output.repaint && output.wake.is_some());
+            let label = d
+                .nodes()
+                .into_iter()
+                .find_map(|(_, node)| {
+                    (node.value() == Some("处理中")).then(|| node.bounds().unwrap())
+                })
+                .unwrap();
+            assert_eq!(bounds.get_or_insert(label), &label);
+            frames.push(d.r.snapshot().pixels.to_vec());
+            if step == 1 {
+                crate::render_tests::save(
+                    &d.r,
+                    if dark {
+                        "working-dark"
+                    } else {
+                        "working-light"
+                    },
+                );
+            }
+        }
+        assert!(frames.windows(2).all(|pair| pair[0] != pair[1]));
+        d.app.0 = None;
+        d.ctx.input.time = Some(start + Duration::from_secs(2));
+        let idle = d.frame();
+        assert!(!idle.repaint && idle.wake.is_none());
+    }
+}
+
+#[test]
 fn activity_states_keep_their_disclosures_and_preview() {
     use cpui::accesskit::Role;
     for (width, dark) in [(700., false), (700., true), (360., false)] {

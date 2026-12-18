@@ -29,6 +29,12 @@ thread_local! {
     static CUSTOM:RefCell<Option<CustomPalette>>=const{RefCell::new(None)};
     static LANGUAGE:std::cell::Cell<&'static str>=const{std::cell::Cell::new("en")};
 }
+/// The renderer and the settings control must agree even before a device
+/// has saved a zoom preference. OS display scaling is applied separately.
+pub(crate) fn ui_zoom(prefs: &Value) -> f64 {
+    prefs["uiZoom"].as_f64().unwrap_or(1.10).clamp(0.8, 1.5)
+}
+
 pub fn chat_size(prefs: &Value) -> f32 {
     let size = prefs["chatFontSize"]
         .as_f64()

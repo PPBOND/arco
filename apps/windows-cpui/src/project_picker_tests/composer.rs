@@ -1,6 +1,47 @@
 use super::*;
 
 #[test]
+fn sent_chips_leave_the_composer_and_new_attachments_survive_the_receipt() {
+    let (mut d, mut rx) = existing_picker(true);
+    let owner = d.app.0.selected.clone();
+    let file = |name: &str| arco_proto::ContentBlock::File {
+        name: Some(name.into()),
+        path: name.into(),
+    };
+    let remove = t("composer.removeAttachment");
+    d.app
+        .0
+        .product
+        .composer
+        .attachments
+        .insert(owner.clone(), vec![file("first.txt")]);
+    settle(&mut d);
+    assert!(has(&d, Role::Button, remove));
+    d.click(Role::Button, t("composer.send"));
+    let (id, _, _) = rpcs(&mut rx)
+        .into_iter()
+        .find(|(_, method, _)| *method == "threads.send")
+        .unwrap();
+    d.frame();
+    assert!(!has(&d, Role::Button, remove));
+    d.app
+        .0
+        .product
+        .composer
+        .attachments
+        .entry(owner.clone())
+        .or_default()
+        .push(file("next.txt"));
+    d.frame();
+    assert!(has(&d, Role::Button, remove));
+    d.app.0.receive_reply(id, json!({}));
+    assert_eq!(
+        d.app.0.product.composer.attachments[&owner],
+        [file("next.txt")]
+    );
+}
+
+#[test]
 fn continuation_is_opt_in_and_never_submits_existing_draft_content() {
     use arco_proto::{Item, ItemKind, StopReason};
     let (mut d, mut rx) = existing_picker(true);
@@ -380,4 +421,173 @@ fn quota_windows_group_on_hover_and_click_without_refreshing_the_agent() {
             "agents.options" | "conversations.usage" | "threads.send"
         )));
     }
+}
+
+#[test]
+fn image_and_text_leave_in_one_frame_before_ack_by_click_or_enter() {
+    use arco_proto::ContentBlock;
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let png = |bytes: &[u8]| ContentBlock::Image {
+        mime_type: "image/png".into(),
+        data: Some(STANDARD.encode(bytes)),
+        uri: None,
+    };
+    let first = png(include_bytes!(
+        "../../../desktop/src-tauri/icons/128x128.png"
+    ));
+    let next = png(include_bytes!("../../../desktop/src-tauri/icons/32x32.png"));
+    for enter in [false, true] {
+        let (mut d, mut rx) = existing_picker(true);
+        let owner = d.app.0.selected.clone();
+        let label = t("native.messageLabel");
+        let remove = t("composer.removeAttachment");
+        let text = "请检查这张图";
+        d.app.0.drafts.insert(owner.clone(), text.into());
+        d.app
+            .0
+            .product
+            .composer
+            .attachments
+            .insert(owner.clone(), vec![first.clone()]);
+        settle(&mut d);
+        assert!(has(&d, Role::Button, remove));
+        if enter {
+            d.click(Role::MultilineTextInput, label);
+            d.frame();
+            d.key(Key::Enter);
+        } else {
+            save(&mut d, "image-send-before");
+            d.click(Role::Button, t("composer.send"));
+        }
+        d.frame();
+        let mut sends = rpcs(&mut rx)
+            .into_iter()
+            .filter(|(_, m, _)| *m == "threads.send");
+        let (id, _, params) = sends.next().expect("one pending send");
+        assert!(sends.next().is_none());
+        assert_eq!(params["content"][0]["text"], text);
+        assert_eq!(params["content"][1], json!(first));
+        assert!(
+            d.node(Role::MultilineTextInput, label)
+                .value()
+                .unwrap_or_default()
+                .is_empty()
+        );
+        assert!(!has(&d, Role::Button, remove));
+        if !enter {
+            save(&mut d, "image-send-pending");
+        }
+        d.app.0.drafts.insert(owner.clone(), text.into());
+        d.app
+            .0
+            .product
+            .composer
+            .attachments
+            .entry(owner.clone())
+            .or_default()
+            .push(next.clone());
+        d.frame();
+        assert!(has(&d, Role::Button, remove));
+        assert!(has(&d, Role::Button, &format!("{} 1", t("item.image"))));
+        if enter {
+            d.app
+                .0
+                .reject_reply(id, "not_sent".into(), "offline".into());
+            assert_eq!(d.app.0.drafts[&owner], format!("{text}\n\n{text}"));
+            assert_eq!(
+                d.app.0.product.composer.attachments[&owner],
+                [first.clone(), next.clone()]
+            );
+        } else {
+            d.app.0.receive_reply(id, json!({}));
+            assert_eq!(d.app.0.drafts[&owner], text);
+            assert_eq!(d.app.0.product.composer.attachments[&owner], [next.clone()]);
+        }
+    }
+}
+
+/// Withhold both the draft acknowledgement and the network receipt. The
+/// first redraw must already show an empty editor and no sent thumbnails.
+#[test]
+fn image_send_redraws_before_the_durable_write_is_acknowledged() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let dir = tempfile::tempdir().unwrap();
+    let (mut d, mut rx) = existing_picker(true);
+    let owner = d.app.0.selected.clone();
+    let wake = cpui::Waker::new(|| {});
+    d.app.0.attach_drafts(crate::drafts::Worker::start(
+        dir.path().to_owned(),
+        wake.clone(),
+    ));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while d.app.0.drafts_loading() {
+        d.app.0.poll_drafts(wake.clone());
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    let mut bytes = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut bytes, 768, 512);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_compression(png::Compression::NoCompression);
+        encoder
+            .write_header()
+            .unwrap()
+            .write_image_data(&vec![80; 768 * 512 * 4])
+            .unwrap();
+    }
+    let data = STANDARD.encode(bytes);
+    d.app.0.product.composer.attachments.insert(
+        owner.clone(),
+        vec![arco_proto::ContentBlock::Image {
+            data: Some(data.clone()),
+            uri: None,
+            mime_type: "image/png".into(),
+        }],
+    );
+    d.app
+        .0
+        .drafts
+        .insert(owner.clone(), "image with text".into());
+    settle(&mut d);
+    let label = t("native.messageLabel");
+    d.click(Role::MultilineTextInput, label);
+    d.frame();
+    d.ctx.input.keys.push(Key::Enter);
+    let started = std::time::Instant::now();
+    let output = d.frame();
+    assert!(output.repaint);
+    assert!(d.app.0.has_deferred_draft_rpcs());
+    d.frame();
+    eprintln!(
+        "image send: {} Base64 bytes, two offscreen frames {:?} before draft acknowledgement",
+        data.len(),
+        started.elapsed()
+    );
+    assert!(!has(&d, Role::Button, t("composer.removeAttachment")));
+    assert!(
+        d.node(Role::MultilineTextInput, label)
+            .value()
+            .unwrap_or_default()
+            .is_empty()
+    );
+    assert!(
+        !rpcs(&mut rx)
+            .iter()
+            .any(|(_, method, _)| *method == "threads.send")
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while d.app.0.has_deferred_draft_rpcs() {
+        d.app.0.poll_drafts(wake.clone());
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    let mut sent = rpcs(&mut rx)
+        .into_iter()
+        .filter(|(_, method, _)| *method == "threads.send");
+    let (id, _, params) = sent.next().unwrap();
+    assert!(sent.next().is_none());
+    assert_eq!(params["content"][1]["data"], data);
+    d.app.0.receive_reply(id, json!({}));
 }

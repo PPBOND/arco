@@ -1,4 +1,5 @@
 use super::*;
+use std::borrow::Cow;
 
 pub(crate) fn prepare_answer(text: &str) -> Vec<PreparedBlock> {
     markdown_impl(text, false, None).0
@@ -7,7 +8,7 @@ pub(crate) fn prepare_answer(text: &str) -> Vec<PreparedBlock> {
 pub(crate) fn prepare(kind: ItemKind) -> Vec<PreparedBlock> {
     match kind {
         ItemKind::AgentMessage { text, .. } => prepare_answer(&text),
-        ItemKind::UserMessage { content } => prepare_user(content),
+        ItemKind::UserMessage { content } => prepare_user(content.into_iter().map(Cow::Owned)),
         ItemKind::ToolCall(call) => vec![Block::Tool(call.title)],
         ItemKind::Reasoning { text, .. } => vec![Block::Thought(text)],
         ItemKind::Notice { level, text, .. } => vec![Block::Notice(level, text)],
@@ -33,59 +34,86 @@ pub(crate) fn prepare(kind: ItemKind) -> Vec<PreparedBlock> {
     }
 }
 
-fn prepare_user(mut content: Vec<ContentBlock>) -> Vec<PreparedBlock> {
+pub(crate) fn prepare_history_user(content: &[ContentBlock]) -> Vec<PreparedBlock> {
+    prepare_user(content.iter().map(Cow::Borrowed))
+}
+
+// Record the original attachment index before sorting for display. History
+// preparation runs on a worker and must never duplicate the Base64 string.
+fn prepare_user<'a>(content: impl Iterator<Item = Cow<'a, ContentBlock>>) -> Vec<PreparedBlock> {
+    let mut parts: Vec<_> = content.enumerate().collect();
     let mut context = None;
-    if let Some(ContentBlock::Text { text }) = content.first_mut()
+    if let Some((_, part)) = parts.first_mut()
+        && let ContentBlock::Text { text } = part.as_ref()
         && let Some((quotes, body)) = arco_proto::conversation::split_handoff(text)
     {
         context = Some(Block::Note(format!("Handoff · quoted history\n{quotes}")));
-        *text = body.to_owned();
-        if text.is_empty() {
-            content.remove(0);
+        if body.is_empty() {
+            parts.remove(0);
+        } else {
+            *part = Cow::Owned(ContentBlock::Text {
+                text: body.to_owned(),
+            });
         }
     }
-    content.sort_by_key(|part| match part {
+    parts.sort_by_key(|(_, part)| match part.as_ref() {
         ContentBlock::Image { .. } => 0,
         ContentBlock::File { .. } => 1,
         ContentBlock::Text { .. } => 2,
     });
     context
         .into_iter()
-        .chain(content.into_iter().map(prepare_attachment))
+        .chain(parts.into_iter().map(prepare_attachment))
         .collect()
 }
-fn prepare_attachment(part: ContentBlock) -> PreparedBlock {
-    match part {
+
+pub(super) fn payload(part: &ContentBlock) -> Option<(&str, &str)> {
+    let ContentBlock::Image {
+        mime_type,
+        data,
+        uri,
+    } = part
+    else {
+        return None;
+    };
+    let bytes = data.as_deref().or_else(|| {
+        let (header, bytes) = uri.as_deref()?.split_once(',')?;
+        (header.strip_prefix("data:")?.strip_suffix(";base64")? == mime_type.as_str())
+            .then_some(bytes)
+    })?;
+    Some((mime_type, bytes))
+}
+
+fn prepare_attachment((index, part): (usize, Cow<'_, ContentBlock>)) -> PreparedBlock {
+    if let ContentBlock::Image { uri, .. } = part.as_ref() {
+        if payload(&part).is_some() {
+            return Block::Image(match part {
+                Cow::Borrowed(_) => PreparedImage::Attachment(index),
+                Cow::Owned(ContentBlock::Image {
+                    mime_type,
+                    data: Some(data),
+                    ..
+                }) => PreparedImage::Owned(mime_type, data),
+                Cow::Owned(part) => {
+                    let (mime, bytes) = payload(&part).unwrap();
+                    PreparedImage::Owned(mime.to_owned(), bytes.to_owned())
+                }
+            });
+        }
+        return match uri {
+            Some(uri) if crate::inline_images::candidate(uri) => Block::InlineImage {
+                path: uri.clone(),
+                alt: String::new(),
+            },
+            _ => Block::Note("Image attachment unavailable".into()),
+        };
+    }
+    match part.into_owned() {
+        ContentBlock::Image { .. } => unreachable!(),
         ContentBlock::Text { text } => match crate::user_message::answers(&text) {
             Some(rows) => Block::Answered(rows),
             None => Block::User(text),
         },
-        ContentBlock::Image {
-            mime_type,
-            data,
-            uri,
-        } => {
-            let encoded = data.or_else(|| {
-                uri.as_deref().and_then(|value| {
-                    let (header, bytes) = value.split_once(',')?;
-                    (header
-                        .strip_prefix("data:")
-                        .and_then(|h| h.strip_suffix(";base64"))
-                        == Some(mime_type.as_str()))
-                    .then(|| bytes.to_owned())
-                })
-            });
-            match (encoded, uri) {
-                (Some(data), _) => Block::Image((mime_type, data)),
-                // A picture saved on disk previews as an answer's local image does:
-                // read from the conversation's folder, else named by a link.
-                (None, Some(uri)) if crate::inline_images::candidate(&uri) => Block::InlineImage {
-                    path: uri,
-                    alt: String::new(),
-                },
-                (None, _) => Block::Note("Image attachment unavailable".into()),
-            }
-        }
         ContentBlock::File { name, path } => Block::Note(
             name.filter(|name| !name.trim().is_empty())
                 .unwrap_or_else(|| {

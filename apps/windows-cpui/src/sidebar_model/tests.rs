@@ -36,6 +36,7 @@ fn prefetched_last_page_removes_the_global_paging_control() {
     ));
     app.product.catalogue.started = app.product.catalogue.clock;
     app.update_model(Update::More(vec![known], None, false));
+    assert_eq!(app.product.catalogue.history_added, Some(0));
     app.rebuild_sidebar();
     assert!(
         !app.product
@@ -44,6 +45,20 @@ fn prefetched_last_page_removes_the_global_paging_control() {
             .iter()
             .any(|r| matches!(r, Row::LoadOlder))
     );
+}
+
+#[test]
+fn global_history_counts_insertions_and_stops_on_a_repeated_cursor() {
+    use crate::backend::Update;
+    let mut app = Conversation::default();
+    app.product.catalogue.cursor = Some("same".into());
+    app.update_model(Update::More(
+        vec![thread("new", None, 1)],
+        Some("same".into()),
+        false,
+    ));
+    assert_eq!(app.product.catalogue.history_added, Some(1));
+    assert!(app.product.catalogue.cursor.is_none());
 }
 
 #[test]
@@ -99,7 +114,7 @@ fn marks_rank_input_before_failure_running_and_unread_and_collapsed_projects_car
     let (rows, _) = build(&app, now);
     assert!(rows.iter().any(|row| matches!(
         row,
-        Row::Project(path, _, false, _, Some(Mark::Error)) if path == "C:/work"
+        Row::Project(path, _, false, _, Some(Mark::Error),true) if path == "C:/work"
     )));
 }
 #[test]
@@ -283,6 +298,11 @@ fn logical_sidebar_keeps_one_root_across_a_b_a_and_rejects_stale_routes() {
     let (rows, _) = build(&app, now);
     assert!(has(&rows, "b", 2));
     assert!(!has(&rows, "a", 2));
+    assert!(
+        !rows
+            .iter()
+            .any(|row| matches!(row, Row::Remote(Scope::Project(_), ..)))
+    );
     assert_eq!(app.product.continuity.logical.root("b"), "a");
     app.product.continuity.logical.apply(binding("a", 2));
     app.product.continuity.logical.apply(binding("b", 1));
@@ -323,10 +343,13 @@ fn older_children_are_nested_and_offer_the_remaining_page() {
     });
     app.upsert(vec![parent, child]);
     app.product.sidebar.children_open.insert("parent".into());
+    app.product.connected = true;
+    app.load_page(Scope::Children("parent".into()), true);
+    assert!(build(&app, now).0.iter().any(|row| matches!(row, Row::Remote(Scope::Children(id), info, ..) if id=="parent" && info.pending)));
     app.product.catalogue.pages.insert(
         Scope::Children("parent".into()),
         crate::catalogue::Page {
-            started: true,
+            status: crate::catalogue::PageStatus::Ready,
             cursor: Some("next".into()),
             ..Default::default()
         },
@@ -393,3 +416,59 @@ fn summary_updates_reuse_all_copies_but_reorder_on_activity() {
 
 #[path = "tests/placement.rs"]
 mod placement;
+
+#[test]
+fn failed_initial_child_page_has_a_retry_and_does_not_claim_to_be_empty() {
+    let mut app = Conversation::default();
+    let now = 30 * DAY;
+    app.product.connected = true;
+    app.product.catalogue.projects = vec![project("C:/work", 1, now)];
+    let mut parent = thread("parent", Some("C:/work"), now);
+    parent.child_count = 2;
+    app.upsert(vec![parent]);
+    app.product.sidebar.children_open.insert("parent".into());
+    let scope = Scope::Children("parent".into());
+    app.load_page(scope.clone(), true);
+    app.reject_reply(app.product.next, "busy".into(), "busy".into());
+    let rows = build(&app, now).0;
+    assert!(
+        rows.iter()
+            .any(|r| matches!(r,Row::Remote(s,p,_,_) if *s==scope && p.failed && !p.pending))
+    );
+    assert!(
+        !rows
+            .iter()
+            .any(|r| matches!(r, Row::Empty(key,..) if key.starts_with("children:")))
+    );
+    app.load_page(scope.clone(), false);
+    let id = app.product.next;
+    app.receive_reply(id, json!({"threads":[],"nextCursor":null}));
+    assert!(
+        !build(&app, now)
+            .0
+            .iter()
+            .any(|r| matches!(r,Row::Remote(s,..) if *s==scope))
+    );
+}
+
+#[test]
+fn collapsing_keeps_the_selected_tail_and_hides_the_middle() {
+    let mut app = Conversation::default();
+    let now = 30 * DAY;
+    let path = "C:/work";
+    app.product.catalogue.projects = vec![project(path, 31, now)];
+    app.upsert(
+        (1..=31)
+            .map(|n| thread(&n.to_string(), Some(path), now - n))
+            .collect(),
+    );
+    app.selected = "31".into();
+    let rows = build(&app, now).0;
+    assert!(has(&rows, "31", 2) && !has(&rows, "30", 2));
+    assert!(
+        rows.iter()
+            .any(|row| matches!(row, Row::More(_, 26, true, None)))
+    );
+    app.product.sidebar.expanded.insert(path.into());
+    assert!(has(&build(&app, now).0, "30", 2));
+}

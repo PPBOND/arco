@@ -302,7 +302,7 @@ impl RowPainter<'_> {
         let padding = timeline_view::row_padding(visible, space);
         let draw = |ui: &mut Ui<'_>| {
             self.view
-                .row_content(ui, visible, position, space, self.group_toggle)
+                .row_content(ui, index, visible, position, space, self.group_toggle)
         };
         // Intermediate blocks need neither a footer column nor a second hit target.
         // Keep a percentage width so unbreakable tokens cannot widen the virtual row.

@@ -72,7 +72,7 @@ An enabled server can consume resources when its agent runs.
 
 ## Sending messages
 
-A message sent to an idle conversation appears at its end at once, marked Sending…. An agent can take seconds to echo it: Codex may first resume the thread, start its MCP servers and run hooks. The agent's copy then takes its place. The composer keeps the draft until the receipt confirms delivery, so a failed send loses nothing. A message still being saved when the connection drops is not sent, even after a reconnect; it stays in the composer. During a turn the message appears in the queue or in the turn it steers. A new conversation keeps its composer in place and shows the first message when it opens.
+A message sent to an idle conversation appears at its end at once, marked Sending…. The editor clears on submission so you can start typing the next message while the agent connects. The agent's copy replaces the pending message. If delivery fails, the original text returns above any new draft. A message still being saved when the connection drops stays unsent even after a reconnect. During a turn the message appears in the queue or in the turn it steers. A new conversation keeps its composer in place and shows the first message when it opens.
 
 ## Switching agents
 

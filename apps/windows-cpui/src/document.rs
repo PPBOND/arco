@@ -438,14 +438,21 @@ fn settle_markup<I>(blocks: &mut [Block<I>]) {
 }
 
 pub enum Picture {
+    History(history_images::HistoryImage),
     Encoded { mime: String, data: String },
     Still(Bitmap),
+    Preview(std::sync::Arc<image_worker::Preview>),
     Playing(Box<AnimatedGif>, Instant),
     Loading(image_worker::Pending, Option<Bitmap>),
     Invalid,
 }
 
-pub(crate) type PreparedBlock = Block<(String, String)>;
+#[derive(Clone)]
+pub(crate) enum PreparedImage {
+    Owned(String, String),
+    Attachment(usize),
+}
+pub(crate) type PreparedBlock = Block<PreparedImage>;
 
 /// A settled code block longer than this many lines folds...
 pub(crate) const CODE_FOLD: usize = 20;
@@ -485,19 +492,22 @@ pub(crate) use links::file_link_label;
 pub(crate) use links::label_lines;
 pub(crate) use links::lines_text;
 pub(crate) use links::local_file;
+#[path = "document/history_images.rs"]
+mod history_images;
+pub(crate) use history_images::{HistoryImage, finish_history_frame};
 #[path = "document/images.rs"]
 mod images;
 pub use images::blocks;
-pub(crate) use images::localize;
+pub(crate) use images::{localize, localize_user};
 #[path = "document/code.rs"]
 mod code;
 pub(crate) use code::fold_code;
 pub(crate) use code::toggle_code;
 #[path = "document/preparation.rs"]
 mod preparation;
-pub(crate) use preparation::prepare;
 pub(crate) use preparation::prepare_answer;
 pub(crate) use preparation::resolved_request;
+pub(crate) use preparation::{prepare, prepare_history_user};
 #[path = "document/markdown_parser.rs"]
 mod markdown_parser;
 use markdown_parser::*;

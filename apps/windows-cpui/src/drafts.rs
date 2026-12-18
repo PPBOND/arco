@@ -185,6 +185,10 @@ struct QueuedEdit {
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct Attempt {
+    /// Content positions until the writer resolves the shared images to URIs.
+    /// These handles never cross the serialization boundary.
+    #[serde(skip)]
+    image_slots: Vec<(usize, Arc<Blob>)>,
     method: String,
     params: Value,
     text: String,
@@ -268,7 +272,7 @@ enum Reply {
         revision: u64,
     },
 }
-struct Worker {
+pub(crate) struct Worker {
     tx: mpsc::Sender<Command>,
     rx: mpsc::Receiver<Reply>,
     join: Option<thread::JoinHandle<()>>,
@@ -319,7 +323,7 @@ pub(crate) struct State {
     error: String,
     deferred: BTreeMap<u64, Deferred>,
     images: HashMap<String, Vec<Arc<Blob>>>,
-    attempts: HashMap<String, Captured<Attempt>>,
+    attempts: HashMap<String, Attempt>,
     edits: HashMap<u64, Captured<QueuedEdit>>,
 }
 struct Deferred {

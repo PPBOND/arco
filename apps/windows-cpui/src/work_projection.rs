@@ -1,5 +1,6 @@
 use arco_proto::{Item, ItemKind, NoticeLevel, ToolKind, ToolStatus};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+pub(crate) mod images;
 #[path = "work_index.rs"]
 mod index;
 pub(crate) use index::Totals;
@@ -26,6 +27,7 @@ pub(crate) struct Metadata {
     folded: bool,
     hidden: bool,
     reasoning: bool,
+    image_tool: bool,
 }
 impl Measured for Metadata {
     fn measure(&self) -> Totals {
@@ -48,7 +50,8 @@ impl Metadata {
                 r.agent = true;
                 r.hidden = !*streaming && text.trim().is_empty();
                 r.settled = !*streaming && !r.hidden;
-                if *streaming || !text.trim().is_empty() {
+                // An unfinished or empty stream cannot replace a readable reply.
+                if r.settled {
                     r.stats.answer = Some(ordinal)
                 }
             }
@@ -110,6 +113,7 @@ impl Metadata {
             folded: false,
             hidden: false,
             reasoning: false,
+            image_tool: false,
         };
         (ordinal, r)
     }
@@ -120,6 +124,12 @@ impl Metadata {
         ordinal: u64,
         summary: &Option<(u64, u64)>,
     ) {
+        // Images are user-visible results. Consecutive outputs must not collapse
+        // into the same execution summary as ordinary reads.
+        if crate::inline_images::is_image_tool(call) {
+            r.image_tool = true;
+            return;
+        }
         r.base = call.child_thread_ids.is_empty();
         r.stats.work = Some(ordinal);
         r.stats.failed = (call.status == ToolStatus::Failed) as usize;
@@ -206,6 +216,7 @@ impl Visible {
 #[derive(Default)]
 pub(crate) struct Projection {
     records: Index<Metadata>,
+    pictures: images::Index,
     spans: Index<Span>,
     users: HashMap<String, Index<User>>,
     user_boundaries: BTreeSet<u64>,

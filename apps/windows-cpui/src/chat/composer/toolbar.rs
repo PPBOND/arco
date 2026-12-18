@@ -42,7 +42,8 @@ impl Conversation {
                     self.product.composer.stopping = None;
                 }
                 let stopping = running && self.stopping();
-                let show_send = !running || has_content;
+                let show_send =
+                    !running || has_content || self.product.pending_sends.contains(&frame.selected);
                 let chip = self.model_chip_text(&frame.selected);
                 let available = ui.available_width();
                 #[cfg(windows)]

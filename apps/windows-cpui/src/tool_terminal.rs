@@ -93,7 +93,7 @@ impl Terminal {
                     .line_height(LINE_HEIGHT)
                     .muted();
                 // A long command has an intrinsic minimum width larger than the
-                // card. Reserve both labels before allowing the command to wrap.
+                // card. Reserve both labels and the copy action before wrapping.
                 let status = exit.map(|code| {
                     (
                         code,
@@ -121,6 +121,7 @@ impl Terminal {
                             crate::work_header::token("errorForeground")
                         });
                 }
+                crate::painting::copy_code(ui, command, false);
             });
         ui.column().w_fill().h(1).bg(theme.border).children(|_| {});
     }
@@ -135,6 +136,8 @@ impl Terminal {
                 .ceil()
         };
         let labels = measure("$", FONT_SIZE)
+            + 8.
+            + 24. * theme.text_scale
             + 8.
             + status.as_ref().map_or(0., |(_, s)| measure(s, 11.) + 8.);
         (ui.available_width() - labels).max(1.)
@@ -253,7 +256,165 @@ fn shell_name(path: &str) -> bool {
             && (start == 0 || matches!(path.as_bytes()[start - 1], b'/' | b'\\'))
     })
 }
+/// The item timestamp is the start of a recorded tool. Never infer a
+/// duration from the next row: commands can overlap.
+pub(crate) fn duration(call: &ToolCall, start: Option<i64>) -> Option<String> {
+    if !matches!(
+        call.status,
+        arco_proto::ToolStatus::Completed
+            | arco_proto::ToolStatus::Failed
+            | arco_proto::ToolStatus::Cancelled
+    ) {
+        return None;
+    }
+    let meta = call.input.as_ref()?;
+    let ms = meta
+        .get("durationMs")
+        .and_then(|v| v.as_u64())
+        .or_else(|| {
+            let start = start.filter(|s| *s > 0)?;
+            let end = meta.get("completedAtMs")?.as_i64()?;
+            u64::try_from(end.checked_sub(start)?).ok()
+        })?;
+    match ms {
+        0 => None,
+        1..1000 => Some(format!("{ms}ms")),
+        1000..60000 => Some(format!("{:.1}s", ms as f64 / 1000.)),
+        _ => Some(crate::history_actions::format_duration(ms)),
+    }
+}
+
+/// A bounded, display-only summary. Never put arbitrary arguments, paths,
+/// environment assignments or a script body into the collapsed row.
+fn command_caption(command: &str) -> String {
+    let head = &command[..command.floor_char_boundary(1024)];
+    let mut text = unwrap_shell(head).trim_start();
+    if let Some(rest) = text.strip_prefix("$ErrorActionPreference")
+        && let Some((_, next)) = rest.split_once([';', '\n'])
+    {
+        text = next.trim_start();
+    }
+    if text.starts_with('$') || text.starts_with("@'") {
+        return "PowerShell".into();
+    }
+    let mut words = text.split_ascii_whitespace();
+    let Some(first) = words.next() else {
+        return String::new();
+    };
+    if first.contains(['=', '?', '@', '|', '&', ';']) || first.contains("://") {
+        return String::new();
+    }
+    let first = first.rsplit(['/', '\\']).next().unwrap_or(first);
+    let first = first.strip_suffix(".exe").unwrap_or(first);
+    let valid = |s: &str| {
+        s.len() <= 40
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    };
+    if !valid(first) || first.is_empty() || first.starts_with(['-', '.']) {
+        return String::new();
+    }
+    let mut label = first.to_owned();
+    let next = words.next().unwrap_or("");
+    const PROGRAMS: &[&str] = &[
+        "git", "cargo", "npm", "pnpm", "yarn", "go", "rustup", "docker", "uv", "dotnet", "bun",
+        "gh", "make", "pip", "pip3",
+    ];
+    const OPERATIONS: &[&str] = &[
+        "status",
+        "diff",
+        "show",
+        "branch",
+        "log",
+        "add",
+        "commit",
+        "push",
+        "pull",
+        "fetch",
+        "switch",
+        "clone",
+        "rev-parse",
+        "ls-files",
+        "worktree",
+        "build",
+        "run",
+        "test",
+        "check",
+        "fmt",
+        "clippy",
+        "lint",
+        "install",
+        "list",
+        "version",
+        "restore",
+        "clean",
+        "update",
+        "typecheck",
+        "pr",
+        "issue",
+        "exec",
+        "start",
+        "dev",
+    ];
+    const FILE_TOOLS: &[&str] = &[
+        "Get-Content",
+        "Get-Item",
+        "Get-ChildItem",
+        "Test-Path",
+        "cat",
+        "head",
+        "tail",
+        "ls",
+        "type",
+    ];
+    if PROGRAMS.contains(&first) && OPERATIONS.contains(&next)
+        || matches!(next, "--version" | "--help" | "--files")
+        || first == "rg" && matches!(next, "-n" | "-l" | "-i")
+    {
+        label.push(' ');
+        label.push_str(next);
+    } else if FILE_TOOLS.contains(&first) {
+        let path = if matches!(next, "-Path" | "-LiteralPath") {
+            words.next().unwrap_or("")
+        } else {
+            next
+        };
+        let name = path
+            .trim_matches(['\'', '"'])
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or("");
+        if valid(name)
+            && !name.starts_with(['.', '-'])
+            && name.rsplit_once('.').is_some_and(|(_, ext)| {
+                const EXTENSIONS: &[&str] = &[
+                    "rs", "md", "toml", "tsx", "ts", "js", "cpp", "h", "go", "py", "css", "html",
+                    "java", "kt", "swift", "lock",
+                ];
+                EXTENSIONS.contains(&ext)
+            })
+        {
+            label.push(' ');
+            label.push_str(name);
+        }
+    }
+    label
+}
+
 pub(crate) fn caption(call: &ToolCall) -> String {
+    if call.kind == ToolKind::Execute {
+        let command = call
+            .content
+            .iter()
+            .find_map(|part| match part {
+                ToolContent::Terminal {
+                    command: Some(cmd), ..
+                } if !cmd.is_empty() => Some(cmd.as_str()),
+                _ => None,
+            })
+            .or_else(|| call.input.as_ref()?.get("command")?.as_str());
+        return command.map(command_caption).unwrap_or_default();
+    }
     if call.kind == ToolKind::Edit && !call.title.contains(['.', '/', '\\']) {
         let mut names = Vec::new();
         let mut count = 0;
@@ -284,6 +445,28 @@ pub(crate) fn caption(call: &ToolCall) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn collapsed_commands_do_not_print_shell_arguments_or_paths() {
+        for (cmd, short) in [
+            (
+                "pwsh -NoProfile -Command \"Get-Content C:/private/folder/main.rs | Select-Object -First 10\"",
+                "Get-Content main.rs",
+            ),
+            ("git diff --password=private", "git diff"),
+            ("bash -lc 'cargo check --locked'", "cargo check"),
+            ("echo private", "echo"),
+            ("cat ~/.ssh/id_rsa", "cat"),
+            ("Get-Content .env", "Get-Content"),
+            (
+                "$ErrorActionPreference = 'Stop'; Get-ChildItem $installRoot",
+                "Get-ChildItem",
+            ),
+            ("$body = 'private'", "PowerShell"),
+        ] {
+            assert_eq!(command_caption(cmd), short);
+        }
+    }
+
     #[test]
     fn shell_wrappers_keep_original_arguments_and_only_strip_one_layer() {
         for (input, expected) in [
@@ -392,6 +575,24 @@ mod tests {
                 )
             });
         }
+    }
+    #[cfg(windows)]
+    #[test]
+    fn expanded_command_copies_only_the_command() {
+        use cpui::accesskit::Role;
+        let mut d = crate::test_driver::Driver::with_size(
+            Page {
+                terminal: Terminal::new(Some("git status --short"), "result"),
+                output: "result".into(),
+                running: false,
+            },
+            380.,
+            220.,
+        );
+        d.frame();
+        let target = d.node(Role::Button, assets::t("common.copy"));
+        let frame = d.click_at(crate::test_driver::center(&target));
+        assert_eq!(frame.clipboard.as_deref(), Some("git status --short"));
     }
     #[cfg(windows)]
     #[test]

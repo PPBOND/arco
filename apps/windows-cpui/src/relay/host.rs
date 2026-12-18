@@ -578,10 +578,29 @@ impl Panel {
             .filter(|_| until > now() && online);
         let has_offer = !self.offer.is_null();
         ui.row().w_fill().gap(12).items_center().children(|ui| {
-            ui.text(assets::t("settings.devices"))
-                .text_size(13.)
-                .font_semibold()
-                .w_fill();
+            ui.row().w_fill().items_center().gap(8).children(|ui| {
+                ui.text(assets::t("settings.devices"))
+                    .text_size(14.)
+                    .font_semibold()
+                    .truncate();
+                if let Some(devices) = status["devices"]
+                    .as_array()
+                    .filter(|items| !items.is_empty())
+                {
+                    let tint = ui.theme().muted_foreground;
+                    ui.row()
+                        .rounded(8)
+                        .px(6)
+                        .bg(tint.alpha(0.10))
+                        .children(|ui| {
+                            ui.text(devices.len())
+                                .text_size(11.)
+                                .line_height(17)
+                                .muted()
+                                .tabular_nums(true);
+                        });
+                }
+            });
             if claim.is_none()
                 && ui
                     .button(if creating {

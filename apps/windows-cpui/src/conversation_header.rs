@@ -60,7 +60,7 @@ impl Conversation {
         Some(since)
     }
 
-    fn opening_preview(&self) -> Option<&str> {
+    pub(super) fn opening_preview(&self) -> Option<&str> {
         let thread = self
             .product
             .thread
@@ -74,7 +74,7 @@ impl Conversation {
     }
 
     fn opening_indicator(&mut self, ui: &mut Ui<'_>, inset: f32) {
-        if self.restoring_thread {
+        if self.restoring_thread || (self.launch_began.is_some() && self.generation == 1) {
             self.launch_progress(ui, true);
         } else {
             ui.column()

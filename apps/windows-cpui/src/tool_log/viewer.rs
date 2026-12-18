@@ -11,6 +11,9 @@ impl Tool {
         if let Some(clock) = &self.clock {
             budget.string(clock)?;
         }
+        if let Some(elapsed) = &self.duration {
+            budget.string(elapsed)?;
+        }
         if let Some(caption) = self.caption.get() {
             budget.string(caption)?;
         }
@@ -22,6 +25,7 @@ impl Tool {
             call,
             revision: 0,
             clock: None,
+            duration: None,
             view: None,
             summary: std::cell::OnceCell::new(),
             caption: std::cell::OnceCell::new(),

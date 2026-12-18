@@ -1,3 +1,5 @@
+#[path = "devices.rs"]
+mod devices;
 use super::*;
 
 fn direct_pairing(pairing: &Value, status: &Value) -> Value {
@@ -338,57 +340,6 @@ impl Conversation {
             #[cfg(not(windows))]
             sub_title(ui, assets::t("settings.devices"), false);
         }
-        let devices = self.product.host.remote["devices"]
-            .as_array()
-            .map_or(&[][..], Vec::as_slice);
-        let mut revoke = None;
-        #[cfg(windows)]
-        if devices.is_empty() && self.pairing_visible() {
-            return;
-        }
-        group(ui, |ui| {
-            if devices.is_empty() {
-                row_with(
-                    ui,
-                    |ui| {
-                        ui.text(assets::t("settings.noDevices"))
-                            .muted()
-                            .line_height(20)
-                            .w_fill();
-                    },
-                    None,
-                    |_| {},
-                );
-            }
-            for (index, device) in devices.iter().enumerate() {
-                if index > 0 {
-                    row_divider(ui);
-                }
-                let name = device["name"].as_str().unwrap_or("");
-                ui.key(device["id"].as_str().unwrap_or(""), |ui| {
-                    row_layout(
-                        ui,
-                        false,
-                        Some("monitor"),
-                        |ui| {
-                            ui.text(name).font_medium().line_height(20).w_fill();
-                        },
-                        None,
-                        |ui| {
-                            if danger_outline(ui, assets::t("settings.revoke")) {
-                                revoke = Some((device["id"].clone(), name.to_owned()));
-                            }
-                        },
-                    );
-                });
-            }
-        });
-        if let Some((id, name)) = revoke {
-            self.product.dialogs.confirm = Some((
-                "remote.revokeDevice",
-                json!({"deviceId":id}),
-                format!("{} · {name}", assets::t("settings.revoke")),
-            ));
-        }
+        self.paired_devices(ui);
     }
 }

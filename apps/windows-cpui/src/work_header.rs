@@ -5,6 +5,7 @@ pub(crate) fn token(role: &str) -> Color {
     let palette = assets::current_palette();
     assets::color(palette.get(role).unwrap_or(&palette["mutedForeground"]))
 }
+pub(crate) const TOOL_HEIGHT: f32 = 32.;
 pub(crate) struct Header<'a> {
     pub hint: Option<&'a str>,
     pub name: &'a str,
@@ -20,7 +21,6 @@ pub(crate) struct Header<'a> {
 enum Style {
     Plain,
     Tool,
-    Command,
 }
 
 impl Header<'_> {
@@ -35,16 +35,10 @@ impl Header<'_> {
     pub fn tool(
         self,
         ui: &mut Ui<'_>,
-        command: bool,
         label: impl FnOnce(&mut Ui<'_>),
         trailing: impl FnOnce(&mut Ui<'_>),
     ) -> Response {
-        self.render(
-            ui,
-            label,
-            trailing,
-            if command { Style::Command } else { Style::Tool },
-        )
+        self.render(ui, label, trailing, Style::Tool)
     }
     /// Keep the toggle beside its title, even on a wide timeline. The entire
     /// row remains a single keyboard and pointer target.
@@ -89,13 +83,9 @@ impl Header<'_> {
                     detail(ui);
                 });
         });
-        if response.hovered() || response.focused() {
-            let hint = self.hint.unwrap_or(self.name);
-            if let Some(clock) = self.clock {
-                ui.tooltip(&response, format!("{hint} · {clock}"));
-            } else if !hint.is_empty() && hint != self.shown {
-                ui.tooltip(&response, hint);
-            }
+        // Activity details are available on expansion, never on hover.
+        if let Some(hint) = self.hint {
+            ui.aria_description(&response, hint);
         }
         response
     }
@@ -106,7 +96,7 @@ impl Header<'_> {
         trailing: impl FnOnce(&mut Ui<'_>),
         style: Style,
     ) -> Response {
-        let tool = matches!(style, Style::Tool | Style::Command);
+        let tool = style == Style::Tool;
         let theme = ui.theme();
         let scale = theme.text_scale;
         let wide = ui.window_size().0 >= 640.;
@@ -114,27 +104,25 @@ impl Header<'_> {
         let response = ui.disclosure_row(self.name, self.expanded, |ui, response| {
             ui.row()
                 .w_fill()
-                .min_h(if tool { 38. } else { 24. } * scale)
+                .min_h(if tool { TOOL_HEIGHT } else { 24. } * scale)
                 .when(tool, |row| {
-                    let emphasis = if response.hovered() || response.focused() {
-                        0.085
-                    } else if self.expanded == Some(true) {
-                        0.065
-                    } else {
-                        0.035
-                    };
-                    row.px(9)
-                        .py(6)
-                        .rounded(9)
-                        .bg(theme.background.mix(theme.foreground, emphasis))
+                    let hot = response.hovered() || response.focused();
+                    row.px(6)
+                        .py(3)
+                        .rounded(7)
+                        .when(hot || self.expanded == Some(true), |row| {
+                            row.bg(theme
+                                .background
+                                .mix(theme.foreground, if hot { 0.055 } else { 0.034 }))
+                        })
                 })
-                .gap(if tool { 8 } else { 6 })
+                .gap(if tool { 7 } else { 6 })
                 .items_center()
                 .children(|ui| {
-                    self.header_icon(ui, scale);
+                    self.header_icon(ui, scale, tool);
                     ui.column().w_fill().children(|ui| {
                         label(ui);
-                        if style == Style::Command {
+                        if tool {
                             return;
                         }
                         // A hit-testable column would capture presses intended for the disclosure.
@@ -142,7 +130,9 @@ impl Header<'_> {
                         label_width = Some(strip.paint(|_| {}).rect().w);
                     });
                     trailing(ui);
-                    self.show_clock(ui, wide, response.hovered() || response.focused());
+                    if !tool {
+                        self.show_clock(ui, wide, response.hovered() || response.focused());
+                    }
                     self.disclosure(ui, scale);
                 });
         });
@@ -172,15 +162,22 @@ impl Header<'_> {
         }
     }
 
-    fn header_icon(&self, ui: &mut Ui<'_>, scale: f32) {
+    fn header_icon(&self, ui: &mut Ui<'_>, scale: f32, tool: bool) {
+        let edge = if tool { 20. } else { 24. } * scale;
+        let theme = ui.theme();
         ui.column()
-            .size(24. * scale, 24. * scale)
+            .size(edge, edge)
+            .when(tool, |tile| {
+                tile.rounded(6. * scale)
+                    .border(1, theme.border)
+                    .bg(theme.background)
+            })
             .center()
             .children(|ui| {
                 if self.spinning {
-                    pulse(ui, 16. * scale);
+                    running_ring(ui, 14. * scale);
                 } else {
-                    let px = 16. * scale;
+                    let px = if tool { 13. } else { 16. } * scale;
                     let icon = assets::icon_color_at(ui, self.icon, false, self.icon_color, px);
                     ui.image(&icon).size(px, px);
                 }
@@ -213,7 +210,7 @@ impl Header<'_> {
         };
         // Command titles can contain entire scripts. Keep them accessible without
         // reintroducing the preview as a tooltip or measuring the script on hover.
-        if style == Style::Command {
+        if style != Style::Plain {
             ui.aria_description(&response, tip);
             return response;
         }
@@ -231,25 +228,36 @@ impl Header<'_> {
     }
 }
 
-/// The mark has eight discrete states. Wake only on a change, never at
-/// monitor refresh rate, and only while a running row is actually visible.
-pub(crate) fn pulse(ui: &mut Ui<'_>, size: f32) {
-    const STEP: u64 = 125;
-    const HEIGHT: [f32; 8] = [5., 8., 12., 14., 12., 8., 5., 4.];
+/// The conversation, tool rows, projects and sessions share a phase.
+/// Schedule the next step only while a running indicator is being painted.
+pub(crate) fn running_ring(ui: &mut Ui<'_>, size: f32) {
+    const STEP: u64 = 100;
+    const POINTS: usize = 24;
+    static UNIT: std::sync::OnceLock<[(f32, f32); POINTS]> = std::sync::OnceLock::new();
+    let unit = UNIT.get_or_init(|| {
+        std::array::from_fn(|n| {
+            let a = std::f32::consts::TAU * n as f32 / POINTS as f32;
+            let (sin, cos) = a.sin_cos();
+            (sin, -cos)
+        })
+    });
     let ms = ui.elapsed().as_millis() as u64;
-    let phase = (ms / STEP) as usize;
-    let scale = size / 16.;
+    let phase = ((ms / STEP) % (POINTS as u64 / 2)) as usize * 2;
+    let center = size * 0.5;
+    let width = (size * 0.125).max(1.5);
+    let radius = center - width * 0.5 - 0.7;
     let ink = activity_color(ui);
+    let point = |i: usize| {
+        let (x, y) = unit[i % POINTS];
+        (center + x * radius, center + y * radius)
+    };
     ui.canvas(size, size).pointer_events_none().paint(|p| {
-        for i in 0..4 {
-            let h = HEIGHT[(phase + 8 - i) % 8];
-            let bar = cpui::Rect::new(
-                (1. + i as f32 * 4.) * scale,
-                (8. - h * 0.5) * scale,
-                2.3 * scale,
-                h * scale,
-            );
-            p.rounded(bar, 1.15 * scale, ink.alpha(0.52 + h * 0.034));
+        p.circle((center, center), radius, width, ink.alpha(0.21));
+        let mut from = point(phase);
+        for i in 1..=9 {
+            let to = point(phase + i);
+            p.line(from, to, width, ink);
+            from = to;
         }
     });
     ui.request_repaint_after(std::time::Duration::from_millis(STEP - ms % STEP));

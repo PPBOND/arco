@@ -60,6 +60,12 @@ fn first_send_shows_progress_and_rejection_keeps_a_single_retryable_draft() {
     settle(&mut d);
     let busy = d.node(Role::Button, &format!("{send}…"));
     assert_eq!(busy.bounds().unwrap(), before);
+    assert!(
+        d.node(Role::MultilineTextInput, t("native.messageLabel"))
+            .value()
+            .unwrap_or_default()
+            .is_empty()
+    );
     assert!(!d.app.0.composer_enabled());
     d.app.0.send_draft();
     let sent: Vec<_> = rpcs(&mut commands)

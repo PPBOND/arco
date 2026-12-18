@@ -30,7 +30,7 @@ struct Answer {
 #[derive(Default)]
 pub(crate) struct Index {
     first: Option<(u64, Option<String>)>,
-    users: BTreeMap<u64, Item>,
+    users: BTreeMap<u64, std::sync::Arc<Item>>,
     turns: HashMap<String, BTreeSet<u64>>,
     openers: BTreeSet<u64>,
     unsettled: BTreeSet<u64>,
@@ -76,11 +76,16 @@ impl Index {
                 budget.string(text)?;
             }
         }
-        for items in [&self.users, &self.ends] {
-            budget.add(items.len().checked_mul(size_of::<Item>() + 64)?)?;
-            for item in items.values() {
-                crate::timeline::cache::item(&mut budget, item)?;
-            }
+        for count in [self.users.len(), self.ends.len()] {
+            budget.add(count.checked_mul(size_of::<Item>() + 64)?)?;
+        }
+        for item in self
+            .users
+            .values()
+            .map(AsRef::as_ref)
+            .chain(self.ends.values())
+        {
+            crate::timeline::cache::item(&mut budget, item)?;
         }
         budget.add(
             self.turns
@@ -109,45 +114,52 @@ impl Index {
     }
     #[cfg(test)]
     pub fn set(&mut self, item: &Item) {
-        self.set_prepared(item, &[]);
+        if matches!(item.kind, ItemKind::UserMessage { .. }) {
+            self.set_user(std::sync::Arc::new(item.clone()));
+        } else {
+            self.set_prepared(item, &[]);
+        }
     }
 
     /// User messages newer than `after`, oldest first, with their original content.
     pub(crate) fn users_after(&self, after: Option<u64>) -> impl Iterator<Item = &Item> + '_ {
         let start = after.map_or(0, |after| after.saturating_add(1));
-        self.users.range(start..).map(|(_, item)| item)
+        self.users.range(start..).map(|(_, item)| item.as_ref())
+    }
+
+    pub(crate) fn set_user(&mut self, item: std::sync::Arc<Item>) {
+        self.update_work(&item);
+        self.openers.remove(&item.ordinal);
+        if let Some(old) = self
+            .users
+            .insert(item.ordinal, std::sync::Arc::clone(&item))
+            .and_then(|old| old.turn_id.clone())
+            && let Some(users) = self.turns.get_mut(&old)
+        {
+            if let Some(first) = users.first() {
+                self.openers.remove(first);
+            }
+            users.remove(&item.ordinal);
+            if let Some(first) = users.first() {
+                self.openers.insert(*first);
+            }
+        }
+        if let Some(turn) = &item.turn_id {
+            let users = self.turns.entry(turn.clone()).or_default();
+            if let Some(first) = users.first() {
+                self.openers.remove(first);
+            }
+            users.insert(item.ordinal);
+            self.openers.insert(*users.first().unwrap());
+        } else {
+            self.openers.insert(item.ordinal);
+        }
     }
 
     pub(crate) fn set_prepared(&mut self, item: &Item, blocks: &[crate::document::PreparedBlock]) {
         self.update_work(item);
         match &item.kind {
-            ItemKind::UserMessage { .. } => {
-                self.openers.remove(&item.ordinal);
-                if let Some(old) = self
-                    .users
-                    .insert(item.ordinal, item.clone())
-                    .and_then(|old| old.turn_id)
-                    && let Some(users) = self.turns.get_mut(&old)
-                {
-                    if let Some(first) = users.first() {
-                        self.openers.remove(first);
-                    }
-                    users.remove(&item.ordinal);
-                    if let Some(first) = users.first() {
-                        self.openers.insert(*first);
-                    }
-                }
-                if let Some(turn) = &item.turn_id {
-                    let users = self.turns.entry(turn.clone()).or_default();
-                    if let Some(first) = users.first() {
-                        self.openers.remove(first);
-                    }
-                    users.insert(item.ordinal);
-                    self.openers.insert(*users.first().unwrap());
-                } else {
-                    self.openers.insert(item.ordinal);
-                }
-            }
+            ItemKind::UserMessage { .. } => unreachable!("user items are shared with image rows"),
             ItemKind::AgentMessage { text, streaming } => {
                 self.prepare_answer(streaming, text, item, blocks);
             }

@@ -86,7 +86,14 @@ fn frame_mark(bit: u8, frame: &str) {
 impl Conversation {
     /// Marks the first frames built with the app ready, sidebar rows and agents.
     pub(crate) fn trace_startup_frame(&self) {
-        if !enabled() || SEEN.load(Ordering::Relaxed) == 7 {
+        if !enabled() {
+            return;
+        }
+        static CONTENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if self.timeline.oldest.is_some() && !CONTENT.swap(true, Ordering::Relaxed) {
+            process_mark("first-conversation-frame");
+        }
+        if SEEN.load(Ordering::Relaxed) == 7 {
             return;
         }
         if self.product.ready {

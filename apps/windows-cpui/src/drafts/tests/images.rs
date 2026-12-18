@@ -169,3 +169,41 @@ fn version_one_records_with_inline_images_still_restore() {
     let saved = snapshot(&mut app, &commands, "chat");
     assert!(Arc::ptr_eq(&saved.images[0], &original));
 }
+
+#[test]
+fn image_receipt_shares_the_draft_and_is_hashed_only_by_the_writer() {
+    let fixture = Fixture::new();
+    let mut app = Conversation::default();
+    let commands = recording_writer(&mut app);
+    let raw = "ABCD".repeat(512 * 1024);
+    let mut params = attempt("chat", "same").params;
+    params["content"] = serde_json::json!([{"type":"text","text":"typed"},png(&raw)]);
+    app.product
+        .composer
+        .attachments
+        .insert("chat".into(), vec![png(&raw)]);
+    app.product
+        .recovery
+        .insert("chat".into(), ("threads.send", params));
+    let saved = snapshot(&mut app, &commands, "chat");
+    assert!(Arc::ptr_eq(&saved.transaction_images[0], &saved.images[0]));
+    assert!(saved.images[0].hash.get().is_none());
+    assert!(
+        saved.attempt.as_ref().unwrap().params["content"][0]
+            .get("data")
+            .is_none()
+    );
+    save(&fixture.0, "chat", &saved, 1).unwrap();
+    let restored = load(&fixture.0).unwrap().drafts.remove("chat").unwrap();
+    assert_eq!(restored.attempt.unwrap().params["content"][0]["data"], raw);
+    // A later draft can differ from the unconfirmed receipt at the same index.
+    app.product
+        .composer
+        .attachments
+        .insert("chat".into(), vec![png("AAAA")]);
+    let newer = snapshot(&mut app, &commands, "chat");
+    save(&fixture.0, "chat", &newer, 2).unwrap();
+    let restored = load(&fixture.0).unwrap().drafts.remove("chat").unwrap();
+    assert_eq!(restored.attachments, [png("AAAA")]);
+    assert_eq!(restored.attempt.unwrap().params["content"][0]["data"], raw);
+}

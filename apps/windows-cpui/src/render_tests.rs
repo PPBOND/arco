@@ -114,3 +114,104 @@ mod preferences;
 mod usage;
 #[path = "render_tests/workspace.rs"]
 mod workspace;
+
+#[test]
+fn device_zoom_defaults_to_110_percent_and_preserves_explicit_choices() {
+    let mut view = fixture();
+    let mut ctx = Context::new(Theme::light());
+    let mut target =
+        Offscreen::with_fonts(1440., 860., 1., &assets::fonts(&view.0.product.prefs)).unwrap();
+    for (setting, expected) in [
+        (None, 1.10),
+        (Some(1.0), 1.0),
+        (Some(1.25), 1.25),
+        (None, 1.10),
+    ] {
+        if let Some(zoom) = setting {
+            view.0.product.prefs["uiZoom"] = json!(zoom);
+        } else {
+            view.0
+                .product
+                .prefs
+                .as_object_mut()
+                .unwrap()
+                .remove("uiZoom");
+        }
+        for _ in 0..4 {
+            ctx.frame(&mut target, &mut view);
+        }
+        assert_eq!(assets::ui_zoom(&view.0.product.prefs), expected);
+        assert_eq!(ctx.zoom(), expected as f32);
+        assert_eq!(view.0.product.prefs["uiZoom"].as_f64(), setting);
+        assert_eq!(view.0.column_target(), 728.);
+    }
+}
+
+#[test]
+fn conversation_columns_render_neutral_navigation_and_aligned_content() {
+    for (preset, dark) in [("standard", false), ("wide", false), ("wide", true)] {
+        let mut view = fixture();
+        let app = &mut view.0;
+        if preset == "wide" {
+            app.product.prefs["chatWidth"] = json!(preset);
+        }
+        app.product.prefs["theme"] = json!(if dark { "dark" } else { "light" });
+        app.product.prefs["sidebarWidth"] = json!(276);
+        app.product.prefs["projectExpanded"] = json!({"C:/fixture/workspace":true});
+        app.product.catalogue.projects=serde_json::from_value(json!([{"path":"C:/fixture/workspace","name":"workspace","exists":true,"pinned":false,"hidden":false,"added":true,"threadCount":4,"rootThreadCount":4,"lastActivityAt":1,"lastRootActivityAt":1}])).unwrap();
+        let mut threads = Vec::new();
+        for (i, title) in [
+            "检查桌面端的会话显示效果",
+            "整理命令记录与缩略图",
+            "核对这周的更新",
+            "调整字号与间距",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let mut t = app.product.thread.clone().unwrap();
+            if i > 0 {
+                t.id = format!("codex:demo-{i}");
+            }
+            t.status = if i == 1 {
+                arco_proto::ThreadStatus::Running
+            } else {
+                arco_proto::ThreadStatus::Idle
+            };
+            t.title = title.to_string();
+            t.updated_at = 100 - i as i64;
+            t.child_count = 0;
+            threads.push(t);
+        }
+        app.upsert(threads);
+        app.timeline = Default::default();
+        app.timeline.set(Item {
+            id: "ask".into(),
+            ordinal: 1,
+            ts: None,
+            turn_id: None,
+            kind: ItemKind::UserMessage {
+                content: vec![ContentBlock::Text {
+                    text: "这两种宽度怎么选？".into(),
+                }],
+            },
+        });
+        app.timeline.set(Item{id:"answer".into(),ordinal:2,ts:None,turn_id:None,kind:ItemKind::AgentMessage{streaming:false,text:"## 会话显示\n\n标准宽度适合连续阅读，宽版可以给代码和表格留出更多空间。正文和输入框使用同一列宽。窗口变窄时，内容会自动收进可用区域，重新放大后恢复原来的宽度。\n\n| 设置 | 适合的内容 | 默认字号下的宽度 |\n|---|---|---|\n| 标准 | 长段落、讨论记录 | 728 px |\n| 宽版 | 表格、代码和日志 | 1088 px |\n\n### 操作方式\n\n- 在会话两侧拖动，可以精确调整阅读区域。\n- 双击把手，恢复当前档位。\n\n```rust\nlet width = column.min(available);\n```".into()}});
+        let mut target =
+            Offscreen::with_fonts(1720., 900., 1., &assets::fonts(&app.product.prefs)).unwrap();
+        let mut ctx = Context::new(assets::theme(&app.product.prefs, dark));
+        for _ in 0..6 {
+            ctx.frame(&mut target, &mut view);
+        }
+        assert_eq!(ctx.zoom(), 1.1);
+        let expected = if preset == "wide" { 1197. } else { 801. };
+        assert!((view.0.column_target() * ctx.zoom() - expected).abs() < 0.5);
+        let snap = target.snapshot();
+        let pixel = snap.pixels[4 * snap.width as usize + 5];
+        assert_eq!(pixel & 255, (pixel >> 16) & 255);
+        save(
+            &target,
+            &format!("layout-{preset}-{}", if dark { "dark" } else { "light" }),
+        );
+    }
+}

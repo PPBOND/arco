@@ -211,13 +211,16 @@ impl View<'_> {
             .pl(inset + 20.)
             .pr(inset + 24.)
             .pt(row_padding(visible, space))
-            .children_with_response(|ui| self.row_content(ui, visible, position, space, toggle));
+            .children_with_response(|ui| {
+                self.row_content(ui, index, visible, position, space, toggle)
+            });
         (result, response, position)
     }
 
     pub(super) fn row_content(
         &mut self,
         ui: &mut Ui<'_>,
+        index: usize,
         visible: work_projection::Visible,
         position: usize,
         space: f32,
@@ -246,7 +249,30 @@ impl View<'_> {
                 if self.special_row(ui, message) {
                     return None;
                 }
-                Self::with_indent(ui, indented, space, |ui| self.draw_item(ui, message))
+                if matches!(message.row.block, Block::Tool(_)) {
+                    let (at, status) = self.tools.at(message.row.ordinal)?;
+                    let marker = indented.then(|| {
+                        let linked = |n| {
+                            matches!(
+                                self.projection.at(n),
+                                Some(work_projection::Visible::Item { indented: true, .. })
+                            )
+                        };
+                        (status, index > 0 && linked(index - 1), linked(index + 1))
+                    });
+                    return Self::with_indent(
+                        ui,
+                        indented,
+                        if indented { 0. } else { space },
+                        marker,
+                        |ui| {
+                            self.tools
+                                .show(ui, at, self.projection, self.images)
+                                .map(PaintAction::Picture)
+                        },
+                    );
+                }
+                Self::with_indent(ui, indented, space, None, |ui| self.draw_item(ui, message))
             }
         }
     }
@@ -255,26 +281,21 @@ impl View<'_> {
         ui: &mut Ui<'_>,
         indented: bool,
         space: f32,
+        marker: Option<(arco_proto::ToolStatus, bool, bool)>,
         mut draw: impl FnMut(&mut Ui<'_>) -> Option<PaintAction>,
     ) -> Option<PaintAction> {
         let mut action = None;
         if indented {
-            let room = (ui.available_width() - 12. - 8. - 1.).max(1.);
-            ui.row()
-                .w_fill()
-                .pl(12)
-                .gap(8)
-                .items_stretch()
-                .children(|ui| {
-                    let color = ui.theme().border.alpha(0.7);
-                    ui.column().w(1).bg(color).children(|_| {});
-                    ui.column()
-                        .w_fill()
-                        .max_w(room)
-                        .gap(0)
-                        .pt(space)
-                        .children(|ui| action = draw(ui));
-                });
+            let room = (ui.available_width() - 21.).max(1.);
+            ui.row().w_fill().gap(5).items_stretch().children(|ui| {
+                step_marker(ui, marker);
+                ui.column()
+                    .w_fill()
+                    .max_w(room)
+                    .gap(0)
+                    .pt(space)
+                    .children(|ui| action = draw(ui));
+            });
         } else {
             action = draw(ui);
         }
@@ -338,11 +359,18 @@ impl View<'_> {
             }
             return None;
         }
-        if matches!(row.block, Block::Tool(_)) {
-            return self
-                .tools
-                .show(ui, row.ordinal, self.projection)
-                .map(PaintAction::Picture);
+        // Generated image data belongs on the assistant side. User image
+        // attachments keep their existing right-aligned bubble.
+        if let Block::Image(picture) = &row.block
+            && !self.projection.is_user(row.ordinal)
+        {
+            let clicked = crate::draw_picture(ui, picture, false, 320., None);
+            self.images.observe(
+                (row.ordinal, row.part),
+                work_projection::images::Kind::Generated,
+                picture,
+            );
+            return clicked.then(|| PaintAction::Picture(picture.clone()));
         }
         if matches!(row.block, Block::Thought(_)) {
             self.thought_rows
@@ -361,7 +389,12 @@ impl View<'_> {
                     )
                 })
         } else {
-            self.draw_message(ui, message)
+            let action = self.draw_message(ui, message);
+            if let Block::InlineImage { path, .. } = row.block.content() {
+                self.images
+                    .observe_reply((row.ordinal, row.part), self.cwd, path);
+            }
+            action
         }
     }
     fn draw_message(&mut self, ui: &mut Ui<'_>, message: MessageRow<'_>) -> Option<PaintAction> {
@@ -556,6 +589,64 @@ impl View<'_> {
             _ => 16.,
         }
     }
+}
+
+// The rail occupies a fixed gutter, including beside expanded output.
+// Absolute segments stretch to the actual row height without measuring text.
+fn step_marker(ui: &mut Ui<'_>, marker: Option<(arco_proto::ToolStatus, bool, bool)>) {
+    use arco_proto::ToolStatus;
+    let theme = ui.theme();
+    let line = theme.accent.mix(theme.background, 0.71);
+    ui.column().w(16).children(|ui| {
+        let Some((status, above, below)) = marker else {
+            ui.column()
+                .absolute()
+                .left(7.5)
+                .inset_y(0)
+                .w(1)
+                .bg(line)
+                .children(|_| {});
+            return;
+        };
+        let center = crate::work_header::TOOL_HEIGHT * theme.text_scale * 0.5;
+        let ink = match status {
+            ToolStatus::Failed => crate::work_header::token("errorForeground"),
+            ToolStatus::Pending => crate::work_header::token("warningForeground"),
+            ToolStatus::Cancelled => theme.muted_foreground,
+            ToolStatus::InProgress => crate::work_header::activity_color(ui),
+            ToolStatus::Completed => {
+                crate::work_header::activity_color(ui).mix(theme.background, 0.42)
+            }
+        };
+        if above {
+            ui.column()
+                .absolute()
+                .left(7.5)
+                .top(0)
+                .w(1)
+                .h(center - 5.)
+                .bg(line)
+                .children(|_| {});
+        }
+        ui.column()
+            .absolute()
+            .left(4.5)
+            .top(center - 3.5)
+            .size(7, 7)
+            .rounded(3.5)
+            .bg(ink)
+            .children(|_| {});
+        if below {
+            ui.column()
+                .absolute()
+                .left(7.5)
+                .top(center + 5.)
+                .bottom(0)
+                .w(1)
+                .bg(line)
+                .children(|_| {});
+        }
+    });
 }
 
 pub(super) fn row_padding(visible: work_projection::Visible, space: f32) -> f32 {

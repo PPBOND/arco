@@ -13,8 +13,7 @@ fn accepted(thread: ThreadSummary, awaiting: bool) -> Delivery {
     }
 }
 
-/// Consume a receipt once. Keep the pending draft intact until the response
-/// has both a matching operation and a valid destination.
+/// Consume a receipt only for a matching operation and a valid destination.
 fn validate_delivery(
     method: &str,
     params: &Value,
@@ -86,6 +85,7 @@ impl Conversation {
         let Pending::Sent {
             thread,
             text,
+            cleared_text,
             attachments,
             reviews,
             replies,
@@ -98,7 +98,8 @@ impl Conversation {
         };
         self.product.continuity.recovered_blocks.remove(&thread);
         self.product.continuity.recovered_context.remove(&thread);
-        if self.drafts.get(&thread) == Some(&text) {
+        // Even identical text typed into the cleared editor is a new draft.
+        if !cleared_text && self.drafts.get(&thread) == Some(&text) {
             self.drafts.remove(&thread);
         }
         // Only what was sent leaves: an attachment added while waiting stays for the next.

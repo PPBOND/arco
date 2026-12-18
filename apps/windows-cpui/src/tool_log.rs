@@ -387,6 +387,7 @@ pub(crate) struct Tool {
     pub call: ToolCall,
     pub revision: u64,
     pub clock: Option<String>,
+    pub duration: Option<String>,
     view: Option<Views>,
     summary: std::cell::OnceCell<(u64, u64)>,
     caption: std::cell::OnceCell<String>,

@@ -132,15 +132,7 @@ impl Client<'_> {
                 Ok(Received::Reply(Reply::Desktop(reply)))
             }
             Incoming::Desktop(DesktopFrame::Event(event)) => Ok(Received::Event(event)),
-            Incoming::Message(Message::Text(text)) => {
-                let packet: Value = serde_json::from_str(&text)?;
-                if packet.get("event").is_some() {
-                    Ok(serde_json::from_value(packet)
-                        .map_or(Received::Other, |event| Received::Event(Arc::new(event))))
-                } else {
-                    Ok(Received::Reply(Reply::Json(packet)))
-                }
-            }
+            Incoming::Message(Message::Text(text)) => WireReply::parse(text),
             Incoming::Message(Message::Close(_)) => bail!("Core connection closed"),
             Incoming::Message(_) => Ok(Received::Other),
         }
