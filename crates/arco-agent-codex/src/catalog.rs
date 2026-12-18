@@ -48,11 +48,10 @@ impl Catalog {
             async { Ok(app.requirements().await) },
         )?;
         let mut catalog = Self {
-            models,
             permissions,
             ..Self::default()
         };
-        catalog.add_manual(&app.manual_models);
+        catalog.replace_models(models, &app.manual_models);
         if let Some(response) = modes {
             catalog.modes = array(&response["data"]).to_vec();
         }
@@ -69,6 +68,11 @@ impl Catalog {
         catalog.approvals = requirements["allowedApprovalPolicies"].as_array().cloned();
         catalog.sandboxes = requirements["allowedSandboxModes"].as_array().cloned();
         Ok(catalog)
+    }
+
+    pub(crate) fn replace_models(&mut self, models: Vec<Value>, manual: &[String]) {
+        self.models = models;
+        self.add_manual(manual);
     }
 
     fn add_manual(&mut self, ids: &[String]) {

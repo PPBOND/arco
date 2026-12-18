@@ -5,6 +5,7 @@ use arco_agent_api::{Agent, AgentOptions, EventSink, SessionPage, WireLog, async
 #[derive(Default)]
 struct OptionSession {
     access: Vec<ConfigOption>,
+    reject_plan_on_standard: bool,
     sent: Mutex<Option<Vec<Vec<ContentBlock>>>>,
     selected: Mutex<BTreeMap<String, String>>,
     calls: Mutex<Vec<(String, String)>>,
@@ -93,6 +94,21 @@ impl Session for OptionSession {
             "unsupported choice reached native session"
         );
         self.calls.lock().unwrap().push((id.into(), value.into()));
+        if self.reject_plan_on_standard
+            && id == "mode"
+            && value == "plan"
+            && self
+                .selected
+                .lock()
+                .unwrap()
+                .get("model")
+                .is_some_and(|v| v == "standard-model")
+        {
+            return Err(AgentError::new(
+                ErrorCode::BadRequest,
+                "Fixture refused Plan",
+            ));
+        }
         if id == "model" && value == "standard-model" && !self.access.is_empty() {
             self.selected
                 .lock()
@@ -273,20 +289,26 @@ async fn takeover_inherits_access_and_requires_fresh_consent_on_live_drift() {
 
 #[tokio::test]
 async fn dormant_direct_send_uses_the_model_shown_after_detection() {
-    exercise_dormant_send(None).await;
+    exercise_dormant_send(None, false).await;
 }
 
 #[tokio::test]
 async fn dormant_takeover_accepts_the_displayed_model_and_an_explicit_switch() {
     for model in ["fast-model", "standard-model"] {
-        exercise_dormant_send(Some(model)).await;
+        exercise_dormant_send(Some(model), false).await;
     }
 }
 
-async fn exercise_dormant_send(selection: Option<&str>) {
+#[tokio::test]
+async fn rejected_model_switch_restores_original_model_and_permission() {
+    exercise_dormant_send(Some("standard-model"), true).await;
+}
+
+async fn exercise_dormant_send(selection: Option<&str>, reject_plan_on_standard: bool) {
     let root = tempfile::tempdir().unwrap();
     let home = Home::open(root.path().join(".arco"), root.path().into()).unwrap();
     let session = Arc::new(OptionSession {
+        reject_plan_on_standard,
         access: vec![
             serde_json::from_value(serde_json::json!({
                 "id":"mode","name":"Mode","category":"mode","currentValue":"plan",
@@ -347,6 +369,10 @@ async fn exercise_dormant_send(selection: Option<&str>) {
     let displayed = core.open_thread(&id, Some(1)).await.unwrap();
     assert_eq!(displayed.options[0].current_value, "fast-model");
     assert!(!thread.is_live());
+    if reject_plan_on_standard {
+        thread.attach(None).await.unwrap();
+        session.calls.lock().unwrap().clear();
+    }
     let body = vec![ContentBlock::Text {
         text: "  Continue exactly.  ".into(),
     }];
@@ -365,6 +391,27 @@ async fn exercise_dormant_send(selection: Option<&str>) {
         intent.client_message_id = "send".into();
         intent.approval = Some(preview.digest);
         intent.handoff = Some(preview.text);
+        if reject_plan_on_standard {
+            let error = core.takeover(intent).await.unwrap_err();
+            assert_eq!(error.message, "Fixture refused Plan");
+            let restored = core.open_thread(&id, Some(1)).await.unwrap();
+            assert_eq!(restored.options[0].current_value, "fast-model");
+            assert_eq!(restored.options[2].current_value, "plan");
+            assert_eq!(session.options()[0].current_value, "fast-model");
+            assert_eq!(session.options()[2].current_value, "plan");
+            assert!(session.sent.lock().unwrap().as_ref().unwrap().is_empty());
+            assert_eq!(
+                *session.calls.lock().unwrap(),
+                [
+                    ("model".into(), "standard-model".into()),
+                    ("mode".into(), "plan".into()),
+                    ("model".into(), "fast-model".into()),
+                    ("mode".into(), "plan".into()),
+                ]
+            );
+            session.detach().await;
+            return;
+        }
         core.takeover(intent.clone()).await.unwrap();
         core.takeover(intent).await.unwrap();
     } else {

@@ -32,7 +32,6 @@ pub(crate) struct Live {
     id: String,
     sink: EventSink,
     pub(super) flow: Arc<arco_agent_api::EventFlow>,
-    catalog: Catalog,
     state: Mutex<State>,
     operations: AsyncMutex<()>,
     responses: AsyncMutex<()>,
@@ -41,6 +40,7 @@ pub(crate) struct Live {
 
 #[derive(Default)]
 struct State {
+    catalog: Catalog,
     closed: bool,
     active: Option<String>,
     recovery: recovery::Recovery,

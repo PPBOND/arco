@@ -52,7 +52,8 @@ impl Session for Live {
     }
 
     fn current_options(&self) -> Option<Vec<ConfigOption>> {
-        Some(self.catalog.options(&self.state.lock().unwrap().selected))
+        let state = self.state.lock().unwrap();
+        Some(state.catalog.options(&state.selected))
     }
 
     fn can_send_during_turn(&self, _: &[ContentBlock], awaiting_input: bool) -> bool {
@@ -135,15 +136,38 @@ impl Session for Live {
 
     async fn set_option(&self, option_id: &str, value: &str) -> Result<Vec<ConfigOption>> {
         let _operation = self.operations.lock().await;
-        let (mut selected, revision) = {
+        let refresh_models = {
             let state = self.state.lock().unwrap();
             check_open(&state)?;
+            option_id == "model"
+                && state
+                    .catalog
+                    .validate(option_id, value, &state.selected)
+                    .is_err()
+        };
+        let models = if refresh_models {
+            Some(crate::catalog::pages(&self.app, "model/list", json!({})).await?)
+        } else {
+            None
+        };
+        let mut params = json!({"threadId": self.id});
+        let (mut selected, revision) = {
+            let mut state = self.state.lock().unwrap();
+            check_open(&state)?;
+            if let Some(models) = models {
+                state
+                    .catalog
+                    .replace_models(models, &self.app.manual_models);
+            }
+            state.catalog.validate(option_id, value, &state.selected)?;
+            if option_id == "mode" {
+                params["collaborationMode"] =
+                    state.catalog.collaboration(value, &state.selected)?;
+            }
             (state.selected.clone(), state.settings_revision)
         };
-        self.catalog.validate(option_id, value, &selected)?;
-        let mut params = json!({"threadId": self.id});
         match option_id {
-            "mode" => params["collaborationMode"] = self.catalog.collaboration(value, &selected)?,
+            "mode" => {}
             "approvalPolicy" => params[option_id] = approval_value(value),
             "sandbox" => {
                 selected.remove("permissions");
@@ -241,8 +265,13 @@ impl Live {
         revision: u64,
     ) -> Result<Vec<ConfigOption>> {
         selected.insert(option_id.into(), value.into());
+        let mut state = self.state.lock().unwrap();
+        check_open(&state)?;
+        if state.settings_revision != revision {
+            return Ok(state.catalog.options(&state.selected));
+        }
         if option_id == "model" {
-            let options = self.catalog.options(&selected);
+            let options = state.catalog.options(&selected);
             for dependent in ["effort", "serviceTier"] {
                 let supported = options.iter().any(|option| {
                     option.id == dependent
@@ -256,12 +285,7 @@ impl Live {
                 }
             }
         }
-        let mut state = self.state.lock().unwrap();
-        check_open(&state)?;
-        if state.settings_revision != revision {
-            return Ok(self.catalog.options(&state.selected));
-        }
-        let options = self.catalog.options(&selected);
+        let options = state.catalog.options(&selected);
         state.selected = selected;
         match option_id {
             "serviceTier" => state.inference.service_tier = Some(canonical_tier(value).into()),

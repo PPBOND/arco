@@ -50,6 +50,8 @@ pub struct Intent {
     pub allow_transfer: bool,
     #[serde(default)]
     pub approved_sources: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub current_source_only: bool,
     pub content: Vec<ContentBlock>,
     #[serde(default)]
     pub budget: Option<u64>,

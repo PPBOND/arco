@@ -1,5 +1,40 @@
 use super::*;
 
+#[test]
+fn large_stationary_thumbnail_view_stops_reading_evicted_images() {
+    for count in [CAPACITY, CAPACITY + 2] {
+        let mut images = Images::default();
+        let mut read = HashSet::new();
+        let paths: Vec<_> = (0..count).map(|i| format!("{i}.png")).collect();
+        for _ in 0..count {
+            images.begin(true);
+            for path in &paths {
+                images.get("C:/work", path);
+            }
+            for key in images.requests() {
+                assert!(read.insert(key.clone()), "repeated read for {key:?}");
+                images.finish(
+                    key,
+                    Some(FilePreviewContent::Image {
+                        mime_type: "image/png".into(),
+                        base64: "encoded".into(),
+                    }),
+                );
+            }
+        }
+        assert_eq!(read.len(), count);
+        assert_eq!(images.cache.len(), CAPACITY);
+        assert!(images.requests().is_empty());
+        if let Some(key) = images.deferred.iter().next().cloned() {
+            images.begin(true);
+            images.requests();
+            images.begin(true);
+            images.get("C:/work", &key.1);
+            assert_eq!(images.requests(), vec![key]);
+        }
+    }
+}
+
 #[cfg(windows)]
 #[test]
 fn asynchronously_loaded_images_keep_fit_and_actual_size_in_real_frames() {

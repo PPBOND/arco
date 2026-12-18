@@ -85,6 +85,12 @@ impl<F: FnMut(Value)> Server<F> {
             "turn/interrupt" => self.interrupt(params),
             "thread/list" => Self::threads(params),
             "thread/turns/list" | "thread/items/list" => Self::history(method, params),
+            "thread/resume" if self.scenario.as_deref() == Some("refresh-live-models") => {
+                assert_eq!(params["threadId"], "live-catalog");
+                json!({"thread": {"id": "live-catalog", "status": {"type": "idle"}},
+                    "model": "fixture", "activePermissionProfile": {"id": ":read-only"},
+                    "approvalPolicy": "on-request"})
+            }
             "thread/resume" => {
                 let Some(reply) = self.resume(message, params) else {
                     return true;
@@ -180,6 +186,13 @@ impl<F: FnMut(Value)> Server<F> {
             }
             "model/list" => {
                 self.model_lists += 1;
+                if self.scenario.as_deref() == Some("refresh-live-models") {
+                    let mut models = vec![fake_model("fixture", true, "low")];
+                    if self.model_lists > 1 {
+                        models.push(fake_model("new-model", false, "high"));
+                    }
+                    return json!({"data":models});
+                }
                 if self.scenario.as_deref() == Some("warm-parallel") {
                     assert!(
                         self.model_lists <= 2,
@@ -311,6 +324,13 @@ impl<F: FnMut(Value)> Server<F> {
     }
     fn settings(&mut self, params: &Value) -> Value {
         match () {
+            _ if self.scenario.as_deref() == Some("refresh-live-models") => {
+                assert_eq!(
+                    params,
+                    &json!({"threadId": "live-catalog", "model": "new-model"})
+                );
+                json!({})
+            }
             _ if params.get("approvalPolicy").is_some() => {
                 assert_eq!(
                     params,

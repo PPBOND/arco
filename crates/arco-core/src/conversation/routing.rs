@@ -347,7 +347,7 @@ impl Core {
             work_reserve,
             warning_at,
         } = *capacity;
-        digest((
+        let key = digest((
             &intent.thread_id,
             &intent.target,
             content_key,
@@ -361,7 +361,12 @@ impl Core {
             intent.model_budget,
             intent.warning,
             intent.history_pages,
-        ))
+        ))?;
+        if intent.current_source_only {
+            digest((&key, intent.current_source_only))
+        } else {
+            Ok(key)
+        }
     }
 
     fn route_preview(

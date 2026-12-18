@@ -48,6 +48,7 @@ pub(crate) enum Preview {
     Picture(Rc<RefCell<Picture>>),
 }
 const BUDGET: usize = 12 * 1024 * 1024;
+const CAPACITY: usize = 64;
 struct Entry {
     picture: Option<Rc<RefCell<Picture>>>,
     bytes: usize,
@@ -65,6 +66,7 @@ pub(crate) struct Images {
     visible: HashSet<Key>,
     tool_paths: HashSet<Key>,
     previous: HashSet<Key>,
+    deferred: HashSet<Key>,
     online: bool,
     clock: u64,
     bytes: usize,
@@ -75,6 +77,7 @@ impl Images {
         self.wanted.clear();
         self.seen.clear();
         self.tool_paths.clear();
+        self.deferred.retain(|key| self.visible.contains(key));
         std::mem::swap(&mut self.previous, &mut self.visible);
         self.visible.clear();
         self.online = online;
@@ -83,8 +86,12 @@ impl Images {
         let Some(path) = local_path(cwd, href) else {
             return Preview::Link;
         };
-        self.get_local(cwd, path)
-            .map_or(Preview::Placeholder, Preview::Picture)
+        let key = (cwd.to_owned(), path);
+        match self.get_local(&key) {
+            Some(picture) => Preview::Picture(picture),
+            None if self.deferred.contains(&key) => Preview::Link,
+            None => Preview::Placeholder,
+        }
     }
 
     pub(crate) fn method(&self, key: &Key) -> &'static str {
@@ -162,7 +169,7 @@ impl Images {
         }
         let key = (cwd.to_owned(), path.to_owned());
         self.tool_paths.insert(key.clone());
-        let picture = self.get_local(cwd, path.to_owned());
+        let picture = self.get_local(&key);
         let failed = self
             .cache
             .get(&key)
@@ -176,28 +183,33 @@ impl Images {
             };
             self.observe((ordinal, 0), kind, pic);
             return clicked.then(|| pic.clone());
-        } else if failed || !self.online {
-            self.observed.push(Observation {
-                row: (ordinal, 0),
-                kind: Kind::View,
-                signature: None,
-            });
-            let message = assets::t(if self.online {
+        } else if failed || !self.online || self.deferred.contains(&key) {
+            if failed || !self.online {
+                self.observed.push(Observation {
+                    row: (ordinal, 0),
+                    kind: Kind::View,
+                    signature: None,
+                });
+            }
+            let message = assets::t(if !self.online {
+                "native.reconnecting"
+            } else if failed {
                 "native.imageUnavailable"
             } else {
-                "native.reconnecting"
+                "native.previewImage"
             });
-            if ui
-                .button(assets::t("common.retry"))
-                .small()
-                .ghost()
-                .w(WIDTH)
-                .truncate()
-                .tooltip(format!("{message}\n{path}"))
-                .disabled(!self.online)
-                .clicked()
-            {
+            if ui.row().w(WIDTH).h(HEIGHT).items_center().children(|ui| {
+                ui.button(assets::t("common.retry"))
+                    .small()
+                    .ghost()
+                    .w(WIDTH)
+                    .truncate()
+                    .tooltip(format!("{message}\n{path}"))
+                    .disabled(!self.online)
+                    .clicked()
+            }) {
                 self.cache.remove(&key);
+                self.deferred.remove(&key);
                 ui.request_repaint_after(Duration::ZERO);
             }
         } else {
@@ -214,34 +226,37 @@ impl Images {
         }
     }
 
-    fn get_local(&mut self, cwd: &str, path: String) -> Option<Rc<RefCell<Picture>>> {
-        let key = (cwd.into(), path);
+    fn get_local(&mut self, key: &Key) -> Option<Rc<RefCell<Picture>>> {
+        if !self.previous.contains(key) {
+            self.deferred.remove(key);
+        }
         self.visible.insert(key.clone());
         self.clock += 1;
         let now = Instant::now();
         let retry = self
             .cache
-            .get(&key)
+            .get(key)
             .filter(|entry| entry.expires <= now)
             .and_then(|entry| entry.retry);
         let attempt = retry.unwrap_or(0);
         if retry.is_none() {
-            if self.cache.get(&key).is_some_and(|entry| {
-                entry.expires <= now && (entry.picture.is_none() || !self.previous.contains(&key))
+            if self.cache.get(key).is_some_and(|entry| {
+                entry.expires <= now && (entry.picture.is_none() || !self.previous.contains(key))
             }) {
-                self.bytes -= self.cache.remove(&key).unwrap().bytes;
+                self.bytes -= self.cache.remove(key).unwrap().bytes;
             }
-            if let Some(entry) = self.cache.get_mut(&key) {
+            if let Some(entry) = self.cache.get_mut(key) {
                 entry.used = self.clock;
                 return entry.picture.clone();
             }
         }
         if self.online
-            && !self.active.contains_key(&key)
-            && self.wanted.len() < 64
+            && !self.active.contains_key(key)
+            && !self.deferred.contains(key)
+            && self.wanted.len() < CAPACITY
             && self.seen.insert(key.clone())
         {
-            self.wanted.push((key, attempt));
+            self.wanted.push((key.clone(), attempt));
         }
         None
     }
@@ -354,7 +369,7 @@ impl Images {
         }
         // Decoding can change a picture's size between passes, but the
         // normal in-budget case needs neither cloned paths nor an LRU sort.
-        if self.cache.len() <= 64 && self.bytes <= BUDGET {
+        if self.cache.len() <= CAPACITY && self.bytes <= BUDGET {
             return;
         }
         // A visible original can exceed the budget by itself. Do not allocate
@@ -362,20 +377,25 @@ impl Images {
         let mut oldest: Vec<_> = self
             .cache
             .iter()
-            .filter(|(key, _)| self.cache.len() > 64 || !self.visible.contains(*key))
+            .filter(|(key, _)| self.cache.len() > CAPACITY || !self.visible.contains(*key))
             .map(|(key, entry)| (self.visible.contains(key), entry.used, key.clone()))
             .collect();
         oldest.sort_unstable_by_key(|(visible, used, _)| (*visible, *used));
         for (visible, _, key) in oldest {
-            if self.cache.len() <= 64 && (self.bytes <= BUDGET || visible) {
+            if self.cache.len() <= CAPACITY && (self.bytes <= BUDGET || visible) {
                 break;
             }
             self.bytes -= self.cache.remove(&key).unwrap().bytes;
+            if visible {
+                // A visible eviction can be retried explicitly or after leaving the viewport.
+                self.deferred.insert(key);
+            }
         }
     }
     pub(crate) fn hidden(&mut self) {
         self.visible.clear();
         self.previous.clear();
+        self.deferred.clear();
         self.prune();
     }
 }

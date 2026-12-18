@@ -68,14 +68,28 @@ mod tests {
         stored.options[0].current_value = "legacy".into();
         stored.options[0].choices[0].value = "legacy".into();
         app.product.options = stored.options;
+        app.rpc(
+            "agents.options",
+            json!({"agentId":app.product.thread.as_ref().unwrap().agent_id,
+                "cwd":app.product.cwd,"prepare":false}),
+            Pending::Suggestions(SuggestionsRequest::Preload(Request {
+                since: app.product.preload.since.unwrap(),
+                agent: app.product.thread.as_ref().unwrap().agent_id.clone(),
+                model: None,
+            })),
+        );
+        let preload = app.product.next;
         app.refresh_menu_models();
         let request = app.product.next;
+        assert_ne!(request, preload);
         assert!(matches!(
             app.product.pending[&request],
             Pending::Suggestions(SuggestionsRequest::MenuModels(..))
         ));
         app.refresh_menu_models();
         assert_eq!(request, app.product.next);
+        app.receive_reply(preload, options("opus"));
+        assert_eq!(app.product.options[0].choices[0].value, "legacy");
         app.receive_reply(request, options("fable"));
         assert_eq!(app.product.options[0].current_value, "legacy");
         assert_eq!(app.product.options[0].choices.len(), 3);
@@ -186,9 +200,6 @@ impl Conversation {
                 Pending::Data("options", generation, _) => *generation == self.generation,
                 Pending::Suggestions(SuggestionsRequest::MenuModels(generation, id)) => {
                     *generation == self.generation && id == agent
-                }
-                Pending::Suggestions(SuggestionsRequest::Preload(req)) => {
-                    req.agent == *agent && self.product.preload.cwd == cwd
                 }
                 _ => false,
             })

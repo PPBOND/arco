@@ -24,7 +24,13 @@ fn main() {
             .enable_all()
             .build()
             .unwrap()
-            .block_on(test_adapter());
+            .block_on(async {
+                if env::args().any(|arg| arg == "refresh-live-models") {
+                    test_live_model_refresh().await;
+                } else {
+                    test_adapter().await;
+                }
+            });
     }
 }
 

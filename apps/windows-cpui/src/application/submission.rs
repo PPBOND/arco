@@ -447,7 +447,8 @@ impl Conversation {
         let selection = self.product.continuity.routes.get_mut(thread)?;
         selection.send_error = None;
         // Switching the destination must never rewrite an owner's budget policy.
-        let mut intent = json!({"threadId":thread,"target":selection.target});
+        let mut intent =
+            json!({"threadId":thread,"target":selection.target,"currentSourceOnly":true});
         intent["content"] = content;
         if selection.history_pages > 0 {
             intent["historyPages"] = json!(selection.history_pages);
@@ -458,16 +459,39 @@ impl Conversation {
             if preview.tokens > preview.available {
                 return None;
             }
+            let error = if !compatible_switch_access(&selection.target, preview) {
+                Some((
+                    "目标权限无法沿用。请选择兼容的模型或账号。",
+                    "Destination permissions could not be carried over. Choose a compatible model or account.",
+                ))
+            } else if !preview.text.is_empty()
+                && preview
+                    .access
+                    .iter()
+                    .any(|v| v.starts_with("Earlier source · "))
+            {
+                Some((
+                    "预览含未经审核的早期账号历史。请重新选择目标。",
+                    "The preview contains unreviewed history from an earlier account. Select the destination again.",
+                ))
+            } else {
+                None
+            };
+            if let Some((zh, en)) = error {
+                selection.send_error = Some(
+                    if assets::language(&self.product.prefs).starts_with("zh") {
+                        zh
+                    } else {
+                        en
+                    }
+                    .into(),
+                );
+                return None;
+            }
             intent["approval"] = json!(preview.digest);
             intent["allowAccessChange"] = json!(preview.requires_access);
             intent["allowTransfer"] = json!(!preview.text.is_empty());
-            intent["approvedSources"] = json!(
-                preview
-                    .access
-                    .iter()
-                    .filter(|v| !preview.text.is_empty() && v.starts_with("Earlier source · "))
-                    .collect::<Vec<_>>()
-            );
+            intent["approvedSources"] = json!([]);
             intent["handoff"] = json!(preview.text);
             intent["clientMessageId"] = json!(receipt);
             Some(("conversations.submit", intent))
@@ -501,7 +525,7 @@ impl Conversation {
         }
         let draft = self.outgoing_draft(thread);
         let content = draft.content(self, thread);
-        let Some(selection) = self.product.continuity.routes.get_mut(thread) else {
+        let Some(selection) = self.product.continuity.routes.get(thread) else {
             return;
         };
         let Some((intent, preview)) = &selection.preview else {
@@ -509,45 +533,6 @@ impl Conversation {
         };
         if intent["content"] != content || preview.warning || preview.tokens > preview.available {
             return;
-        }
-        // Earlier segments belong to this conversation. Only target settings affect access.
-        if preview.requires_access {
-            let target = &selection.target;
-            let account = target.account.as_deref();
-            if preview.destination != format!("{} · {}", target.agent_id, account.unwrap_or("?")) {
-                return;
-            }
-            let mut access = preview
-                .access
-                .iter()
-                .map(String::as_str)
-                .filter(|label| {
-                    !label.starts_with("Source · ") && !label.starts_with("Earlier source · ")
-                })
-                .peekable();
-            if access.peek().is_none() {
-                return;
-            }
-            let inherited = access
-                .clone()
-                .all(|label| label.starts_with("Target inherited · "));
-            if account.is_none() {
-                // AGY does not identify the current sign-in.
-                let default_mode = matches!(
-                    access.next(),
-                    Some("Target default · mode=default" | "Target · mode=default")
-                ) && access.next().is_none();
-                if target.agent_id != "antigravity" || !(inherited || default_mode) {
-                    return;
-                }
-            } else if !inherited
-                && access.any(|label| {
-                    !(label.starts_with("Target · ") || label.starts_with("Target default · "))
-                        || label.contains("(elevated)")
-                })
-            {
-                return;
-            }
         }
         // Reuse the exact draft just compared with the preview, including large attachments.
         self.submit_draft(thread.to_owned(), None, draft, content);
@@ -666,6 +651,42 @@ impl Conversation {
         self.mark_draft(&thread);
         true
     }
+}
+
+fn compatible_switch_access(
+    target: &arco_proto::conversation::Target,
+    preview: &arco_proto::conversation::Preview,
+) -> bool {
+    if !preview.requires_access {
+        return true;
+    }
+    let account = target.account.as_deref();
+    if preview.destination != format!("{} · {}", target.agent_id, account.unwrap_or("?")) {
+        return false;
+    }
+    let mut access = preview
+        .access
+        .iter()
+        .map(String::as_str)
+        .filter(|v| !v.starts_with("Source · ") && !v.starts_with("Earlier source · "))
+        .peekable();
+    if access.peek().is_none() {
+        return false;
+    }
+    let inherited = access.clone().all(|v| v.starts_with("Target inherited · "));
+    if account.is_none() {
+        // AGY does not identify the current sign-in.
+        let default_mode = matches!(
+            access.next(),
+            Some("Target default · mode=default" | "Target · mode=default")
+        ) && access.next().is_none();
+        return target.agent_id == "antigravity" && (inherited || default_mode);
+    }
+    inherited
+        || access.all(|v| {
+            (v.starts_with("Target · ") || v.starts_with("Target default · "))
+                && !v.contains("(elevated)")
+        })
 }
 
 /// The start of a long message: at most eight lines and 4 KiB with the ellipsis. The outgoing

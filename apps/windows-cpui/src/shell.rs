@@ -22,17 +22,25 @@ pub enum Event {
 }
 thread_local! {
     static MAIN_HWND: std::cell::Cell<isize> = const {std::cell::Cell::new(0)};
+    static MAXIMIZE_HOOK: std::cell::Cell<maximize::Installation> =
+        const { std::cell::Cell::new(maximize::Installation::Pending) };
 }
-pub fn track_main(ui: &cpui::Ui<'_>) {
+pub fn track_main(ui: &mut cpui::Ui<'_>) {
     use cpui::raw_window_handle::{HasWindowHandle, RawWindowHandle};
     if ui.window() == Window::MAIN
         && let Ok(handle) = ui.window_handle()
         && let RawWindowHandle::Win32(window) = handle.as_raw()
-        && MAIN_HWND.replace(window.hwnd.get()) != window.hwnd.get()
     {
         let hwnd = windows::Win32::Foundation::HWND(window.hwnd.get() as _);
-        crate::activation::disable_window_transitions(hwnd);
-        maximize::install(hwnd);
+        if MAIN_HWND.replace(window.hwnd.get()) != window.hwnd.get() {
+            crate::activation::disable_window_transitions(hwnd);
+            MAXIMIZE_HOOK.set(maximize::Installation::Pending);
+        }
+        let mut hook = MAXIMIZE_HOOK.get();
+        if let Some(delay) = hook.attempt(std::time::Instant::now(), || maximize::install(hwnd)) {
+            ui.request_repaint_after(delay);
+        }
+        MAXIMIZE_HOOK.set(hook);
     }
 }
 pub fn focused() -> bool {

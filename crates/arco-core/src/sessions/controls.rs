@@ -1,7 +1,7 @@
 use super::{
-    AgentError, Arc, Core, ErrorCode, NoticeLevel, OptionsResult, Ordering, Result, ServerEvent,
-    SessionEvent, Thread, ThreadEvent, ThreadRespondParams, ThreadSetOptionParams, ThreadStatus,
-    ThreadSummary, bad_request, not_found, remove_incompatible_option,
+    AgentError, Arc, ConfigOption, Core, ErrorCode, NoticeLevel, OptionsResult, Ordering, Result,
+    ServerEvent, SessionEvent, Thread, ThreadEvent, ThreadRespondParams, ThreadSetOptionParams,
+    ThreadStatus, ThreadSummary, bad_request, not_found, remove_incompatible_option,
 };
 
 impl Thread {
@@ -129,6 +129,14 @@ impl Thread {
         let _operation = self.operations.lock().await;
         self.apply_option_locked(params).await
     }
+
+    pub(crate) fn confirmed_options(&self) -> Vec<ConfigOption> {
+        let session = self.state.lock().unwrap().session.clone();
+        session
+            .and_then(|session| session.current_options())
+            .unwrap_or_else(|| self.state.lock().unwrap().options.clone())
+    }
+
     async fn apply_option_locked(
         self: &Arc<Self>,
         params: ThreadSetOptionParams,

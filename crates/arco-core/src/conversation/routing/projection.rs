@@ -74,9 +74,12 @@ impl Core {
         allowance: u64,
         available: u64,
     ) -> Result<(RouteState, Transfer)> {
-        let earlier_sources = self
-            .earlier_sources(&state.route, &state.source, &mut transfer.omissions)
-            .await?;
+        let earlier_sources = if intent.current_source_only {
+            Vec::new()
+        } else {
+            self.earlier_sources(&state.route, &state.source, &mut transfer.omissions)
+                .await?
+        };
         let source = &state.source;
         let account = |sample: &ThreadOpenResult| {
             self.target_account(&sample.thread.agent_id)

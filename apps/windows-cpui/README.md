@@ -76,7 +76,7 @@ A message sent to an idle conversation appears at its end at once, marked Sendin
 
 ## Switching agents
 
-The model control shows the next destination. Cancel switch keeps the draft. Send carries the conversation's available context, including earlier segments, and compatible permissions to the destination. Codex keeps its sandbox and approval policy separate. Antigravity Turbo maps to workspace access with automatic approval in Codex. Plan mode maps to read-only access there. The app checks the draft, destination and effective permissions before writing. The composer keeps the technical details out of the message area. A capacity warning still lets you shorten the history.
+The model control shows the next destination. Cancel switch keeps the draft. Send carries context from the current source and compatible permissions to the destination. Codex keeps its sandbox and approval policy separate. Antigravity Turbo maps to workspace access with automatic approval in Codex. Plan mode maps to read-only access there. The app checks the draft, destination and effective permissions before writing. The composer keeps the technical details out of the message area. A capacity warning still lets you shorten the history.
 
 Opening an existing conversation's model menu refreshes the choices in the background. Repeat opens within a minute reuse successful results. If an upgrade invalidates a saved selection, the composer refreshes that model once and retries the preview only for the same conversation, account and model. A changed draft stays unsent.
 

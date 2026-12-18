@@ -114,7 +114,7 @@ fn antigravity_default_switch_sends_once_and_preserves_rejected_draft() {
             .collect();
         assert_eq!(
             sent.len(),
-            usize::from(matches!(case, "new" | "resume" | "extra")),
+            usize::from(matches!(case, "new" | "resume")),
             "{case}"
         );
         if let Some(key) = sent.first() {
@@ -181,6 +181,17 @@ fn ordinary_switch_sends_once_only_for_the_original_visible_draft() {
                 "access":access,"omissions":[],"sections":[]
             }),
         );
+        if matches!(
+            case,
+            "changed-access" | "elevated" | "extra-account" | "unknown"
+        ) {
+            assert!(
+                app.product.continuity.routes[&id].send_error.is_some(),
+                "{case}"
+            );
+            app.send_draft();
+            app.send_draft();
+        }
         let sent = app
             .product
             .pending
@@ -194,19 +205,13 @@ fn ordinary_switch_sends_once_only_for_the_original_visible_draft() {
                 _ => None,
             })
             .collect::<Vec<_>>();
-        let direct = matches!(case, "normal" | "inherited" | "extra-account");
+        let direct = matches!(case, "normal" | "inherited");
         assert_eq!(sent.len(), usize::from(direct), "{case}");
         if let Some(params) = sent.first() {
             assert_eq!(params["approval"], "checked");
             assert_eq!(params["handoff"], "context");
-            assert_eq!(
-                params["approvedSources"],
-                if case == "extra-account" {
-                    json!(["Earlier source · Other"])
-                } else {
-                    json!([])
-                }
-            );
+            assert_eq!(params["approvedSources"], json!([]));
+            assert_eq!(params["currentSourceOnly"], true);
         }
         if !direct {
             assert!(!app.outgoing_shown(), "stale preview for {case}");
@@ -250,10 +255,10 @@ fn request_preview(app: &mut Conversation, id: String, body: &str) -> String {
     app.receive_reply(
             preview,
             json!({
-                "source":"Codex", "destination":"Claude", "digest":"fixture",
+                "source":"Codex", "destination":"claude · Fixture", "digest":"fixture",
                 "text":handoff, "tokens":24, "available":6000, "spent":128,
                 "warning":true, "warningAt":12, "windowRemaining":114000, "workReserve":50000, "truncated":false, "resume":true,
-                "requiresAccess":true, "enrolls":true, "access":["Target permissions unknown","Earlier source · ACP · Work"],
+                "requiresAccess":true, "enrolls":true, "access":["Target inherited · mode=default"],
                 "omissions":[], "sections":[{"source":"Codex","kind":"User","text":"Reviewed context","ordinal":1,"evidence":"fixture"}]
             }),
         );
@@ -304,10 +309,8 @@ fn verify_submission(app: &Conversation, body: &str, handoff: &str) {
     }
     assert_eq!(sent["allowAccessChange"], true);
     assert_eq!(sent["allowTransfer"], true);
-    assert_eq!(
-        sent["approvedSources"],
-        json!(["Earlier source · ACP · Work"])
-    );
+    assert_eq!(sent["approvedSources"], json!([]));
+    assert_eq!(sent["currentSourceOnly"], true);
 }
 #[test]
 #[ignore = "repeated keyboard and layout checks for an unchanged long draft"]

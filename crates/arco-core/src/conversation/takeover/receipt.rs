@@ -33,6 +33,11 @@ pub(super) async fn prepare(intent: Intent) -> Result<Request> {
             intent.model_budget,
             intent.warning,
         ))?;
+        let fingerprint = if intent.current_source_only {
+            digest((&fingerprint, intent.current_source_only))?
+        } else {
+            fingerprint
+        };
         Ok(Request {
             intent,
             fingerprint,
@@ -104,7 +109,11 @@ fn unknown_delivery() -> AgentError {
 
 fn legacy_match(intent: &Intent, hash: &str) -> Result<bool> {
     // Receipts written by the earlier desktop candidate predate historyPages.
-    if !intent.recover_only || intent.history_pages != 0 || !intent.approved_sources.is_empty() {
+    if !intent.recover_only
+        || intent.current_source_only
+        || intent.history_pages != 0
+        || !intent.approved_sources.is_empty()
+    {
         return Ok(false);
     }
     Ok(hash

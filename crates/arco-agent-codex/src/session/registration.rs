@@ -12,8 +12,10 @@ impl Live {
             id: id.clone(),
             sink,
             flow: Arc::default(),
-            catalog,
-            state: Mutex::default(),
+            state: Mutex::new(State {
+                catalog,
+                ..State::default()
+            }),
             operations: AsyncMutex::default(),
             responses: AsyncMutex::default(),
             log: app.peer.wire_log().session(&id),
@@ -94,7 +96,9 @@ impl Live {
             self.emit(SessionEvent::Title(title));
         }
         self.emit(SessionEvent::Model(state.selected.get("model").cloned()));
-        self.emit(SessionEvent::Options(self.catalog.options(&state.selected)));
+        self.emit(SessionEvent::Options(
+            state.catalog.options(&state.selected),
+        ));
     }
 
     pub(crate) async fn start_turn(
@@ -110,7 +114,7 @@ impl Live {
             let mut state = self.state.lock().unwrap();
             check_open(&state)?;
             let collaboration = mode
-                .map(|mode| self.catalog.collaboration(mode, &state.selected))
+                .map(|mode| state.catalog.collaboration(mode, &state.selected))
                 .transpose()?;
             state.begin_output(Instant::now(), fresh_thread);
             self.emit(SessionEvent::Usage(state.usage.clone()));

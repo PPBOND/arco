@@ -151,7 +151,9 @@ impl Live {
         }
         update_access(&mut state.selected, settings, "sandboxPolicy");
         self.emit(SessionEvent::Model(state.selected.get("model").cloned()));
-        self.emit(SessionEvent::Options(self.catalog.options(&state.selected)));
+        self.emit(SessionEvent::Options(
+            state.catalog.options(&state.selected),
+        ));
     }
 
     fn plan_delta(&self, state: &mut State, params: &Value, turn: Option<&str>) {

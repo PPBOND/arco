@@ -1,3 +1,4 @@
+use std::time::{Duration, Instant};
 use windows::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
     Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect},
@@ -7,11 +8,42 @@ use windows::Win32::{
     },
 };
 
-pub(super) fn install(hwnd: HWND) {
-    // The UI thread owns this window. No callback data outlives it.
-    unsafe {
-        let _ = SetWindowSubclass(hwnd, Some(resize), 0, 0);
+#[derive(Clone, Copy)]
+pub(super) enum Installation {
+    Pending,
+    RetryAt(Instant),
+    Installed,
+    Failed,
+}
+
+impl Installation {
+    pub(super) fn attempt(
+        &mut self,
+        now: Instant,
+        install: impl FnOnce() -> bool,
+    ) -> Option<Duration> {
+        const DELAY: Duration = Duration::from_millis(250);
+        match *self {
+            Self::Installed | Self::Failed => return None,
+            Self::RetryAt(deadline) if now < deadline => return Some(deadline - now),
+            _ => {}
+        }
+        if install() {
+            *self = Self::Installed;
+        } else if matches!(self, Self::Pending) {
+            eprintln!("Could not install the maximize window callback. Retrying.");
+            *self = Self::RetryAt(now + DELAY);
+            return Some(DELAY);
+        } else {
+            *self = Self::Failed;
+        }
+        None
     }
+}
+
+pub(super) fn install(hwnd: HWND) -> bool {
+    // The UI thread owns this window. No callback data outlives it.
+    unsafe { SetWindowSubclass(hwnd, Some(resize), 0, 0).as_bool() }
 }
 
 unsafe extern "system" fn resize(
@@ -26,6 +58,9 @@ unsafe extern "system" fn resize(
     unsafe {
         if message == WM_NCDESTROY {
             let _ = RemoveWindowSubclass(hwnd, Some(resize), id);
+            if super::MAIN_HWND.get() == hwnd.0 as isize {
+                super::MAIN_HWND.set(0);
+            }
         }
         let result = DefSubclassProc(hwnd, message, wp, lp);
         if message != WM_WINDOWPOSCHANGING || !IsZoomed(hwnd).as_bool() || IsIconic(hwnd).as_bool()
@@ -88,7 +123,7 @@ fn only_maximized_windows_fill_a_short_work_area_proposal() {
             None,
         )
         .unwrap();
-        install(hwnd);
+        assert!(install(hwnd));
         let mut info = MONITORINFO {
             cbSize: size_of::<MONITORINFO>() as u32,
             ..Default::default()
@@ -124,4 +159,21 @@ fn only_maximized_windows_fill_a_short_work_area_proposal() {
         }
         DestroyWindow(hwnd).unwrap();
     }
+}
+
+#[test]
+fn failed_maximize_install_retries_on_the_same_window() {
+    let start = Instant::now();
+    let mut installation = Installation::Pending;
+    let delay = installation.attempt(start, || false).unwrap();
+    assert_eq!(
+        installation.attempt(start, || panic!("too early")),
+        Some(delay)
+    );
+    assert_eq!(installation.attempt(start + delay, || true), None);
+    assert!(matches!(installation, Installation::Installed));
+    assert_eq!(
+        installation.attempt(start + delay, || panic!("already installed")),
+        None
+    );
 }

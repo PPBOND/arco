@@ -63,20 +63,34 @@ fn inherited_value<'a>(
             .filter(|s| !s.is_empty())
     };
     let mode = get("mode");
-    let sandbox = get("sandbox").or_else(|| match get("permissions")? {
+    let profile = get("permissions");
+    let sandbox = get("sandbox").or_else(|| match profile? {
         ":read-only" => Some("read-only"),
         ":workspace" => Some("workspace-write"),
         ":danger-full-access" => Some("danger-full-access"),
         _ => None,
     });
     if is_codex(to) {
-        if is_codex(from)
-            && let Some(value) = get(key)
-        {
-            return Some(value);
+        if is_codex(from) {
+            // Codex configuration directories can define different permissions under the same ID.
+            if profile
+                .is_some_and(|v| !matches!(v, ":read-only" | ":workspace" | ":danger-full-access"))
+            {
+                return None;
+            }
+            match key {
+                "mode" => return mode.filter(|v| matches!(*v, "default" | "plan")),
+                "approvalPolicy" => {
+                    return get(key).filter(|v| {
+                        matches!(*v, "on-request" | "never" | "untrusted" | "on-failure")
+                    });
+                }
+                _ => {}
+            }
         }
         let scope = if is_codex(from) {
-            sandbox?
+            sandbox
+                .filter(|v| matches!(*v, "read-only" | "workspace-write" | "danger-full-access"))?
         } else {
             // Turbo controls approvals, not the Codex sandbox.
             match (from, mode?) {
@@ -123,11 +137,13 @@ fn inherited_value<'a>(
                 _ => None,
             };
         }
-        if from == "claude" && to == "antigravity" && mode == Some("bypassPermissions") {
-            return Some("turbo");
-        }
+        return match (from, to, mode?) {
+            ("claude", "antigravity", "bypassPermissions") => Some("turbo"),
+            ("claude" | "antigravity", _, v @ ("default" | "plan")) => Some(v),
+            _ => None,
+        };
     }
-    get(key)
+    None
 }
 
 #[cfg(test)]
@@ -170,5 +186,19 @@ mod tests {
             assert_eq!(value("permissions"), Some(scope));
             assert_eq!(value("approvalPolicy"), Some(policy));
         }
+        let custom = controls(&[("permissions", "dev"), ("approvalPolicy", "never")]);
+        assert_eq!(
+            inherited_value("codex", &custom, profile, "permissions"),
+            None
+        );
+        assert_eq!(
+            inherited_value("codex", &custom, profile, "approvalPolicy"),
+            None
+        );
+        let custom = controls(&[("mode", "default")]);
+        assert_eq!(
+            inherited_value("custom-a", &custom, "custom-b", "mode"),
+            None
+        );
     }
 }

@@ -1,5 +1,46 @@
 use super::*;
 
+pub(super) async fn test_live_model_refresh() {
+    let mut spec = SpawnSpec::new(env::current_exe().unwrap());
+    spec.args.push("refresh-live-models".into());
+    let agent = CodexAgent::from_spec(Some(spec));
+    let (sink, _events) = mpsc::unbounded_channel();
+    let session = agent.attach("live-catalog", None, sink).await.unwrap();
+    let before = session.current_options().unwrap();
+    let offers_new_model = |options: &[arco_proto::ConfigOption]| {
+        options.iter().any(|option| {
+            option.id == "model"
+                && option
+                    .choices
+                    .iter()
+                    .any(|choice| choice.value == "new-model")
+        })
+    };
+    assert!(!offers_new_model(&before));
+    let menu = agent.options(None, &BTreeMap::new()).await.unwrap();
+    assert!(offers_new_model(&menu.options));
+    let updated = session.set_option("model", "new-model").await.unwrap();
+    assert!(
+        updated
+            .iter()
+            .any(|o| o.id == "model" && o.current_value == "new-model")
+    );
+    assert!(
+        updated
+            .iter()
+            .any(|o| o.id == "effort" && o.current_value == "high")
+    );
+    assert_eq!(
+        arco_agent_api::reviewed_access(&before),
+        arco_agent_api::reviewed_access(&updated)
+    );
+    assert!(session.set_option("model", "not-advertised").await.is_err());
+    assert_eq!(session.current_options().unwrap(), updated);
+    session.detach().await;
+    agent.shutdown().await;
+    println!("Codex live model refresh fixture passed");
+}
+
 pub(super) async fn test_adapter() {
     if !env::args().any(|arg| arg == "managed-steer") {
         test_turn_recovery("recovery").await;
