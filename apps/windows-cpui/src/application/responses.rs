@@ -50,7 +50,12 @@ impl Conversation {
             Pending::ConversationUsage(id, generation) => {
                 self.reply_apply_usage(id, generation, value)
             }
-            Pending::RoutePreview(thread, params) => {
+            Pending::RoutePreview(
+                thread,
+                params,
+                step @ (super::PreviewStep::Options | super::PreviewStep::Targets),
+            ) => self.continue_model_refresh(thread, params, step, value),
+            Pending::RoutePreview(thread, params, _) => {
                 self.reply_apply_preview(thread, params, value)
             }
             Pending::SideQuestion { chat, entry } => self.side_reply(chat, entry, Ok(value)),
@@ -162,6 +167,9 @@ impl Conversation {
     fn dispatch_suggestions(&mut self, request: SuggestionsRequest, value: Value) {
         match request {
             SuggestionsRequest::Preload(request) => self.receive_preload(request, value),
+            SuggestionsRequest::MenuModels(generation, agent) => {
+                self.apply_menu_models(generation, agent, value)
+            }
             SuggestionsRequest::SwitchTargets(request) => self.reply_switch_targets(request, value),
             SuggestionsRequest::PrepareSwitch(request) => self.reply_prepare_switch(request),
             SuggestionsRequest::SlashCatalog(epoch) => self.reply_slash_catalog(epoch, value),

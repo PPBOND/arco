@@ -217,9 +217,10 @@ mod tests;
 pub(crate) struct Selection {
     pub target: arco_proto::conversation::Target,
     pub preview: Option<(Value, arco_proto::conversation::Preview)>,
-    pub approved: bool,
     pub notice_shown: bool,
+    initial_refreshed: bool,
     pub send_generation: Option<u64>,
+    pub send_error: Option<String>,
     details: bool,
     pub history_pages: u8,
     pub undo: bool,
@@ -238,9 +239,10 @@ impl Selection {
         Self {
             target,
             preview: None,
-            approved: false,
             notice_shown: false,
+            initial_refreshed: false,
             send_generation: None,
+            send_error: None,
             details: false,
             history_pages: 0,
             undo: false,
@@ -259,7 +261,6 @@ impl Selection {
         self.send_generation = None;
         self.notice_shown = false;
         self.excerpt_page = 0;
-        self.approved = false;
     }
 }
 

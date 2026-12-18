@@ -260,9 +260,12 @@ impl Conversation {
     pub(crate) fn composer_enabled(&self) -> bool {
         let sending = self.product.pending_sends.contains(&self.selected)
             || self.product.recovery.contains_key(&self.selected)
+            || self.product.continuity.routes.get(&self.selected)
+                .and_then(|route| route.preview.as_ref())
+                .is_some_and(|(_, preview)| preview.tokens > preview.available)
             || self.product.pending.values().any(|pending| {
-                matches!(pending,
-                Pending::Attachment { thread, .. } if thread == &self.selected)
+                matches!(pending, Pending::Attachment { thread, .. } | Pending::RoutePreview(thread, ..)
+                    if thread == &self.selected)
             });
         let target_can_send = if self.selected.is_empty() {
             !self.product.new_options.loading() && self.new_agent_can_send()

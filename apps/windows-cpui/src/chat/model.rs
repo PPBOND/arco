@@ -133,6 +133,9 @@ impl Conversation {
         let enabled = !chip.new && self.product.thread.as_ref().is_some_and(|t| t.resumable);
         let direct = enabled && self.direct_switch();
         if trigger.clicked() {
+            if !chip.new && !direct {
+                self.refresh_menu_models();
+            }
             self.product.continuity.switch_menu.page = direct.then(String::new);
             self.product.continuity.switch_menu.search.clear();
             if direct {

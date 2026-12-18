@@ -76,6 +76,15 @@ fn held_draft_retains_interleaved_blocks_and_exact_whitespace() {
 
 #[test]
 fn stale_takeover_requests_a_preview_without_reusing_consent() {
+    for message in [
+        "Review refreshed context before sending",
+        arco_agent_api::TARGET_ACCESS_CHANGED,
+    ] {
+        assert_refreshed_preview(message);
+    }
+}
+
+fn assert_refreshed_preview(message: &str) {
     let mut app = Conversation::default();
     let mut request = pending("chat");
     if let Pending::Sent { method, params, .. } = &mut request {
@@ -88,13 +97,9 @@ fn stale_takeover_requests_a_preview_without_reusing_consent() {
     }
     app.product.pending.insert(7, request);
     app.product.pending_sends.insert("chat".into());
-    app.reject_reply(
-        7,
-        "busy".into(),
-        "Review refreshed context before sending".into(),
-    );
+    app.reject_reply(7, "busy".into(), message.into());
     assert!(!app.product.pending_sends.contains("chat"));
-    let Pending::RoutePreview(thread, body) = &app.product.pending[&app.product.next] else {
+    let Pending::RoutePreview(thread, body, _) = &app.product.pending[&app.product.next] else {
         panic!("expected a fresh preview");
     };
     assert_eq!(thread, "chat");

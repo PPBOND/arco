@@ -214,7 +214,11 @@ fn inactive_route_refusal_links_to_active_thread_and_keeps_draft() {
     d.app.0.rpc(
         "conversations.preview",
         json!({}),
-        crate::application::Pending::RoutePreview(id.clone(), json!({})),
+        crate::application::Pending::RoutePreview(
+            id.clone(),
+            json!({}),
+            crate::application::PreviewStep::Initial,
+        ),
     );
     let request = d.app.0.product.next;
     d.app.0.reject_reply(
@@ -370,7 +374,7 @@ fn earlier_handoff_reloads_only_on_request_and_never_sends_the_user_body() {
     );
     let tokens = handoff.len() / 2;
     assert!(arco_proto::conversation::split_handoff(&handoff).is_some());
-    d.app.0.receive_reply(preview,json!({"source":"Codex","destination":"Claude","digest":"fixture","text":handoff,"tokens":tokens,"available":196000,"spent":14,"warning":false,"truncated":true,"resume":false,"requiresAccess":true,"access":["Target permissions unknown"],"omissions":["Older history outside loaded window"],"sections":rows}));
+    d.app.0.receive_reply(preview,json!({"source":"Codex","destination":"Claude","digest":"fixture","text":handoff,"tokens":tokens,"available":196000,"spent":14,"warning":true,"truncated":true,"resume":false,"requiresAccess":true,"access":["Target permissions unknown"],"omissions":["Older history outside loaded window"],"sections":rows}));
     settle(&mut d);
     assert!(
         d.nodes()
@@ -387,7 +391,7 @@ fn earlier_handoff_reloads_only_on_request_and_never_sends_the_user_body() {
     );
     d.click(Role::Button, "详情");
     settle(&mut d);
-    d.click(Role::Button, "交接片段 · 下一页");
+    d.click(Role::Button, "历史摘录 · 下一页");
     settle(&mut d);
     assert!(
         d.nodes()
@@ -421,14 +425,19 @@ fn selected_target_keeps_the_editor_clean_and_cancellation_restores_the_menu() {
         settle(&mut d);
         save(&mut d, &format!("composer-selected-{width}"));
         assert!(!has(&d, Role::Button, "交接设置"));
-        assert!(has(&d, Role::Button, "撤销"));
+        assert!(has(&d, Role::Button, "取消切换"));
+        assert!(!d.nodes().iter().any(|(_, n)| {
+            n.label()
+                .or(n.value())
+                .is_some_and(|v| v.contains("沿用权限") || v.contains("带上对话"))
+        }));
         d.click(Role::Button, "Opus");
         settle(&mut d);
         assert!(has(&d, Role::Button, "撤销 @ 选择"));
         save(&mut d, &format!("composer-change-{width}"));
         d.key(Key::Escape);
         settle(&mut d);
-        d.click(Role::Button, "撤销");
+        d.click(Role::Button, "取消切换");
         settle(&mut d);
         assert!(!d.app.0.product.continuity.routes.contains_key(&id));
         assert_eq!(d.app.0.drafts[&id], "");

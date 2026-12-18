@@ -202,7 +202,7 @@ impl Conversation {
                 .product
                 .pending
                 .values()
-                .any(|p| matches!(p,Pending::RoutePreview(id,_) if id==&self.selected));
+                .any(|p| matches!(p,Pending::RoutePreview(id,..) if id==&self.selected));
         let route = self.product.continuity.routes.get(&self.selected);
         let draft_target = route.map(|r| &r.target);
         let native_model = self

@@ -3,9 +3,17 @@ use arco_proto::{AuthState, ConfigCategory, rpc::AgentOptionsResult};
 use std::time::{Duration, Instant};
 
 const SETTLE: Duration = Duration::from_millis(600);
+const MODEL_LIST_TTL: Duration = Duration::from_secs(60);
+
+fn can_preload(agent: &arco_proto::AgentInfo) -> bool {
+    (matches!(agent.id.as_str(), "claude" | "antigravity" | "codex")
+        || agent.kind == arco_proto::AgentKind::Codex)
+        && agent.auth.state != AuthState::Required
+}
 
 #[derive(Default)]
 pub(crate) struct Preload {
+    menu_read: Option<(u64, String, Instant)>,
     cwd: String,
     since: Option<Instant>,
     done: Option<(u64, String)>,
@@ -42,6 +50,64 @@ mod tests {
     fn options(model: &str) -> Value {
         json!({"options":[{"id":"model","category":"model","name":"Model","currentValue":model,
             "choices":[{"value":"opus","name":"Opus"},{"value":"fable","name":"Fable"}]}],"commands":[]})
+    }
+
+    #[test]
+    fn menu_refresh_merges_choices_without_resetting_live_settings() {
+        let mut app = fixture();
+        let mut thread = crate::render_tests::conversation_fixture()
+            .product
+            .thread
+            .take()
+            .unwrap();
+        thread.cwd = Some(app.product.cwd.clone());
+        app.selected = thread.id.clone();
+        app.product.thread = Some(thread);
+        app.product.connected = true;
+        let mut stored: AgentOptionsResult = serde_json::from_value(options("opus")).unwrap();
+        stored.options[0].current_value = "legacy".into();
+        stored.options[0].choices[0].value = "legacy".into();
+        app.product.options = stored.options;
+        app.refresh_menu_models();
+        let request = app.product.next;
+        assert!(matches!(
+            app.product.pending[&request],
+            Pending::Suggestions(SuggestionsRequest::MenuModels(..))
+        ));
+        app.refresh_menu_models();
+        assert_eq!(request, app.product.next);
+        app.receive_reply(request, options("fable"));
+        assert_eq!(app.product.options[0].current_value, "legacy");
+        assert_eq!(app.product.options[0].choices.len(), 3);
+        app.refresh_menu_models();
+        assert_eq!(request, app.product.next);
+        app.generation += 1;
+        app.refresh_menu_models();
+        let stale = app.product.next;
+        assert_ne!(request, stale);
+        app.generation += 1;
+        let saved = app.product.options.clone();
+        let mut replacement = options("fable");
+        replacement["options"][0]["choices"][0]["name"] = json!("Stale");
+        app.receive_reply(stale, replacement);
+        assert_eq!(app.product.options, saved);
+    }
+
+    #[test]
+    fn preloads_an_enabled_codex_profile_once() {
+        let mut app = fixture();
+        let mut profile = app.product.agents.pop().unwrap();
+        profile.id = "codex-0123456789abcdef".into();
+        profile.kind = arco_proto::AgentKind::Codex;
+        app.product.agents = vec![profile];
+        let since = app.product.preload.since.unwrap();
+        app.preload_next(since);
+        let id = app
+            .preload_request("codex-0123456789abcdef", "C:/fixture", None)
+            .unwrap();
+        app.receive_reply(id, options("opus"));
+        app.preload_next(since);
+        assert_eq!(app.product.next, id);
     }
 
     #[test]
@@ -94,6 +160,102 @@ mod tests {
 }
 
 impl Conversation {
+    pub(crate) fn refresh_menu_models(&mut self) {
+        let Some(thread) = self.product.thread.as_ref() else {
+            return;
+        };
+        let Some(cwd) = thread.cwd.as_deref().filter(|s| !s.is_empty()) else {
+            return;
+        };
+        let agent = &thread.agent_id;
+        if !self.product.connected
+            || thread.id != self.selected
+            || !self
+                .product
+                .usable_agents()
+                .any(|a| a.id == *agent && can_preload(a))
+            || self
+                .product
+                .preload
+                .menu_read
+                .as_ref()
+                .is_some_and(|(generation, id, at)| {
+                    *generation == self.generation && id == agent && at.elapsed() < MODEL_LIST_TTL
+                })
+            || self.product.pending.values().any(|p| match p {
+                Pending::Data("options", generation, _) => *generation == self.generation,
+                Pending::Suggestions(SuggestionsRequest::MenuModels(generation, id)) => {
+                    *generation == self.generation && id == agent
+                }
+                Pending::Suggestions(SuggestionsRequest::Preload(req)) => {
+                    req.agent == *agent && self.product.preload.cwd == cwd
+                }
+                _ => false,
+            })
+        {
+            return;
+        }
+        self.rpc(
+            "agents.options",
+            json!({"agentId":agent, "cwd":cwd, "prepare":true}),
+            Pending::Suggestions(SuggestionsRequest::MenuModels(
+                self.generation,
+                agent.clone(),
+            )),
+        );
+    }
+
+    pub(super) fn apply_menu_models(&mut self, generation: u64, agent: String, value: Value) {
+        let Some(thread) = &self.product.thread else {
+            return;
+        };
+        if generation != self.generation || thread.id != self.selected || thread.agent_id != agent {
+            return;
+        }
+        let Ok(result) = serde_json::from_value::<AgentOptionsResult>(value) else {
+            return;
+        };
+        let Some(mut fresh) = result
+            .options
+            .into_iter()
+            .find(|o| o.category == ConfigCategory::Model && !o.choices.is_empty())
+        else {
+            return;
+        };
+        self.product.preload.menu_read = Some((generation, agent, Instant::now()));
+        // A catalogue reply is authoritative for choices only, never for session settings.
+        if let Some(current) = self
+            .product
+            .options
+            .iter_mut()
+            .find(|o| o.category == ConfigCategory::Model)
+        {
+            if current.id != fresh.id {
+                return;
+            }
+            if !fresh
+                .choices
+                .iter()
+                .any(|c| c.value == current.current_value)
+                && let Some(kept) = current
+                    .choices
+                    .iter()
+                    .find(|c| c.value == current.current_value)
+            {
+                fresh.choices.push(kept.clone());
+            }
+            if current.choices == fresh.choices {
+                return;
+            }
+            current.choices = fresh.choices;
+        } else {
+            fresh.current_value = thread.model.clone().unwrap_or_default();
+            self.product.options.push(fresh);
+        }
+        self.product.model_catalog = Default::default();
+        self.invalidate_completions();
+    }
+
     pub(crate) fn preload_models(&mut self, ui: &mut Ui<'_>) {
         #[cfg(windows)]
         if self.guest.is_some() || self.remote_active() {
@@ -143,7 +305,9 @@ impl Conversation {
                 Pending::Data("options", ..)
                     | Pending::Option(_)
                     | Pending::Suggestions(
-                        SuggestionsRequest::Preload(_) | SuggestionsRequest::PrepareSwitch(_)
+                        SuggestionsRequest::Preload(_)
+                            | SuggestionsRequest::PrepareSwitch(_)
+                            | SuggestionsRequest::MenuModels(..)
                     )
             )
         }) {
@@ -154,10 +318,7 @@ impl Conversation {
         // install packages or leave persistent empty sessions on a probe.
         let mut eligible = product
             .usable_agents()
-            .filter(|a| {
-                matches!(a.id.as_str(), "claude" | "antigravity" | "codex")
-                    && a.auth.state != AuthState::Required
-            })
+            .filter(|a| can_preload(a))
             .map(|a| a.id.as_str())
             .collect::<Vec<_>>();
         eligible.sort_by_key(|id| *id == "codex");

@@ -76,7 +76,9 @@ A message sent to an idle conversation appears at its end at once, marked Sendin
 
 ## Switching agents
 
-The composer shows the destination before sending. Undo keeps the draft. Sending carries the available conversation context and uses the selected agent's permissions. The app checks the preview against the original draft, destination and session. Extra source accounts, elevated or unknown permissions, capacity warnings and recovered drafts require an inline review. Expand Details to inspect the excerpts.
+The model control shows the next destination. Cancel switch keeps the draft. Send carries the conversation's available context, including earlier segments, and compatible permissions to the destination. Codex keeps its sandbox and approval policy separate. Antigravity Turbo maps to workspace access with automatic approval in Codex. Plan mode maps to read-only access there. The app checks the draft, destination and effective permissions before writing. The composer keeps the technical details out of the message area. A capacity warning still lets you shorten the history.
+
+Opening an existing conversation's model menu refreshes the choices in the background. Repeat opens within a minute reuse successful results. If an upgrade invalidates a saved selection, the composer refreshes that model once and retries the preview only for the same conversation, account and model. A changed draft stays unsent.
 
 During an active Codex turn, Steer inserts a queued message into that turn. A definite rejection keeps the message queued. If the provider loses the receipt, check native history before sending the message again.
 
@@ -182,6 +184,8 @@ Normal builds consume the checked-in [product assets](assets/product.json). Chan
 ## Native tests
 
 This directory has its own Cargo workspace and lockfile. Build the native library test harness separately from root workspace tests.
+
+For local `x86_64-pc-windows-gnu` builds, put LLVM-MinGW's `bin` on `PATH` for the C compiler, `dlltool` and `windres`. The repository selects Rust's bundled `rust-lld` for this target. GNU ld 2.44 can omit imports when multiple Rust libraries use `raw-dylib` for the same DLL, causing an access violation even with `--list`. Check that the test executable starts and lists the requested tests before running them.
 
 ```sh
 cargo test --locked --release --no-run --target x86_64-pc-windows-msvc --manifest-path apps/windows-cpui/Cargo.toml --lib

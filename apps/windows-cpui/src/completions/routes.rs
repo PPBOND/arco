@@ -4,7 +4,6 @@ use arco_proto::conversation::Preview;
 struct ReviewAction {
     more: bool,
     dismiss: bool,
-    submit: bool,
 }
 impl Conversation {
     pub(crate) fn route_panel(&mut self, ui: &mut Ui<'_>, draft: &mut String, changed: &mut bool) {
@@ -18,11 +17,19 @@ impl Conversation {
         };
         let pending = self.product.pending_sends.contains(&self.selected)
  || self.product.pending.values().any(|request| {
- matches!(request, crate::application::Pending::RoutePreview(id, _) if id == &self.selected)
+ matches!(request, crate::application::Pending::RoutePreview(id, ..) if id == &self.selected)
  });
         if pending {
             self.pending_route(ui, zh);
             return;
+        }
+        if let Some(error) = &selection.send_error {
+            ui.text(error)
+                .text_sm()
+                .text_color(assets::color(&assets::current_palette()["errorForeground"]))
+                .w_fill()
+                .truncate()
+                .tooltip(error);
         }
 
         if selection.undo {
@@ -47,41 +54,19 @@ impl Conversation {
             .get_mut(&self.selected)
             .unwrap();
         if selection.preview.is_none() {
-            let target = &selection.target;
-            let name = |id: &str| {
-                self.product
-                    .agents
-                    .iter()
-                    .find(|a| a.id == id)
-                    .map(|a| a.name.as_str())
-            };
-            let current = self
-                .product
-                .thread
-                .as_ref()
-                .map(|t| t.agent_id.as_str())
-                .unwrap_or_default();
-            let from = name(current).unwrap_or(current);
-            let to = if current == target.agent_id {
-                target.label.as_str()
-            } else {
-                name(&target.agent_id).unwrap_or(&target.agent_id)
-            };
-            let undo = switch_strip(ui, from, to, target, zh);
             selection.notice_shown = true;
-            if undo {
-                self.product.continuity.routes.remove(&self.selected);
-                self.mark_draft(&self.selected.clone());
-                self.product.composer.request_focus = true;
-            }
+            return;
+        }
+        if selection
+            .preview
+            .as_ref()
+            .is_some_and(|(_, p)| !p.warning && p.tokens <= p.available)
+            && !selection.details
+        {
             return;
         }
         let (params, mut preview) = selection.preview.take().unwrap();
-        let ReviewAction {
-            more,
-            dismiss,
-            submit,
-        } = review_inline(ui, selection, &mut preview, zh);
+        let ReviewAction { more, dismiss } = review_inline(ui, selection, &mut preview, zh);
         selection.preview = Some((params, preview));
         if more {
             selection.history_pages += 1;
@@ -91,17 +76,17 @@ impl Conversation {
             self.rpc(
                 "conversations.preview",
                 params.clone(),
-                crate::application::Pending::RoutePreview(self.selected.clone(), params),
+                crate::application::Pending::RoutePreview(
+                    self.selected.clone(),
+                    params,
+                    crate::application::PreviewStep::Initial,
+                ),
             );
             return;
         }
-        if dismiss || submit {
-            if submit {
-                selection.approved = true;
-            } else {
-                selection.dismiss_review();
-                self.product.composer.request_focus = true;
-            }
+        if dismiss {
+            selection.dismiss_review();
+            self.product.composer.request_focus = true;
         }
     }
 
@@ -182,25 +167,39 @@ impl Conversation {
 
     fn select_initial_model(&mut self, ui: &mut Ui<'_>, zh: bool) {
         let tr = |cn: &'static str, en: &'static str| if zh { cn } else { en };
-        let target = &self.product.continuity.routes[&self.selected].target;
+        let selection = self
+            .product
+            .continuity
+            .routes
+            .get_mut(&self.selected)
+            .unwrap();
+        let target = &selection.target;
         if self.product.agent != target.agent_id {
             ui.text(tr(
                 "请重新选择智能体或取消切换",
                 "Choose the selected agent again or remove the model.",
             ))
             .text_sm();
-        } else if !self.product.new_options.loading()
-            && self.product.options.iter().any(|option| {
-                option.id == target.option_id
-                    && option.current_value != target.model
+        } else if !self.product.new_options.fetching()
+            && self.product.new_options.failure().is_none()
+        {
+            let model = self.product.options.iter().find(|option| {
+                option.category == arco_proto::ConfigCategory::Model
+                    && option.id == target.option_id
                     && option
                         .choices
                         .iter()
                         .any(|c| c.value == target.model && !c.danger)
-            })
-        {
-            let (id, model) = (target.option_id.clone(), target.model.clone());
-            self.change_option(&id, &model);
+            });
+            if model.is_none() && !selection.initial_refreshed {
+                selection.initial_refreshed = true;
+                self.load_options(true);
+            } else if !self.product.new_options.loading()
+                && model.is_some_and(|o| o.current_value != target.model)
+            {
+                let (id, model) = (target.option_id.clone(), target.model.clone());
+                self.change_option(&id, &model);
+            }
         }
     }
 }
@@ -238,74 +237,6 @@ fn reservation_controls(ui: &mut Ui<'_>, phase: &str, zh: bool) -> Option<&'stat
     action
 }
 
-fn switch_strip(
-    ui: &mut Ui<'_>,
-    from: &str,
-    to: &str,
-    target: &arco_proto::conversation::Target,
-    zh: bool,
-) -> bool {
-    let theme = ui.theme();
-    let mark = assets::icon_color_at(ui, &target.agent_id, true, theme.foreground, 19.);
-    let arrow = assets::icon_color_at(ui, "arrow-right", false, theme.muted_foreground, 13.);
-    let undo = assets::icon_color_at(ui, "undo-2", false, theme.muted_foreground, 14.);
-    let compact = ui.available_width() < 420. * theme.text_scale;
-    let hint = if zh && compact {
-        "带上对话，使用目标权限"
-    } else if zh {
-        "下一条消息将带上之前的对话，使用目标权限"
-    } else {
-        "Share context using target permissions"
-    };
-    let account = target.account.as_deref().unwrap_or_default();
-    ui.column().w_fill().pb(10).children(|ui| {
-        ui.row()
-            .w_fill()
-            .px(9)
-            .py(7)
-            .rounded(10)
-            .items_center()
-            .gap(9)
-            .bg(theme.foreground.alpha(0.045))
-            .children(|ui| {
-                ui.row()
-                    .w(30)
-                    .h(30)
-                    .rounded(8)
-                    .items_center()
-                    .justify_center()
-                    .bg(theme.background)
-                    .children(|ui| {
-                        ui.image(&mark).size(19, 19);
-                    });
-                ui.column().w_fill().gap(2).children(|ui| {
-                    ui.row().w_fill().items_center().gap(6).children(|ui| {
-                        if !from.is_empty() {
-                            ui.text(from).text_size(12.).muted().truncate();
-                            ui.image(&arrow).size(13, 13);
-                        }
-                        ui.text(to).text_size(13.).font_medium().truncate();
-                    });
-                    ui.text(if account.is_empty() {
-                        hint.into()
-                    } else {
-                        format!("{account} · {hint}")
-                    })
-                    .text_size(11.5)
-                    .muted()
-                    .w_fill();
-                });
-                let label = if zh { "撤销" } else { "Undo" };
-                let button = ui.button(label).icon(&undo).icon_size(14.).small().ghost();
-                if compact {
-                    button.icon_only().tooltip(label).clicked()
-                } else {
-                    button.clicked()
-                }
-            })
-    })
-}
-
 fn review_inline(
     ui: &mut Ui<'_>,
     selection: &mut Selection,
@@ -324,43 +255,6 @@ fn review_inline(
         .rounded(10)
         .bg(surface)
         .children(|ui| {
-            let destination = &preview.destination;
-            let summary = match (zh, preview.text.is_empty()) {
-                (true, false) => format!("将上下文交给 {destination}，使用目标权限"),
-                (true, true) => format!("仅将本条消息发给 {destination}，使用目标权限"),
-                (false, false) => format!("Share context with {destination} using its permissions"),
-                (false, true) => {
-                    format!("Send only this message to {destination} using its permissions")
-                }
-            };
-            let icon = assets::icon_color_at(
-                ui,
-                &selection.target.agent_id,
-                true,
-                ui.theme().foreground,
-                16.,
-            );
-            ui.row().w_fill().gap(7).items_center().children(|ui| {
-                ui.image(&icon).size(16, 16);
-                ui.text(summary).w_fill().text_sm().font_medium();
-            });
-            for label in &preview.access {
-                if let Some(account) = label.strip_prefix("Earlier source · ") {
-                    if !preview.text.is_empty() {
-                        ui.text(format!(
-                            "{} {account}",
-                            tr("同时转交来自", "Also share context from")
-                        ))
-                        .text_sm()
-                        .w_fill();
-                    }
-                } else if label.starts_with("Target") {
-                    ui.text(access_label(label, zh))
-                        .text_size(12.)
-                        .muted()
-                        .w_fill();
-                }
-            }
             if preview.warning {
                 ui.text(tr(
                     "即将达到用量提醒值",
@@ -372,14 +266,13 @@ fn review_inline(
             if selection.details {
                 ui.scroll().w_fill().max_h(208).gap(8).children(|ui| {
                     review_target(ui, selection, preview, zh);
-                    permissions(ui, preview, zh);
                     excerpts(ui, selection, preview, zh);
                     action.more = transfer_controls(ui, selection, preview, zh);
                 });
             }
             if !ready {
                 ui.text(tr(
-                    "交接超出目标余量，请缩短历史摘录。",
+                    "上下文超出模型余量，请缩短历史摘录。",
                     "Reduce the excerpts to fit the target.",
                 ))
                 .text_sm()
@@ -396,12 +289,6 @@ fn review_inline(
                 }
                 ui.spacer();
                 action.dismiss = ui.button(tr("取消", "Cancel")).ghost().small().clicked();
-                action.submit = ui
-                    .button(tr("切换并发送", "Approve and send"))
-                    .primary()
-                    .small()
-                    .disabled(!ready)
-                    .clicked();
             });
         });
     action
@@ -424,17 +311,13 @@ fn review_target(ui: &mut Ui<'_>, selection: &Selection, preview: &Preview, zh: 
             .muted()
             .truncate();
     });
-    ui.text(format!("{}  →  {}", preview.source, preview.destination))
-        .text_size(12.)
-        .muted()
-        .w_fill();
     if preview.requires_access {
         let size = count(preview.tokens);
         let left = count(preview.available.saturating_sub(preview.tokens));
         let info = if zh {
-            format!("交接约 {size} tokens · 还可添加 {left}")
+            format!("上下文约 {size} tokens · 还可添加 {left}")
         } else {
-            format!("≈ {size} handoff tokens · {left} spare")
+            format!("≈ {size} context tokens · {left} spare")
         };
         ui.text(info).text_size(12.).muted().w_fill();
         if let Some(remaining) = preview.window_remaining {
@@ -461,57 +344,17 @@ fn review_target(ui: &mut Ui<'_>, selection: &Selection, preview: &Preview, zh: 
     }
 }
 
-fn permissions(ui: &mut Ui<'_>, preview: &Preview, zh: bool) {
-    let tr = |cn: &'static str, en: &'static str| if zh { cn } else { en };
-    if preview.enrolls {
-        ui.text(tr(
-            "首次切换将启用会话管理",
-            "This switch enables managed mode",
-        ))
-        .font_medium()
-        .text_sm();
-        ui.text(enrollment_note(zh)).text_size(12.).muted().w_fill();
-    }
-    if preview.requires_access {
-        ui.text(tr("目标权限", "Permissions"))
-            .font_medium()
-            .text_sm();
-        for access in &preview.access {
-            if access.starts_with("Earlier source · ") {
-                continue;
-            }
-            ui.text(access_label(access, zh)).text_sm().muted().w_fill();
-        }
-    }
-}
-
-fn access_label(access: &str, zh: bool) -> String {
-    if zh {
-        access
-            .replace("Target permissions unknown", "目标权限未知")
-            .replace(
-                "Target does not report permission controls",
-                "目标未提供权限信息",
-            )
-            .replace("Target default · ", "目标默认权限 · ")
-            .replace("Source · ", "当前 · ")
-            .replace("Target · ", "目标 · ")
-    } else {
-        access.to_owned()
-    }
-}
-
 fn excerpts(ui: &mut Ui<'_>, selection: &mut Selection, preview: &mut Preview, zh: bool) {
     let tr = |cn: &'static str, en: &'static str| if zh { cn } else { en };
     if !preview.sections.is_empty() {
         ui.separator();
-        ui.text(tr("随消息转交的上下文", "Context to share"))
+        ui.text(tr("历史摘录", "History excerpts"))
             .font_medium()
             .text_sm();
         let mut edited = false;
         let offset = page_controls(
             ui,
-            tr("交接片段", "Excerpts"),
+            tr("历史摘录", "Excerpts"),
             &mut selection.excerpt_page,
             preview.sections.len(),
             4,
@@ -580,23 +423,7 @@ fn transfer_controls(
         .muted()
         .w_fill();
     }
-    if !preview.text.is_empty() {
-        transfer_note(ui, preview, zh);
-    }
     more
-}
-fn transfer_note(ui: &mut Ui<'_>, preview: &Preview, zh: bool) {
-    let tr = |cn: &'static str, en: &'static str| if zh { cn } else { en };
-    if preview.sections.is_empty() {
-        ui.text(&preview.text).selectable().w_fill().text_sm();
-    }
-    ui.text(tr(
-        "目标账户可能保留这些内容，已配对设备和原始日志也可能显示它们。",
-        "The destination may retain this text. Paired devices and raw logs may also show it.",
-    ))
-    .muted()
-    .text_size(12.)
-    .w_fill();
 }
 
 pub(super) fn enrollment_note(zh: bool) -> &'static str {

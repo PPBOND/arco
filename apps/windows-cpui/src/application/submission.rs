@@ -265,7 +265,7 @@ impl Conversation {
                         .product
                         .pending
                         .values()
-                        .any(|p| matches!(p, Pending::RoutePreview(id, _) if id == thread)))
+                        .any(|p| matches!(p, Pending::RoutePreview(id, ..) if id == thread)))
         });
         outgoing.contains_key(&self.selected)
     }
@@ -320,7 +320,7 @@ impl Conversation {
             .map_or(&[][..], Vec::as_slice);
         if self.product.pending_sends.contains(thread)
             || self.product.pending.values().any(|p| match p {
-                Pending::RoutePreview(id, _) | Pending::Attachment { thread: id, .. } => {
+                Pending::RoutePreview(id, ..) | Pending::Attachment { thread: id, .. } => {
                     id == thread
                 }
                 _ => false,
@@ -430,7 +430,7 @@ impl Conversation {
             self.status = if assets::language(&self.product.prefs).starts_with("zh") {
                 "所选模型暂不可用，请重新选择"
             } else {
-                "Selected model is unavailable. Refresh the model list."
+                "The selected model is unavailable. Choose another model."
             }
             .into();
             return false;
@@ -445,7 +445,7 @@ impl Conversation {
         receipt: &str,
     ) -> Option<(&'static str, Value)> {
         let selection = self.product.continuity.routes.get_mut(thread)?;
-        let approved = std::mem::take(&mut selection.approved);
+        selection.send_error = None;
         // Switching the destination must never rewrite an owner's budget policy.
         let mut intent = json!({"threadId":thread,"target":selection.target});
         intent["content"] = content;
@@ -453,9 +453,11 @@ impl Conversation {
             intent["historyPages"] = json!(selection.history_pages);
         }
         if let Some((previous, preview)) = &selection.preview
-            && approved
             && previous == &intent
         {
+            if preview.tokens > preview.available {
+                return None;
+            }
             intent["approval"] = json!(preview.digest);
             intent["allowAccessChange"] = json!(preview.requires_access);
             intent["allowTransfer"] = json!(!preview.text.is_empty());
@@ -482,7 +484,11 @@ impl Conversation {
             if fresh {
                 self.show_outgoing(thread, "conversations.preview", &intent);
             }
-            let pending = Pending::RoutePreview(thread.to_owned(), intent.clone());
+            let pending = Pending::RoutePreview(
+                thread.to_owned(),
+                intent.clone(),
+                super::PreviewStep::Initial,
+            );
             intent["clientMessageId"] = json!(receipt);
             self.rpc("conversations.preview", intent, pending);
             None
@@ -504,38 +510,47 @@ impl Conversation {
         if intent["content"] != content || preview.warning || preview.tokens > preview.available {
             return;
         }
-        // The composer disclosed the selected destination and normal permissions.
-        // Additional accounts and unverified or elevated access need a visible decision.
+        // Earlier segments belong to this conversation. Only target settings affect access.
         if preview.requires_access {
-            let Some(account) = &selection.target.account else {
+            let target = &selection.target;
+            let account = target.account.as_deref();
+            if preview.destination != format!("{} · {}", target.agent_id, account.unwrap_or("?")) {
                 return;
-            };
-            if preview.destination != format!("{} · {account}", selection.target.agent_id)
-                || !preview
-                    .access
-                    .iter()
-                    .any(|v| v.starts_with("Target · ") || v.starts_with("Target default · "))
-                || preview
-                    .access
-                    .iter()
-                    .any(|v| v.starts_with("Target") && v.contains("(elevated)"))
+            }
+            let mut access = preview
+                .access
+                .iter()
+                .map(String::as_str)
+                .filter(|label| {
+                    !label.starts_with("Source · ") && !label.starts_with("Earlier source · ")
+                })
+                .peekable();
+            if access.peek().is_none() {
+                return;
+            }
+            let inherited = access
+                .clone()
+                .all(|label| label.starts_with("Target inherited · "));
+            if account.is_none() {
+                // AGY does not identify the current sign-in.
+                let default_mode = matches!(
+                    access.next(),
+                    Some("Target default · mode=default" | "Target · mode=default")
+                ) && access.next().is_none();
+                if target.agent_id != "antigravity" || !(inherited || default_mode) {
+                    return;
+                }
+            } else if !inherited
+                && access.any(|label| {
+                    !(label.starts_with("Target · ") || label.starts_with("Target default · "))
+                        || label.contains("(elevated)")
+                })
             {
                 return;
             }
         }
-        if preview
-            .access
-            .iter()
-            .any(|v| v.starts_with("Earlier source · "))
-        {
-            return;
-        }
-        selection.approved = true;
         // Reuse the exact draft just compared with the preview, including large attachments.
         self.submit_draft(thread.to_owned(), None, draft, content);
-        if let Some(selection) = self.product.continuity.routes.get_mut(thread) {
-            selection.approved = false;
-        }
     }
     pub(super) fn restore_held_body(
         &mut self,

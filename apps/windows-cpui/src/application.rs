@@ -8,7 +8,15 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 mod find;
+mod model_refresh;
 pub(crate) use find::FindResults;
+
+pub enum PreviewStep {
+    Initial,
+    Options,
+    Targets,
+    Refreshed,
+}
 
 pub enum Pending {
     Workspace(WorkspaceRequest),
@@ -22,7 +30,7 @@ pub enum Pending {
     Past(String, u64),
     ConversationHealth(String, u64),
     ReservationStatus(String, u64),
-    RoutePreview(String, Value),
+    RoutePreview(String, Value, PreviewStep),
     RecoveredBody(String),
     SideQuestion {
         chat: u64,
@@ -132,6 +140,7 @@ pub enum SettingsRequest {
 
 pub enum SuggestionsRequest {
     Preload(preload::Request),
+    MenuModels(u64, String),
     Models(u64),
     ConversationPage(String, u64),
     LoadTargets(u64),

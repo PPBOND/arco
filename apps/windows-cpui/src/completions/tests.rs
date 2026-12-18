@@ -2,7 +2,7 @@ use super::*;
 use crate::application::SuggestionsRequest;
 #[cfg(windows)]
 #[test]
-fn cross_tool_preview_shows_extra_accounts_inline_and_preserves_the_body() {
+fn budget_warning_hides_account_and_access_details_and_preserves_the_body() {
     use cpui::{App, accesskit::Role};
     struct Page(Conversation);
     impl App for Page {
@@ -24,19 +24,108 @@ fn cross_tool_preview_shows_extra_accounts_inline_and_preserves_the_body() {
     }
     crate::render_tests::save(&driver.r, "switch-inline");
     assert!(!driver.nodes().iter().any(|(_, n)| n.role() == Role::Dialog));
-    assert!(driver.nodes().iter().any(|(_, n)| {
+    assert!(!driver.nodes().iter().any(|(_, n)| {
         n.label()
             .or(n.value())
-            .is_some_and(|v| v.contains("ACP · Work"))
+            .is_some_and(|v| v.contains("ACP · Work") || v.contains("Target permissions"))
     }));
     driver.click(Role::Button, "Details");
     driver.frame();
     verify_preview(&driver);
     driver.click(Role::Button, "Less");
     driver.frame();
-    assert!(!driver.node(Role::Button, "Approve and send").is_disabled());
-    driver.click(Role::Button, "Approve and send");
+    assert!(
+        !driver
+            .nodes()
+            .iter()
+            .any(|(_, n)| n.label() == Some("Approve and send"))
+    );
+    driver.click(Role::Button, assets::t("composer.send"));
     verify_submission(&driver.app.0, body, &handoff);
+}
+
+#[cfg(windows)]
+#[test]
+fn antigravity_default_switch_sends_once_and_preserves_rejected_draft() {
+    use crate::application::Pending;
+    for case in [
+        "new", "resume", "changed", "elevated", "extra", "warning", "unknown", "other",
+    ] {
+        let mut app = crate::render_tests::conversation_fixture();
+        let (backend, _commands) = crate::backend::Backend::recording();
+        app.backend = Some(backend);
+        app.product.connected = true;
+        let id = app.selected.clone();
+        let agent = if case == "other" {
+            "claude"
+        } else {
+            "antigravity"
+        };
+        let target = serde_json::from_value(json!({
+            "agentId":agent, "account":null, "optionId":"model",
+            "model":"gemini-4-neon", "label":"Gemini 4 Neon", "version":"fixture"
+        }))
+        .unwrap();
+        let mut route = Selection::new(target, 0, String::new());
+        route.notice_shown = true;
+        app.product.continuity.routes.insert(id.clone(), route);
+        app.drafts.insert(id.clone(), "Continue".into());
+        app.send_draft();
+        let request = app.product.next;
+        let access = match case {
+            "resume" => vec!["Source · mode=default", "Target · mode=default"],
+            "elevated" => vec!["Target default · mode=bypass (elevated)"],
+            "extra" => vec!["Target default · mode=default", "Earlier source · Other"],
+            "unknown" => vec!["Target permissions unknown"],
+            _ => vec![
+                "Source · approval=on-request",
+                "Source · sandbox=workspace-write",
+                "Target default · mode=default",
+            ],
+        };
+        let destination = if case == "changed" { "Work" } else { "?" };
+        let preview = json!({
+            "source":"codex · User", "destination":format!("{agent} · {destination}"),
+            "digest":"checked", "text":"context", "tokens":4,"available":2000,"spent":0,
+            "warning":case == "warning", "truncated":false, "resume":case == "resume",
+            "requiresAccess":true, "enrolls":true, "access":access,"omissions":[],"sections":[]
+        });
+        app.receive_reply(request, preview.clone());
+        app.receive_reply(request, preview);
+        let sent: Vec<_> = app
+            .product
+            .pending
+            .iter()
+            .filter_map(|(key, p)| match p {
+                Pending::Sent {
+                    method: "conversations.submit",
+                    params,
+                    ..
+                } => {
+                    assert_eq!(params["target"]["model"], "gemini-4-neon");
+                    assert_eq!(params["content"][0]["text"], "Continue");
+                    assert_eq!(params["approval"], "checked");
+                    assert_eq!(params["allowAccessChange"], true);
+                    assert_eq!(params["handoff"], "context");
+                    Some(*key)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            sent.len(),
+            usize::from(matches!(case, "new" | "resume" | "extra")),
+            "{case}"
+        );
+        if let Some(key) = sent.first() {
+            app.reject_reply(*key, "rejected".into(), "Fixture rejected".into());
+            assert_eq!(
+                app.product.continuity.routes[&id].send_error.as_deref(),
+                Some("Fixture rejected")
+            );
+        }
+        assert_eq!(app.drafts[&id], "Continue");
+    }
 }
 
 #[cfg(windows)]
@@ -45,6 +134,8 @@ fn ordinary_switch_sends_once_only_for_the_original_visible_draft() {
     use crate::application::Pending;
     for case in [
         "normal",
+        "inherited",
+        "changed-access",
         "edited",
         "reopened",
         "elevated",
@@ -72,8 +163,13 @@ fn ordinary_switch_sends_once_only_for_the_original_visible_draft() {
         }
         let access = match case {
             "elevated" => vec!["Target · permission=bypass (elevated)"],
+            "inherited" => vec!["Target inherited · approvalPolicy=never (elevated)"],
+            "changed-access" => vec!["Target updated · approvalPolicy=on-request"],
             "unknown" => vec!["Target permissions unknown"],
-            "extra-account" => vec!["Target · mode=default", "Earlier source · Other"],
+            "extra-account" => vec![
+                "Target inherited · approvalPolicy=never (elevated)",
+                "Earlier source · Other",
+            ],
             _ => vec!["Target default · mode=default"],
         };
         app.receive_reply(
@@ -98,13 +194,21 @@ fn ordinary_switch_sends_once_only_for_the_original_visible_draft() {
                 _ => None,
             })
             .collect::<Vec<_>>();
-        assert_eq!(sent.len(), usize::from(case == "normal"), "{case}");
+        let direct = matches!(case, "normal" | "inherited" | "extra-account");
+        assert_eq!(sent.len(), usize::from(direct), "{case}");
         if let Some(params) = sent.first() {
             assert_eq!(params["approval"], "checked");
             assert_eq!(params["handoff"], "context");
-            assert_eq!(params["approvedSources"], json!([]));
+            assert_eq!(
+                params["approvedSources"],
+                if case == "extra-account" {
+                    json!(["Earlier source · Other"])
+                } else {
+                    json!([])
+                }
+            );
         }
-        if case != "normal" {
+        if !direct {
             assert!(!app.outgoing_shown(), "stale preview for {case}");
             assert!(!app.drafts[&id].is_empty());
         }
@@ -159,8 +263,7 @@ fn request_preview(app: &mut Conversation, id: String, body: &str) -> String {
 fn verify_preview<A: cpui::App>(driver: &crate::test_driver::Driver<A>) {
     crate::render_tests::save(&driver.r, "takeover-preview");
     for expected in [
-        "Managed mode stays on",
-        "24 handoff tokens",
+        "24 context tokens",
         "114,000 free",
         "50,000 reserved",
         "warning threshold",

@@ -75,13 +75,12 @@ impl Conversation {
         let destination = self.product.continuity.routes.get(&selected);
         let switching = destination.is_some();
         let can_cancel = switching
-            && (selected.is_empty() || destination.is_some_and(|route| route.preview.is_some()))
             && !self.product.pending_sends.contains(&selected)
             && !self
                 .product
                 .pending
                 .values()
-                .any(|p| matches!(p,Pending::RoutePreview(id,_) if id==&selected));
+                .any(|p| matches!(p,Pending::RoutePreview(id,..) if id==&selected));
         let mut frame = ComposerFrame {
             selected,
             draft,
@@ -309,20 +308,8 @@ impl Conversation {
             if let Some(backend) = &mut self.backend {
                 backend.resume_foreground();
             }
-        } else if !stop
-            && selected == self.selected
-            && (send
-                || self
-                    .product
-                    .continuity
-                    .routes
-                    .get(selected)
-                    .is_some_and(|route| route.approved))
-        {
+        } else if !stop && selected == self.selected && send {
             self.send_draft_mode(send_mode);
-        }
-        if let Some(route) = self.product.continuity.routes.get_mut(selected) {
-            route.approved = false;
         }
     }
 }

@@ -22,9 +22,15 @@ impl Conversation {
             self.show_failure(message);
             return;
         };
+        if let Pending::RoutePreview(thread, params, super::PreviewStep::Initial) = &pending
+            && message == "Refresh the model catalogue"
+            && self.refresh_route_model(thread, params)
+        {
+            return;
+        }
         let mut message = message;
         let affected = match &pending {
-            Pending::Sent { thread, .. } | Pending::RoutePreview(thread, _) => {
+            Pending::Sent { thread, .. } | Pending::RoutePreview(thread, ..) => {
                 thread == &self.selected
             }
             _ => false,
@@ -41,7 +47,31 @@ impl Conversation {
         {
             return;
         }
+        // A transient status can disappear while the draft is being restored.
+        let switch = match &pending {
+            Pending::RoutePreview(thread, params, _)
+            | Pending::Sent {
+                thread,
+                params,
+                method: "conversations.submit",
+                ..
+            } if self
+                .product
+                .continuity
+                .routes
+                .get(thread)
+                .is_some_and(|s| json!(s.target) == params["target"]) =>
+            {
+                Some(thread.clone())
+            }
+            _ => None,
+        };
         self.reject_tracked(id, pending, code, message);
+        if let Some(thread) = switch
+            && let Some(selection) = self.product.continuity.routes.get_mut(&thread)
+        {
+            selection.send_error = Some(self.status.clone());
+        }
     }
     fn reject_tracked(&mut self, id: u64, pending: Pending, code: String, message: String) {
         match pending {
@@ -166,7 +196,9 @@ impl Conversation {
     fn composer_failure(&mut self, pending: &Pending, id: u64, message: &mut String) -> bool {
         if matches!(
             pending,
-            Pending::Suggestions(SuggestionsRequest::Preload(_))
+            Pending::Suggestions(
+                SuggestionsRequest::Preload(_) | SuggestionsRequest::MenuModels(..)
+            )
         ) {
             return true;
         }
@@ -437,7 +469,11 @@ impl Conversation {
             s.dismiss_review();
         }
         self.mark_draft(&thread);
-        if method == "conversations.submit" && message == "Review refreshed context before sending"
+        if method == "conversations.submit"
+            && matches!(
+                message.as_str(),
+                "Review refreshed context before sending" | arco_agent_api::TARGET_ACCESS_CHANGED
+            )
         {
             self.refresh_preview(&thread, &params);
         }
@@ -470,7 +506,11 @@ impl Conversation {
                 map.remove(key);
             }
         }
-        let review = Pending::RoutePreview(thread.to_owned(), updated.clone());
+        let review = Pending::RoutePreview(
+            thread.to_owned(),
+            updated.clone(),
+            super::PreviewStep::Initial,
+        );
         updated["clientMessageId"] = json!(uuid::Uuid::new_v4().to_string());
         self.rpc("conversations.preview", updated, review);
     }
@@ -491,6 +531,14 @@ impl Conversation {
             };
         self.status = if assets::language(&self.product.prefs).starts_with("zh") {
             match message.as_str() {
+                "Review refreshed context before sending" => {
+                    "对话内容已更新，请核对后再发送。".into()
+                }
+                arco_agent_api::TARGET_ACCESS_CHANGED => {
+                    "目标设置已变化，消息未发送。请重新选择模型。".into()
+                }
+                "Refresh the model catalogue" => "所选模型或设置不可用，请重新选择。".into(),
+                "Target unavailable" => "目标助手不可用，请检查登录状态并重新选择模型。".into(),
                 s if s.starts_with("Inactive conversation member") => {
                     "此会话已切换到其他模型，请前往当前会话。".into()
                 }
