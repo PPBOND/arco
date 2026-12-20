@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/PPBOND/arco/releases/download/v1.1.8/Arco-1.1.8-windows-x64-setup.exe"><img src="docs/images/arco/download.svg" width="17" height="17" alt="" align="absmiddle">&nbsp;<strong>下载安装版</strong></a> &emsp;·&emsp; <a href="https://github.com/PPBOND/arco/releases/download/v1.1.8/Arco-1.1.8-windows-x64-portable.zip">免安装版</a> &emsp;·&emsp; <a href="https://github.com/PPBOND/arco/releases/tag/v1.1.8">v1.1.8 更新说明</a>
+  <a href="https://github.com/PPBOND/arco/releases/download/v1.1.9/Arco-1.1.9-windows-x64-setup.exe"><img src="docs/images/arco/download.svg" width="17" height="17" alt="" align="absmiddle">&nbsp;<strong>下载安装版</strong></a> &emsp;·&emsp; <a href="https://github.com/PPBOND/arco/releases/download/v1.1.9/Arco-1.1.9-windows-x64-portable.zip">免安装版</a> &emsp;·&emsp; <a href="https://github.com/PPBOND/arco/releases/tag/v1.1.9">v1.1.9 更新说明</a>
   &emsp;·&emsp;
   <a href="#工作流编排">工作流</a>
   &emsp;·&emsp;
@@ -20,7 +20,7 @@
 </p>
 
 <p align="center">
-  <sub>下方截图与功能说明对应 main 分支（1.1.9 开发版）。上方下载链接指向已发布的 v1.1.8。</sub>
+  <sub>Windows x64 · v1.1.9　<a href="https://github.com/PPBOND/arco/releases/download/v1.1.9/SHA256SUMS.txt">SHA-256 校验清单</a></sub>
 </p>
 
 <p align="center">
