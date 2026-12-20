@@ -93,13 +93,17 @@ fn windows_readme_gallery() {
     }
 }
 
-fn gallery_settings(c: &mut Conversation) {
+pub(super) fn gallery_settings(c: &mut Conversation) {
     c.product.connected = true;
     c.product.agent = "codex".into();
     let (backend, _commands) = crate::backend::Backend::recording();
     c.backend = Some(backend);
     let mut projects = vec![];
     let mut summaries = vec![];
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64;
     for (i, (name, titles)) in [
         (
             "Atlas",
@@ -118,7 +122,7 @@ fn gallery_settings(c: &mut Conversation) {
     .enumerate()
     {
         let path = format!("C:/demo/{name}");
-        let time = 1_796_000_000_000i64 - (i as i64) * 10000;
+        let time = now - (i as i64) * 60_000;
         projects.push(arco_proto::Project {
             path: path.clone(),
             name: name.to_string(),
@@ -143,7 +147,7 @@ fn gallery_settings(c: &mut Conversation) {
     c.product.thread = Some(summaries[0].clone());
     c.upsert(summaries);
     c.product.options = serde_json::from_value(json!([
-                {"id":"model","name":"Model","description":null,"category":"model","currentValue":"gpt-5.4","choices":[{"value":"gpt-5.4","name":"GPT-5.4","description":null,"group":null}]},
+                {"id":"model","name":"Model","description":null,"category":"model","currentValue":"gpt-6.3-astra","choices":[{"value":"gpt-6.3-astra","name":"GPT-6.3 Astra","description":null,"group":null}]},
                 {"id":"reasoning_effort","name":"Reasoning effort","description":null,"category":"thought_level","currentValue":"high","choices":[{"value":"high","name":"high","description":null,"group":null}]}
             ])).unwrap();
 }
@@ -183,7 +187,7 @@ fn gallery_messages(c: &mut Conversation, answer: &str, example: &str) -> bool {
                     " ",
                     "     fn on_result(&mut self, response: Response) {",
                     "+        if response.id != self.latest_query {",
-                    "+            return true;",
+                    "+            return;",
                     "+        }",
                     "         self.results = response.items;",
                     "         self.refresh();",
@@ -210,7 +214,11 @@ fn save_gallery(example: &str, mut c: Conversation, dark: bool) {
     let fonts = assets::fonts(&c.product.prefs);
     let mut target = Offscreen::with_fonts(
         if example == "diff" { 1560. } else { 1240. },
-        810.,
+        if matches!(example, "atlas" | "diff") {
+            920.
+        } else {
+            860.
+        },
         1.25,
         &fonts,
     )
@@ -227,4 +235,71 @@ fn save_gallery(example: &str, mut c: Conversation, dark: bool) {
         &target,
         &format!("{}-{}", example, if dark { "dark" } else { "light" }),
     );
+}
+
+/// Use the real turn-diff and annotation controls with an isolated sample project.
+#[test]
+#[ignore = "documentation captures"]
+fn readme_turn_review() {
+    use cpui::accesskit::Role;
+    let mut c = Conversation::default();
+    c.product.ready = true;
+    c.product.prefs = json!({"language":"zh","theme":"light","themeId":"default","projectExpanded":{"C:/demo/Atlas":true,"C:/demo/Beacon":true,"C:/demo/Orchid":true}});
+    c.product.settings = serde_json::to_value(Settings::default()).unwrap();
+    gallery_settings(&mut c);
+    c.snapshot_ready = true;
+    let message = |ordinal: u64, kind| Item {
+        id: format!("demo-{ordinal}"),
+        ordinal,
+        ts: None,
+        turn_id: Some("search".into()),
+        kind,
+    };
+    c.timeline.set(message(
+        1,
+        ItemKind::UserMessage {
+            content: vec![ContentBlock::Text {
+                text: "把目录扫描移出输入事件，再检查一下异步结果会不会乱序。".into(),
+            }],
+        },
+    ));
+    for (i,(path,patch)) in [
+        ("src/search.rs","@@ -37,10 +37,14 @@\n impl SearchView {\n     fn on_input(&mut self, query: String) {\n         self.query = query;\n-        self.scan_directory();\n+        self.latest_query += 1;\n+        self.index.find(&self.query, self.latest_query);\n     }\n \n     fn on_result(&mut self, response: Response) {\n+        if response.id != self.latest_query {\n+            return;\n+        }\n         self.results = response.items;\n     }\n }\n"),
+        ("src/index.rs","@@ -24 +24,2 @@\n-    scan(root);\n+    watch(root);\n+    rebuild_index(root);\n"),
+        ("tests/search.rs","@@ -0,0 +1,4 @@\n+#[test]\n+fn ignore_old_results() {\n+    assert_latest_query_wins();\n+}\n")
+    ].into_iter().enumerate() {
+        let mut call:arco_proto::ToolCall = serde_json::from_value(json!({
+            "callId":path,"kind":"edit","title":path,"status":"completed","content":[],"locations":[],"childThreadIds":[]
+        })).unwrap();
+        call.content.push(arco_proto::ToolContent::Diff{path:path.into(),old_text:None,new_text:None,unified:Some(patch.into())});
+        c.timeline.set(message(i as u64+2,ItemKind::ToolCall(call)));
+    }
+    c.timeline.set(message(5,ItemKind::AgentMessage{text:"## 搜索时不再扫描目录\n\n输入变化时只查询索引，目录变化时再更新索引。\n\n### 处理乱序结果\n\n每次查询都有独立的序号。只有返回的序号等于 `latest_query`，才会更新列表。\n\n已补充回归测试，覆盖连续输入时旧请求晚于新请求返回的情况。".into(),streaming:false}));
+    c.timeline.set(message(
+        6,
+        ItemKind::TurnEnd {
+            stop_reason: arco_proto::StopReason::EndTurn,
+            duration_ms: Some(38000),
+            usage: None,
+        },
+    ));
+    let mut d = crate::test_driver::Driver::with_size(Fixture(c), 1580., 940.);
+    for _ in 0..5 {
+        d.frame();
+    }
+    save(&d.r, "turn-files");
+    d.click(Role::Button, "src/search.rs");
+    for _ in 0..5 {
+        d.frame();
+    }
+    save(&d.r, "turn-open");
+    d.click(Role::Button, "45");
+    d.frame();
+    d.type_text("再加一个用例，验证清空输入后旧结果不会重新出现。");
+    d.ctx.input.pointer = None;
+    for _ in 0..4 {
+        d.frame();
+    }
+    assert!(d.app.0.workspace.note.contains("清空输入"));
+    save(&d.r, "turn-comment");
 }

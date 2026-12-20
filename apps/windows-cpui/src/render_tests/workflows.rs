@@ -386,7 +386,18 @@ fn the_editor_offers_only_upstream_steps_as_send_back_targets() {
 
 #[test]
 fn parallel_editor_keeps_model_settings_and_branches_visible() {
-    let mut app = fixture();
+    let mut c = Conversation::default();
+    c.product.prefs = json!({
+        "language": "zh",
+        "theme": "light",
+        "themeId": "default",
+        "chatFontSize": 14.0,
+        "projectExpanded": {"C:/demo/Atlas": true, "C:/demo/Beacon": true, "C:/demo/Orchid": true}
+    });
+    c.product.settings = serde_json::to_value(Settings::default()).unwrap();
+    c.product.ready = true;
+    super::files::gallery_settings(&mut c);
+    let mut app = Fixture(c);
     let mut flow = template();
     flow.name = "完整研发流 · 设计、并行实现与交叉评审".into();
     for (step, (name, task)) in flow.steps.iter_mut().zip([
@@ -433,7 +444,7 @@ fn parallel_editor_keeps_model_settings_and_branches_visible() {
         ]}
     ]}));
     for (width, height, dark, name) in [
-        (1536., 990., false, "workflow-parallel"),
+        (1536., 1130., false, "workflow-parallel"),
         (1280., 860., true, "workflow-dark"),
     ] {
         app.0.product.prefs["theme"] = json!(if dark { "dark" } else { "light" });
@@ -645,10 +656,7 @@ fn workflow_entry_and_creation_work_with_both_sidebar_widths() {
             "id":"codex","name":"Codex","kind":"codex","installed":true,"auth":{"state":"ok","methods":[]},
             "capabilities":{"imageInput":true,"midTurnInput":true,"resume":true,"listSessions":true}
         })).unwrap());
-        app.0.product.catalogue.projects = serde_json::from_value(json!([{
-            "path":"C:/repo/arco","name":"Arco","exists":true,"pinned":false,"hidden":false,"added":true,
-            "threadCount":1,"rootThreadCount":1,"lastActivityAt":0,"lastRootActivityAt":0
-        }])).unwrap();
+        super::files::gallery_settings(&mut app.0);
         app.0.product.prefs["sidebarCollapsed"] = json!(collapsed);
         if collapsed {
             app.0.product.prefs["theme"] = json!("dark");
@@ -730,6 +738,11 @@ fn workflow_entry_and_creation_work_with_both_sidebar_widths() {
 fn workflow_plus_opens_editable_parallel_review_without_running() {
     use cpui::accesskit::Role;
     let mut app = fixture();
+    super::files::gallery_settings(&mut app.0);
+    app.0.product.agents.push(serde_json::from_value(json!({
+        "id":"codex","name":"Codex","kind":"codex","installed":true,"auth":{"state":"ok","methods":[]},
+        "capabilities":{"imageInput":true,"midTurnInput":true,"resume":true,"listSessions":true}
+    })).unwrap());
     app.0.panel_picker = true;
     let mut d = crate::test_driver::Driver::with_size(app, 1440., 900.);
     d.frame();
@@ -752,4 +765,46 @@ fn workflow_plus_opens_editable_parallel_review_without_running() {
     assert!(d.app.0.product.workflows.runs.is_empty());
     assert!(d.app.0.product.workflows.templates.is_empty());
     save(&d.r, "flow-parallel");
+}
+
+#[test]
+#[ignore = "documentation captures"]
+fn readme_workflow_create_gallery() {
+    for dark in [false, true] {
+        let mut c = Conversation::default();
+        c.product.prefs = json!({
+            "language": "zh",
+            "theme": if dark { "dark" } else { "light" },
+            "themeId": "default",
+            "chatFontSize": 14.0,
+            "projectExpanded": {"C:/demo/Atlas": true, "C:/demo/Beacon": true, "C:/demo/Orchid": true}
+        });
+        c.product.settings = serde_json::to_value(Settings::default()).unwrap();
+        c.product.ready = true;
+        super::files::gallery_settings(&mut c);
+        c.product.agents.push(serde_json::from_value(json!({
+            "id":"codex","name":"Codex","kind":"codex","installed":true,"auth":{"state":"ok","methods":[]},
+            "capabilities":{"imageInput":true,"midTurnInput":true,"resume":true,"listSessions":true}
+        })).unwrap());
+        assets::set_current(&c.product.prefs, dark);
+        c.open_workflows(Page::Template(None));
+        let mut app = Fixture(c);
+        let fonts = assets::fonts(&app.0.product.prefs);
+        let mut target = Offscreen::with_fonts(1320., 860., 1.25, &fonts).unwrap();
+        let mut ctx = Context::new(Theme {
+            motion: 0.,
+            ..assets::theme(&app.0.product.prefs, dark)
+        });
+        for _ in 0..8 {
+            ctx.frame(&mut target, &mut app);
+        }
+        save(
+            &target,
+            if dark {
+                "workflow-create-dark"
+            } else {
+                "workflow-create-light"
+            },
+        );
+    }
 }

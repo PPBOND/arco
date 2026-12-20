@@ -1,19 +1,26 @@
 <p align="center">
-  <img src="docs/images/arco/arco.svg" width="100%" alt="Arco · Native Windows · Rust">
+  <img src="docs/images/arco/arco.svg" width="100%" alt="Arco · Rust 原生 AI 编程工作台">
 </p>
 
-<h1 align="center">Windows 原生 AI 编程工作台</h1>
+<h1 align="center">Rust 原生 AI 编程工作台</h1>
 
 <p align="center">
-  在同一个项目里使用 <strong>Codex</strong>、<strong>Claude Code</strong> 和 <strong>ACP</strong> 工具。沿用本机登录与配置，随时对照代码、审阅改动。
+  在一个原生桌面工作台里统一使用 <strong>Codex</strong>、<strong>Claude Code</strong> 与 <strong>ACP</strong> 工具。<br>
+  用可视化<strong>工作流</strong>编排多模型并行开发与人工验收，在会话旁随时 <code>/btw</code> <strong>侧聊</strong>、审阅<strong>本轮改动</strong>、逐行批注并管理 Git 工作树。
 </p>
 
 <p align="center">
   <a href="https://github.com/PPBOND/arco/releases/download/v1.1.8/Arco-1.1.8-windows-x64-setup.exe"><img src="docs/images/arco/download.svg" width="17" height="17" alt="" align="absmiddle">&nbsp;<strong>下载安装版</strong></a> &emsp;·&emsp; <a href="https://github.com/PPBOND/arco/releases/download/v1.1.8/Arco-1.1.8-windows-x64-portable.zip">免安装版</a> &emsp;·&emsp; <a href="https://github.com/PPBOND/arco/releases/tag/v1.1.8">v1.1.8 更新说明</a>
   &emsp;·&emsp;
+  <a href="#工作流编排">工作流</a>
+  &emsp;·&emsp;
   <a href="#快速上手"><img src="docs/images/arco/book.svg" width="17" height="17" alt="" align="absmiddle">&nbsp;上手指南</a>
   &emsp;·&emsp;
   <a href="#性能实测"><img src="docs/images/arco/meter.svg" width="17" height="17" alt="" align="absmiddle">&nbsp;性能实测</a>
+</p>
+
+<p align="center">
+  <sub>下方截图与功能说明对应 main 分支（1.1.9 开发版）。上方下载链接指向已发布的 v1.1.8。</sub>
 </p>
 
 <p align="center">
@@ -31,136 +38,186 @@
 
 <br>
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/images/arco/atlas-dark.png">
-  <img src="docs/images/arco/atlas-light.png" width="100%" alt="Arco 原生桌面按项目列出会话，右侧显示 Codex 对搜索卡顿的分析、Rust 代码和模型菜单">
-</picture>
+<img src="docs/images/arco/workflow-parallel.png" width="100%" alt="Arco 可视化工作流画布与主工作台：左侧固定工作流入口并列出多个项目和代理会话，中间展示架构设计、并行实现、交叉评审（带回退连线）与最终人工确认画布，右侧展开所选步骤的模型、提示词和流向设置">
+
+<p align="center">
+  <sub>在原生 CPUI 工作台中编排多模型研发流：左侧管理工作流与多项目会话，画布配置并行分支与交叉评审，右侧细调每个步骤的模型和提示词。</sub>
+</p>
 
 <br>
 
 <table width="100%">
   <tr>
     <td width="50%" valign="top">
-      <h3>接着上次的会话工作</h3>
-      <p>打开长对话先显示最近一页，向上翻再加载早期消息。按 <kbd>Ctrl</kbd> + <kbd>K</kbd> 搜索正文，从结果跳回原文。</p>
+      <h3>可视化工作流编排</h3>
+      <p>侧栏常驻入口与 <strong>＋</strong> 快捷新建，支持串行、并行分支、独立 Git 工作树隔离、按点名退回和人工验收。<a href="#工作流编排">查看工作流</a></p>
     </td>
     <td width="50%" valign="top">
-      <h3>让另一个模型复查</h3>
-      <p>用 <code>@</code> 选择模型。跨工具交接前，先核对目标账户、权限和要传递的上下文。<a href="#切换模型">查看交接过程</a></p>
+      <h3>多代理会话、侧聊与跨模型切换</h3>
+      <p>长对话按需分页与 <kbd>Ctrl</kbd> + <kbd>K</kbd> 全文检索；用 <code>/btw</code> 边跑任务边侧聊，用 <code>@</code> 在同一时间线切换模型。<a href="#会话与侧聊">查看协作方式</a></p>
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <h3>边读回答，边查代码</h3>
-      <p>在右侧打开文件或 Git 差异，按行批注。命令按执行顺序排列，点开可查看输出、复制命令。<a href="#一次完整的代码审阅">看一次审阅</a></p>
+      <h3>本轮改动与统一逐行批注</h3>
+      <p>每轮回答汇总改动目录树，支持差异行批注、Markdown 划段批注与网页批注，本地可一键撤销或创建 PR。<a href="#审阅改动与逐行批注">查看审阅流程</a></p>
     </td>
     <td width="50%" valign="top">
-      <h3>离开电脑也能跟进</h3>
-      <p>远程访问默认关闭。配对后，在手机或另一台电脑上查看进度、处理审批、继续会话。<a href="#在手机上继续">了解配对方式</a></p>
+      <h3>原生 Git 历史、Blame 与多工作树</h3>
+      <p>基于 <code>gitoxide</code> 的只读工作区差异、多泳道提交图、文件历史与逐行追溯，可随时新建独立工作树对比实现。<a href="#git-工作区与多工作树">查看 Git 能力</a></p>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <h3>MCP 托管、多账户、语音与内置工具</h3>
+      <p>内置 MCP 市场与按代理隔离托管、Codex 多 Profile 与 CLI 版本管理、离线本地语音，Windows 另含 WebView2 浏览器与 SSH 远程目录。<a href="#工具生态与效率工具">查看效率工具</a></p>
+    </td>
+    <td width="50%" valign="top">
+      <h3>手机与另一台电脑远程跟进</h3>
+      <p>远程访问默认关闭。支持自建加密中继（协议 v2）、Tailscale Serve、HTTPS 反向代理与局域网，随时查看进度和处理审批。<a href="#在手机上继续">了解配对方式</a></p>
     </td>
   </tr>
 </table>
 
 <details>
-<summary><strong>原生界面、内置浏览器与网页操作权限</strong></summary>
+<summary><strong>平台支持与能力边界一览</strong></summary>
 
-Windows、macOS 和 Linux 的主界面均由 CPUI 绘制，与 Rust 会话核心在同一进程内运行。[桌面构建指南](docs/desktop.md) 提供各平台的打包步骤。Windows 上按 <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>L</kbd> 展开或收起浏览器，首次访问网页时才启动 WebView2。打开链接时可以按网站记住浏览器选择。右键可临时切换或忘记选择，按住 <kbd>Shift</kbd> 点击可用内置浏览器打开。
-
-Arco 原样发送你输入的消息，不注入隐藏提示词，也不会擅自添加工具或 MCP 服务。若要让 AI 操作网页，请手动配置 [Arco Browser MCP](apps/windows-cpui/README.md#optional-ai-control-over-mcp)，点击地址栏的星光图标并用配对码连接。
-
-**只对可信客户端允许脚本。** 授权后，AI 可在当前页面运行任意 JavaScript、读取页面内容并以登录身份提交表单。页面下方会显示当前操作者。点击「接管」暂停 AI，点击「交还」恢复。切换标签、跳转页面、收起面板或关闭网页会撤销授权，已发出的请求和已启动的脚本仍可能继续运行。
+| 平台 | 运行方式 | 能力说明 |
+| :--- | :--- | :--- |
+| **Windows x64** | Rust 原生 **CPUI** 桌面（提供 GitHub Releases 安装版与免安装版） | 完整功能，另内置按需加载 **WebView2 浏览器**、**ConPTY SSH 终端**、**远程 Linux 项目目录**、**Codex CLI 版本管理**、系统托盘与开机静默启动。 |
+| **macOS / Linux** | 共用同一套 Rust 原生 **CPUI** 桌面源码 | 通过仓库构建脚本打包为 DMG、DEB 或 AppImage（见[桌面构建指南](docs/desktop.md#build)）。核心会话、工作流、侧聊、代码审阅、Git 与远程访问与桌面端一致。 |
+| **配对浏览器 / 移动端** | React Web 客户端（由运行中的 Rust 核心提供） | 通过自建中继、Tailscale、HTTPS 反向代理或局域网连接主机，支持查看会话、处理审批、发消息、发起侧聊和只读浏览授权项目内的文件与 Git 差异。 |
 
 </details>
 
 ---
 
-## 快速上手
+## 工作流编排
 
-1. **安装 Arco**
-   从 [GitHub Releases](https://github.com/PPBOND/arco/releases/latest) 下载 `*-setup.exe` 为当前 Windows 账户安装。若希望直接运行，选择便携版 `*-windows-x64.exe`。运行前请先[核对文件摘要](#常见问题)。
+适合把定位、实现、评审、验证等可复用的多步任务固化成模板：模型在独立子会话中分头执行，关键环节暂停等你做决定。
 
-2. **接入你在用的工具**
-   在终端完成 `codex`、`claude` 或[其他支持工具](#支持的编程工具)的登录。若工具安装在自定义路径，可在「设置 → 代理」中手动指定。
+### 侧栏固定入口与四种起步方式
 
-3. **打开一个项目**
-   在侧栏选择代码目录，打开已有会话或新建对话。按 <kbd>Ctrl</kbd> + <kbd>K</kbd> 搜索消息正文。下次启动时，Arco 会尝试恢复上次打开的会话。
+左侧搜索框下方固定显示**「工作流」**入口，在列表中点击 **＋** 直接进入新建画布；侧栏收起时，点击分支图标即可进入。已运行的流程会在侧栏按**「需要你处理 / 运行中 / 最近」**分组呈现完成度与状态。
 
-> [!NOTE]
-> 从 **0.5.50 或更早版本** 升级时，请先保存工作、退出旧版，再手动安装 1.0.0 或更新版本。
+新建工作流会先打开**「选择第一步」**的四个选项——无论从空白步骤搭起，还是从内置模板开始，都只生成**可编辑草稿**，在你确认运行前不会向任何模型发送消息：
 
-### 切换模型
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/arco/workflow-create-dark.png">
+  <img src="docs/images/arco/workflow-create-light.png" width="100%" alt="Arco 新建工作流的「选择第一步」界面，包含模型步骤、人工决策以及从模板开始的修复并验证和并行评审四个选项">
+</picture>
 
-假设 Codex 刚把目录扫描移到后台，你想请 Claude Code 检查并发问题，再交回 Codex 补齐测试——三步都可以留在**同一条时间线**上。
+<p align="center">
+  <sub>点击侧栏「工作流」旁的 <strong>＋</strong> 即可从空白步骤或两种内置模板开始，所有节点和提示词均可自由编辑。</sub>
+</p>
 
-| 你想做什么 | 在已有会话里怎么做 |
+| 起步方式 | 流程结构与适用场景 |
 | :--- | :--- |
-| **请另一个模型复查** | 点击输入框下方的模型名称，或输入 `@` 搜索。选中具体模型、核对工具和账户后，写下这次的问题。 |
-| **决定哪些内容交给它** | 跨工具时先预览交接内容，删改需要分享的目标、失败证据和近期原文，并核对目标权限。跨账户传输需要明确授权。 |
-| **继续追问或切回** | 发送成功后，后续消息默认交给选中的模型，无需重复输入 `@`。切回时优先恢复原生会话，按需补充中间进展。 |
+| **模型步骤** | 填写「步骤提示词」，单独选择 Agent、模型与推理强度。运行时为该步骤创建带标签的独立子会话。 |
+| **人工决策** | 填写「决策问题」。流程走到此处自动暂停，等你批准放行，或附带修改意见退回指定上游步骤。 |
+| **修复并验证**（可编辑模板） | `定位问题` → `修复并测试` → `人工验收`。验收不通过时，把意见退回修复步骤继续迭代。 |
+| **并行评审**（可编辑模板） | `代码评审` 与 `测试评审` 并行执行，汇总到 `人工验收`，支持只退回其中一路。模板里的只读要求写在步骤提示词中，实际文件权限仍由对应步骤的代理配置决定。 |
 
-> [!TIP]
-> **可以这样问**　如果先搜 `main`，紧接着搜 `main.rs`，第一次搜索最后才返回，界面会显示哪一份结果？
+### 画布编排、工作树隔离与运行控制
 
-**交接会保留多少？** 同一工具支持原生换模型时直接沿用原会话。跨工具时会选取与任务相关的历史，为目标模型留出回复与工作空间。交接内容与本次输入分开组织，正文保持原样，原始历史继续保留在各自的工具中。不同工具的能力与上下文容量各异，关键约束可在预览中补充。
+如首页主图所示，你可以在画布中继续串联后续步骤、在任一节点旁添加**并行分支**，并在右侧「节点设置」中配置模型、推理强度、步骤提示词、完成后流向，以及带上限的**退回目标**。
 
-<details>
-<summary><strong>正在运行、等待审批或发送失败时怎么办？</strong></summary>
-
-运行中可以预约切换，待当前轮次和待处理审批结束后再交接。写入前取消成功，该消息不会被发出。已经开始写入时只能请求中断，消息可能已经送达。
-
-如果工具没有返回可靠回执，请先在原生历史中核对，并打开桌面端「用量」确认接下来由哪个会话继续。确认去向不会重发原消息。若恢复目标模型失败，Arco 会拦住发送，保留草稿供你检查。
-
-</details>
-
-<details>
-<summary><strong>怎样看用量、设置预警和暂停额度？</strong></summary>
-
-点击输入框下方的「用量」，可查看受管会话及各模型的输入、缓存、输出与推理用量。工具报告值、估算与预留会分别展示。你可以仅查看统计，也可以设置预警或在超限时暂停后续发送。
-
-模型预算仅覆盖受管会话。启用会话管理后，清空预算不会退出管理。服务商可能延迟上报，已经运行的请求仍可能继续消耗额度，因此预算不能保证账单硬封顶。
-
-</details>
+- **仅本次运行的补充要求**：点击顶部「运行」并选定项目后，可填写**「本次运行的补充要求（可选）」**（例如限定排查某个模块或粘贴复现条件）。这段内容会自动附加到每个模型步骤的首条消息里，**仅本次运行生效，不会改写模板**；再次点击「运行」才会启动。
+- **并行工作树隔离与人工验收**：包含并行模型步骤时，桌面端可开启**「并行步骤各用独立 worktree」**。Arco 会为并行分支创建独立的游离 Git 工作树，同一分支内的串行后续步骤共享文件，互不干扰。**Arco 不会自动合并或删除这些工作树**，由你在人工验收步骤确认后再决定合并或清理。
+- **按点名退回与随时介入**：评审步骤可设置「最多回退次数」和「退回时附带意见」，按意见只退回被点名的分支；次数用尽暂停时，运行中可直接调高上限继续。点击画布卡片或侧栏展开的步骤行，可在弹窗或完整视图中查看该步骤的子会话，进行运行中引导（Steer）、打断并发送、停止或追问。
+- **标识与代理策略边界**：工作流自动发往子会话的指令和退回意见统一标注工作流与步骤名，你在子会话里自行输入的消息则原样发送。工作流模板与运行状态存于 `~/.arco/workflows`（或 `ARCO_HOME/workflows`）。按 Google 对消费者登录编排器的政策要求，**Antigravity 不可选作工作流步骤**（见 [Antigravity 说明](docs/agents/antigravity.md)），仍可正常用于常规交互会话。
 
 ---
 
-## 一次完整的代码审阅
+## 会话与侧聊
 
-以下以虚构的文件搜索项目 **Atlas** 为例演示。截图由 [Windows 原生渲染测试](apps/windows-cpui/src/render_tests.rs) 自动生成，随页面明暗模式切换。
+### 多项目主工作台与长对话阅读
 
-### 先找出容易漏掉的情况
+Arco 按代码目录统一管理本机所有已接入工具的会话，保留原始来源与账户上下文。打开长会话先读取最近一页，向上翻阅再按需加载早期记录；阅读中可随时跨段选字，追随流式输出时点击「跳到最新」。按 <kbd>Ctrl</kbd> + <kbd>K</kbd> 可对全部已索引会话做标题与正文全文搜索，直接跳回原文。
 
-除了连续输入，还要验证在结果返回前清空搜索框、搜索期间重命名文件等边界情形。把每种操作与预期结果整理成表，方便逐条核对。
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/arco/atlas-dark.png">
+  <img src="docs/images/arco/atlas-light.png" width="100%" alt="Arco 原生桌面主界面：左侧固定工作流入口与加号并按项目列出 Codex、Claude Code 和 Gemini 会话，右侧显示带 Rust 代码块的回答、GPT-6.3 Astra 模型选择栏与用量入口">
+</picture>
+
+<p align="center">
+  <sub>按项目统一聚合 Codex、Claude Code 与 ACP 会话；底部可切换模型、推理强度、启动语音输入与查看用量。</sub>
+</p>
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/arco/review-dark.png">
-  <img src="docs/images/arco/review-light.png" width="100%" alt="审阅会话以表格列出清空、重命名、连续输入三种情形，并给出防止旧查询覆盖新结果的代码">
+  <img src="docs/images/arco/review-light.png" width="100%" alt="Atlas 审阅会话展示结构化表格与 Rust 代码片段，列出清空、重命名、连续输入三种边界情形及防覆盖判断">
 </picture>
 
 <p align="center">
-  <sub>审阅会话中的结构化表格与代码片段保留各自排版，便于逐条核对边界条件。</sub>
+  <sub>原生渲染 Markdown 表格、代码块、数学公式、Mermaid 图表、文件链接与工具执行记录；可展开关联子会话继续对照。</sub>
 </p>
 
-**边读边核对。** 回答中的代码、表格、公式与列表各自保持清晰排版。展开工具记录即可查看执行过的命令与输出。当工具提供子会话关联时，还能直接打开该次独立调查，再回到主会话继续讨论。
+- **图表与媒体**：完成的回复中闭合的 ```` ```mermaid ```` 代码块会在后台按当前列宽原生绘制成图（支持一键复制源码）；支持 <kbd>Ctrl</kbd> + <kbd>V</kbd> 粘贴图片、跨目录预览本机 PNG / JPEG / GIF / WebP（网络图片默认不自动加载），工具生成的图片以紧凑缩略图条展示并支持放大与原尺寸复制。
+- **输入预热、队列与引导**：输入草稿时桌面端会按需预热对应运行时（不发送草稿内容）；任务运行期间可将后续指令加入发送队列（支持编辑、取消或提前插入），并在支持的工具（Codex、Claude Code、Kiro）中直接**引导当前轮次（Steer）**。
+- **子会话关联与历史检查点**：自动识别并关联父会话通过 CLI 或工具派生的子会话，点开即可在抽屉中跟进进度；支持原生检查点的工具可在任意用户消息处**从这里编辑（Rollback）**，或在预览影响范围后**恢复文件至此检查点（Rewind）**。
 
-### 把回答和实际改动放在一起
+### 用 `/btw` 侧聊，边跑任务边追问
 
-打开右侧的 Git 视图。既然回答说“只接受最新一次查询”，就对照源码确认这条判断落在哪里——下图里，旧结果会在修改 `self.results` 之前被拦住。
+想顺手核对一个实现细节、概念或排查假设，又不想把插曲写进主对话上下文？按 <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>B</kbd>、从右上角面板菜单选择「侧聊」，或直接在主输入框键入 `/btw 问题` 即可展开独立侧聊面板。
+
+- **不写入主会话，不阻塞主任务**：主会话正在运行工具或生成回复时，侧聊仍可随时提问，回答不会污染主时间线。
+- **上下文模式与独立档位**：Codex 侧聊支持**「提问时更新」**（每次提问同步主会话最新进展）与**「固定快照」**两种模式，对提供多档位的模型还可单独覆写推理强度与速度（Standard / Fast）而不影响主会话；Claude Code 使用实时上下文原生侧问。
+- **一键引用回主线**：侧聊得出结论后，点**「引用到主输入框」**即可带入主草稿供核对发送。关闭或切换会话会立即释放临时侧聊上下文，并在本次运行期间保留最近记录供对照。
+
+### 切换模型
+
+假设 Codex 刚把目录扫描移到后台，你想请 Claude Code 检查并发边界，再交回 Codex 补齐测试——三步都能留在**同一条时间线**上。
+
+| 你想做什么 | 在已有会话里怎么做 |
+| :--- | :--- |
+| **请另一个模型复查** | 点击输入框下方的模型名称，或输入 `@` 搜索。打开菜单时后台会自动刷新可用模型列表；选定目标模型后直接发送问题。 |
+| **沿用上下文与权限边界** | 同工具支持原生换模型时直接沿用原会话；跨工具时携带当前来源的相关历史并映射兼容权限，发送前核对目标权限与上下文容量（容量偏紧时可精简历史）。取消切换会保留草稿。 |
+| **继续追问或切回** | 发送成功后，后续消息默认发给新模型，无需重复 `@`。切回原工具时优先恢复原生会话，按需补充中间进展。 |
+
+<details>
+<summary><strong>运行中预约切换、异常恢复与用量预算</strong></summary>
+
+- **预约切换与不重发保证**：运行中可以预约切换，待本轮和待处理审批结束后再交接。写入前取消成功不会发出消息；已经开始写入时只能请求中断。若工具未返回可靠回执，Arco 不会在断线重连时自动重发，请先核对原生历史并在桌面端「用量」中确认去向。
+- **用量统计与预算闸控**：点击输入框下方的「用量」可查看受管会话及各模型的输入、缓存、输出与推理用量（工具实测值、估算与预留分开呈现），并可按会话或模型配置预警及超限暂停。因服务商上报可能存在延迟且已发请求会继续消耗额度，预算用于提醒与闸控，不保证账单硬封顶。
+
+</details>
+
+---
+
+## 审阅改动与逐行批注
+
+### 本轮改动：目录树、差异与行批注
+
+每轮回答结束且有工具文件改动时，消息下方会自动出现**「N 个文件有改动」**摘要卡片。点击**「查看」**或任一文件，右侧立即展开**本轮改动**面板——只聚焦该轮工具记录的补丁，不受工作区其他未提交修改干扰。
+
+<img src="docs/images/arco/turn-comment.png" width="100%" alt="Arco 本轮改动审阅视图：会话下方汇总三个改动文件，右侧展示本轮改动目录树、src/search.rs 增删差异以及新侧第 45 行的行内批注输入框">
+
+<p align="center">
+  <sub>在会话旁展开本轮改动目录树与代码差异；同一文件在一轮内多次修改可用箭头逐步翻看，点击或拖选行号即可添加批注。按 Enter 保存批注，Shift + Enter 换行。</sub>
+</p>
+
+- **统一批注，集中确认再发**：在本轮改动、Git 工作区差异、源码/Markdown 实时预览（划段批注）以及内置浏览器网页（划词或右键图片批注）中写下的所有意见，都会带上文件路径、行号或来源引用暂存为草稿标签放入主输入框，等你看完所有内容后再统一发送。
+- **安全撤销与提交创建 PR**：本地会话在本轮改动卡片上提供**「撤销更改」**与**「提交并创建 PR」**（也可选「仅本地提交」）。执行前 Arco 会用临时 Git 索引校验 `HEAD` 与当前磁盘文件，若同一路径已被暂存或存在额外手改会自动拦截，防止误覆盖；创建 PR 需本机已登录 GitHub CLI (`gh`) 且位于默认分支顶端。
+
+### Git 工作区与多工作树
+
+需要核对整个工作区的未提交变动、提交历史或代码归属时，可切换到右侧 **Git 面板**（基于 `gitoxide` 原生只读查询，不拉取远端、不修改仓库配置）。
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/arco/diff-dark.png">
-  <img src="docs/images/arco/diff-light.png" width="100%" alt="Atlas 的 Git 分栏审阅。左侧显示会话，中间查看 src/search.rs 的增删行，右侧列出工作树中的三个文件">
+  <img src="docs/images/arco/diff-light.png" width="100%" alt="Atlas 项目的 Git 分栏审阅：左侧显示会话与回归测试表，中间查看 src/search.rs 工作区增删行，右侧列出工作区变更文件树">
 </picture>
 
 <p align="center">
-  <sub>在 Atlas 的审阅会话旁直接核对 <code>src/search.rs</code> 的改动。</sub>
+  <sub>对照回答查看整个 Git 工作区的变更文件与具体差异行。</sub>
 </p>
 
-| 下一步 | 在 Arco 里怎么做 |
+| 开发与审阅场景 | 在 Arco 里怎么做 |
 | :--- | :--- |
-| **让修改意见落到具体代码上** | 在文件或差异视图中按行添加批注，将问题与相关代码一并带回会话。 |
-| **追查一行代码的来历** | 从文件历史或 Blame 定位对应提交，再到提交图查看前后改动。 |
-| **对比两种实现** | 新建会话时选择另一个 Git 工作树，两份工作目录各自保留未提交的修改。 |
-| **核对远端运行结果** | 在内置 SSH 终端中同时打开多个连接，分别查看不同环境的日志和命令输出。 |
+| **查看分支状态与 PR** | 点击底部状态栏分支名，按需展开本地未提交计数、与上游差异和近期提交；需要时可调用本机 `gh` / `glab` 查看关联 PR / MR。 |
+| **追查一行代码的来历** | 在文件视图开启**「逐行追溯（Blame）」**或查看**「文件历史」**（跟踪重命名），一键跳转到对应提交及多泳道**提交图（Commit Graph）**。 |
+| **并行对比两种实现** | 新建会话时选择**「新工作树」**，从指定基准分支检出独立游离 Git 工作树，两份目录各自保留未提交修改。 |
 
 <details>
 <summary><strong>展开一份可以直接发给编程助手的审阅清单</strong></summary>
@@ -177,26 +234,19 @@ Arco 原样发送你输入的消息，不注入隐藏提示词，也不会擅自
 
 ---
 
-## 用工作流组织多步任务
+## 工具生态与效率工具
 
-在左侧搜索框下方打开「工作流」，点旁边的 **＋** 可以直接新建。侧栏收起时，点分支图标即可进入。选择模板会生成可编辑的草稿，确认运行前不会向模型发送任务。
+### 支持的编程工具
 
-- **修复并验证**会先定位问题，再修复和测试，最后由你验收。不满意时可以把意见退回修复步骤。
-- **并行评审**让两个模型步骤分别检查代码和测试。两路完成后由你验收，可以只退回其中一路。模板里的只读要求属于提示词，实际文件权限由各步骤的代理配置决定。
-
-打开任一步骤，检查模型和「步骤提示词」。人工步骤的「决策问题」会在流程暂停时显示给你。点击「运行」后选定项目，可填写「本次运行的补充要求」，例如「只检查本次提交涉及的缓存模块」。这段文字会附在每个模型步骤的首条消息里，不会改写模板。再次点击「运行」才会启动。
-
-## 支持的编程工具
-
-如果你已经在终端里使用这些工具，通常只需让 Arco 找到对应的程序。模型、上下文长度、权限模式、配额与历史恢复能力由各工具及其账户决定。**Arco 不附带模型订阅。**
+如果你已在终端中使用这些工具，通常只需让 Arco 找到对应程序。模型、上下文长度、权限模式、配额与历史恢复能力均由各工具及其账户决定。**Arco 不附带模型订阅。**
 
 | 工具 | 连接方式 | 你可以继续使用 |
 | :--- | :--- | :--- |
-| [**Codex**](docs/agents/codex-notes.md) | `codex app-server` | 原有登录、模型提供方、`config.toml`、MCP 和可恢复的本地会话 |
-| [**Claude Code**](docs/agents/claude-notes.md) | `claude -p` 与流式 JSON | `CLAUDE.md`、Hooks、技能、插件和 MCP |
-| [**Antigravity**](docs/agents/antigravity.md) | `agy acp` | 本机登录、项目工具和 CLI 提供的配置项 |
-| [**其他 ACP 工具**](docs/agents/acp-notes.md) | 内置启动命令或社区适配器 | 由各自实现提供的模型选择、工具调用和审批请求 |
-| **自定义工具** | 「设置 → 代理 → 添加代理」 | 通过标准输入输出通信的 [ACP](https://agentclientprotocol.com) 命令及其启动参数 |
+| [**Codex**](docs/agents/codex-notes.md) | `codex app-server` | 原有登录、多账户 Profile 隔离、`config.toml`、MCP、Skills、本地可恢复会话与官方限额 |
+| [**Claude Code**](docs/agents/claude-notes.md) | `claude -p` 与流式 JSON | `CLAUDE.md`、Hooks、技能、插件、MCP 与运行中引导 |
+| [**Antigravity**](docs/agents/antigravity.md) | `agy acp` | 本机登录、项目工具、CLI 配置与只读配额查询（仅交互会话，不可作工作流步骤） |
+| [**其他 ACP 工具**](docs/agents/acp-notes.md) | 内置预设或社区适配器 | 由各自实现提供的模型选择、工具调用与审批请求 |
+| **自定义工具** | 「设置 → 代理 → 添加代理」 | 任意通过标准输入输出通信的 [ACP](https://agentclientprotocol.com) 命令与参数 |
 
 <details>
 <summary><strong>查看全部 20 种 ACP 预设</strong></summary>
@@ -209,93 +259,122 @@ Arco 原样发送你输入的消息，不注入隐藏提示词，也不会擅自
 | Cline | Factory Droid | Kilo | Pi |
 | CodeBuddy / WorkBuddy | Gemini CLI | Kimi Code | Qwen Code |
 
-部分工具需要额外安装适配器，例如 `amp-acp` 和 `pi-acp`。请先在终端完成该工具的登录与配置，再回到 Arco 检查连接。
+部分工具需要额外安装适配器（例如 `amp-acp`、`pi-acp`）。请先在终端完成该工具的登录与配置，再回到 Arco 检查连接。
 
 </details>
 
-### 一次会话里，哪些事由你决定
+### 内置生态与桌面效率工具
 
 <table width="100%">
   <tr>
-    <td width="33%" valign="top">
-      <strong>发送前</strong><br><br>
-      选择运行目录、模型和可用的权限模式。语音转写会先填充到输入框，修改确认后再发送。
+    <td width="50%" valign="top">
+      <strong>MCP 市场与按代理独立托管</strong><br><br>
+      在「设置 → MCP」中可搜索公共 MCP Registry 或使用本地模板，为每个 Codex Profile 或 Claude Code 分别托管 stdio / Streamable HTTP 服务，并支持一键测试连接与列出工具。Arco 通过启动参数注入托管列表，不修改工具原有配置文件；密钥仅填写环境变量名。
     </td>
-    <td width="33%" valign="top">
-      <strong>执行中</strong><br><br>
-      展开工具记录看清命令与输出。遇到审批先核对目标文件与操作再决定。可将下一条要求加入发送队列。
+    <td width="50%" valign="top">
+      <strong>Codex 多账户 Profile 与 CLI 版本管理</strong><br><br>
+      可发现并按目录隔离多个 <code>CODEX_HOME</code> Profile，各自维护独立的进程、会话历史与限额。Windows 上还可在「设置 → 代理 → Codex → CLI 与模型」中扫描本地安装、检查 npm 更新、SHA-512 校验安装并一键切换或回滚版本，支持刷新原生模型目录与补充模型 ID。
     </td>
-    <td width="34%" valign="top">
-      <strong>完成后</strong><br><br>
-      检查代码差异与用量，或检索历史讨论的函数。排查协议问题时可查看原始通信记录（分享前请隐去敏感信息）。
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <strong>离线本地语音输入</strong><br><br>
+      「设置 → 语音输入」按需下载本地模型（SenseVoice-Small、Qwen3-ASR 0.6B、Fun-ASR-Nano），全程在本机离线转写；支持开发术语优化、去语气词与可选自定义转写 / 整理接口。转写结果先填入输入框供修改，绝不未经确认自动发送。
+    </td>
+    <td width="50%" valign="top">
+      <strong>内置浏览器、SSH 终端与远程 Linux 目录（Windows）</strong><br><br>
+      按 <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>L</kbd> 打开按需加载的 WebView2 浏览器（闲置 5 秒自动挂起省内存，可划词/图片批注）；内置多连接 ConPTY SSH 终端（密码仅存于 Windows 凭据管理器）；通过「添加项目 → 远程文件夹」经纯 SSH 标准流直接浏览和协作远端 Linux 项目，无需映射磁盘或端口转发。
     </td>
   </tr>
 </table>
 
+<details>
+<summary><strong>可选：通过 Arco Browser MCP 让 AI 操作内置浏览器（含授权边界）</strong></summary>
+
+Arco 默认不向任何代理注入浏览器工具。若要让 AI 操作内置浏览器中的网页，请按 [Arco Browser MCP 文档](apps/windows-cpui/README.md#optional-ai-control-over-mcp) 手动在可信客户端中配置 `arco-desktop.exe --browser-mcp`，访问目标网页后点击地址栏星光图标并用单次配对码确认授权。
+
+**仅对可信客户端允许脚本。** 授权后，AI 可在当前标签页读取内容、执行 JavaScript 并以登录身份提交表单。页面底部状态栏会显示当前操作者；点击「接管」暂停新调用，点击「交还」恢复。切换标签、跳转页面、收起面板、关闭网页或超时均会自动撤销授权（已发出的请求或已启动的脚本仍可能继续运行）。
+
+</details>
+
 > [!NOTE]
-> 项目规则与技能由所选工具加载。打开模型菜单和输入 `/` 时优先读取本地缓存。首次获取某个工具的模型或命令列表时，可能需要启动对应程序。
+> 项目规则与技能由所选工具自行加载。打开模型菜单和输入 `/` 时优先读取本地缓存；首次获取某个工具的模型或命令列表时，可能需要启动对应程序。
 
 ---
 
-## 为长时间阅读设计
+## 外观与阅读体验
 
-一轮调查往往包含几百行输出。打开长会话时，Arco 先读取最近一页，向上翻阅再按需加载早期消息。阅读中途可以随时停下跨段选择文字，需要继续追踪流式输出时再点击「跳到最新」。
-
-在「设置 → 外观」可选择 **10 套内置主题**、调整字号或切换明暗模式。Windows 版默认界面缩放为 **110%**。正文和输入框共用「标准」或「宽」两档列宽，拖动任一侧边缘可调整宽度，双击把手恢复当前档位。
+在「设置 → 外观」中内置 **10 套主题**（含暖白纸感、羊皮暖黄、Solarized、Rosé Pine 等），支持**主题编辑器**、**JSON 导入导出**与可选**纸张纹理**。支持浅色 / 深色 / 跟随系统切换、自定义界面与等宽代码字体、字号、界面缩放（Windows 版默认 **110%**）以及「标准 / 宽」两档列宽（拖动边缘微调，双击把手复原）。同时支持系统弹窗、提示音与任务栏角标提醒（可设仅后台会话提醒），并在退出或安装更新前检查运行中任务与后台子进程，避免误中断。
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/arco/appearance-dark.png">
-  <img src="docs/images/arco/appearance-light.png" width="100%" alt="Windows 外观设置中的浅色、深色、跟随系统选项以及十套主题预览">
+  <img src="docs/images/arco/appearance-light.png" width="100%" alt="Arco「设置 → 外观」页面，展示浅色、深色、跟随系统切换、SSH 终端背景色、十套内置主题预览、导入新建主题入口与纸张纹理开关">
 </picture>
 
 <p align="center">
-  <sub>「设置 → 外观」内置 10 套主题、明暗切换与界面缩放选项。</sub>
+  <sub>「设置 → 外观」内置 10 套主题、导入与自定义主题、纸张纹理、字体及界面缩放选项。</sub>
 </p>
 
 <details>
 <summary><strong>消息旁的 tok/s 是怎么计算的？</strong></summary>
 
-Arco 采用工具上报的输出 Token 数。若同一条回复提供多次累计计数，则用计数差除以两次观测的时间差。若仅提供整轮用量与可靠起始值，则显示整轮平均速率。缺乏足够数据时，不会用字符数推算。
+Arco 采用工具上报的输出 Token 数。若同一条回复提供多次累计计数，则用计数差除以两次观测的时间差；若仅提供整轮用量与可靠起始值，则显示整轮平均速率。缺乏足够数据时，不会用字符数推算。
 
-工具执行、等待与计数上报时机都会影响读数，不同统计口径不宜直接用于比较模型的推理速度。详见 [输出速率的计算与边界](docs/output-speed.md)。
+工具执行、等待与计数上报时机都会影响读数，不同统计口径不宜直接用于比较模型推理速度。详见[输出速率的计算与边界](docs/output-speed.md)。
 
 </details>
 
 ---
 
+## 快速上手
+
+1. **安装 Arco**
+   从 [GitHub Releases](https://github.com/PPBOND/arco/releases/latest) 下载 `*-windows-x64-setup.exe` 为当前 Windows 账户安装，或下载免安装版 `*-windows-x64-portable.zip` 解压运行。运行前建议先[核对 SHA-256 摘要](#常见问题)。macOS 与 Linux 用户可参考[桌面构建指南](docs/desktop.md#build)。
+
+2. **接入你在用的编程工具**
+   在终端完成 `codex`、`claude` 或[其他支持工具](#支持的编程工具)的登录。若工具安装在自定义路径，可在「设置 → 代理」中手动指定。
+
+3. **打开项目，开启会话或工作流**
+   在侧栏添加本地或远程代码目录，直接打开已有会话、新建对话，或点击侧栏「工作流」旁的 **＋** 编排多步任务。下次启动时，Arco 会自动恢复上次打开的主会话。
+
+> [!NOTE]
+> 从 **0.5.50 或更早版本** 升级时，请先保存工作、退出旧版，再手动安装 1.0.0 或更新版本。
+
+---
+
 ## 在手机上继续
 
-所有任务始终运行在你的工作电脑上。手机、浏览器或其他 Windows 电脑完成配对后，可以实时查看输出、回答多选或追问、处理审批请求，也能以只读方式浏览项目文件与代码改动。
+所有代理进程与项目文件始终运行在你的工作电脑上。手机、浏览器或其他 Windows 电脑配对后，可以实时查看输出、回答多选追问、处理审批请求、发起侧聊，并以只读方式浏览授权项目内的文件与代码差异。
 
-**自建中继**　[Arco Relay](https://github.com/PPBOND/arco-relay) 支持独立部署。工作电脑只需填写中继地址与访问密钥，点击「添加设备」即可生成邀请，远程电脑的项目与会话会直接呈现在主窗口侧栏中。使用中继时，请将服务端、主机和访问端同步更新至**通信协议 v2**。
+**自建加密中继**　[Arco Relay](https://github.com/PPBOND/arco-relay) 支持独立部署，采用 X25519 + Noise 端到端加密与完整指纹核对。在主机填写中继地址与访问密钥并点击「添加设备」生成单次邀请后，远程电脑的项目与会话会直接挂载到主窗口侧栏中。使用中继时，请将服务端、主机和访问端同步更新至**通信协议 v2**。
 
 <table width="100%">
   <tr>
     <td width="30%" align="center" valign="middle">
-      <img src="docs/images/zh/phone.webp" alt="远程网页在手机上显示 Claude Code 的多选问题" width="245">
+      <img src="docs/images/arco/phone.png" alt="远程网页在手机上显示 Claude Code 的多选问题与操作按钮" width="245">
     </td>
     <td valign="middle">
       <h3>配对一台设备</h3>
-      <p><strong>1. 选择连接方式</strong><br>打开「设置 → 远程访问」。跨网络可选自建中继、Tailscale Serve 或自有 HTTPS 反向代理。同一可信网络可使用局域网。</p>
-      <p><strong>2. 用手机扫码</strong><br>使用中继时，在手机 Arco 中扫描邀请，核对两端配对码并在主机确认。浏览器访问请选择「浏览器」生成网页邀请。</p>
-      <p><strong>3. 回到原来的工作</strong><br>展开项目即可打开运行中的会话。添加项目、工具登录、修改设置与管理配对仍保留在主机端完成。</p>
+      <p><strong>1. 选择连接方式</strong><br>打开「设置 → 远程访问」。跨网络可选自建中继、Tailscale Serve 或自有 HTTPS 反向代理；同一可信网络可选局域网。</p>
+      <p><strong>2. 扫码并核对指纹</strong><br>使用中继时，在访问端扫描邀请、核对两端完整指纹并在主机确认；浏览器访问请选择「浏览器」生成单次配对码。</p>
+      <p><strong>3. 回到原来的工作</strong><br>展开项目即可查看或继续运行中的会话。添加项目、工具登录、修改设置与管理配对始终保留在主机本地完成。</p>
       <p><a href="docs/remote.md">远程连接指南</a> &nbsp;·&nbsp; <a href="SECURITY.md">权限与数据边界</a></p>
     </td>
   </tr>
 </table>
 
 > [!IMPORTANT]
-> 远程访问默认关闭。局域网模式使用明文 HTTP，仅适合可信网络。离开电脑前请保持主机在线。如需关闭窗口后继续在后台运行，请在「设置 → 通用」中启用「关闭窗口后继续运行」。
+> 远程访问默认关闭。局域网模式仅绑定私有 IPv4 地址并使用明文 HTTP，只适合可信内网。离开电脑前请保持主机在线；如需关闭窗口后继续在托盘运行，请在「设置 → 通用」中启用「关闭窗口后继续运行」（也可按需开启开机静默启动）。
 
 <details>
 <summary><strong>查看电脑端的远程访问设置</strong></summary>
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/arco/remote-dark.png">
-  <img src="docs/images/arco/remote-light.png" width="100%" alt="电脑端远程访问设置，包括 Tailscale、局域网、HTTPS 反向代理和已配对设备">
+  <img src="docs/images/arco/remote-light.png" width="100%" alt="电脑端「设置 → 远程访问」界面，展示自建中继地址与访问密钥配置、局域网/Tailscale/反向代理折叠入口、已配对设备和启动时恢复选项">
 </picture>
 
-停止服务会立即断开当前连接。若某台手机不再使用，可以单独撤销它的配对。
+停止服务会立即断开当前所有远程连接；任意已配对设备也可单独撤销。
 
 </details>
 
@@ -303,7 +382,7 @@ Arco 采用工具上报的输出 Token 数。若同一条回复提供多次累�
 
 ## 性能实测
 
-以下数据来自 **Arco 1.1.0 开发版**。测试版本与采样方式见各表说明。
+以下数据来自 **Arco 1.1.0 开发版**。测试版本、硬件与采样方式见各表说明。
 
 ### Arco 与 Codex 桌面端首次启动
 
@@ -382,46 +461,52 @@ Arco 采用工具上报的输出 Token 数。若同一条回复提供多次累�
 
 | 任务场景 | Arco | Codex 桌面端 |
 | :--- | :--- | :--- |
-| **跨工具协作** | 在同一时间线切换 Codex、Claude Code 和 ACP 工具，交接前可编辑上下文 | 按[项目和对话](https://learn.chatgpt.com/docs/projects)组织 Codex 任务，可调用[插件和内置工具](https://learn.chatgpt.com/docs/features) |
-| **审阅与并行开发** | 对照回答查看差异、逐行批注、追溯提交，用 Git 工作树隔离改动 | [审阅面板](https://learn.chatgpt.com/docs/projects)支持查看项目内多个仓库的改动，也可使用独立工作树 |
-| **后台任务** | 在会话列表跟踪多个工具的运行状态、审批和未读结果 | 可将[定时任务](https://learn.chatgpt.com/docs/automations)安排在本地项目或独立工作树中运行 |
-| **离开电脑后继续** | 用手机浏览器配对自己的电脑，查看输出、文件和审批 | 通过 [ChatGPT 移动端](https://learn.chatgpt.com/docs/mobile)连接电脑或使用云端，具体取决于账户和工作区设置 |
+| **跨工具与多步编排** | 在同一时间线切换 Codex、Claude Code 和 ACP 工具，并用可视化工作流串联多模型步骤与人工验收 | 按[项目和对话](https://learn.chatgpt.com/docs/projects)组织 Codex 任务，可调用[插件和内置工具](https://learn.chatgpt.com/docs/features) |
+| **审阅与并行开发** | 本轮改动目录树、逐行批注、`/btw` 侧聊、Blame 与提交图，并用独立 Git 工作树隔离并行改动 | [审阅面板](https://learn.chatgpt.com/docs/projects)支持查看项目内多个仓库的改动，也可使用独立工作树 |
+| **后台任务** | 在会话列表和工作流侧栏跟踪多个工具的运行状态、审批与未读结果 | 可将[定时任务](https://learn.chatgpt.com/docs/automations)安排在本地项目或独立工作树中运行 |
+| **离开电脑后继续** | 通过自建中继、Tailscale 或反向代理配对自己的电脑，在手机或另一台电脑上继续处理 | 通过 [ChatGPT 移动端](https://learn.chatgpt.com/docs/mobile)连接电脑或使用云端，具体取决于账户和工作区设置 |
 
 ---
 
-## 常见问题
+## 隐私、安全与常见问题
+
+- **不提取或转发代理凭证**：各工具自行管理登录与配置；Arco 只读访问它们的原生历史数据库，不修改也不做 SQLite WAL checkpoint。Windows 上选择记住的 SSH 密码仅保存在 Windows 凭据管理器中，不写入配置文件或日志。
+- **本机数据边界**：Arco 的设置、搜索索引、草稿、工作流模板/运行记录、差异批注与原始通信环缓冲默认存放在 `~/.arco`（可通过 `ARCO_HOME` 更改）。文件预览对桌面与配对设备一律拒绝读取 `~/.arco`、代理登录凭证和 `~/.ssh`（详见 [SECURITY.md](SECURITY.md)）。
+- **明确的用户授权**：普通会话不注入隐藏提示词，工作流写入子会话的指令带清晰步骤标识；远程访问与内置浏览器 AI 脚本控制均默认关闭、按需授权；应用内更新通过内置 Ed25519 公钥校验签名与版本。
+
+### 常见问题
 
 <details>
 <summary><strong>终端能用的工具，为什么在桌面里找不到？</strong></summary>
 
-桌面快捷方式与终端可能读取不同的环境变量。请先在 PowerShell 中运行 `Get-Command codex` 或 `Get-Command claude` 确认实际运行的程序路径，再到「设置 → 代理」核对。若命令仅在某个终端配置中生效，请直接指定可执行文件。
+桌面快捷方式与终端可能读取不同的环境变量。请先在 PowerShell 中运行 `Get-Command codex` 或 `Get-Command claude` 确认实际程序路径，再到「设置 → 代理」核对。若命令仅在某个终端配置中生效，请直接指定可执行文件。
 
 </details>
 
 <details>
 <summary><strong>原来的会话在哪里？多个账户会用错吗？</strong></summary>
 
-请先核对项目目录与工具使用的账户。以 Codex 为例，不同的 `CODEX_HOME` 可能各自保存一组历史。配置多个目录时，Arco 会按来源区分会话并在恢复时沿用对应目录。请勿通过删除原始会话来重建列表。部分工具只提供历史查看，能否续聊取决于工具本身。
+请先核对项目目录与工具使用的账户。以 Codex 为例，不同的 `CODEX_HOME` 各自保存历史；配置多个 Profile 时，Arco 会按来源目录区分会话并在恢复时沿用原目录。请勿通过删除原始会话来重建列表。部分工具只提供历史查看，能否续聊取决于工具本身。
 
 </details>
 
 <details>
-<summary><strong>哪些数据留在本机？</strong></summary>
+<summary><strong>哪些数据留在本机？语音输入会上传音频吗？</strong></summary>
 
-Arco 默认将设置、索引、草稿与受管会话的本地账本存放在 `~/.arco`，也可通过 `ARCO_HOME` 指定其他目录。读取历史时，Arco 以只读方式访问工具的原生数据库。发送消息后，所选工具会按自身配置连接模型服务并记录会话。开启远程访问后，已配对设备也能浏览授权范围内的内容。
+设置、搜索索引、草稿、工作流记录与受管会话本地账本默认位于 `~/.arco`（或 `ARCO_HOME`）。本地语音模型全部在本机离线运行，只有当你在「设置 → 语音输入」中显式配置了自定义转写或整理接口时，录音或转写文本才会发往该地址。
 
 </details>
 
 <details>
 <summary><strong>如何核对下载文件？为什么 Windows 仍会提示发布者未知？</strong></summary>
 
-在下载目录打开 PowerShell，运行以下命令并与[对应版本发布页](https://github.com/PPBOND/arco/releases)的 `SHA256SUMS.txt` 对照。
+在下载目录打开 PowerShell，运行以下命令并与[对应版本发布页](https://github.com/PPBOND/arco/releases)的 `SHA256SUMS.txt` 对照：
 
 ```powershell
 Get-FileHash -Algorithm SHA256 .\Arco-*-windows-x64-setup.exe
 ```
 
-Arco 会使用内置公钥验证应用内更新的签名与版本。Windows 验证发布者采用另一套机制，当前安装包尚无 Authenticode 代码签名。发布页上的 `latest.json` 和 `.sig` 供更新程序使用，手动安装时无需下载。
+Arco 使用内置公钥验证应用内更新的签名与版本。Windows 验证发布者采用另一套机制，当前安装包尚无 Authenticode 代码签名。发布页上的 `latest.json` 和 `.sig` 供应用内更新使用，手动安装无需下载。
 
 </details>
 
@@ -431,57 +516,58 @@ Arco 会使用内置公钥验证应用内更新的签名与版本。Windows 验�
 
 | 组件 | 职责 |
 | :--- | :--- |
-| [**CPUI 桌面**](apps/windows-cpui/README.md) | CPUI 绘制会话、编辑框与文件视图，处理窗口、输入法与桌面交互 |
-| [**Rust 核心**](crates/arco-core) | 调用编程工具，管理会话生命周期，读取历史并维护索引 |
-| [**通信协议**](docs/API.md) | 定义桌面、浏览器与核心之间的请求和事件 |
-| [**远程 Web 客户端**](apps/web) | 为配对设备提供浏览器界面，由核心提供静态资源 |
-| [**命令行工具**](crates/arco-cli) | 独立启动服务、查询会话、检查工具状态 |
+| [**CPUI 桌面**](apps/windows-cpui/README.md) | Windows / macOS / Linux 共用的 CPUI 界面，绘制会话、工作流画布、侧聊与代码审阅视图 |
+| [**Rust 核心**](crates/arco-core) | 调度编程工具、工作流引擎、会话生命周期、只读历史索引、Git 查询与权限校验 |
+| [**通信协议**](docs/API.md) | 定义桌面、浏览器与核心之间的 JSON-RPC 方法和事件契约（`crates/arco-proto`） |
+| [**远程 Web 客户端**](apps/web) | 为配对浏览器提供 React 界面，构建产物嵌入核心提供静态资源 |
+| [**命令行工具**](crates/arco-cli) | 独立启动服务、检索会话、查看代理与关联状态 |
 
 <details>
-<summary><strong>从源码构建 Windows 桌面和命令行工具</strong></summary>
+<summary><strong>从源码构建桌面端与命令行工具</strong></summary>
 
-工作区要求 **Rust 1.100** 或更新版本。构建 Windows 桌面另需 **Git**、**Node.js 24**、**pnpm 10** 及 **Windows GNU x64** 工具链。在仓库根目录执行以下命令。
+工作区要求 **Rust 1.100** 或更新版本，以及 **Git**、**Node.js 24** 和 **pnpm 10**。Windows 产品构建使用 **Windows MSVC x64** 工具链（在 Windows 上请使用 PowerShell 7）。在仓库根目录执行：
 
 ```sh
 node apps/windows-cpui/prepare-sdk.mjs
 pnpm --dir apps/web install --frozen-lockfile
 pnpm --dir apps/web build
-cargo build --locked --release --target x86_64-pc-windows-gnu -p arco-desktop
+cargo build --locked --release --target x86_64-pc-windows-msvc -p arco-desktop
 ```
 
-准备脚本会检出固定版本的 CPUI，应用本仓库补丁并校验结果。Web 构建产物供远程浏览器使用。Windows 桌面入口位于 `target/x86_64-pc-windows-gnu/release/arco-desktop.exe`。
+`prepare-sdk.mjs` 会检出固定版本的 CPUI 并应用本仓库补丁与校验。Web 构建产物供远程浏览器使用。Windows 桌面可执行文件位于 `target/x86_64-pc-windows-msvc/release/arco-desktop.exe`。
 
-制作 Windows 安装包时，在 Windows 上安装 **NSIS 3**，使用 **PowerShell 7** 直接打包。安装包、免安装版与校验文件会生成在 `target/windows-bundle`。
+制作 Windows 安装包与便携 ZIP 时，安装 **NSIS 3** 并在 PowerShell 7 中运行（产物输出到 `target/windows-bundle`）：
 
 ```powershell
-./apps/windows-cpui/installer/package.ps1 -Executable target/x86_64-pc-windows-gnu/release/arco-desktop.exe -MakeNsis "${env:ProgramFiles(x86)}/NSIS/makensis.exe"
+./apps/windows-cpui/installer/package.ps1 -Executable target/x86_64-pc-windows-msvc/release/arco-desktop.exe -MakeNsis "${env:ProgramFiles(x86)}/NSIS/makensis.exe"
 ```
 
-只需命令行工具时，准备好 Web 资源后单独构建即可。
+macOS 与 Linux 的系统依赖和 DMG / DEB / AppImage 打包步骤见[桌面构建指南](docs/desktop.md#build)。如果只需要命令行工具，准备好 Web 资源后单独构建即可：
 
 ```sh
 cargo build --locked --release -p arco-cli --features claude,codex,acp,antigravity-store
 ```
 
-将生成的 `arco` 加入 `PATH` 后，即可运行 `arco agents` 查看工具、`arco threads` 查看会话，或通过 `arco serve --open` 启动本地浏览器界面。
+将生成的 `arco` 加入 `PATH` 后，即可运行 `arco agents` 检查工具、`arco threads` 查看会话，或运行 `arco serve --open` 启动本地浏览器界面。
 
 </details>
 
 <p>
   <a href="docs/ARCHITECTURE.md">架构说明</a> &nbsp;·&nbsp;
+  <a href="docs/API.md">协议文档</a> &nbsp;·&nbsp;
   <a href="docs/desktop.md">桌面构建与打包</a> &nbsp;·&nbsp;
   <a href="docs/ACCEPTANCE.md">验收清单</a> &nbsp;·&nbsp;
   <a href="CONTRIBUTING.md">贡献指南</a> &nbsp;·&nbsp;
   <a href="SECURITY.md">安全报告</a>
 </p>
 
-遇到问题时，请在 [Issues](https://github.com/PPBOND/arco/issues) 中写明 Arco 版本、Windows 版本、所用编程工具及最短复现步骤。附上截图或日志前，请务必遮蔽密钥、账户与私有代码。
+遇到问题时，请在 [Issues](https://github.com/PPBOND/arco/issues) 中写明 Arco 版本、操作系统版本、所用编程工具及最短复现步骤。附上截图或日志前，请务必遮蔽密钥、账户与私有代码。
 
 ---
 
 ## 致谢
 
-- **[CPUI](https://github.com/DEEIX-AI/cpui)** — 感谢 [Chenyme](https://github.com/chenyme) 和 [DEEIX AI](https://deeix.com) 提供 Rust 原生界面框架。Arco 使用 CPUI 绘制 Windows 桌面，并为动态 GIF、长文档排版与选区交互维护了[配套补丁](third_party/cpui/README.md)。
+- **[CPUI](https://github.com/DEEIX-AI/cpui)** — 感谢 [Chenyme](https://github.com/chenyme) 和 [DEEIX AI](https://deeix.com) 提供 Rust 原生界面框架。Arco 使用 CPUI 绘制桌面界面，并为动态 GIF、长文档排版与选区交互维护了[配套补丁](third_party/cpui/README.md)。
 - **[Winc](https://github.com/DEEIX-AI/Winc)** — CPUI 的渲染层源自 Winc。感谢作者开放这部分实现，相关版权信息见 [CPUI NOTICE](third_party/cpui/NOTICE)。
 - **[T3 Code](https://github.com/pingdotgg/t3code)** — 感谢其会话交互设计与开放的界面组件。Web 客户端使用的组件与许可列在[第三方声明](apps/web/THIRD_PARTY_NOTICES.md)中。
 - **[Agent Client Protocol](https://agentclientprotocol.com)** — 感谢协议作者与各工具适配器维护者，让不同的编程助手可以通过统一接口协作。
