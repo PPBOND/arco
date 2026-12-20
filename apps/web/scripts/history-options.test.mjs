@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { historyOptions, mergeHistoryOptions } from "../src/components/chat/historyOptions.ts";
+import { hasModelChoices, historyOptions, mergeHistoryOptions } from "../src/components/chat/historyOptions.ts";
 import { partitionOptions } from "../src/components/chat/composerOptions.ts";
 
 const thread = { agentId: "codex-profile", cwd: "/work", model: "prior" };
@@ -46,9 +46,36 @@ test("unknown and retired models never select a default or borrow another model'
   assert.deepEqual(ids(retired), ["mode", "approvalPolicy", "permissions", "model"]);
   for (const value of [null, "retired"]) {
     const options = await historyOptions({ ...thread, model: value }, codex, false, async () => catalogue);
+    assert.deepEqual(ids(options), ["mode", "approvalPolicy", "permissions", "model"]);
     const picker = options.find((o) => o.category === "model");
     assert(!picker.choices.some((choice) => choice.value === picker.currentValue));
   }
+});
+
+test("a provider echoing an unavailable model cannot supply reasoning or speed", async () => {
+  const echoed = { ...model, currentValue: "retired" };
+  const options = await historyOptions({ ...thread, model: "retired" }, codex, false,
+    async () => ({ options: [echoed, effort, tier, mode] }));
+  assert.deepEqual(ids(options), ["model", "mode"]);
+});
+
+test("partial catalogues keep retry available and hide empty pickers", async () => {
+  const empty = { ...model, choices: [] };
+  const partial = await historyOptions(thread, codex, false, async () => ({ options: [empty, approval, effort] }));
+  assert.deepEqual(ids(partial), ["approvalPolicy"]);
+  assert.equal(hasModelChoices(partial), false);
+  assert.equal(hasModelChoices([empty, approval]), false);
+  assert.deepEqual(partitionOptions([empty, approval]), { primary: [approval], extra: [] });
+});
+
+test("retry fills empty model choices once without replacing the confirmed selection", () => {
+  const empty = { ...model, currentValue: "prior", choices: [] };
+  const fresh = { ...model, currentValue: "default" };
+  const merged = mergeHistoryOptions([empty, approval], [fresh, effort]);
+  assert.equal(hasModelChoices(merged), true);
+  assert.deepEqual(merged, [model, approval, effort]);
+  assert.deepEqual(empty.choices, []);
+  assert.deepEqual(mergeHistoryOptions(merged, [fresh]), merged);
 });
 
 test("Claude speed and Ultracode follow reported support, unrelated options stay in overflow", () => {

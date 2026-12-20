@@ -42,6 +42,7 @@ import { Badge, Spinner } from "../ui/primitives";
 import { RpcFailure } from "~/api/protocol";
 import { Composer } from "./Composer";
 import { useHistoryOptions } from "./useHistoryOptions";
+import { hasModelChoices } from "./historyOptions";
 import { RequestItem } from "./Items";
 import { SignInCard } from "./NewThread";
 import { prepare } from "./OptionPicker";
@@ -569,7 +570,7 @@ function ThreadComposer({ thread }: { thread: OpenThread }) {
   const needsSignIn = agent && (signIn || agent.auth.state === "required") && agent.auth.methods.length > 0;
   const canLoad = app && !app.remoteClient && agent?.installed && !agent.error && agent.auth.state !== "required" &&
     !needsSignIn && summary.resumable && !summary.live && !running &&
-    (agent.kind !== "acp" || !thread.options.some((option) => option.category === "model"));
+    (agent.kind !== "acp" || !hasModelChoices(thread.options));
   const { options, leading } = useHistoryOptions(summary, canLoad ? agent : undefined, thread.options);
   const realProjectCwd =
     summary.cwd && !isScratchOrTempPath(summary.cwd) && !isQuickChatFolder(summary.cwd, projects, app) ? summary.cwd : null;

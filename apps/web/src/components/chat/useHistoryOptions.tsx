@@ -5,7 +5,7 @@ import { SlidersHorizontalIcon } from "~/components/icons";
 import { Spinner } from "~/components/ui/primitives";
 import { useT } from "~/i18n";
 import { errorMessage, toast } from "~/state/toast";
-import { historyOptions, mergeHistoryOptions } from "./historyOptions";
+import { hasModelChoices, historyOptions, mergeHistoryOptions } from "./historyOptions";
 import { composerControlClass } from "./OptionPicker";
 
 interface Catalogue {
@@ -35,7 +35,7 @@ export function useHistoryOptions(thread: ThreadSummary, agent: AgentInfo | unde
       .then((options) => {
         if (generation.current !== seq) return;
         setCatalogue({ key, options });
-        if (!options.length && explicit) toast.error(t("composer.noModels"));
+        if (explicit && !hasModelChoices(options) && !hasModelChoices(confirmed)) toast.error(t("composer.noModels"));
       })
       .catch((error) => {
         if (generation.current !== seq) return;
@@ -55,11 +55,12 @@ export function useHistoryOptions(thread: ThreadSummary, agent: AgentInfo | unde
 
   if (!key) return { options: confirmed, leading: null };
   const loading = current?.loading ?? (!current && agent?.kind !== "acp");
-  const leading = loading ? (confirmed.length ? null : <Spinner className="mx-1.5 size-3.5 text-muted-foreground" />) :
-    !current?.options.length ? (
+  const hasModel = hasModelChoices(options);
+  const leading = loading ? (hasModel ? null : <Spinner className="mx-1.5 size-3.5 text-muted-foreground" />) :
+    !hasModel || current?.error ? (
       <button type="button" className={composerControlClass} title={current?.error ?? t("composer.loadOptions")} onClick={() => load(true)}>
         <SlidersHorizontalIcon />
-        {t(confirmed.some((option) => option.category === "model") ? "composer.loadOptions" : "composer.model")}
+        {t(hasModel ? "composer.loadOptions" : "composer.model")}
       </button>
     ) : null;
   return { options, leading };

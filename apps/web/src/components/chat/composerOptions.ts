@@ -36,7 +36,8 @@ export function isSpeedOption(option: ConfigOption) {
 }
 
 /** Keep model-dependent settings together and show active elevated access even if it would overflow. */
-export function partitionOptions(options: ConfigOption[]) {
+export function partitionOptions(reported: ConfigOption[]) {
+  const options = reported.filter((option) => option.choices.length);
   const primary: ConfigOption[] = [];
   const seen = new Set<string>();
   const push = (option: ConfigOption | undefined) => {

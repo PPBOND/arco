@@ -17,6 +17,7 @@ import { isQuickChatFolder, isScratchOrTempPath } from "../sidebar/Sidebar";
 import { Menu, MenuGroupLabel, MenuItem, MenuPopup, MenuRadioGroup, MenuRadioItem, MenuSeparator, MenuTrigger } from "../ui/overlay";
 import { Spinner } from "../ui/primitives";
 import { Composer } from "./Composer";
+import { hasModelChoices } from "./historyOptions";
 import { ProjectPicker, projectActivityAt } from "./ProjectPicker";
 import { composerControlClass } from "./OptionPicker";
 
@@ -244,7 +245,7 @@ export function NewThread({ projectPath, agentId: routeAgent, parentId }: { proj
     [baseOptions, overrides],
   );
   const model = options.find((option) => option.category === "model");
-  const retryModel = agent && agent.kind !== "acp" && !model && optionsReadyFor === optionContext;
+  const retryModel = agent && agent.kind !== "acp" && !model?.choices.length && optionsReadyFor === optionContext;
   const modelMemory = agent && getPrefs().agentOptions?.[agent.id];
   const savedModel = modelMemory && (modelMemory.model ?? modelMemory.options?.[model?.id ?? "model"]);
   const missingModel = !!savedModel && model?.currentValue !== savedModel && defaultModelAcceptedFor !== optionContext;
@@ -257,7 +258,7 @@ export function NewThread({ projectPath, agentId: routeAgent, parentId }: { proj
       .request("agents.options", { agentId: agent.id, ...(effectiveCwd ? { cwd: effectiveCwd } : {}), prepare: true })
       .then((result) => {
         if (reqSeqRef.current !== seq) return;
-        if (agent.kind !== "acp" && !result.options.some((option) => option.category === "model")) {
+        if (agent.kind !== "acp" && !hasModelChoices(result.options)) {
           toast.error(t("composer.noModels"));
         }
         return hydrateLoadedOptions(agent.id, effectiveCwd, permissionCwd, result, seq, true);
