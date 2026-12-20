@@ -3,6 +3,15 @@ use crate::{home::Home, registry::Registry};
 use arco_agent_api::{Agent, AgentOptions, EventSink, SessionPage, WireLog, async_trait};
 use std::path::PathBuf;
 
+// Match session creation and the option cache even when the runner's temp
+// directory uses a symlink or different casing from its canonical path.
+fn fixture_cwd(dir: &tempfile::TempDir) -> String {
+    crate::files::directory(dir.path())
+        .unwrap()
+        .to_string_lossy()
+        .into_owned()
+}
+
 #[derive(Default)]
 struct OptionSession {
     access: Vec<ConfigOption>,
@@ -331,7 +340,7 @@ async fn takeover_inherits_access_and_requires_fresh_consent_on_live_drift() {
         });
         let agent = Arc::new(OptionAgent(session.clone(), "codex"));
         let core = Core::new(home, Registry::new([agent as Arc<dyn Agent>]).unwrap());
-        let cwd = root.path().to_string_lossy().into_owned();
+        let cwd = fixture_cwd(&root);
         let mut summary = new_summary("antigravity", "source", "Fixture".into(), Some(cwd.clone()));
         summary.live = true;
         let mut source = Timeline::new(summary);
@@ -589,7 +598,7 @@ async fn exercise_saved_approval(approval: Option<&str>, uncertain_delivery: boo
     });
     let agent = Arc::new(OptionAgent(session.clone(), "option-fixture"));
     let core = Core::new(home, Registry::new([agent as Arc<dyn Agent>]).unwrap());
-    let cwd = root.path().to_string_lossy().into_owned();
+    let cwd = fixture_cwd(&root);
     let summary = new_summary(
         "option-fixture",
         "thread",
@@ -735,7 +744,7 @@ async fn exercise_dormant_send(selection: Option<&str>, failure: Option<SwitchFa
     let agent = Arc::new(OptionAgent(session.clone(), "option-fixture"));
     let core = Core::new(home, Registry::new([agent as Arc<dyn Agent>]).unwrap());
     let agent_id = "option-fixture";
-    let cwd = root.path().to_string_lossy().into_owned();
+    let cwd = fixture_cwd(&root);
     let summary = new_summary(agent_id, "thread", "Fixture".into(), Some(cwd.clone()));
     let id = summary.id.clone();
     // The startup history reader can create this thread before detection finishes.
@@ -1104,7 +1113,7 @@ async fn dormant_catalogue_cannot_supply_rollback_permissions() {
     });
     let agent = Arc::new(OptionAgent(session.clone(), "codex"));
     let core = Core::new(home, Registry::new([agent as Arc<dyn Agent>]).unwrap());
-    let cwd = dir.path().to_string_lossy().into_owned();
+    let cwd = fixture_cwd(&dir);
     let summary = new_summary("codex", "thread", "Fixture".into(), Some(cwd.clone()));
     let id = summary.id.clone();
     core.sessions
@@ -1220,7 +1229,7 @@ async fn exercise_route_scenario(selection: Option<&str>, scenario: Scenario) {
     };
     let agent = Arc::new(OptionAgent(session.clone(), agent_id));
     let core = Core::new(home, Registry::new([agent as Arc<dyn Agent>]).unwrap());
-    let cwd = root.path().to_string_lossy().into_owned();
+    let cwd = fixture_cwd(&root);
     let summary = new_summary(agent_id, "thread", "Fixture".into(), Some(cwd.clone()));
     let id = summary.id.clone();
     // The startup history reader can create this thread before detection finishes.
