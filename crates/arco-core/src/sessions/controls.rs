@@ -198,25 +198,24 @@ impl Thread {
             Ok(updated)
         }
         .await;
-        if result.is_err() {
-            if let Some(saved) = saved_options
-                && before.is_some()
-            {
-                let persisted = core
-                    .home
-                    .restore_saved_thread_options(&params.thread_id, &saved);
-                let restored = if let Some((model, access)) = prior {
-                    self.restore_live_options_locked(&params.thread_id, &[model], &access)
-                        .await
-                        .is_ok()
-                } else {
-                    false
-                };
-                if persisted.is_err() || !restored {
-                    core.home
-                        .log("Model or permission restoration failed after a settings save");
-                    return Err(AgentError::new(ErrorCode::Busy, MODEL_RESTORE_FAILED));
-                }
+        if result.is_err()
+            && let Some(saved) = saved_options
+            && before.is_some()
+        {
+            let persisted = core
+                .home
+                .restore_saved_thread_options(&params.thread_id, &saved);
+            let restored = if let Some((model, access)) = prior {
+                self.restore_live_options_locked(&params.thread_id, &[model], &access)
+                    .await
+                    .is_ok()
+            } else {
+                false
+            };
+            if persisted.is_err() || !restored {
+                core.home
+                    .log("Model or permission restoration failed after a settings save");
+                return Err(AgentError::new(ErrorCode::Busy, MODEL_RESTORE_FAILED));
             }
         }
         result

@@ -231,10 +231,10 @@ impl Core {
                 }
                 Update::Completed(answer) => m.completed(step, &answer),
                 Update::Failed(e) => {
-                    if !crate::conversation::proven_rejection(e.code) {
-                        if let Some(s) = m.run.steps.iter_mut().find(|s| s.step_id == *step) {
-                            s.pending_message = None;
-                        }
+                    if !crate::conversation::proven_rejection(e.code)
+                        && let Some(s) = m.run.steps.iter_mut().find(|s| s.step_id == *step)
+                    {
+                        s.pending_message = None;
                     }
                     m.delivery_failed(step, &e.message);
                 }
