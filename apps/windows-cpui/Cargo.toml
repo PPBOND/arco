@@ -54,7 +54,7 @@ windows = { version = "0.62", features = ["Win32_Graphics_DirectWrite", "Win32_G
 windows-registry = "0.6"
 webview2-com = "0.39.1"
 wry = { version = "=0.57.3", default-features = false, features = ["os-webview"] }
-arco-relay-wire = { git = "https://github.com/PPBOND/arco-relay.git", rev = "468a16d5bdf787969e59d190e865eac00c4df544" }
+arco-relay-wire = { git = "https://github.com/PPBOND/arco-relay.git", rev = "78d3231153d4b0e5580248fa1bb64da2d054461b" }
 
 [profile.release]
 opt-level = 2

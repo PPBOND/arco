@@ -156,7 +156,7 @@ async fn paired_session(scenario: Scenario) -> Result<()> {
     let state = server.state.clone();
     let device = generate_key()?;
     let inv = invite(&state)?;
-    let id = random::<16>()?;
+    let id = arco_relay_wire::random_bytes()?;
     let (mut client, host) = Link::test_pair().await?;
     let mut h = Handshake::initiator(&target, &device, &id, Some(&inv))?;
     client.write(h.write(Some(&inv))?).await?;
@@ -186,9 +186,7 @@ async fn paired_session(scenario: Scenario) -> Result<()> {
     )?;
     let device_id = approve(&state, &generation, claim.unwrap(), &mut host).await?;
     // Simulate losing the pairing ACK, then reconnect using only the pending key.
-    let _ = channel.auth(&Auth::Paired {
-        device_id: device_id.clone(),
-    })?;
+    let _ = channel.auth(&Auth::Paired(Auth::device_bytes(&device_id)?))?;
     drop(host);
     // Rotate the registration credentials between pairing and reconnect.
     state.auth.relay.configure(
@@ -209,7 +207,7 @@ async fn paired_session(scenario: Scenario) -> Result<()> {
         a.generation.clone()
     };
     assert!(lookup(&state, &generation, &peer).is_none());
-    let id = random::<16>()?;
+    let id = arco_relay_wire::random_bytes()?;
     let (mut client, host) = Link::test_pair().await?;
     let mut h = Handshake::initiator(&target, &device, &id, None)?;
     client.write(h.write(None)?).await?;
@@ -227,11 +225,8 @@ async fn paired_session(scenario: Scenario) -> Result<()> {
         bail!("unexpected claim")
     };
     assert_eq!(lookup(&state, &next, &peer), Some(device_id.clone()));
-    host.write(channel.auth(&Auth::Accepted {
-        device_id: device_id.clone(),
-        parent_id: random::<16>()?,
-    })?)
-    .await?;
+    host.write(channel.auth(&Auth::Accepted(Auth::device_bytes(&device_id)?))?)
+        .await?;
     assert_eq!(
         remote.verify(&client.binary().await?)?.device(false)?,
         device_id
@@ -516,7 +511,7 @@ async fn relay_replacement_during_confirmation_invalidates_both_old_steps() -> R
     let (_dir, server, generation, target) = fixture().await?;
     let state = server.state.clone();
     let inv = invite(&state)?;
-    let id = random::<16>()?;
+    let id = arco_relay_wire::random_bytes()?;
     let (mut client, host) = Link::test_pair().await?;
     let mut h = Handshake::initiator(&target, &generate_key()?, &id, Some(&inv))?;
     client.write(h.write(Some(&inv))?).await?;

@@ -1,8 +1,8 @@
 import { type Card, saved, save, forget } from "./storage";
 
 interface Channel {
-  connect(): string;
-  ready(text: string): Uint8Array<ArrayBuffer>;
+  connect(): Uint8Array<ArrayBuffer>;
+  ready(frame: Uint8Array): Uint8Array<ArrayBuffer>;
   handshake(cipher: Uint8Array): Uint8Array<ArrayBuffer>;
   fingerprint(): string;
   accept(cipher: Uint8Array): string;
@@ -15,6 +15,7 @@ interface Channel {
 }
 interface Wasm {
   default(): Promise<unknown>;
+  relay_transport(): [string, string, number];
   generate_key(): Uint8Array<ArrayBuffer>;
   parse_invitation(offer: string): string;
   RelayChannel: new (target: string, key: Uint8Array, offer?: string) => Channel;
@@ -26,6 +27,9 @@ const path = new URL("/relay/arco_relay_channel.js", location.origin).href;
 const cards = new Map<string, Card>();
 const locked = new Set<string>();
 let wasm: Wasm;
+let protocol: string;
+let connectPath: string;
+let frameLimit: number;
 let connection: WebSocket | undefined;
 let channel: Channel | undefined;
 let pending: string | undefined;
@@ -99,7 +103,7 @@ function open(card: Card, offer?: string) {
   const cipher = new wasm.RelayChannel(card.target, card.key, offer);
   channel = cipher;
   const origin = JSON.parse(card.target).origin as string;
-  const ws = new WebSocket(origin.replace(/^https:/, "wss:") + "/v2/connect", "arco.relay.v2");
+  const ws = new WebSocket(origin.replace(/^https:/, "wss:") + connectPath, protocol);
   connection = ws;
   ws.binaryType = "arraybuffer";
   let state = "ready";
@@ -107,22 +111,25 @@ function open(card: Card, offer?: string) {
   timeout(18000);
   ws.onopen = () => {
     if (ws !== connection) return;
-    if (ws.protocol !== "arco.relay.v2" || ws.extensions) return fail("Unsupported relay");
-    ws.send(cipher.connect());
+    if (ws.protocol !== protocol || ws.extensions) return fail("Unsupported relay");
+    try {
+      ws.send(cipher.connect());
+    } catch {
+      fail("Disconnected");
+    }
   };
   ws.onclose = () => { if (ws === connection) fail("Disconnected"); };
   ws.onmessage = async ({ data }) => {
     if (ws !== connection) return;
     try {
+      if (!(data instanceof ArrayBuffer) || data.byteLength > frameLimit) throw Error();
+      const frame = new Uint8Array(data);
       if (state === "ready") {
-        if (typeof data !== "string" || data.length > 2048) throw Error();
-        ws.send(cipher.ready(data));
+        ws.send(cipher.ready(frame));
         state = "handshake";
         timeout(5000);
         return;
       }
-      if (!(data instanceof ArrayBuffer) || data.byteLength > 16404) throw Error();
-      const frame = new Uint8Array(data);
       if (state === "handshake") {
         ws.send(cipher.handshake(frame));
         state = "accept";
@@ -170,6 +177,9 @@ self.onmessage = async ({ data }) => {
         return fail("Use the trusted HTTPS site");
       wasm = await import(/* @vite-ignore */ path);
       await wasm.default();
+      if (typeof wasm.relay_transport !== "function") return fail("Relay build unavailable");
+      [protocol, connectPath, frameLimit] = wasm.relay_transport();
+      if (protocol !== "arco.relay.v3") return fail("Unsupported relay");
       try {
         for (const card of await saved()) {
           if ("locked" in card) locked.add(card.id);

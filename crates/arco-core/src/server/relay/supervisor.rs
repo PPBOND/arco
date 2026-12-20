@@ -64,12 +64,8 @@ pub(in crate::server) async fn supervise(state: Arc<HttpState>) {
     }
 }
 async fn registered(state: &Arc<HttpState>, profile: &Profile, generation: &Arc<()>) -> Result<()> {
-    let (mut control, elapsed) = Link::register_timed(
-        &profile.target,
-        profile.slot.clone(),
-        profile.secret.clone(),
-    )
-    .await?;
+    let (mut control, elapsed) =
+        Link::register_timed(&profile.target, &profile.slot, &profile.secret).await?;
     {
         let mut guard = state.auth.relay.active.lock().unwrap();
         let active = current(&mut guard, generation)?;
@@ -93,7 +89,7 @@ async fn registered(state: &Arc<HttpState>, profile: &Profile, generation: &Arc<
         else {
             bail!("invalid relay control")
         };
-        if purpose == Purpose::Read || tasks.len() >= 8 {
+        if tasks.len() >= 8 {
             continue;
         }
         let Ok(handshake) = handshakes.clone().try_acquire_owned() else {
@@ -104,7 +100,7 @@ async fn registered(state: &Arc<HttpState>, profile: &Profile, generation: &Arc<
         let generation = generation.clone();
         let state = state.clone();
         tasks.spawn(async move {
-            let link = Link::accept(&target, &id, ticket, purpose).await?;
+            let link = Link::accept(&target, id, ticket, purpose).await?;
             let (mut link, mut channel, peer, claim) = timeout(
                 Duration::from_secs(5),
                 authenticate(&state, link, &id, &generation, purpose),
@@ -114,7 +110,7 @@ async fn registered(state: &Arc<HttpState>, profile: &Profile, generation: &Arc<
             if let Some(claim) = claim {
                 let decision = approve(&state, &generation, claim, &mut link).await;
                 let auth = match decision {
-                    Ok(device_id) => Auth::Paired { device_id },
+                    Ok(device_id) => Auth::Paired(Auth::device_bytes(&device_id)?),
                     Err(_) => Auth::Error {},
                 };
                 return link.write(channel.auth(&auth)?).await;
@@ -129,13 +125,10 @@ async fn registered(state: &Arc<HttpState>, profile: &Profile, generation: &Arc<
                 peer,
             });
             ensure!(client.valid(&state), "revoked");
-            link.write(channel.auth(&Auth::Accepted {
-                device_id: id.clone(),
-                parent_id: random::<16>()?,
-            })?)
-            .await?;
-            let mut rpc = Connection::new(link, channel, id.clone());
-            rpc.budget = Some(state.auth.relay.memory.device(&id));
+            link.write(channel.auth(&Auth::Accepted(Auth::device_bytes(&id)?))?)
+                .await?;
+            let mut rpc = Connection::new(link, channel, id);
+            rpc.budget = Some(state.auth.relay.memory.device(rpc.device_id()));
             let mut socket = Socket::Relay(Box::new(rpc));
             let connection =
                 timeout(Duration::from_secs(4), hello(&mut socket, &state, &client)).await??;
@@ -164,7 +157,7 @@ type Claim = Option<Approval>;
 async fn authenticate(
     state: &HttpState,
     mut link: Link,
-    id: &str,
+    id: &[u8; 16],
     generation: &Arc<()>,
     purpose: Purpose,
 ) -> Result<(Link, arco_relay_channel::Channel, String, Claim)> {

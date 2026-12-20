@@ -13,7 +13,7 @@ async fn fixture() -> (Session, Connection, mpsc::Receiver<Batch>) {
         route: URL_SAFE_NO_PAD.encode([1; 24]),
         host_key: public,
     };
-    let id = URL_SAFE_NO_PAD.encode([2; 16]);
+    let id = [2; 16];
     let mut initiator =
         Handshake::initiator(&target, &generate_keypair().unwrap().0, &id, None).unwrap();
     let first = initiator.write(None).unwrap();
@@ -26,14 +26,7 @@ async fn fixture() -> (Session, Connection, mpsc::Receiver<Batch>) {
     host.verify(&client.auth(&Auth::Confirm {}).unwrap())
         .unwrap();
     client
-        .verify(
-            &host
-                .auth(&Auth::Accepted {
-                    device_id: "dev".into(),
-                    parent_id: id,
-                })
-                .unwrap(),
-        )
+        .verify(&host.auth(&Auth::Accepted([3; 16])).unwrap())
         .unwrap();
     let socket = Connection::new(a, client, "dev".into());
     let peer = Connection::new(b, host, "dev".into());

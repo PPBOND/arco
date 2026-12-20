@@ -168,7 +168,7 @@ impl Handshake {
     pub fn initiator(
         target: &Target,
         key: &[u8; 32],
-        id: &str,
+        id: &[u8; 16],
         inv: Option<&Invitation>,
     ) -> Result<Self> {
         Self::start(target, key, id, inv, true, Suite::preferred())
@@ -179,7 +179,7 @@ impl Handshake {
     pub fn responder<'a>(
         target: &Target,
         key: &[u8; 32],
-        id: &str,
+        id: &[u8; 16],
         inv: Option<&Invitation>,
         first: &'a [u8],
     ) -> Result<(Self, &'a [u8])> {
@@ -195,13 +195,15 @@ impl Handshake {
     fn start(
         target: &Target,
         key: &[u8; 32],
-        id: &str,
+        id: &[u8; 16],
         inv: Option<&Invitation>,
         initiator: bool,
         suite: Suite,
     ) -> Result<Self> {
         target.validate()?;
-        let mut prologue = b"arco-relay/v2".to_vec();
+        const LABEL: &[u8] = b"arco-relay/v3";
+        let mut prologue = Vec::with_capacity(LABEL.len() + 2 + 24 + 16 + 16);
+        prologue.extend_from_slice(LABEL);
         prologue.push(suite as u8);
         prologue.push(if inv.is_some() {
             Purpose::Pair
@@ -209,7 +211,7 @@ impl Handshake {
             Purpose::Rpc
         } as u8);
         prologue.extend(decode::<24>(&target.route)?);
-        prologue.extend(decode::<16>(id)?);
+        prologue.extend_from_slice(id);
         let mut b = suite.builder(inv.is_some())?;
         let psk;
         if let Some(inv) = inv {

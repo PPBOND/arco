@@ -5,6 +5,14 @@ use wasm_bindgen::prelude::*;
 fn failed(_: impl std::fmt::Debug) -> JsError {
     JsError::new("invalid relay message or state")
 }
+
+/// Read once at worker startup so the browser uses the native transport contract.
+#[wasm_bindgen]
+pub fn relay_transport() -> Result<JsValue, JsError> {
+    use arco_relay_wire::{CONNECT_PATH, FRAME, PROTOCOL};
+    serde_wasm_bindgen::to_value(&(PROTOCOL, CONNECT_PATH, FRAME)).map_err(failed)
+}
+
 #[wasm_bindgen]
 pub fn generate_key() -> Result<Vec<u8>, JsError> {
     Ok(super::generate_key().map_err(failed)?.to_vec())
@@ -56,15 +64,15 @@ impl RelayChannel {
             queued: 0,
         })
     }
-    pub fn connect(&self) -> Result<String, JsError> {
-        serde_json::to_string(&Control::Connect {
-            route: self.target.route.clone(),
+    pub fn connect(&self) -> Result<Vec<u8>, JsError> {
+        Ok(Control::Connect {
+            route: decode(&self.target.route).map_err(failed)?,
             purpose: self.purpose,
-        })
-        .map_err(failed)
+        }
+        .encode())
     }
-    pub fn ready(&mut self, text: &str) -> Result<Vec<u8>, JsError> {
-        let Control::Ready { id, purpose } = Control::parse(text).map_err(failed)? else {
+    pub fn ready(&mut self, frame: &[u8]) -> Result<Vec<u8>, JsError> {
+        let Control::Ready { id, purpose } = Control::parse(frame).map_err(failed)? else {
             return Err(failed(()));
         };
         if purpose != self.purpose || self.pending.is_some() || self.channel.is_some() {

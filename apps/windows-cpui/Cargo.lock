@@ -404,7 +404,6 @@ dependencies = [
  "futures-util",
  "rustls",
  "rustls-platform-verifier",
- "serde",
  "serde_json",
  "tokio",
  "tokio-tungstenite",
@@ -414,13 +413,11 @@ dependencies = [
 [[package]]
 name = "arco-relay-wire"
 version = "1.1.5"
-source = "git+https://github.com/PPBOND/arco-relay.git?rev=468a16d5bdf787969e59d190e865eac00c4df544#468a16d5bdf787969e59d190e865eac00c4df544"
+source = "git+https://github.com/PPBOND/arco-relay.git?rev=78d3231153d4b0e5580248fa1bb64da2d054461b#78d3231153d4b0e5580248fa1bb64da2d054461b"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
  "getrandom 0.4.3",
- "serde",
- "serde_json",
 ]
 
 [[package]]

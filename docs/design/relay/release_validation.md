@@ -34,7 +34,7 @@ These are design assumptions pending target inventory. Toolchain versions, actua
 
 ### 1.2 Compatibility and rollback
 
-* Pin `arco.relay.v2` independently of Arco RPC version. Reject invalid WS negotiation before processing any RPC. Require the existing Core protocol version at hello, then check remote identity and `relayActionsV1`. The relay has no knowledge of agent features.
+* Pin `arco.relay.v3` independently of Arco RPC version. Reject invalid WS negotiation before processing any RPC. Require the existing Core protocol version at hello, then check remote identity and `relayActionsV1`. The relay has no knowledge of agent features.
 * Keep an explicit support matrix. Test current host with current and prior clients where a prior compatible build exists, older host with new client, unknown enum payloads, and missing capability. Disable unsupported mutations and explain the update needed. Never convert missing guards to permissive defaults.
 * Store relay grants outside the direct-session token set. Version them, reject unsupported versions and prevent silent rollback to an older grant file. Use a separate owner-only file when older Core writers may drop new fields. A rollback to a pre-relay binary leaves relay disabled. Keep the operator rollback path documented and locally accessible.
 * Upgrade in an isolated deployment with fixture grants and a long-running mock task. Drop the matching service during each handshake state and after confirmation. Revert individual components before rolling back the full set. Retain only anonymized evidence.

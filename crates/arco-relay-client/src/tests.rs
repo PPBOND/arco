@@ -1,24 +1,27 @@
 use super::*;
-use arco_relay_wire::{decode, encode, random};
+use arco_relay_wire::{encode, random_bytes};
 use sha2::{Digest, Sha256};
 use std::net::SocketAddr;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
-async fn open(address: SocketAddr, path: &str, first: Control) -> Result<Link> {
-    let mut request = format!("ws://{address}/v2/{path}").into_client_request()?;
+async fn dial_fixture(address: SocketAddr, path: &str, protocol: &str) -> Result<Link> {
+    let mut request = format!("ws://{address}{path}").into_client_request()?;
     for (name, value) in [
         ("host", "relay.example"),
         ("x-real-ip", "192.0.2.1"),
-        ("sec-websocket-protocol", PROTOCOL),
+        ("sec-websocket-protocol", protocol),
     ] {
         request.headers_mut().insert(name, value.parse()?);
     }
-    let (ws, _) = tokio_tungstenite::connect_async(request).await?;
-    let mut link = Link(ws, Instant::now());
-    link.0
-        .send(Message::Text(serde_json::to_string(&first)?.into()))
-        .await?;
+    let (ws, reply) = tokio_tungstenite::connect_async(request).await?;
+    assert_eq!(reply.headers()["sec-websocket-protocol"], PROTOCOL);
+    Ok(Link(ws, Instant::now()))
+}
+
+async fn open(address: SocketAddr, path: &str, first: Control) -> Result<Link> {
+    let mut link = dial_fixture(address, path, PROTOCOL).await?;
+    link.write(first.encode()).await?;
     Ok(link)
 }
 
@@ -26,13 +29,13 @@ async fn open(address: SocketAddr, path: &str, first: Control) -> Result<Link> {
 async fn control_match_bridge_disconnect() -> Result<()> {
     let tcp = TcpListener::bind("127.0.0.1:0").await?;
     let address = tcp.local_addr()?;
-    let slot = random::<16>()?;
-    let secret = random::<32>()?;
-    let digest = encode(Sha256::digest(decode::<32>(&secret)?));
-    let route = random::<24>()?;
+    let slot = random_bytes()?;
+    let secret = random_bytes()?;
+    let digest = encode(Sha256::digest(secret));
+    let route = random_bytes()?;
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("hosts.toml");
-    std::fs::write(&path, format!("{slot} = '{digest}'"))?;
+    std::fs::write(&path, format!("{} = '{digest}'", encode(slot)))?;
     let config = arco_relay::Config {
         listen: address,
         management: None,
@@ -44,43 +47,55 @@ async fn control_match_bridge_disconnect() -> Result<()> {
     };
     let stop = CancellationToken::new();
     let server = tokio::spawn(arco_relay::serve(tcp, config, stop.clone()));
-    let register = || Control::Register {
-        slot: slot.clone(),
-        secret: secret.clone(),
-        route: route.clone(),
-    };
-    let mut host = open(address, "control", register()).await?;
-    assert!(matches!(host.control().await?, Control::Registered { .. }));
     assert!(
-        open(address, "control", register())
+        dial_fixture(address, "/v2/control", "arco.relay.v2")
+            .await
+            .is_err()
+    );
+    assert!(
+        dial_fixture(address, REGISTER_PATH, "arco.relay.v2")
+            .await
+            .is_err()
+    );
+    let mut text = dial_fixture(address, REGISTER_PATH, PROTOCOL).await?;
+    let legacy = serde_json::json!({"type":"register","slot":encode(slot),"secret":encode(secret),"route":encode(route)});
+    text.0.send(Message::text(legacy.to_string())).await?;
+    assert!(timeout(Duration::from_secs(2), text.next()).await?.is_err());
+    let register = || Control::Register {
+        slot,
+        secret,
+        route,
+    };
+    let mut host = open(address, REGISTER_PATH, register()).await?;
+    assert!(matches!(host.control().await?, Control::Registered));
+    assert!(
+        open(address, REGISTER_PATH, register())
             .await?
             .control()
             .await
             .is_err()
     );
     let purpose = Purpose::Rpc;
-    let mut left = open(
-        address,
-        "connect",
-        Control::Connect {
-            route: route.clone(),
-            purpose,
-        },
-    )
-    .await?;
+    let mut left = open(address, CONNECT_PATH, Control::Connect { route, purpose }).await?;
     let Control::Incoming { id, ticket, .. } = host.control().await? else {
         bail!("missing match")
     };
-    let accept = || Control::Accept {
-        id: id.clone(),
-        ticket: ticket.clone(),
-    };
-    let mut right = open(address, "accept", accept()).await?;
+    let accept = || Control::Accept { id, ticket };
+    let mut bad = ticket;
+    bad[0] ^= 1;
+    assert!(
+        open(address, ACCEPT_PATH, Control::Accept { id, ticket: bad })
+            .await?
+            .control()
+            .await
+            .is_err()
+    );
+    let mut right = open(address, ACCEPT_PATH, accept()).await?;
     for link in [&mut left, &mut right] {
         assert!(matches!(link.control().await?,Control::Ready{id:got,..} if got==id));
     }
     assert!(
-        open(address, "accept", accept())
+        open(address, ACCEPT_PATH, accept())
             .await?
             .control()
             .await
@@ -101,8 +116,8 @@ async fn control_match_bridge_disconnect() -> Result<()> {
             .await?
             .is_err()
     );
-    let mut next = open(address, "control", register()).await?;
-    assert!(matches!(next.control().await?, Control::Registered { .. }));
+    let mut next = open(address, REGISTER_PATH, register()).await?;
+    assert!(matches!(next.control().await?, Control::Registered));
     drop(next);
     stop.cancel();
     timeout(Duration::from_secs(2), server).await???;
@@ -116,10 +131,10 @@ async fn cancelled_read_keeps_bulk_deadline_across_priority_reply() -> Result<()
     let (secret, host_key) = generate_keypair()?;
     let target = Target {
         origin: "https://relay.example".into(),
-        route: random::<24>()?,
+        route: arco_relay_wire::random::<24>()?,
         host_key,
     };
-    let id = random::<16>()?;
+    let id = arco_relay_wire::random_bytes()?;
     let mut left = Handshake::initiator(&target, &generate_key()?, &id, None)?;
     let offer = left.write(None)?;
     let (mut right, first) = Handshake::responder(&target, &secret, &id, None, &offer)?;
@@ -127,10 +142,7 @@ async fn cancelled_read_keeps_bulk_deadline_across_priority_reply() -> Result<()
     left.read(&right.write(None)?)?;
     let (mut guest, mut host) = (left.split()?, right.split()?);
     host.verify(&guest.auth(&Auth::Confirm {})?)?;
-    guest.verify(&host.auth(&Auth::Accepted {
-        device_id: "device".into(),
-        parent_id: id,
-    })?)?;
+    guest.verify(&host.auth(&Auth::Accepted([3; 16]))?)?;
     let (link, mut peer) = Link::test_pair().await?;
     let mut client = Connection::new(link, guest, "device".into());
     let mut bulk = Vec::new();

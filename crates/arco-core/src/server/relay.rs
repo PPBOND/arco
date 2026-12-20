@@ -98,14 +98,12 @@ impl Relay {
             });
         }
         let failed = || bad_request("Check the relay address and access key");
-        arco_relay_wire::decode::<16>(&params.slot).map_err(|_| failed())?;
-        arco_relay_wire::decode::<32>(&params.secret).map_err(|_| failed())?;
         let target = arco_relay_channel::Target {
             origin: arco_relay_channel::origin(&params.origin).map_err(|_| failed())?,
             route: random::<24>().map_err(internal)?,
             host_key: arco_relay_channel::generate_keypair().map_err(internal)?.1,
         };
-        let probe = arco_relay_client::Link::register(&target, params.slot, params.secret)
+        let probe = arco_relay_client::Link::register(&target, &params.slot, &params.secret)
             .await
             .map_err(|_| failed())?;
         drop(probe);

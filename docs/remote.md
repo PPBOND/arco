@@ -14,7 +14,7 @@ Host-only actions (adding or removing projects, changing settings, running agent
 
 ## Relay
 
-Use the [standalone relay](https://github.com/PPBOND/arco-relay) and matching v2 clients. The host, native controllers and WebAssembly client must be updated together. V2 uses the `arco.relay.v2` WebSocket subprotocol and `/v2/` routes. Invitations still begin with `ARCO1.`. The invitation format does not select the transport protocol.
+Use the [standalone relay](https://github.com/PPBOND/arco-relay) and matching v3 clients. Update the proxy routes, relay, host, native controllers and WebAssembly client together. V3 requires the `arco.relay.v3` WebSocket subprotocol, `/v3/` routes and binary control messages. Invitations still begin with `ARCO1.`. The invitation format does not select the transport protocol.
 
 On the Windows computer running the agents, open **Settings → Remote access** or choose **Add device** in the sidebar and allow access to this computer. Ask your relay administrator for the address and access key over a secure channel. If you operate the relay, see [server setup](https://github.com/PPBOND/arco-relay#build-and-configure).
 

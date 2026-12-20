@@ -6,7 +6,7 @@ Types are defined in `crates/arco-proto` and generated for TypeScript into `apps
 
 ### Paired relay
 
-Update both RPC endpoints together, including the Web worker and its WASM module. After device authentication the first request is a binary `app.hello` without a local session. [The packet codec](../crates/arco-relay-channel/src/packet.rs) runs at the two endpoints. The relay continues to carry opaque v2 records.
+Update the relay, proxy routes and both RPC endpoints together, including the Web worker and its WASM module. The [v3 relay](remote.md#relay) uses binary control frames and forwards encrypted records. After device authentication the first request is a binary `app.hello` without a local session. [The packet codec](../crates/arco-relay-channel/src/packet.rs) runs at the two endpoints.
 
 Each packet ends with a little-endian 64-bit request ID and a one-byte kind. Requests (0) carry a MessagePack pair of method and parameters. Results (1), errors (2) and events (3, ID zero) carry a MessagePack value with named fields. The remaining kinds have dedicated layouts.
 

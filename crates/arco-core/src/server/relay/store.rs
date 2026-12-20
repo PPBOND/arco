@@ -91,7 +91,7 @@ impl Profile {
         let mut keys = HashSet::new();
         for g in &p.grants {
             ensure!(
-                g.device.id.starts_with("relay:")
+                arco_relay_channel::Auth::device_bytes(&g.device.id).is_ok()
                     && ids.insert(&g.device.id)
                     && keys.insert(decode::<32>(&g.peer)?),
                 "invalid grant"

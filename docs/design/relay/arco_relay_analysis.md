@@ -1,6 +1,6 @@
-# Arco Relay | Product v1, transport v2
+# Arco Relay | Product v1, transport v3
 
-Transport v2 supersedes the original wire design. Deploy the matching [relay](https://github.com/PPBOND/arco-relay), host, Web bundle and native apps together. The RPC version and invitation format are independent of the transport version.
+Transport v3 uses binary controls on the control, connect and accept routes. Deploy the matching [relay](https://github.com/PPBOND/arco-relay), proxy routes, host, Web bundle and native apps together. The RPC version and invitation format are independent of the transport version.
 
 Build a small Rust service that matches two outbound WebSockets, then moves opaque binary messages in both directions. The host owns every authorization decision. Pair once per host. Keep the device list on the client. Pay for a second data circuit only while a large read needs it and only if the mixed-load test justifies it.
 
@@ -98,13 +98,13 @@ Use concrete types and ordinary functions. Avoid opaque callbacks, bespoke macro
 
 Single deployment. Rust Tokio, Axum WebSocket using the project's familiar API, rustls with configured certificate and key, or loopback behind a trusted TLS terminator. Require WSS externally, no redirects, no permissive certificate checks, no compression extensions. Apply limits before upgrade. Only allow configured paths and authority. Browser Origin must match an exact configured HTTPS origin on `connect`. Reject browser Origin on host-only paths. Native clients without Origin still need all cryptographic checks. Reject opaque `null`. Origin is a browser policy signal.
 
-Every endpoint requires `Sec-WebSocket-Protocol: arco.relay.v2`. Every control object uses a `type` discriminator. Field names inside parentheses below are JSON keys. `slot`, `secret`, `route`, `id`, `ticket` and `epoch` are strings. First message is a strict UTF-8 JSON object within 4 s, up to 2,048 bytes. Reject unknown message kinds, duplicate fields and wrong lengths. Encode random fields as unpadded base64url. Bytes below refer to decoded size. No credentials in paths, query strings, close reasons, metrics or headers logged by a proxy.
+Every endpoint requires `Sec-WebSocket-Protocol: arco.relay.v3`. The first binary message must arrive within 4 s. A one-byte tag selects the exact layout below. Purpose is one byte (1 pair, 2 RPC). All other fields are raw bytes. Reject text, unknown tags or purposes, trailing bytes and truncated messages. Keep credentials out of paths, query strings, close reasons, metrics and headers logged by a proxy.
 
 | WSS endpoint | First request | Contract |
 |---|---|---|
-| `/v2/control` | `register(slot, secret, route)` | 16-byte slot, 32-byte random host secret verified against configured SHA-256 digest in constant time, independent 24-byte random route. Return `registered(epoch)` |
-| `/v2/connect` | `connect(route, purpose)` | Use `pair` or `rpc`. The optional `read` lane is disabled. Under lock reserve match, notify exact host with `incoming(id, ticket, purpose)`. Client never receives ticket |
-| `/v2/accept` | `accept(id, ticket)` | One-time 32-byte ticket bound to 16-byte match ID, host epoch, purpose and deadline. Compare digest and atomically consume. Both sockets receive `ready(id, purpose)` before binary forwarding |
+| `/v3/control` | `1, slot[16], secret[32], route[24]` | Verify the SHA-256 digest in constant time. Acknowledge registration with the single byte `2`. |
+| `/v3/connect` | `3, purpose, route[24]` | Reserve the match and send `4, purpose, id[16], ticket[32]` to the host alone. |
+| `/v3/accept` | `5, id[16], ticket[32]` | Check the lease, deadline and ticket digest, then atomically consume the ticket. Send `6, purpose, id[16]` to both sockets before forwarding. |
 
 The slot secret is for registering the host with this relay only. The route is an unlisted rendezvous address. A leaked route can cause connection attempts. It confers no RPC rights. Rotation invalidates saved routing data. A hostile relay can invent routes and tickets, so both endpoints authenticate independently.
 
@@ -114,7 +114,7 @@ sequenceDiagram
     participant R as Relay
     participant H as Host
     H->>R: Register over outbound control WSS
-    R-->>H: Registered with fresh epoch
+    R-->>H: Registered
     C->>R: Connect with route and purpose
     R->>H: Incoming match and ticket
     H->>R: New outbound WSS accepts ticket
@@ -125,7 +125,7 @@ sequenceDiagram
     C->>H: Encrypted key confirmation
 ```
 
-**Registry algorithm.** Validate credentials and generate random bytes outside the lock. Under the lock insert a unique lease indexed by slot and route with a random 128-bit epoch. Reserve pending matches only for a current lease. Store the matching host epoch, ticket digest, deadline and a one-shot sender. The waiting client task owns its socket. Notify the host via bounded `try_send` after unlocking. If full or closed, conditionally remove the match and release permits. Never wait under the lock.
+**Registry algorithm.** Validate credentials and generate random bytes outside the lock. Under the lock insert a unique lease per slot and route. The identity of the shared host object acts as the lease epoch. Reserve pending matches only for a current lease. Store the matching host, ticket digest, deadline and a one-shot sender. The waiting client task owns its socket. Notify the host via bounded `try_send` after unlocking. If full or closed, remove the match and release permits. Never wait under the lock.
 
 The accept handler checks the live epoch and expiry again, removes exactly one entry and transfers the accepted socket to the waiter. A failed transfer drops the socket. One task owns both ready writes and then the bridge. An 8 s deadline covers pending wait and both writes. Fail closed on either error. Lease cancellation is inherited by every pending or active bridge, including the window between removing a match and starting pumps. On control loss, detach this epoch under lock, cancel outside it. A late drop compares the epoch before deletion. Do not scan all routes per message.
 
@@ -135,7 +135,7 @@ Use the standard [Noise specification](https://noiseprotocol.org/noise.html) wit
 
 1. A local operator creates a single-use invitation. Generate a 16-byte invitation ID and 32-byte random PSK. Keep in host memory for at most 10 minutes. A new invitation cancels the previous one. Use the [native invitation format](native_clients.md) by default. For browsers only, offer a separate QR opening a trusted Web origin with the same package in a fragment. Remove it immediately using `history.replaceState` before other resources. Use no analytics, third-party scripts, referrers or persistent PSK storage. Provide paste of the same high-entropy package. No short-code fallback.
 2. Every controller generates a distinct static X25519 key per host using a CSPRNG. Native clients follow the platform vault rules in the companion design. The following storage rules apply to browsers. Save a pending key before requesting a durable pairing. Default to memory for a temporary device. For remembered devices use origin-isolated IndexedDB and a non-exportable WebCrypto wrapping key where supported. Disclose that active same-origin script can still use keys. Never silently save raw keys in `localStorage`. Offer temporary mode if persistence fails.
-3. Use Noise IKpsk1 for pairing and IK otherwise, with X25519 and SHA-256. The first handshake packet carries the optional invitation ID[16], then the suite byte (1 ChaChaPoly, 2 AESGCM), then Noise message one. The prologue is ASCII `arco-relay/v2`, suite byte, purpose byte (1 pair, 2 rpc), route[24], match ID[16] and optional invitation ID[16]. The pinned host key and Noise transcript authenticate this choice. Never retry another suite on failure. Native controllers prefer AES-256-GCM with hardware acceleration. WebAssembly uses ChaCha20-Poly1305. Supply the pairing PSK only in slot 1. Limit handshake messages to 1 KiB each.
+3. Use Noise IKpsk1 for pairing and IK otherwise, with X25519 and SHA-256. The first handshake packet carries the optional invitation ID[16], then the suite byte (1 ChaChaPoly, 2 AESGCM), then Noise message one. The prologue is ASCII `arco-relay/v3`, suite byte, purpose byte (1 pair, 2 rpc), route[24], match ID[16] and optional invitation ID[16]. The pinned host key and Noise transcript authenticate this choice. Never retry another suite on failure. Native controllers prefer AES-256-GCM with hardware acceleration. WebAssembly uses ChaCha20-Poly1305. Supply the pairing PSK only in slot 1. Limit handshake messages to 1 KiB each.
 4. Host verifies message 1, derives the peer key from the handshake and reserves the invitation atomically. Complete message 2 and require encrypted confirmation of the fresh session before any grant or operation. No early RPC. The first valid claimant consumes the invitation even on disconnect. Reject overlapping claims. User compares a short display fingerprint derived from the same handshake hash on both screens and explicitly approves locally within 60 s, capped by invitation expiry. A display code is never accepted as a credential.
 5. Commit a unique device ID and public key binding to host storage before encrypted `paired(deviceId)`. On lost ACK, ordinary IK with the same key recovers the committed ID. If unknown, request a new invitation. Pair circuits then close. No business data travels on them. For an installed client, use the [platform vault and pending enrollment rules](native_clients.md).
 

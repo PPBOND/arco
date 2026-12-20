@@ -7,7 +7,9 @@ pub use arco_relay_channel::packet;
 mod tests;
 use anyhow::{Context, Result, bail, ensure};
 use arco_relay_channel::{Auth, Channel, FRAGMENT, Handshake, LIMIT};
-use arco_relay_wire::{Control, FRAME, PROTOCOL, Purpose};
+use arco_relay_wire::{
+    ACCEPT_PATH, CONNECT_PATH, Control, FRAME, PROTOCOL, Purpose, REGISTER_PATH, decode,
+};
 use futures_util::{SinkExt, StreamExt};
 use tokio::{
     net::TcpStream,
@@ -67,7 +69,7 @@ impl Link {
     }
     async fn dial(origin: &str, path: &str, first: Control) -> Result<Self> {
         let origin = arco_relay_channel::origin(origin)?;
-        let mut request = format!("wss://{}/v2/{path}", &origin[8..]).into_client_request()?;
+        let mut request = format!("wss://{}{path}", &origin[8..]).into_client_request()?;
         request
             .headers_mut()
             .insert("sec-websocket-protocol", PROTOCOL.parse()?);
@@ -94,9 +96,7 @@ impl Link {
             "relay protocol mismatch"
         );
         let mut link = Self(socket, Instant::now());
-        link.0
-            .send(Message::Text(serde_json::to_string(&first)?.into()))
-            .await?;
+        link.write(first.encode()).await?;
         Ok(link)
     }
     async fn next(&mut self) -> Result<Message> {
@@ -115,7 +115,7 @@ impl Link {
     }
     pub async fn control(&mut self) -> Result<Control> {
         match self.next().await? {
-            Message::Text(t) => Control::parse(&t),
+            Message::Binary(frame) => Control::parse(&frame),
             _ => bail!("expected relay control"),
         }
     }
@@ -129,7 +129,7 @@ impl Link {
         timeout(STALL, self.0.send(Message::Binary(data.into()))).await??;
         Ok(())
     }
-    pub async fn register(target: &Target, slot: String, secret: String) -> Result<Self> {
+    pub async fn register(target: &Target, slot: &str, secret: &str) -> Result<Self> {
         Self::register_timed(target, slot, secret)
             .await
             .map(|(link, _)| link)
@@ -138,25 +138,25 @@ impl Link {
     /// Measure the existing Register / Registered exchange, after TLS and WebSocket setup.
     pub async fn register_timed(
         target: &Target,
-        slot: String,
-        secret: String,
+        slot: &str,
+        secret: &str,
     ) -> Result<(Self, Duration)> {
         target.validate()?;
         timeout(STALL, async {
             let mut link = Self::dial(
                 &target.origin,
-                "control",
+                REGISTER_PATH,
                 Control::Register {
-                    slot,
-                    secret,
-                    route: target.route.clone(),
+                    slot: decode(slot)?,
+                    secret: decode(secret)?,
+                    route: decode(&target.route)?,
                 },
             )
             .await?;
             // dial sets the inactivity clock immediately before sending Register.
             let sent = link.1;
             ensure!(
-                matches!(link.control().await?, Control::Registered { .. }),
+                matches!(link.control().await?, Control::Registered),
                 "registration rejected"
             );
             let elapsed = sent.elapsed();
@@ -166,15 +166,19 @@ impl Link {
     }
     pub async fn accept(
         target: &Target,
-        id: &str,
-        ticket: String,
+        id: [u8; 16],
+        ticket: [u8; 32],
         purpose: Purpose,
     ) -> Result<Self> {
-        timeout(Duration::from_secs(8),async{
-            let mut link=Self::dial(&target.origin,"accept",Control::Accept{id:id.into(),ticket}).await?;
-            ensure!(matches!(link.control().await?,Control::Ready{id:got,purpose:p} if p==purpose && got==id),"match failed");
+        timeout(Duration::from_secs(8), async {
+            let mut link = Self::dial(&target.origin, ACCEPT_PATH, Control::Accept { id, ticket }).await?;
+            ensure!(
+                matches!(link.control().await?, Control::Ready { id: got, purpose: p } if p == purpose && got == id),
+                "match failed"
+            );
             Ok(link)
-        }).await?
+        })
+        .await?
     }
 }
 
@@ -188,9 +192,9 @@ async fn initiate(target: &Target, key: &[u8; 32], inv: Option<&Invitation>) -> 
     let (mut link, id) = timeout(Duration::from_secs(18), async {
         let mut link = Link::dial(
             &target.origin,
-            "connect",
+            CONNECT_PATH,
             Control::Connect {
-                route: target.route.clone(),
+                route: decode(&target.route)?,
                 purpose,
             },
         )

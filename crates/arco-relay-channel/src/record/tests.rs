@@ -15,7 +15,7 @@ fn fixture() -> Result<(Target, [u8; 32], Invitation)> {
 fn channels(pair: bool) -> Result<(Channel, Channel)> {
     let (t, k, inv) = fixture()?;
     let device = generate_key()?;
-    let id = random::<16>()?;
+    let id = arco_relay_wire::random_bytes()?;
     let inv = pair.then_some(&inv);
     let mut left = Handshake::initiator(&t, &device, &id, inv)?;
     let first = left.write(inv)?;
@@ -32,16 +32,13 @@ fn channels(pair: bool) -> Result<(Channel, Channel)> {
         Auth::Confirm {}
     ));
     let response = if pair {
-        Auth::Paired {
-            device_id: "ok".into(),
-        }
+        Auth::Paired(id)
     } else {
-        Auth::Accepted {
-            device_id: "ok".into(),
-            parent_id: random::<16>()?,
-        }
+        Auth::Accepted(id)
     };
-    assert_eq!(a.verify(&b.auth(&response)?)?.device(pair)?, "ok");
+    let reply = b.auth(&response)?;
+    assert_eq!(reply.len(), 17 + TAG);
+    assert_eq!(Auth::device_bytes(&a.verify(&reply)?.device(pair)?)?, id);
     Ok((a, b))
 }
 #[test]
@@ -60,11 +57,16 @@ fn invitation_and_handshake_binding() -> Result<()> {
     }
     assert!(Invitation::parse(&format!("ARCO1.{}", encode(br#"{"v":1,"v":1}"#))).is_err());
     assert!(Invitation::parse(&Invitation::create(target.clone(), 0)?.package()?).is_err());
-    let id = random::<16>()?;
+    let id = arco_relay_wire::random_bytes()?;
     let first =
         Handshake::initiator(&target, &generate_key()?, &id, Some(&inv))?.write(Some(&inv))?;
-    let (mut wrong, msg) =
-        Handshake::responder(&target, &key, &random::<16>()?, Some(&inv), &first[16..])?;
+    let (mut wrong, msg) = Handshake::responder(
+        &target,
+        &key,
+        &arco_relay_wire::random_bytes()?,
+        Some(&inv),
+        &first[16..],
+    )?;
     assert!(wrong.read(msg).is_err());
     let mut modified = first[16..].to_vec();
     modified[0] = 99;
@@ -83,7 +85,7 @@ fn both_suites_bind_the_session() -> Result<()> {
         for pair in [false, true] {
             let (target, key, inv) = fixture()?;
             let inv = pair.then_some(&inv);
-            let id = random::<16>()?;
+            let id = arco_relay_wire::random_bytes()?;
             let mut a = Handshake::start(&target, &generate_key()?, &id, inv, true, suite)?;
             let first = a.write(inv)?;
             assert_eq!(first[if pair { 16 } else { 0 }], suite as u8);
@@ -94,13 +96,21 @@ fn both_suites_bind_the_session() -> Result<()> {
             assert_eq!(a.fingerprint(), b.fingerprint());
             let (mut a, mut b) = (a.split()?, b.split()?);
             b.verify(&a.auth(&Auth::Confirm {})?)?;
-            a.verify(&b.auth(&Auth::Paired {
-                device_id: "peer".into(),
-            })?)?;
+            a.verify(&b.auth(&Auth::Paired(id))?)?;
             assert_eq!(b.decode(&a.encode(b"hello", 0)?)?.as_deref(), Some("hello"));
         }
     }
     Ok(())
+}
+#[test]
+fn authentication_records_are_exact_and_bound_to_purpose() {
+    for bytes in [&[][..], &[0], &[1, 0], &[2; 16], &[3; 18], &[4, 0], b"{}"] {
+        assert!(Auth::parse(bytes).is_err());
+    }
+    assert!(Auth::Accepted([4; 16]).device(true).is_err());
+    assert!(Auth::Paired([4; 16]).device(false).is_err());
+    assert!(Auth::device_bytes("relay:bad").is_err());
+    assert!(Auth::device_bytes("AAAAAAAAAAAAAAAAAAAAAA").is_err());
 }
 #[test]
 fn fragments_and_replay() -> Result<()> {

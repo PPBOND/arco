@@ -10,7 +10,7 @@ fn channels() -> anyhow::Result<(Channel, Channel)> {
         route: "A".repeat(32),
         host_key,
     };
-    let id = "A".repeat(22);
+    let id = [0; 16];
     let mut a = Handshake::initiator(&target, &device, &id, None)?;
     let first = a.write(None)?;
     let (mut b, msg) = Handshake::responder(&target, &host, &id, None, &first)?;
@@ -18,10 +18,7 @@ fn channels() -> anyhow::Result<(Channel, Channel)> {
     a.read(&b.write(None)?)?;
     let (mut a, mut b) = (a.split()?, b.split()?);
     b.verify(&a.auth(&Auth::Confirm {})?)?;
-    a.verify(&b.auth(&Auth::Accepted {
-        device_id: "bench".into(),
-        parent_id: id,
-    })?)?;
+    a.verify(&b.auth(&Auth::Accepted([3; 16]))?)?;
     Ok((a, b))
 }
 

@@ -1,6 +1,5 @@
 use anyhow::{Result, bail, ensure};
 use arco_relay_wire::FRAME;
-use serde::{Deserialize, Serialize};
 
 pub use arco_relay_wire::PAYLOAD as FRAGMENT;
 pub const LIMIT: usize = 32 * 1024 * 1024;
@@ -9,41 +8,41 @@ pub const PRIORITY_LIMIT: usize = 4 * 1024;
 const _: () = assert!(PRIORITY_LIMIT < FRAGMENT);
 const TAG: usize = 16;
 const PREFIX: usize = 4;
-const AUTH_LIMIT: usize = 1024;
+const AUTH_LIMIT: usize = 1 + 16;
 #[cfg(test)]
 mod tests;
 
-#[derive(Serialize, Deserialize)]
-#[serde(
-    tag = "type",
-    rename_all = "lowercase",
-    rename_all_fields = "camelCase",
-    deny_unknown_fields
-)]
 pub enum Auth {
     Confirm {},
-    Paired {
-        device_id: String,
-    },
-    Accepted {
-        device_id: String,
-        parent_id: String,
-    },
+    Paired([u8; 16]),
+    Accepted([u8; 16]),
     Error {},
 }
 impl Auth {
+    pub fn device_bytes(id: &str) -> Result<[u8; 16]> {
+        arco_relay_wire::decode(
+            id.strip_prefix("relay:")
+                .ok_or_else(|| anyhow::anyhow!("invalid relay device"))?,
+        )
+    }
+
     pub fn device(self, pair: bool) -> Result<String> {
-        match self {
-            Self::Paired { device_id } if pair => Ok(device_id),
-            Self::Accepted {
-                device_id,
-                parent_id,
-            } if !pair => {
-                arco_relay_wire::decode::<16>(&parent_id)?;
-                Ok(device_id)
+        match (self, pair) {
+            (Self::Paired(id), true) | (Self::Accepted(id), false) => {
+                Ok(format!("relay:{}", arco_relay_wire::encode(id)))
             }
             _ => bail!("authentication denied"),
         }
+    }
+
+    fn parse(bytes: &[u8]) -> Result<Self> {
+        Ok(match bytes {
+            [1] => Self::Confirm {},
+            [2, id @ ..] => Self::Paired(id.try_into()?),
+            [3, id @ ..] => Self::Accepted(id.try_into()?),
+            [4] => Self::Error {},
+            _ => bail!("invalid auth record"),
+        })
     }
 }
 
@@ -117,8 +116,15 @@ impl Channel {
 
     pub fn auth(&mut self, msg: &Auth) -> Result<Vec<u8>> {
         ensure!(self.noise.sending_nonce() == 0, "already authenticated");
-        let data = serde_json::to_vec(msg)?;
-        ensure!(data.len() <= AUTH_LIMIT, "oversized auth record");
+        let mut data = [0; AUTH_LIMIT];
+        let (kind, id) = match msg {
+            Auth::Confirm {} => return self.seal(&[1]),
+            Auth::Paired(id) => (2, id),
+            Auth::Accepted(id) => (3, id),
+            Auth::Error {} => return self.seal(&[4]),
+        };
+        data[0] = kind;
+        data[1..].copy_from_slice(id);
         self.seal(&data)
     }
 
@@ -130,7 +136,7 @@ impl Channel {
         );
         let mut plain = [0; AUTH_LIMIT + TAG];
         let n = self.noise.read_message(cipher, &mut plain)?;
-        Ok(serde_json::from_slice(&plain[..n])?)
+        Auth::parse(&plain[..n])
     }
 
     fn seal(&mut self, data: &[u8]) -> Result<Vec<u8>> {
