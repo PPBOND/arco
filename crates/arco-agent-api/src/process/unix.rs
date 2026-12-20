@@ -55,6 +55,16 @@ pub(super) fn spawn(
         return Err(io::Error::last_os_error());
     }
     let mut command = Command::new(spec.program);
+    // When launched from Finder, Arco can locate an npm launcher outside
+    // PATH, but its /usr/bin/env node shebang only sees the child's PATH.
+    #[cfg(target_os = "macos")]
+    if !spec.env.contains_key(std::ffi::OsStr::new("PATH"))
+        && let Some(path) = std::env::var_os("PATH")
+        && let Some(node) = crate::detection::path_index().find(&["node".into()])
+        && let Some(extended) = path_with_node(&path, &node)
+    {
+        command.env("PATH", extended);
+    }
     command
         .args(spec.args)
         .envs(spec.env)
@@ -87,6 +97,26 @@ pub(super) fn spawn(
         stderr: child.stderr.take().unwrap(),
         wait: async move { child.wait().await },
     })
+}
+
+#[cfg(target_os = "macos")]
+fn path_with_node(path: &std::ffi::OsStr, node: &std::path::Path) -> Option<std::ffi::OsString> {
+    let directory = node.parent()?;
+    if !directory.is_absolute() || std::env::split_paths(path).any(|dir| dir == directory) {
+        return None;
+    }
+    std::env::join_paths(std::env::split_paths(path).chain([directory.to_owned()])).ok()
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn finder_path_keeps_existing_tools_ahead_of_node() {
+    use std::{ffi::OsStr, path::Path};
+    let node = Path::new("/usr/local/bin/node");
+    let path = path_with_node(OsStr::new("/usr/bin:/bin"), node).unwrap();
+    assert_eq!(path, "/usr/bin:/bin:/usr/local/bin");
+    assert!(path_with_node(&path, node).is_none());
+    assert!(path_with_node(&path, Path::new("relative/node")).is_none());
 }
 
 /// The pre-exec watchdog stays in the child group. EOF also detects SIGKILL of Arco.
