@@ -326,6 +326,7 @@ try {
     await visiblePoint("button", "Options…");
     await send("Page.navigate", { url: `${remoteProxy.origin}/settings/remote?lang=en` });
     await tap("button", "Revoke");
+    await tap('[role="dialog"] button', "Revoke");
     await textOnScreen("Connect to Arco");
     await send("Target.closeTarget", { targetId: remoteSignIn.targetId }, null);
     sessionId = localSession;
@@ -993,6 +994,7 @@ try {
     await waitFor(() => evaluate(`!document.body.innerText.includes(${JSON.stringify(code)})`), "consumed pairing removed");
     assert.equal(await evaluate('localStorage.getItem("arco:remote-session")'), null, "the host credential remains tab-scoped");
     await click("button", "Revoke");
+    await click('[role="dialog"] button', "Revoke");
     await textOnScreen("No devices paired yet.");
     sessionId = reopened.sessionId;
     await send("Page.bringToFront");
@@ -1023,6 +1025,7 @@ try {
     sessionId = hostSession;
     await send("Page.bringToFront");
     await click("button", "Revoke");
+    await click('[role="dialog"] button', "Revoke");
     await textOnScreen("No devices paired yet.");
     await click("button", "Stop remote access");
     await visiblePoint("#remote-proxy-url");
