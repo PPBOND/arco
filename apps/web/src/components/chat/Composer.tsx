@@ -15,7 +15,8 @@ import { Button } from "../ui/button";
 import { errorMessage, toast } from "~/state/toast";
 import { Menu, MenuItem, MenuItemHint, MenuPopup, MenuTrigger, Popover, PopoverPopup, PopoverTrigger, Tip } from "../ui/overlay";
 import { Spinner } from "../ui/primitives";
-import { OptionPicker, composerControlClass, isDangerChoice } from "./OptionPicker";
+import { OptionPicker, composerControlClass } from "./OptionPicker";
+import { partitionOptions } from "./composerOptions";
 import { RateLimitBadge, type UsageTone, rateLimitSource, usageChipClass, usageValueClass } from "./RateLimits";
 import { VoiceButton } from "./VoiceButton";
 import { ComposerReplies } from "./ComposerReplies";
@@ -118,46 +119,13 @@ function readImage(file: File): Promise<Omit<DraftAttachment, "id">> {
   });
 }
 
-/** Orders composer options into fixed canonical slots across every agent:
- * model -> thinking level -> primary mode -> approval policy -> active danger. Remaining options go to overflow. */
-export function partitionOptions(options: ConfigOption[]) {
-  const primary: ConfigOption[] = [];
-  const seen = new Set<string>();
-  const push = (option: ConfigOption | undefined) => {
-    if (!option || seen.has(option.id)) return;
-    seen.add(option.id);
-    primary.push(option);
-  };
-  const modes = options.filter((option) => option.category === "mode");
-  const primaryMode = modes.find((option) => /permission|sandbox/i.test(option.id)) ?? modes[0];
-  const approvalMode = modes.find((option) => option.id === "approvalPolicy" && option.id !== primaryMode?.id);
-
-  push(options.find((option) => option.category === "model"));
-  push(options.find((option) => option.category === "thought_level"));
-  push(primaryMode);
-  push(approvalMode);
-  for (const option of options) {
-    if (option.choices.some((choice) => choice.value === option.currentValue && isDangerChoice(option, choice))) {
-      push(option);
-    }
-  }
-
-  const remaining = options.filter((option) => !seen.has(option.id));
-  return {
-    primary,
-    extra: [
-      ...remaining.filter((option) => option.category === "mode"),
-      ...remaining.filter((option) => option.category !== "mode"),
-    ],
-  };
-}
-
 export interface ComposerProps {
   draftKey: string;
   agentName: string;
   cwd: string | null;
   options: ConfigOption[];
   defaultOptions?: Record<string, string>;
+  changingOption?: boolean;
   commands: SlashCommand[];
   onOptionChange: (optionId: string, value: string) => void;
   onSubmit: (content: ContentBlock[], mode: ThreadSendMode) => Promise<void>;
@@ -852,7 +820,7 @@ export function Composer(props: ComposerProps) {
                 option={option}
                 defaultValue={props.defaultOptions?.[option.id]}
                 compact={option.category !== "model"}
-                disabled={props.readOnly}
+                disabled={props.readOnly || props.changingOption}
                 onChange={(value) => props.onOptionChange(option.id, value)}
               />
             ))}
@@ -872,7 +840,7 @@ export function Composer(props: ComposerProps) {
                       <OptionPicker
                         option={option}
                         defaultValue={props.defaultOptions?.[option.id]}
-                        disabled={props.readOnly}
+                        disabled={props.readOnly || props.changingOption}
                         onChange={(value) => props.onOptionChange(option.id, value)}
                       />
                     </div>
