@@ -119,7 +119,35 @@ fn blocked_worker(
         });
         let _ = stopping.await;
     });
-    drop(runtime);
+    shutdown_runtime(runtime);
+}
+
+#[test]
+fn shutdown_finishes_with_an_open_agent_pipe() {
+    use std::io::Read;
+    use std::time::Duration;
+
+    let (mut stdout, inherited_writer) = std::io::pipe().unwrap();
+    let (started, reading) = mpsc::channel();
+    let (finished, stopped) = mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .unwrap();
+        runtime.spawn_blocking(move || {
+            started.send(()).unwrap();
+            let _ = stdout.read(&mut [0]);
+        });
+        reading.recv_timeout(Duration::from_secs(5)).unwrap();
+        shutdown_runtime(runtime);
+        finished.send(()).unwrap();
+    });
+    // A descendant can keep the write end open after the session has closed.
+    let result = stopped.recv_timeout(Duration::from_secs(5));
+    drop(inherited_writer);
+    worker.join().unwrap();
+    result.expect("backend shutdown waited for pipe EOF");
 }
 
 #[test]

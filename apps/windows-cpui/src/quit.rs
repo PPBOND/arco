@@ -374,8 +374,9 @@ mod tests {
                 "{edit:?} {input:?}"
             );
             if overlay {
+                let bottom_gap = 680. - usage.y1 * f64::from(d.ctx.zoom());
                 assert!(
-                    exit.x0 > usage.x1 && 680. - usage.y1 < 22.,
+                    exit.x0 > usage.x1 && (0.0..22.0).contains(&bottom_gap),
                     "{exit:?} {usage:?}"
                 );
             } else {

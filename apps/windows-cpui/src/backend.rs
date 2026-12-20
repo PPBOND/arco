@@ -548,7 +548,7 @@ impl Backend {
                         trace_lifecycle(trace, "backend-block-on-returned", Some(running));
                         let dropping = Instant::now();
                         trace_lifecycle(trace, "backend-runtime-drop-begin", None);
-                        drop(runtime);
+                        shutdown_runtime(runtime);
                         trace_lifecycle(trace, "backend-runtime-drop-end", Some(dropping));
                     });
                 if let Err(e) = result
@@ -678,6 +678,12 @@ impl Drop for Backend {
             trace_lifecycle(trace, "backend-worker-join-end", Some(joining));
         }
     }
+}
+
+fn shutdown_runtime(runtime: tokio::runtime::Runtime) {
+    // Core and agent shutdown has completed. A synchronous pipe read may still
+    // be waiting on an inherited writer. Tokio cannot cancel that OS call.
+    runtime.shutdown_timeout(std::time::Duration::from_secs(2));
 }
 
 async fn resume_updates(mut resuming: watch::Receiver<Option<Instant>>, waker: &Waker) {
