@@ -5,7 +5,7 @@ import type { WorkflowStep } from "~/api/bindings/WorkflowStep";
 import type { WorkflowTemplate } from "~/api/bindings/WorkflowTemplate";
 import { ArcoMark } from "~/components/ArcoMark";
 import {
-  ArrowLeftIcon, BotIcon, BrainIcon, ChevronDownIcon, CornerDownRightIcon,
+  ArrowLeftIcon, ArrowRightIcon, BotIcon, CircleCheckIcon, BrainIcon, ChevronDownIcon, CornerDownRightIcon,
   ExternalLinkIcon, GitBranchIcon, HandIcon, PencilIcon, PlayIcon, PlusIcon,
   SlidersHorizontalIcon, Trash2Icon, Undo2Icon, XIcon,
 } from "~/components/icons";
@@ -79,6 +79,24 @@ export function TemplateEditor({ initial }: { initial: WorkflowTemplate }) {
   const update = (change: (steps: WorkflowStep[]) => WorkflowStep[]) => setTemplate((tpl) => ({ ...tpl, steps: change(tpl.steps) }));
   const patch = (id: string, fields: Partial<WorkflowStep>) => update((all) => all.map((s) => (s.id === id ? { ...s, ...fields } : s)));
 
+  const applyStarter = (parallel: boolean) => {
+    if (steps.length) return;
+    const first = newStep("agent", defaultAgent, t(parallel ? "workflow.codeReview" : "workflow.diagnose"));
+    const second = newStep("agent", defaultAgent, t(parallel ? "workflow.testReview" : "workflow.fix"));
+    const approval = newStep("human", null, t("workflow.approval"));
+    first.prompt = t(parallel ? "workflow.codePrompt" : "workflow.diagnosePrompt");
+    second.prompt = t(parallel ? "workflow.testPrompt" : "workflow.fixPrompt");
+    approval.prompt = t("workflow.approvalPrompt");
+    first.next = [parallel ? approval.id : second.id];
+    second.next = [approval.id];
+    approval.sendBack = parallel ? [first.id, second.id] : [second.id];
+    const name = !template.name.trim() || template.name === t("workflow.untitled")
+      ? t(parallel ? "workflow.reviewFlow" : "workflow.fixFlow")
+      : template.name;
+    setTemplate({ ...template, name, start: [], steps: [first, second, approval] });
+    setSelected(first.id);
+  };
+
   /** A new step after the selected one: it takes over the selected step's next steps. */
   const addAfter = (kind: WorkflowStep["kind"]) => {
     const created = newStep(kind, defaultAgent, kind === "human" ? t("workflow.humanStep") : t("workflow.newStep"));
@@ -137,22 +155,24 @@ export function TemplateEditor({ initial }: { initial: WorkflowTemplate }) {
           <Button variant="ghost-muted" size="icon-xs" aria-label={t("workflow.templates")} onClick={() => actions.navigate({ view: "workflow", templateId: null, runId: null })}><ArrowLeftIcon /></Button>
           <ArcoMark className="size-6" />
           <input value={template.name} onChange={(e) => setTemplate({ ...template, name: e.target.value })} className="h-7 min-w-16 flex-1 truncate px-1 font-semibold" aria-label={t("workflow.name")} />
-          <i />
-          <Button size="xs" variant="ghost" onClick={() => addAfter("agent")}>
-            <PlusIcon />
-            {t("workflow.addAgentStep")}
-          </Button>
-          <Button size="xs" variant="ghost" onClick={() => addAfter("human")}>
-            <PlusIcon />
-            {t("workflow.addHumanStep")}
-          </Button>
-          {step && <Button size="xs" variant="ghost" onClick={() => addBeside(step.id)}><GitBranchIcon />{t("workflow.parallelStep")}</Button>}
-          <i />
-          <Button size="xs" className="wf-save" variant="ghost" onClick={() => void save()}>{t("common.save")}</Button>
-          <Button size="xs" className="wf-play" disabled={!steps.length} onClick={() => setStarting(true)}>
-            <PlayIcon />
-            {t("workflow.run")}
-          </Button>
+          {steps.length > 0 && <>
+            <i />
+            <Button size="xs" variant="ghost" onClick={() => addAfter("agent")}>
+              <PlusIcon />
+              {t("workflow.addAgentStep")}
+            </Button>
+            <Button size="xs" variant="ghost" onClick={() => addAfter("human")}>
+              <PlusIcon />
+              {t("workflow.addHumanStep")}
+            </Button>
+            {step && <Button size="xs" variant="ghost" onClick={() => addBeside(step.id)}><GitBranchIcon />{t("workflow.parallelStep")}</Button>}
+            <i />
+            <Button size="xs" className="wf-save" variant="ghost" onClick={() => void save()}>{t("common.save")}</Button>
+            <Button size="xs" className="wf-play" onClick={() => setStarting(true)}>
+              <PlayIcon />
+              {t("workflow.run")}
+            </Button>
+          </>}
         </div>
       <div className="relative flex min-h-0 min-w-0 flex-1 gap-3">
         {starting ? <StartPanel template={template} save={save} onClose={() => setStarting(false)} /> : null}
@@ -160,13 +180,27 @@ export function TemplateEditor({ initial }: { initial: WorkflowTemplate }) {
           {steps.length ? (
             <WorkflowCanvas steps={steps} selectedId={selected} onSelect={setSelected} onAddBeside={addBeside} />
           ) : (
-            <div className="wf-empty mx-auto mt-24 flex max-w-xs flex-col items-center gap-4 rounded-[22px] border bg-card p-6">
-              <ArcoMark className="size-9" />
-              <p className="text-sm font-semibold">{t("workflow.emptyTemplate")}</p>
-              <div className="flex flex-wrap justify-center gap-2">
-                <Button size="sm" onClick={() => addAfter("agent")}><PlusIcon />{t("workflow.addAgentStep")}</Button>
-                <Button size="sm" variant="outline" onClick={() => addAfter("human")}>{t("workflow.addHumanStep")}</Button>
-              </div>
+            <div className="mx-auto mt-10 flex w-full max-w-md flex-col gap-3 px-4 pb-6">
+              <h2 className="text-base font-semibold">{t("workflow.emptyTemplate")}</h2>
+              {([
+                { title: "workflow.addAgentStep", hint: "workflow.agentHint", icon: BotIcon, tone: "bg-primary/10 text-primary", select: () => addAfter("agent") },
+                { title: "workflow.addHumanStep", hint: "workflow.humanHint", icon: HandIcon, tone: "bg-warning/10 text-warning", select: () => addAfter("human") },
+                { title: "workflow.fixFlow", hint: "workflow.fixHint", icon: CircleCheckIcon, tone: "bg-success/10 text-success", select: () => applyStarter(false) },
+                { title: "workflow.reviewFlow", hint: "workflow.reviewHint", icon: GitBranchIcon, tone: "bg-primary/10 text-primary", select: () => applyStarter(true) },
+              ] as const).map(({ title, hint, icon: Icon, tone, select }) => (
+                <div key={title}>
+                  {title === "workflow.fixFlow" && <h3 className="mt-2 mb-3 text-sm font-semibold">{t("workflow.starters")}</h3>}
+                  <button type="button" onClick={select}
+                    className="flex w-full cursor-pointer items-center gap-3 rounded-2xl border bg-card p-4 text-start hover:border-primary focus-visible:ring-2 focus-visible:ring-primary">
+                    <Icon className={cn("size-10 shrink-0 rounded-xl p-2.5", tone)} />
+                    <span className="min-w-0 flex-1">
+                      <span className="block text-sm font-medium">{t(title)}</span>
+                      <span className="mt-1 block text-xs text-muted-foreground">{t(hint)}</span>
+                    </span>
+                    <ArrowRightIcon className="size-4 text-muted-foreground" />
+                  </button>
+                </div>
+              ))}
             </div>
           )}
         </div>
@@ -213,6 +247,8 @@ function StepInspector({
 
 const titleRef = useRef<HTMLInputElement>(null);
   const [draft, setDraft] = useState<string | null>(null);
+  const hint = t(step.kind === "human" ? "workflow.questionHint" : "workflow.promptHint");
+  const example = t(step.kind === "human" ? "workflow.questionExample" : "workflow.promptExample");
   const task = t(step.kind === "human" ? "workflow.question" : "workflow.task");
   const parent = steps.find((s) => s.next.includes(step.id));
   const siblings = parent ? steps.filter((s) => parent.next.includes(s.id)) : steps.filter((s) => !steps.some((p) => p.next.includes(s.id)));
@@ -265,12 +301,14 @@ const titleRef = useRef<HTMLInputElement>(null);
             <ExternalLinkIcon className="size-3.5" />{t("workflow.expandPrompt")}
           </button>
         </div>
-        <textarea className="wf-prompt" id="workflow-task" rows={3} value={step.prompt} onChange={(e) => patch({ prompt: e.target.value })} />
+        <p id="workflow-task-hint" className="mb-2 text-xs leading-relaxed text-muted-foreground">{hint}</p>
+        <textarea aria-describedby="workflow-task-hint" placeholder={example} className="wf-prompt" id="workflow-task" rows={3} value={step.prompt} onChange={(e) => patch({ prompt: e.target.value })} />
         <Dialog open={draft !== null} onOpenChange={(open) => { if (!open) setDraft(null); }}>
           <DialogPopup className="max-w-xl">
             <div className="flex flex-col gap-4 p-5">
               <DialogTitle className="truncate pe-8">{task} · {step.title}</DialogTitle>
-              <Textarea autoFocus aria-label={task} className="h-[45dvh] resize-none font-sans text-sm leading-relaxed sm:text-sm" value={draft ?? ""} onChange={(e) => setDraft(e.target.value)} />
+              <p className="text-xs text-muted-foreground">{hint}</p>
+              <Textarea autoFocus placeholder={example} aria-label={task} className="h-[45dvh] resize-none font-sans text-sm leading-relaxed sm:text-sm" value={draft ?? ""} onChange={(e) => setDraft(e.target.value)} />
               <div className="flex justify-end gap-2">
                 <Button variant="ghost" onClick={() => setDraft(null)}>{t("common.cancel")}</Button>
                 <Button onClick={() => { if (draft !== null) patch({ prompt: draft }); setDraft(null); }}>{t("workflow.applyPrompt")}</Button>
@@ -405,6 +443,7 @@ function StartPanel({ template, save, onClose }: { template: WorkflowTemplate; s
       <Label className="flex flex-col gap-1.5">
         {t("workflow.project")}
         <select className="h-8 rounded-md border bg-popover px-2" value={cwd} onChange={(e) => setCwd(e.target.value)}>
+          {!projects.length && <option disabled value="">{t("sidebar.noProjects")}</option>}
           {projects.map((p) => (
             <option key={p.path} value={p.path}>{p.name}</option>
           ))}
@@ -412,6 +451,7 @@ function StartPanel({ template, save, onClose }: { template: WorkflowTemplate; s
       </Label>
       <Label className="flex flex-col gap-1.5">
         {t("workflow.runTask")}
+        <span className="text-xs text-muted-foreground">{t("workflow.runHint")}</span>
         <Textarea rows={3} value={task} onChange={(e) => setTask(e.target.value)} />
       </Label>
       {parallel.length && !remote ? (
@@ -425,7 +465,7 @@ function StartPanel({ template, save, onClose }: { template: WorkflowTemplate; s
       ) : null}
       <div className="flex justify-end gap-2">
         <Button size="sm" variant="ghost" onClick={onClose}>{t("common.cancel")}</Button>
-        <Button size="sm" disabled={!cwd || busy} onClick={() => void start()}>{t("workflow.run")}</Button>
+        <Button size="sm" disabled={!cwd || !projects.some((p) => p.path === cwd) || busy} onClick={() => void start()}>{t("workflow.run")}</Button>
       </div>
     </div>
   );

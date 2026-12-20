@@ -75,6 +75,12 @@ enum Act {
 
 impl Conversation {
     pub(crate) fn open_workflows(&mut self, page: Page) {
+        self.panel_picker = false;
+        #[cfg(windows)]
+        {
+            self.return_local();
+            self.collapse_browser();
+        }
         self.product.workflows.popup = None;
         if self.child.visible() {
             self.close_child();
@@ -272,6 +278,11 @@ impl Conversation {
 
     /// Counts change only on run updates. A collapsed run never walks its steps on a frame.
     pub(crate) fn workflow_sidebar(&mut self, ui: &mut Ui<'_>, hover: cpui::Color) {
+        #[cfg(test)]
+        if self.product.workflows.hide_entry {
+            return;
+        }
+        let active = self.workflows_open();
         let state = &mut self.product.workflows;
         let groups = state.sidebar.get_or_insert_with(|| {
             let mut groups: [Vec<(String, usize)>; 3] = Default::default();
@@ -297,31 +308,59 @@ impl Conversation {
         let mut acts = Vec::new();
         let theme = ui.theme();
         ui.column().w_fill().px(8).pb(6).gap(1).children(|ui| {
+            let label = assets::t("workflow.sidebar");
+            let ink = if active {
+                theme.accent
+            } else {
+                theme.foreground
+            };
             ui.row()
                 .w_fill()
-                .h(26)
-                .px(8)
-                .gap(6)
+                .h(34)
                 .items_center()
+                .gap(2)
                 .children(|ui| {
-                    let icon =
-                        assets::icon_color_at(ui, "layers", false, theme.muted_foreground, 14.);
-                    ui.image(&icon).size(14, 14);
                     if ui
-                        .action_row(assets::t("workflow.sidebar"), None, |ui, _| {
-                            ui.text(assets::t("workflow.sidebar"))
-                                .text_size(12.)
-                                .muted();
+                        .action_row(label, Some(active), |ui, r| {
+                            let fill = if active {
+                                theme.accent.alpha(0.10)
+                            } else if r.hovered() {
+                                hover
+                            } else {
+                                hover.alpha(0.)
+                            };
+                            ui.row()
+                                .w_fill()
+                                .h(32)
+                                .px(10)
+                                .gap(9)
+                                .items_center()
+                                .rounded(8)
+                                .bg(fill)
+                                .children(|ui| {
+                                    let icon =
+                                        assets::icon_color_at(ui, "git-fork", false, ink, 16.);
+                                    ui.image(&icon).size(16, 16);
+                                    ui.text(label)
+                                        .text_size(13.)
+                                        .font_medium()
+                                        .text_color(ink)
+                                        .truncate()
+                                        .w_fill();
+                                });
                         })
                         .clicked()
+                        && !matches!(state.page, Some(Page::List))
                     {
                         acts.push(Act::Open(Page::List));
                     }
-                    ui.spacer();
                     if assets::button(ui, "plus", assets::t("workflow.newTemplate")) {
                         acts.push(Act::Open(Page::Template(None)));
                     }
                 });
+            if groups.iter().all(Vec::is_empty) {
+                return;
+            }
             let room = (ui.window_size().1 * 0.32).min(310.);
             ui.scroll().w_fill().max_h(room).gap(1).children(|ui| {
                 for (index, title) in [(0, "workflow.groupAttention"), (1, "workflow.groupRunning")]
@@ -395,31 +434,88 @@ impl Conversation {
         let mut acts = Vec::new();
         let templates = &self.product.workflows.templates;
         let theme = ui.theme();
+        // Keep the creation action clear of the native caption even in a
+        // narrow split. A first visit needs no empty list or history chrome.
+        ui.row().w_fill().h(48).drag_window().children(|_| {});
+        let empty = templates.is_empty() && self.product.workflows.runs.is_empty();
+        if empty {
+            ui.column().fill().center().px(20).children(|ui| {
+                ui.column()
+                    .w_fill()
+                    .max_w(420)
+                    .items_center()
+                    .gap(14)
+                    .children(|ui| {
+                        ui.row().items_center().gap(9).pb(6).children(|ui| {
+                            for (i, (name, color)) in [
+                                ("list-todo", theme.accent),
+                                ("bot", theme.accent),
+                                ("circle-check", theme.success),
+                            ]
+                            .into_iter()
+                            .enumerate()
+                            {
+                                if i > 0 {
+                                    let arrow = assets::icon_color_at(
+                                        ui,
+                                        "arrow-right",
+                                        false,
+                                        theme.muted_foreground.alpha(0.55),
+                                        14.,
+                                    );
+                                    ui.image(&arrow).size(14, 14);
+                                }
+                                ui.column()
+                                    .w(44)
+                                    .h(44)
+                                    .rounded(13)
+                                    .bg(color.alpha(0.09))
+                                    .center()
+                                    .children(|ui| {
+                                        let icon =
+                                            assets::icon_color_at(ui, name, false, color, 22.);
+                                        ui.image(&icon).size(22, 22);
+                                    });
+                            }
+                        });
+                        ui.text(assets::t("workflow.welcome"))
+                            .font_semibold()
+                            .text_size(21.)
+                            .text_align(cpui::Align::Center)
+                            .w_fill();
+                        ui.text(assets::t("workflow.intro"))
+                            .text_size(13.)
+                            .line_height(21.)
+                            .muted()
+                            .text_align(cpui::Align::Center)
+                            .w_fill();
+                        if new_button(ui) {
+                            acts.push(Act::Open(Page::Template(None)));
+                        }
+                    });
+            });
+            self.apply_workflow_acts(acts);
+            return;
+        }
         ui.scroll().fill().children(|ui| {
             ui.column().w_fill().items_center().children(|ui| {
                 ui.column()
                     .w_fill()
-                    .max_w(680)
-                    .p(32)
+                    .max_w(760)
+                    .px(24)
+                    .pb(32)
                     .gap(12)
                     .children(|ui| {
                         ui.row().w_fill().gap(8).items_center().children(|ui| {
                             ui.text(assets::t("workflow.templates"))
-                                .text_size(18.)
-                                .font_semibold();
-                            ui.spacer();
-                            if ui
-                                .button(assets::t("workflow.newTemplate"))
-                                .primary()
-                                .small()
-                                .clicked()
-                            {
+                                .text_size(20.)
+                                .font_semibold()
+                                .w_fill()
+                                .truncate();
+                            if new_button(ui) {
                                 acts.push(Act::Open(Page::Template(None)));
                             }
                         });
-                        if templates.is_empty() {
-                            ui.text(assets::t("workflow.noTemplates")).muted();
-                        }
                         for template in templates {
                             ui.row()
                                 .w_fill()
@@ -534,6 +630,14 @@ impl Conversation {
             }
         }
     }
+}
+
+fn new_button(ui: &mut Ui<'_>) -> bool {
+    let plus = assets::icon_color_at(ui, "plus", false, ui.theme().accent_foreground, 16.);
+    ui.button(assets::t("workflow.newTemplate"))
+        .icon(&plus)
+        .primary()
+        .clicked()
 }
 
 fn completed(run: &WorkflowRun) -> usize {

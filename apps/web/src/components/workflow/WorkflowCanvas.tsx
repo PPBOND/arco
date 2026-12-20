@@ -246,7 +246,7 @@ export function WorkflowCanvas({
             <div className="flex h-[41px] shrink-0 items-center gap-2 rounded-xl border border-foreground/7 bg-[var(--wf-well)] px-2">
               <WorkflowMark agent={step.kind === "human" ? null : step.agentId ?? "bot"} />
               <span className="min-w-0 flex-1 truncate text-[13px] font-semibold">
-                {step.kind === "human" ? t("workflow.humanStep") : (model ?? step.agentId)}
+                {step.kind === "human" ? t("workflow.humanStep") : (model || step.agentId || t("workflow.chooseModel"))}
               </span>
               {step.kind === "human" || effort ? <span className="rounded-full border border-foreground/7 bg-popover px-2 py-0.5 text-[11px] font-semibold text-muted-foreground">{step.kind === "human" ? t("common.confirm") : effort}</span> : null}
             </div>

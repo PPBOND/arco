@@ -71,7 +71,6 @@
   border: 2px solid color-mix(in srgb, var(--foreground) 24%, var(--card));
 }
 .wf-bar { width: min(780px, 100%); padding-inline-start: 16px; }
-.wf-empty { box-shadow: var(--wf-shadow); }
 .wf-zoom {
   width: fit-content;
   position: sticky;

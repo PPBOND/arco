@@ -635,3 +635,116 @@ fn completed_run_counts_review_rounds_once_across_multiple_targets() {
                 || node.value() == Some(label.as_str()))
     );
 }
+
+#[test]
+fn workflow_entry_and_creation_work_with_both_sidebar_widths() {
+    use cpui::accesskit::Role;
+    for collapsed in [false, true] {
+        let mut app = fixture();
+        app.0.product.agents.push(serde_json::from_value(json!({
+            "id":"codex","name":"Codex","kind":"codex","installed":true,"auth":{"state":"ok","methods":[]},
+            "capabilities":{"imageInput":true,"midTurnInput":true,"resume":true,"listSessions":true}
+        })).unwrap());
+        app.0.product.catalogue.projects = serde_json::from_value(json!([{
+            "path":"C:/repo/arco","name":"Arco","exists":true,"pinned":false,"hidden":false,"added":true,
+            "threadCount":1,"rootThreadCount":1,"lastActivityAt":0,"lastRootActivityAt":0
+        }])).unwrap();
+        app.0.product.prefs["sidebarCollapsed"] = json!(collapsed);
+        if collapsed {
+            app.0.product.prefs["theme"] = json!("dark");
+        }
+        let mut d = crate::test_driver::Driver::with_size(app, 1300., 820.);
+        d.frame();
+        d.click(Role::Button, assets::t("workflow.sidebar"));
+        for _ in 0..3 {
+            d.frame();
+        }
+        assert!(matches!(d.app.0.product.workflows.page, Some(Page::List)));
+        save(&d.r, if collapsed { "flow-dark" } else { "flow-start" });
+        let button = |d: &crate::test_driver::Driver<Fixture>, label: &str| {
+            d.nodes()
+                .into_iter()
+                .rfind(|(_, n)| n.role() == Role::Button && n.label() == Some(label))
+                .expect("workflow button")
+                .1
+        };
+        let new = button(&d, assets::t("workflow.newTemplate"));
+        d.click_node(&new);
+        for _ in 0..3 {
+            d.frame();
+        }
+        assert!(matches!(
+            d.app.0.product.workflows.page,
+            Some(Page::Template(None))
+        ));
+        save(
+            &d.r,
+            if collapsed {
+                "flow-first-dark"
+            } else {
+                "flow-first"
+            },
+        );
+        let step = button(
+            &d,
+            assets::t(if collapsed {
+                "workflow.addHumanStep"
+            } else {
+                "workflow.addAgentStep"
+            }),
+        );
+        d.click_node(&step);
+        for _ in 0..4 {
+            d.frame();
+        }
+        let label = assets::t(if collapsed {
+            "workflow.question"
+        } else {
+            "workflow.task"
+        });
+        let prompt = d.node(Role::MultilineTextInput, label);
+        assert!(prompt.value().unwrap_or("").is_empty());
+        save(
+            &d.r,
+            if collapsed {
+                "flow-question"
+            } else {
+                "flow-prompt"
+            },
+        );
+        d.click(Role::Button, assets::t("workflow.run"));
+        d.frame();
+        d.node(Role::TextInput, assets::t("workflow.runTask"));
+        save(
+            &d.r,
+            if collapsed {
+                "flow-run-dark"
+            } else {
+                "flow-run"
+            },
+        );
+    }
+}
+
+#[test]
+fn workflow_plus_opens_editable_parallel_review_without_running() {
+    use cpui::accesskit::Role;
+    let mut app = fixture();
+    app.0.panel_picker = true;
+    let mut d = crate::test_driver::Driver::with_size(app, 1440., 900.);
+    d.frame();
+    d.click(Role::Button, assets::t("workflow.newTemplate"));
+    for _ in 0..3 {
+        d.frame();
+    }
+    assert!(!d.app.0.panel_picker);
+    d.click(Role::Button, assets::t("workflow.reviewFlow"));
+    for _ in 0..4 {
+        d.frame();
+    }
+    let prompt = d.node(Role::MultilineTextInput, assets::t("workflow.task"));
+    assert_eq!(prompt.value(), Some(assets::t("workflow.codePrompt")));
+    assert!(d.app.0.product.workflows.runs.is_empty());
+    assert!(d.app.0.product.workflows.templates.is_empty());
+    save(&d.r, "flow-parallel");
+}

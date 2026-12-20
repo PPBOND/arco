@@ -16,6 +16,7 @@ const row =
 export function WorkflowSidebarSection() {
   const t = useT();
   const runs = useWorkflows((s) => s.runs);
+  const active = useStore((s) => s.route.view === "workflow");
   const openRun = useStore((s) => (s.route.view === "workflow" ? s.route.runId : null));
   const [showRecent, setShowRecent] = useState(false);
   const [expanded, setExpanded] = useState<string | null>(null);
@@ -32,15 +33,16 @@ export function WorkflowSidebarSection() {
 
   return (
     <div className="flex max-h-[34%] shrink-0 flex-col gap-0.5 overflow-y-auto overscroll-contain px-2 pb-2 [&>*]:shrink-0">
-      <div className="flex items-center gap-1 px-(--sidebar-row-content-inset) pt-1 text-xs font-medium text-sidebar-muted-foreground">
-        <button type="button" className="flex min-w-0 flex-1 items-center gap-1.5 hover:text-sidebar-foreground"
+      <div className="flex items-center gap-1 text-sm font-medium text-sidebar-foreground">
+        <button type="button" aria-current={active ? "page" : undefined}
+          className={cn(row, "h-8 cursor-pointer gap-2.5", active && "bg-primary/10 text-primary")}
           onClick={() => actions.navigate({ view: "workflow", runId: null, templateId: null })}>
-          <TreeStructureIcon className="size-3.5" />
+          <TreeStructureIcon className="size-4" />
           {t("workflow.sidebar")}
         </button>
-        <button type="button" aria-label={t("workflow.newTemplate")} title={t("workflow.newTemplate")} className="rounded p-0.5 hover:bg-sidebar-row-hover hover:text-sidebar-foreground"
+        <button type="button" aria-label={t("workflow.newTemplate")} title={t("workflow.newTemplate")} className="grid size-7 cursor-pointer place-items-center rounded-lg text-sidebar-muted-foreground hover:bg-sidebar-row-hover hover:text-sidebar-foreground"
           onClick={() => actions.navigate({ view: "workflow", runId: null, templateId: "new" })}>
-          <PlusIcon className="size-3.5" />
+          <PlusIcon className="size-4" />
         </button>
       </div>
       {groups.attention.length ? <GroupTitle text={t("workflow.groupAttention")} /> : null}

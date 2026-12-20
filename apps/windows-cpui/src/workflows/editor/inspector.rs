@@ -300,6 +300,15 @@ fn execution(
     });
 }
 
+fn prompt_copy(kind: WorkflowStepKind) -> (&'static str, &'static str) {
+    let (hint, example) = if kind == WorkflowStepKind::Human {
+        ("workflow.questionHint", "workflow.questionExample")
+    } else {
+        ("workflow.promptHint", "workflow.promptExample")
+    };
+    (assets::t(hint), assets::t(example))
+}
+
 pub(super) fn prompt_dialog(ui: &mut Ui<'_>, editor: &mut Editor) {
     if !ui.is_dialog_open("workflow-prompt") {
         editor.prompt_draft = None;
@@ -323,7 +332,10 @@ pub(super) fn prompt_dialog(ui: &mut Ui<'_>, editor: &mut Editor) {
         .w(540)
         .children(|ui| {
             ui.text(&step.title).muted().truncate().w_fill();
+            let (hint, example) = prompt_copy(step.kind);
+            ui.text(hint).text_size(12.).muted().w_fill();
             ui.textarea(draft)
+                .placeholder(example)
                 .w_fill()
                 .multiline(rows)
                 .autofocus()
@@ -458,12 +470,15 @@ pub(super) fn inspector(
                 ui.open_dialog("workflow-prompt");
             }
         });
+        let (hint, example) = prompt_copy(step.kind);
+        ui.text(hint).text_size(12.).muted().w_fill();
         group(ui, |ui| {
             let mut theme = ui.theme();
             theme.font_size = 13.5;
             ui.column().w_fill().py(7).children(|ui| {
                 ui.with_theme(theme, |ui| {
                     ui.textarea(&mut step.prompt)
+                        .placeholder(example)
                         .multiline(3)
                         .max_rows(9)
                         .unframed()

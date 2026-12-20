@@ -208,6 +208,180 @@ impl Editor {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Starter {
+    Fix,
+    Review,
+}
+
+impl Editor {
+    fn apply_starter(&mut self, starter: Starter, agent: Option<&str>) {
+        if !self.template.steps.is_empty() {
+            return;
+        }
+        let parallel = starter == Starter::Review;
+        let (name, titles, prompts) = if parallel {
+            (
+                "workflow.reviewFlow",
+                ["workflow.codeReview", "workflow.testReview"],
+                ["workflow.codePrompt", "workflow.testPrompt"],
+            )
+        } else {
+            (
+                "workflow.fixFlow",
+                ["workflow.diagnose", "workflow.fix"],
+                ["workflow.diagnosePrompt", "workflow.fixPrompt"],
+            )
+        };
+        if self.template.name.trim().is_empty()
+            || self.template.name == assets::t("workflow.untitled")
+        {
+            self.template.name = assets::t(name).into();
+        }
+        let [mut first, mut second] = [0, 1].map(|i| {
+            let mut s = Self::blank(
+                WorkflowStepKind::Agent,
+                agent.map(str::to_owned),
+                assets::t(titles[i]),
+            );
+            s.prompt = assets::t(prompts[i]).into();
+            s
+        });
+        let mut approval = Self::blank(
+            WorkflowStepKind::Human,
+            None,
+            assets::t("workflow.approval"),
+        );
+        approval.prompt = assets::t("workflow.approvalPrompt").into();
+        if parallel {
+            first.next.push(approval.id.clone());
+            approval.send_back.push(first.id.clone());
+        } else {
+            first.next.push(second.id.clone());
+        }
+        second.next.push(approval.id.clone());
+        approval.send_back.push(second.id.clone());
+        self.selected = Some(first.id.clone());
+        self.template.start.clear();
+        self.template.steps = vec![first, second, approval];
+    }
+}
+
+fn choice(
+    ui: &mut Ui<'_>,
+    label: &'static str,
+    hint: &'static str,
+    icon: &str,
+    ink: cpui::Color,
+) -> bool {
+    let theme = ui.theme();
+    ui.action_row(assets::t(label), None, |ui, r| {
+        ui.row()
+            .w_fill()
+            .p(13)
+            .gap(12)
+            .items_center()
+            .rounded(14)
+            .bg(theme.surface)
+            .border(
+                1,
+                if r.hovered() || r.focused() {
+                    ink
+                } else {
+                    theme.border
+                },
+            )
+            .children(|ui| {
+                ui.column()
+                    .w(36)
+                    .h(36)
+                    .center()
+                    .rounded(10)
+                    .bg(ink.alpha(0.10))
+                    .children(|ui| {
+                        ui.image(&assets::icon_color_at(ui, icon, false, ink, 19.))
+                            .size(19, 19);
+                    });
+                ui.column().w_fill().gap(3).children(|ui| {
+                    ui.text(assets::t(label)).font_medium().text_size(14.);
+                    ui.text(assets::t(hint)).muted().text_size(12.).w_fill();
+                });
+                ui.image(&assets::icon_color_at(
+                    ui,
+                    "arrow-right",
+                    false,
+                    theme.muted_foreground,
+                    16.,
+                ))
+                .size(16, 16);
+            });
+    })
+    .clicked()
+}
+
+fn first_step(ui: &mut Ui<'_>, editor: &mut Editor, agent: Option<&str>) {
+    let theme = ui.theme();
+    let width = ui.available_width();
+    ui.column()
+        .w(width)
+        .pt(40)
+        .pb(24)
+        .items_center()
+        .children(|ui| {
+            ui.column()
+                .w_fill()
+                .max_w(460)
+                .px(16)
+                .gap(10)
+                .children(|ui| {
+                    ui.text(assets::t("workflow.emptyTemplate"))
+                        .font_semibold()
+                        .text_size(17.);
+                    if choice(
+                        ui,
+                        "workflow.addAgentStep",
+                        "workflow.agentHint",
+                        "bot",
+                        theme.accent,
+                    ) {
+                        editor.add_after(WorkflowStepKind::Agent, agent.map(str::to_owned));
+                    }
+                    if choice(
+                        ui,
+                        "workflow.addHumanStep",
+                        "workflow.humanHint",
+                        "hand",
+                        theme.warning,
+                    ) {
+                        editor.add_after(WorkflowStepKind::Human, None);
+                    }
+                    ui.row().pt(10).children(|ui| {
+                        ui.text(assets::t("workflow.starters"))
+                            .font_semibold()
+                            .text_size(14.);
+                    });
+                    if choice(
+                        ui,
+                        "workflow.fixFlow",
+                        "workflow.fixHint",
+                        "circle-check",
+                        theme.success,
+                    ) {
+                        editor.apply_starter(Starter::Fix, agent);
+                    }
+                    if choice(
+                        ui,
+                        "workflow.reviewFlow",
+                        "workflow.reviewHint",
+                        "git-branch",
+                        theme.accent,
+                    ) {
+                        editor.apply_starter(Starter::Review, agent);
+                    }
+                });
+        });
+}
+
 impl Conversation {
     pub(super) fn template_page(&mut self, ui: &mut Ui<'_>) {
         let Some(mut editor) = self.product.workflows.editor.take() else {
@@ -254,43 +428,7 @@ impl Conversation {
                     let mut hits = Vec::new();
                     ui.scroll().both_axes().fill().children(|ui| {
                         if editor.template.steps.is_empty() {
-                            let width = ui.available_width();
-                            ui.column().w(width).pt(90).items_center().children(|ui| {
-                                ui.column()
-                                    .w(312)
-                                    .p(22)
-                                    .gap(16)
-                                    .items_center()
-                                    .rounded(22)
-                                    .bg(theme.surface)
-                                    .border(1, theme.foreground.alpha(0.1))
-                                    .shadow_md()
-                                    .children(|ui| {
-                                        assets::arco_mark(ui, 32.);
-                                        ui.text(assets::t("workflow.emptyTemplate"))
-                                            .font_semibold();
-                                        ui.row().gap(8).justify_center().children(|ui| {
-                                            if ui
-                                                .button(assets::t("workflow.addAgentStep"))
-                                                .primary()
-                                                .small()
-                                                .clicked()
-                                            {
-                                                editor.add_after(
-                                                    WorkflowStepKind::Agent,
-                                                    agents.first().map(|a| a.0.clone()),
-                                                );
-                                            }
-                                            if ui
-                                                .button(assets::t("workflow.addHumanStep"))
-                                                .small()
-                                                .clicked()
-                                            {
-                                                editor.add_after(WorkflowStepKind::Human, None);
-                                            }
-                                        });
-                                    });
-                            });
+                            first_step(ui, &mut editor, agents.first().map(|a| a.0.as_str()));
                             return;
                         }
                         let canvas = Canvas {
@@ -441,6 +579,9 @@ fn header(ui: &mut Ui<'_>, editor: &mut Editor, agents: &[(String, String)], act
             .unframed()
             .w_fill()
             .aria_label(assets::t("workflow.name"));
+        if editor.template.steps.is_empty() {
+            return;
+        }
         ui.row().w(1).h(18).bg(divider).children(|_| {});
         let plus = assets::icon_color_at(ui, "plus", false, ui.theme().foreground, 13.);
         let first_agent = agents.first().map(|a| a.0.clone());
@@ -482,7 +623,6 @@ fn header(ui: &mut Ui<'_>, editor: &mut Editor, agents: &[(String, String)], act
             .button(assets::t("workflow.run"))
             .primary()
             .small()
-            .disabled(editor.template.steps.is_empty())
             .clicked()
         {
             editor.start_open = !editor.start_open;
@@ -508,10 +648,25 @@ fn start_form(
         .bg(theme.muted.alpha(0.35))
         .children(|ui| {
             ui.text(assets::t("workflow.project")).text_size(12.);
-            ui.select(&mut editor.cwd, projects);
-            ui.text_input(&mut editor.task)
-                .placeholder(assets::t("workflow.runTask"))
-                .w_fill();
+            if projects.is_empty() {
+                ui.text(assets::t("sidebar.noProjects"))
+                    .text_sm()
+                    .muted()
+                    .w_fill();
+            } else {
+                ui.select(&mut editor.cwd, projects);
+            }
+            ui.column().w_fill().gap(3).children(|ui| {
+                let label = assets::t("workflow.runTask");
+                ui.text_input(&mut editor.task)
+                    .aria_label(label)
+                    .placeholder(label)
+                    .w_fill();
+                ui.text(assets::t("workflow.runHint"))
+                    .text_size(11.)
+                    .muted()
+                    .w_fill();
+            });
             if !parallel.is_empty() && !remote {
                 ui.switch(&mut editor.isolate, assets::t("workflow.isolate"));
                 ui.text(parallel.join(", "))
@@ -532,7 +687,11 @@ fn start_form(
                 .button(assets::t("workflow.run"))
                 .primary()
                 .small()
-                .disabled(editor.cwd.is_empty())
+                .disabled(
+                    !projects
+                        .iter()
+                        .any(|(path, _)| !path.is_empty() && *path == editor.cwd),
+                )
                 .clicked()
             {
                 editor.start_open = false;
@@ -553,4 +712,38 @@ fn ancestors(steps: &[WorkflowStep], id: &str) -> HashSet<String> {
         }
     }
     found
+}
+
+#[cfg(test)]
+mod starter_tests {
+    use super::*;
+    #[test]
+    fn starters_only_create_editable_steps_with_valid_return_targets() {
+        for starter in [Starter::Fix, Starter::Review] {
+            let mut editor = Editor::new(None);
+            editor.template.name = "My draft".into();
+            editor.apply_starter(starter, Some("codex"));
+            let saved = editor.template.clone();
+            let [a, b, end] = saved.steps.as_slice() else {
+                panic!("three steps")
+            };
+            assert_eq!(saved.name, "My draft");
+            assert_eq!(a.agent_id.as_deref(), Some("codex"));
+            assert_eq!(end.kind, WorkflowStepKind::Human);
+            assert!(end.agent_id.is_none() && end.next.is_empty());
+            assert!(saved.steps.iter().all(|s| !s.prompt.trim().is_empty()));
+            assert_eq!(b.next, [end.id.clone()]);
+            if starter == Starter::Review {
+                assert_eq!(a.next, b.next);
+                assert_eq!(editor.parallel_titles().len(), 2);
+                assert_eq!(end.send_back, [a.id.clone(), b.id.clone()]);
+            } else {
+                assert_eq!(a.next, [b.id.clone()]);
+                assert!(editor.parallel_titles().is_empty());
+                assert_eq!(end.send_back, [b.id.clone()]);
+            }
+            editor.apply_starter(Starter::Review, None);
+            assert_eq!(editor.template, saved);
+        }
+    }
 }

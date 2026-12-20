@@ -686,6 +686,8 @@ impl Canvas<'_> {
                 mark(ui, (!human).then_some(agent));
                 let name = if human {
                     assets::t("workflow.humanStep").to_owned()
+                } else if step.agent_id.is_none() {
+                    assets::t("workflow.chooseModel").to_owned()
                 } else {
                     display_model(model.as_deref().unwrap_or(agent))
                 };
