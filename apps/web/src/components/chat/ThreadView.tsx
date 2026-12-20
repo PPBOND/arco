@@ -41,6 +41,7 @@ import { Menu, MenuItem, MenuPopup, MenuSeparator, MenuTrigger, Tip } from "../u
 import { Badge, Spinner } from "../ui/primitives";
 import { RpcFailure } from "~/api/protocol";
 import { Composer } from "./Composer";
+import { useHistoryOptions } from "./useHistoryOptions";
 import { RequestItem } from "./Items";
 import { SignInCard } from "./NewThread";
 import { prepare } from "./OptionPicker";
@@ -559,12 +560,17 @@ function ThreadComposer({ thread }: { thread: OpenThread }) {
   const agentName = agent?.name ?? summary.agentId;
   const running = summary.status === "running" || summary.status === "awaiting_input";
   const [signIn, setSignIn] = useState(false);
+  const [changingThread, setChangingThread] = useState<string | null>(null);
   const sideQuestion = !!agent?.capabilities.sideQuestion && summary.resumable && !thread.commands.some((command) => command.name === "btw");
   const commands = useMemo(
     () => (sideQuestion ? [...thread.commands, { name: "btw", description: t("side.command"), inputHint: null }] : thread.commands),
     [sideQuestion, thread.commands, t],
   );
   const needsSignIn = agent && (signIn || agent.auth.state === "required") && agent.auth.methods.length > 0;
+  const canLoad = app && !app.remoteClient && agent?.installed && !agent.error && agent.auth.state !== "required" &&
+    !needsSignIn && summary.resumable && !summary.live && !running &&
+    (agent.kind !== "acp" || !thread.options.some((option) => option.category === "model"));
+  const { options, leading } = useHistoryOptions(summary, canLoad ? agent : undefined, thread.options);
   const realProjectCwd =
     summary.cwd && !isScratchOrTempPath(summary.cwd) && !isQuickChatFolder(summary.cwd, projects, app) ? summary.cwd : null;
   return (
@@ -574,20 +580,24 @@ function ThreadComposer({ thread }: { thread: OpenThread }) {
       draftKey={summary.id}
       agentName={agentName}
       cwd={summary.cwd}
-      options={thread.options}
+      leading={leading}
+      options={options}
+      changingOption={changingThread === summary.id}
+      sendBlocked={changingThread === summary.id ? t("common.loading") : null}
       commands={commands}
       queue={thread.queue}
       onCancelQueued={(queueId) => void actions.cancelQueued(summary.id, queueId)}
       onEditQueued={(entry) => actions.editQueued(summary.id, entry)}
       onSteerQueued={(queueId) => actions.steerQueued(summary.id, queueId)}
       onOptionChange={(optionId, value) => {
-        const option = thread.options.find((entry) => entry.id === optionId);
+        const option = options.find((entry) => entry.id === optionId);
+        setChangingThread(summary.id);
         void actions.setOption(summary.id, optionId, value).then((applied) => {
           if (!option || !applied || option.category === "mode") return;
           const activeModel =
-            option.category === "model" ? value : thread.options.find((entry) => entry.category === "model")?.currentValue;
+            option.category === "model" ? value : options.find((entry) => entry.category === "model")?.currentValue;
           rememberAgentOption(summary.agentId, realProjectCwd, option, value, undefined, activeModel, bypassMemoryScope);
-        });
+        }).finally(() => setChangingThread((id) => id === summary.id ? null : id));
       }}
       onSubmit={async (content, mode) => {
         const question = sideQuestion ? sideQuestionOf(content) : null;

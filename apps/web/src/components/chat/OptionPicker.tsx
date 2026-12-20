@@ -1,7 +1,8 @@
-import { BrainIcon, CheckIcon, ChevronDownIcon, HandIcon, LightbulbIcon, LockIcon, LockOpenIcon, RotateCcwIcon, SearchIcon, SlidersHorizontalIcon } from "~/components/icons";
+import { BrainIcon, CheckIcon, ChevronDownIcon, GaugeIcon, HandIcon, LightbulbIcon, ListTodoIcon, LockIcon, LockOpenIcon, RotateCcwIcon, SearchIcon, SlidersHorizontalIcon, ZapIcon } from "~/components/icons";
 import { useMemo, useRef, useState } from "react";
 import type { ConfigOption } from "~/api/types";
 import { useT } from "~/i18n";
+import { isDangerChoice, isSpeedOption } from "./composerOptions";
 import { cn } from "~/lib/utils";
 import {
   Menu,
@@ -31,37 +32,6 @@ export const composerControlClass =
   "relative inline-flex h-7 shrink-0 cursor-pointer items-center justify-center gap-1.5 whitespace-nowrap rounded-(--control-radius) border border-transparent px-2 font-medium text-base text-foreground/80 outline-none transition-colors hover:bg-accent hover:text-foreground data-popup-open:bg-accent data-popup-open:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring focus-visible:ring-offset-1 focus-visible:ring-offset-background disabled:pointer-events-none disabled:opacity-64 sm:text-sm [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg]:-mx-0.5 [&_svg:not([class*='text-'])]:text-muted-foreground [&_svg:not([class*='size-'])]:size-4.5 sm:[&_svg:not([class*='size-'])]:size-4";
 
 type Choice = ConfigOption["choices"][number] & { label: string; section: string };
-
-const DANGER_TERMS = [
-  "bypass",
-  "yolo",
-  "danger",
-  "full-access",
-  "full_access",
-  "full access",
-  "unrestricted",
-  "autonomous",
-  "dontask",
-  "dont-ask",
-  "skip-permissions",
-  "skip_permissions",
-  "trust-all",
-  "allow-all",
-  "turbo",
-];
-
-/** Mirrors the core's danger rules so a mode that relaxes safeguards is flagged even when an
- * agent (or an older core) did not mark it. */
-export function isDangerChoice(option: Pick<ConfigOption, "id" | "name" | "category">, choice: ConfigOption["choices"][number]) {
-  if (choice.danger) return true;
-  const key = `${option.id} ${option.name}`.toLowerCase();
-  const governs = option.category === "mode" || /mode|perm|approval|sandbox|autopilot|trust|safety|policy/.test(key);
-  if (!governs) return false;
-  const texts = [choice.value, choice.name].map((text) => text.trim().toLowerCase());
-  if (key.includes("approval") && texts[0] === "never") return true;
-  if (key.includes("autopilot") && texts.some((text) => ["on", "true", "enabled", "always"].includes(text))) return true;
-  return texts.some((text) => DANGER_TERMS.some((term) => text.includes(term)));
-}
 
 /** Some agents report a choice only by its id ("acceptEdits", "xhigh"). Show that id as words; the value is untouched. */
 function readable(choice: ConfigOption["choices"][number]): string {
@@ -102,16 +72,29 @@ export function OptionPicker({
   compact?: boolean;
 }) {
   const t = useT();
+  const name = option.category === "model" ? t("composer.model")
+    : option.category === "thought_level" ? t("composer.effort")
+    : isSpeedOption(option) ? t("composer.speed")
+    : option.id === "approvalPolicy" ? t("composer.approval")
+    : option.id === "sandbox" || option.id === "permissions" ? t("composer.sandbox")
+    : option.id === "mode" && option.name === "Collaboration mode" ? t("composer.collaboration")
+    : option.name === "Permission mode" ? t("settings.permissions")
+    : option.name;
   const choices = useMemo(() => prepare(option), [option]);
   const current = choices.find((choice) => choice.value === option.currentValue);
   const danger = !!current?.danger;
   const emphasized = !danger && option.category === "mode" && Boolean(defaultValue && option.currentValue !== defaultValue);
   // The approval slot (see partitionOptions) asks who approves, so it shows a raised hand rather than
   // the sandbox's lock; a dangerous choice keeps its glyph and takes the warning colour.
-  const Icon = option.id === "approvalPolicy" ? HandIcon : danger ? LockOpenIcon : categoryIcons[option.category];
-  const label = current?.label || option.name;
+  const Icon = option.id === "approvalPolicy" ? HandIcon
+    : danger ? LockOpenIcon
+    : isSpeedOption(option) ? GaugeIcon
+    : option.id === "ultracode" ? ZapIcon
+    : option.name === "Collaboration mode" ? ListTodoIcon
+    : categoryIcons[option.category];
+  const label = current?.label || name;
   const description = current?.description ?? option.description;
-  const tooltip = description ? `${option.name}: ${label} — ${description}` : `${option.name}: ${label}`;
+  const tooltip = description ? `${name}: ${label} — ${description}` : `${name}: ${label}`;
   const triggerClass = cn(
     composerControlClass,
     "min-w-0 shrink",
@@ -131,16 +114,16 @@ export function OptionPicker({
     </>
   );
   if (choices.length > SEARCHABLE_AFTER)
-    return <SearchablePicker option={option} choices={choices} onChange={onChange} disabled={disabled} trigger={trigger} triggerClass={triggerClass} tooltip={tooltip} />;
+    return <SearchablePicker option={{ ...option, name }} choices={choices} onChange={onChange} disabled={disabled} trigger={trigger} triggerClass={triggerClass} tooltip={tooltip} />;
   const safeDefault = defaultValue ?? choices.find((choice) => !choice.danger)?.value;
   const resettable = danger && !!safeDefault && safeDefault !== option.currentValue && choices.some((choice) => choice.value === safeDefault);
   return (
     <Menu>
-      <MenuTrigger disabled={disabled} className={triggerClass} aria-label={option.name} title={tooltip}>
+      <MenuTrigger disabled={disabled} className={triggerClass} aria-label={name} title={tooltip}>
         {trigger}
       </MenuTrigger>
       <MenuPopup side="top" align="start" className="w-64">
-        <MenuGroupLabel>{option.name}</MenuGroupLabel>
+        <MenuGroupLabel>{name}</MenuGroupLabel>
         <MenuRadioGroup value={option.currentValue} onValueChange={(value) => onChange(String(value))}>
           {sections(choices).map(([section, list], index) => (
             <div key={section || index}>

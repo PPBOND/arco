@@ -244,6 +244,7 @@ export function NewThread({ projectPath, agentId: routeAgent, parentId }: { proj
     [baseOptions, overrides],
   );
   const model = options.find((option) => option.category === "model");
+  const retryModel = agent && agent.kind !== "acp" && !model && optionsReadyFor === optionContext;
   const modelMemory = agent && getPrefs().agentOptions?.[agent.id];
   const savedModel = modelMemory && (modelMemory.model ?? modelMemory.options?.[model?.id ?? "model"]);
   const missingModel = !!savedModel && model?.currentValue !== savedModel && defaultModelAcceptedFor !== optionContext;
@@ -256,9 +257,14 @@ export function NewThread({ projectPath, agentId: routeAgent, parentId }: { proj
       .request("agents.options", { agentId: agent.id, ...(effectiveCwd ? { cwd: effectiveCwd } : {}), prepare: true })
       .then((result) => {
         if (reqSeqRef.current !== seq) return;
+        if (agent.kind !== "acp" && !result.options.some((option) => option.category === "model")) {
+          toast.error(t("composer.noModels"));
+        }
         return hydrateLoadedOptions(agent.id, effectiveCwd, permissionCwd, result, seq, true);
       })
-      .catch((error) => toast.error(errorMessage(error)))
+      .catch((error) => {
+        if (reqSeqRef.current === seq) toast.error(errorMessage(error));
+      })
       .finally(() => {
         if (reqSeqRef.current === seq) setLoadingOptions(false);
       });
@@ -420,14 +426,14 @@ export function NewThread({ projectPath, agentId: routeAgent, parentId }: { proj
                 onChange={setAgentId}
               />
               {loadingOptions ? <Spinner className="mx-1.5 size-3.5 text-muted-foreground" /> : null}
-              {needsSession && !loadingOptions && agent ? (
+              {(needsSession || retryModel) && !loadingOptions && agent && !needsSignIn && !missingFolder ? (
                 <button
                   type="button"
                   onClick={prepareOptions}
                   className={composerControlClass}
                 >
                   <SlidersHorizontalIcon />
-                  <span>{t("composer.loadOptions")}</span>
+                  <span>{t(retryModel ? "composer.model" : "composer.loadOptions")}</span>
                 </button>
               ) : null}
               {missingModel && !loadingOptions && !needsSignIn ? (
