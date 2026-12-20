@@ -274,7 +274,7 @@ impl Conversation {
         self.product.agents.iter().find(|entry| entry.id == agent)
     }
     pub(crate) fn attachment_agent(&self) -> Option<&arco_proto::AgentInfo> {
-        if let Some(selection) = self.product.continuity.routes.get(&self.selected) {
+        if let Some(selection) = self.product.continuity.routes.get(self.draft_owner()) {
             return self
                 .product
                 .agents
@@ -304,7 +304,7 @@ impl Conversation {
                 "workspace.readFile",
                 json!({"cwd":"","path":path}),
                 Pending::Attachment {
-                    thread: self.selected.clone(),
+                    thread: self.draft_owner().to_owned(),
                     path,
                     inline_images,
                 },
@@ -349,7 +349,7 @@ impl Conversation {
             .or_default()
             .insert(path.into());
         self.mark_draft(owner);
-        if owner == self.selected {
+        if owner == self.draft_owner() {
             self.product.composer.request_focus = true;
         }
     }

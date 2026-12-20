@@ -1,8 +1,7 @@
 import { Combobox } from "@base-ui/react/combobox";
 import { CheckIcon, ChevronDownIcon, RotateCcwIcon } from "~/components/icons";
-import { useEffect, useId, useMemo, useState } from "react";
-import { htmlLangTag, useLang, useT } from "~/i18n";
-import { getDesktopChrome, listSystemFontFamilies } from "~/lib/desktopChrome";
+import { useId, useState } from "react";
+import { useT } from "~/i18n";
 import { isFontFamilyAvailable, isMonospaceFamily } from "~/lib/fonts";
 import { Button } from "../ui/button";
 import { Input } from "../ui/primitives";
@@ -10,16 +9,6 @@ import { Input } from "../ui/primitives";
 type FontOption =
   | { kind: "default"; label: string }
   | { kind: "family"; label: string; family: string; custom?: boolean };
-
-const monoCheckCache = new Map<string, boolean>();
-
-function isCachedMonospace(family: string): boolean {
-  const hit = monoCheckCache.get(family);
-  if (hit !== undefined) return hit;
-  const result = isMonospaceFamily(family);
-  monoCheckCache.set(family, result);
-  return result;
-}
 
 function cleanFamilyInput(raw: string): string | null {
   const trimmed = raw.trim().slice(0, 200);
@@ -47,56 +36,15 @@ export function FontPicker({
   onInvalidChange?: (invalid: boolean) => void;
 }) {
   const t = useT();
-  const lang = htmlLangTag(useLang());
-  const desktop = getDesktopChrome().chrome !== "web";
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
-  const [families, setFamilies] = useState<string[] | null>(null);
-  const [loadFailed, setLoadFailed] = useState(false);
   const valueId = useId();
 
-  useEffect(() => {
-    if (!open || !desktop || families !== null) return;
-    let active = true;
-    setLoadFailed(false);
-    void listSystemFontFamilies().then(
-      (result) => {
-        if (active) setFamilies(result);
-      },
-      () => {
-        if (active) setLoadFailed(true);
-      },
-    );
-    return () => {
-      active = false;
-    };
-  }, [open, desktop, families]);
-
-  const installed = useMemo<FontOption[]>(() => {
-    if (!families?.length) return [];
-    const seen = new Map<string, string>();
-    for (const raw of families) {
-      const cleaned = cleanFamilyInput(raw);
-      if (!cleaned) continue;
-      if (requireMonospace && !isCachedMonospace(cleaned)) continue;
-      const key = cleaned.toLowerCase();
-      if (!seen.has(key)) seen.set(key, cleaned);
-    }
-    return [...seen.values()]
-      .sort(new Intl.Collator(lang).compare)
-      .map((family) => ({ kind: "family", label: family, family }));
-  }, [families, lang, requireMonospace]);
-
-  const loading = desktop && families === null && !loadFailed;
-  const unavailable = desktop && !loading && (loadFailed || (families?.length ?? 0) === 0);
   const typed = cleanFamilyInput(query);
-  const exactInstalled = typed
-    ? installed.some((opt) => opt.kind === "family" && opt.family.toLowerCase() === typed.toLowerCase())
-    : false;
 
   const defaultOption: FontOption = { kind: "default", label: defaultLabel };
-  const options: FontOption[] = [defaultOption, ...installed];
-  if (typed && !exactInstalled) {
+  const options: FontOption[] = [defaultOption];
+  if (typed) {
     options.unshift({
       kind: "family",
       label: t("settings.fontSaveFamily", { family: typed }),
@@ -106,7 +54,7 @@ export function FontPicker({
   }
 
   const selected: FontOption = value ? { kind: "family", label: value, family: value } : defaultOption;
-  const inputLabel = t(!desktop || unavailable ? "settings.fontEnterFamily" : "settings.fontSearch");
+  const inputLabel = t("settings.fontEnterFamily");
 
   return (
     <div className="flex items-center gap-1.5">
@@ -127,7 +75,7 @@ export function FontPicker({
           const needle = search.trim().toLowerCase();
           return !needle || option.label.toLowerCase().includes(needle);
         }}
-        autoHighlight={!desktop || unavailable}
+        autoHighlight
         value={selected}
         itemToStringLabel={(option) => (option.kind === "default" ? option.label : option.family)}
         isItemEqualToValue={(a, b) =>
@@ -161,16 +109,9 @@ export function FontPicker({
               <div className="p-1">
                 <Combobox.Input aria-label={inputLabel} placeholder={inputLabel} render={<Input spellCheck={false} />} />
               </div>
-              {loading || unavailable ? (
-                <p role="status" className="px-2 py-1 text-xs text-muted-foreground">
-                  {t(loading ? "settings.fontLoading" : "settings.fontListUnavailable")}
-                </p>
-              ) : null}
-              {!loading ? (
-                <Combobox.Empty className="px-2 py-1.5 text-xs text-muted-foreground empty:hidden">
-                  {t("settings.fontNoMatches")}
-                </Combobox.Empty>
-              ) : null}
+              <Combobox.Empty className="px-2 py-1.5 text-xs text-muted-foreground empty:hidden">
+                {t("settings.fontNoMatches")}
+              </Combobox.Empty>
               <Combobox.List className="min-h-0 overflow-y-auto overscroll-contain">
                 {(option: FontOption) => (
                   <Combobox.Item

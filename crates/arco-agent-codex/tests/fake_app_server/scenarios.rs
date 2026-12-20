@@ -77,6 +77,32 @@ pub(super) async fn test_adapter() {
     check_start_options(&agent, cwd).await;
     approve_command(first.as_ref(), &mut events).await;
     check_command_output(&mut events).await;
+    let refreshed = agent.options(None, &BTreeMap::new()).await.unwrap();
+    assert!(
+        refreshed
+            .options
+            .iter()
+            .any(|o| o.id == "model" && o.choices.iter().any(|c| c.value == "new-model"))
+    );
+    assert!(
+        first
+            .current_options()
+            .unwrap()
+            .iter()
+            .all(|o| o.id != "model" || o.choices.iter().all(|c| c.value != "new-model"))
+    );
+    let applied = first.set_option("model", "new-model").await.unwrap();
+    assert!(
+        applied
+            .iter()
+            .any(|o| o.id == "model" && o.current_value == "new-model")
+    );
+    assert!(
+        applied
+            .iter()
+            .any(|o| o.id == "approvalPolicy" && o.current_value == "untrusted")
+    );
+    assert!(first.set_option("model", "fixture").await.is_err());
     change_options(first.as_ref()).await;
     interrupt_steering(first.as_ref(), &mut events).await;
     verify_saved_thread(&agent).await;

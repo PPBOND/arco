@@ -61,11 +61,14 @@ impl Upward {
                 previous.is_some()
             );
         }
-        self.reached(
+        let upward = self.reached(
             generation,
             metrics.map(|m| (m.offset, m.viewport)),
             input.reading_up,
             std::time::Instant::now(),
-        )
+        );
+        self.short_page = top == 0
+            && metrics.is_some_and(|m| m.viewport > 0. && m.extent > 0. && m.max_offset() <= 0.5);
+        upward
     }
 }

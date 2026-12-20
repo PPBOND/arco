@@ -158,6 +158,8 @@ impl Write for Limited<'_> {
 #[derive(Clone, Serialize, Deserialize, Default)]
 struct Saved {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    child_model: Option<(String, Option<String>)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     target: Option<arco_proto::conversation::Target>,
     #[serde(default)]
     text: String,
@@ -304,6 +306,7 @@ impl Drop for Worker {
 }
 #[derive(Default)]
 pub(crate) struct State {
+    pub(crate) child_models: HashMap<String, (String, Option<String>)>,
     worker: Option<Worker>,
     last_thread: String,
     saved_generation: u64,

@@ -175,9 +175,16 @@ fn opening_preview_is_bounded_and_belongs_to_the_target_only() {
 }
 
 #[test]
-fn opening_history_paints_the_loading_indicator_in_the_reference_body_position() {
+fn opening_history_delays_the_spinner_but_keeps_the_reference_body_position() {
     for width in [600., 900.] {
-        let driver = fixture(false, width);
+        let mut driver = fixture(false, width);
+        assert!(driver.app.conversation.history.show_loading_at.is_some());
+        driver.app.conversation.history.show_loading_at =
+            Some(std::time::Instant::now() + std::time::Duration::from_secs(1));
+        driver.frame();
+        assert!(progress(&driver).is_empty());
+        driver.app.conversation.history.show_loading_at = Some(std::time::Instant::now());
+        driver.frame();
         let indicators = progress(&driver);
         let indicator = indicators
             .iter()
@@ -215,6 +222,8 @@ fn failed_history_is_visible_and_retry_reopens_only_the_current_thread() {
         assert!(driver.app.conversation.opening);
         assert!(driver.app.conversation.open_error.is_none());
         assert!(!has_text(&driver, "The history request timed out."));
+        driver.app.conversation.history.show_loading_at = Some(std::time::Instant::now());
+        driver.frame();
         assert!(!progress(&driver).is_empty());
     }
 }
@@ -250,6 +259,8 @@ fn catalogue_failure_does_not_interrupt_an_open_or_discard_its_buffered_events()
     assert!(driver.app.conversation.opening);
     assert!(driver.app.conversation.open_error.is_none());
     assert_eq!(driver.app.conversation.pending.len(), 1);
+    driver.app.conversation.history.show_loading_at = Some(std::time::Instant::now());
+    driver.frame();
     assert!(!progress(&driver).is_empty());
     assert!(!has_text(&driver, "This thread could not be loaded."));
     assert!(!has_button(&driver, "Retry"));
@@ -346,6 +357,57 @@ fn disconnected_open_shows_the_specific_failure_without_an_endless_spinner() {
     assert!(has_text(&driver, "The desktop connection closed."));
     assert!(progress(&driver).is_empty());
     assert!(driver.node(Role::Button, "Retry").is_disabled());
+}
+
+#[test]
+fn a_short_first_page_fills_the_viewport_without_waiting_for_a_wheel_event() {
+    let mut driver = fixture(false, 900.);
+    let app = &mut driver.app.conversation;
+    let mut result = opened(app, &app.selected);
+    let message = |ordinal| arco_proto::Item {
+        id: format!("row-{ordinal}"),
+        ordinal,
+        ts: None,
+        turn_id: None,
+        kind: arco_proto::ItemKind::UserMessage {
+            content: vec![arco_proto::ContentBlock::Text {
+                text: format!("Message {ordinal}"),
+            }],
+        },
+    };
+    result.has_more = true;
+    result.items = vec![message(300)];
+    let generation = app.generation;
+    let (backend, mut commands) = Backend::recording();
+    app.backend = Some(backend);
+    app.update_model(Update::opened(generation, result));
+    app.finish_history_for_test();
+    for _ in 0..6 {
+        driver.frame();
+    }
+    let earlier = |cmd: &Command| matches!(cmd, Command::Earlier(_, _, 300, _));
+    let requested = std::iter::from_fn(|| commands.try_recv().ok())
+        .filter(earlier)
+        .count();
+    assert_eq!(requested, 1);
+    assert!(has_text(&driver, "Message 300"));
+    let app = &mut driver.app.conversation;
+    app.begin_history_earlier(
+        generation,
+        arco_proto::rpc::ThreadItemsResult {
+            items: (100..300).map(message).collect(),
+            has_more: true,
+        },
+    );
+    app.finish_history_for_test();
+    for _ in 0..6 {
+        driver.frame();
+    }
+    assert!(has_text(&driver, "Message 300"));
+    assert!(
+        !std::iter::from_fn(|| commands.try_recv().ok())
+            .any(|cmd| matches!(cmd, Command::Earlier(..)))
+    );
 }
 
 #[test]

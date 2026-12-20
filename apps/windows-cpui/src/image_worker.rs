@@ -424,7 +424,7 @@ mod tests {
     #[test]
     fn background_png_decode_preserves_full_resolution_and_invalid_data_finishes() {
         let pool = Pool::start(2, decode).unwrap();
-        let png = include_bytes!("../../desktop/src-tauri/icons/128x128.png");
+        let png = include_bytes!("../../desktop/icons/128x128.png");
         let pending = accepted(pool.submit(
             Work::Decode {
                 mime: "image/png".into(),
@@ -552,7 +552,7 @@ fn identical_files_share_pixels_without_pinning_images() {
     let mut previews = Previews::default();
     let read = || Work::Decode {
         mime: "image/png".into(),
-        data: STANDARD.encode(include_bytes!("../../desktop/src-tauri/icons/128x128.png")),
+        data: STANDARD.encode(include_bytes!("../../desktop/icons/128x128.png")),
     };
     let Some(Decoded::Preview(a)) = previews.decode(read()) else {
         panic!()

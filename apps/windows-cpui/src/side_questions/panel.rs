@@ -13,7 +13,7 @@ impl Conversation {
             .min_rest(320.)
             .aria_label(labels.resize)
             .keyboard_step(16.)
-            .first(|ui| self.conversation(ui))
+            .first(|ui| self.conversation_beside_panel(ui))
             .second_with_response(|ui| self.side_ui(ui, true));
         if divider.double_clicked() {
             self.product.side_questions.share = None;

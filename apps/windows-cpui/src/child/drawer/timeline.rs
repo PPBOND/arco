@@ -175,7 +175,18 @@ impl State {
         let upward = child
             .upward
             .observe(ui, list, child.epoch, top, &input, "child");
-        let mut older = child.has_more && !busy && connected && (upward || input.at_top);
+        if child.restore.is_some() || input.wheel != 0. {
+            child.upward.stop_filling();
+        }
+        let mut older = child.has_more
+            && !busy
+            && connected
+            && (upward
+                || input.at_top
+                || (child.restore.is_none()
+                    && child
+                        .upward
+                        .fill_short_page(child.history_before, || ui.request_repaint())));
         if let Some((ordinal, part, y)) = child.restore {
             if projection.contains(ordinal) || !child.has_more && !child.opening {
                 ui.set_top_row(list, projection.position(ordinal, part) + more, y);

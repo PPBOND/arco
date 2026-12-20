@@ -8,8 +8,22 @@ pub(super) fn markdown_impl<I>(
     review: bool,
     capture: Option<&mut stream::Capture>,
 ) -> (Vec<Block<I>>, Vec<(u32, u32)>) {
+    render(text, review, capture, false)
+}
+
+pub(crate) fn history_markdown(text: &str) -> Vec<PreparedBlock> {
+    render(text, false, None, true).0
+}
+
+fn render<I>(
+    text: &str,
+    review: bool,
+    capture: Option<&mut stream::Capture>,
+    folded_history: bool,
+) -> (Vec<Block<I>>, Vec<(u32, u32)>) {
     let links = text.contains("://");
     let mut renderer = Renderer::new(capture, review, links);
+    renderer.folded_history = folded_history;
     let mut ranges = Vec::new();
     let mut review_lines = review.then(|| ReviewLines::new(text));
     let events = Parser::new_ext(
@@ -127,6 +141,7 @@ struct Renderer<'a, I> {
     hidden_tag: Option<html5ever::LocalName>,
     syntax: crate::syntax::Code,
     code_header: Option<usize>,
+    folded_history: bool,
     table_start: Option<(usize, Vec<pulldown_cmark::Alignment>)>,
     table_ranges: Vec<(std::ops::Range<usize>, Vec<pulldown_cmark::Alignment>)>,
     header: bool,
@@ -159,6 +174,7 @@ impl<'a, I> Renderer<'a, I> {
             hidden_tag: None,
             syntax: crate::syntax::Code::new(""),
             code_header: None,
+            folded_history: false,
             table_start: None,
             table_ranges: Vec::new(),
             header: false,
@@ -249,6 +265,9 @@ impl<'a, I> Renderer<'a, I> {
                     capture.end_code(text, &offset);
                 }
                 if !self.settle_diagram(text, &offset) {
+                    if self.folded_history {
+                        self.finish_history_code();
+                    }
                     self.out.push(self.structure.wrap(Block::CodeEnd));
                 }
             }
@@ -398,6 +417,30 @@ impl<'a, I> Renderer<'a, I> {
         }
     }
 
+    // Keep the full source for copying and expansion. Only the visible
+    // prefix needs highlighting before a history page can be displayed.
+    fn finish_history_code(&mut self) {
+        let Some(header) = self.code_header else {
+            return;
+        };
+        let Block::CodeHeader(_, source) = self.out[header].content() else {
+            return;
+        };
+        let lines = source.lines().count();
+        let (visible, hidden) = if lines > CODE_FOLD {
+            let end = source.match_indices('\n').nth(CODE_SHOWN - 1).unwrap().0 + 1;
+            (&source[..end], lines - CODE_SHOWN)
+        } else {
+            (source.as_str(), 0)
+        };
+        let blocks = self.syntax.lines_as(visible);
+        self.out
+            .extend(blocks.into_iter().map(|block| self.structure.wrap(block)));
+        if hidden > 0 {
+            self.out.push(self.structure.wrap(Block::CodeFold(hidden)));
+        }
+    }
+
     fn start_code(&mut self, kind: pulldown_cmark::CodeBlockKind<'_>, text: &str, start: usize) {
         if self.has_text() {
             self.flush();
@@ -476,6 +519,9 @@ impl<'a, I> Renderer<'a, I> {
                     .map(Block::content_mut)
                 {
                     text.push_str(&s);
+                }
+                if self.folded_history {
+                    return;
                 }
                 self.out.extend(
                     self.syntax

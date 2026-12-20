@@ -32,8 +32,9 @@ impl Conversation {
             self.history.main_resync = true;
             return;
         }
-        self.history.main_pending_bytes += bytes.unwrap();
-        self.pending.push((seq, event));
+        let bytes = bytes.unwrap();
+        self.history.main_pending_bytes += bytes;
+        self.pending.push((seq, event, bytes));
     }
 
     pub(crate) fn history_event_buffering(&self) -> bool {
@@ -66,7 +67,7 @@ impl Conversation {
             t.id != open.thread.id || t.cwd != open.thread.cwd || t.parent != open.thread.parent
         });
         self.product.thread = Some(open.thread);
-        self.product.replace_options(open.options);
+        self.replace_session_options(open.options);
         self.product.commands = open.commands;
         self.invalidate_completions();
         self.product.queue = open.queue;
@@ -253,18 +254,25 @@ impl Conversation {
     }
 
     fn apply_history_step(&mut self, lane: Lane) {
-        let item = self.history.lanes[lane.index()]
-            .as_mut()
-            .unwrap()
-            .ready
-            .as_mut()
-            .unwrap()
-            .pop_front();
-        let Some(prepared) = item else {
+        let batch = self.history.lanes[lane.index()].as_mut().unwrap();
+        let ready = batch.ready.as_mut().unwrap();
+        let Some(chunk) = ready.front_mut() else {
             self.advance_history_replay(lane);
             return;
         };
-        let batch = self.history.lanes[lane.index()].as_mut().unwrap();
+        let prepared = chunk
+            .pop_front()
+            .expect("only nonempty history chunks are queued");
+        if chunk.is_empty() {
+            ready.pop_front();
+        }
+        // Finishing an idle page is bookkeeping. Do it in the current frame
+        // even if the final item used the budget, without starting more work.
+        let finish = lane == Lane::Main
+            && ready.is_empty()
+            && batch.replay.is_empty()
+            && self.pending.is_empty()
+            && batch.replay_seq.is_none();
         let replay_seq = batch.replay_seq.take();
         let replay_bytes = std::mem::take(&mut batch.replay_bytes);
         if lane == Lane::Main && replay_seq.is_some() {
@@ -276,6 +284,9 @@ impl Conversation {
             Lane::Child => {
                 self.child_apply_history_item(replay_seq, prepared.item, prepared.prepared)
             }
+        }
+        if finish {
+            self.advance_history_replay(lane);
         }
     }
 
@@ -340,14 +351,15 @@ impl Conversation {
                 Lane::Child => self.take_child_history_events(),
             };
             if let Some(batch) = &mut self.history.lanes[lane.index()] {
-                batch.replay.extend(pending);
+                // Take over the allocation, including the original byte charge.
+                batch.replay = pending.into();
             }
         }
         let event = self.history.lanes[lane.index()]
             .as_mut()
             .and_then(|batch| batch.replay.pop_front());
-        if let Some((seq, event)) = event {
-            self.replay_buffered_event(lane, seq, event);
+        if let Some((seq, event, bytes)) = event {
+            self.replay_buffered_event(lane, seq, event, bytes);
         } else if let Some(batch) = self.history.lanes[lane.index()].take() {
             match lane {
                 Lane::Main => {
@@ -358,17 +370,14 @@ impl Conversation {
                     } else {
                         self.loading = false;
                     }
+                    self.refresh_turn_review();
                 }
                 Lane::Child => self.child_history_finished(batch.kind),
             }
         }
     }
 
-    fn replay_buffered_event(&mut self, lane: Lane, seq: u64, event: ThreadEvent) {
-        let bytes = match lane {
-            Lane::Main => event_bytes(&event).unwrap_or(PENDING_BYTES),
-            Lane::Child => 0,
-        };
+    fn replay_buffered_event(&mut self, lane: Lane, seq: u64, event: ThreadEvent, bytes: usize) {
         if let ThreadEvent::ItemAdded { item } | ThreadEvent::ItemUpdated { item } = event {
             let batch = self.history.lanes[lane.index()].as_mut().unwrap();
             let (result, receiver) = oneshot::channel();

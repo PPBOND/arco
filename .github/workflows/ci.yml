@@ -39,15 +39,11 @@ jobs:
       - name: Cache cargo artifacts
         uses: Swatinem/rust-cache@v2
 
-      - name: Install Tauri system dependencies (Ubuntu)
+      - name: Install CPUI build and packaging tools
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y \
-            build-essential curl wget file libssl-dev \
-            libwebkit2gtk-4.1-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev \
-            libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev \
-            patchelf
+          sudo apt-get install -y build-essential pkg-config libssl-dev libfontconfig1-dev libxkbcommon-dev libxkbcommon-x11-0 libx11-dev libxcursor1 libxi6 libxrandr2 libasound2-dev fonts-dejavu-core xvfb xauth x11-utils libglib2.0-bin squashfs-tools
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
@@ -72,6 +68,13 @@ jobs:
       - name: Build web
         run: pnpm --dir apps/web build
 
+      - name: Verify native desktop graph
+        shell: bash
+        run: |
+          cargo tree --locked -p arco-desktop --edges normal,build --prefix none > "$RUNNER_TEMP/arco-tree"
+          grep -q '^arco-windows-cpui ' "$RUNNER_TEMP/arco-tree"
+          if grep -Eq '^tauri(-| )' "$RUNNER_TEMP/arco-tree"; then exit 1; fi
+
       - name: Check Rust formatting
         run: cargo fmt --all --check
 
@@ -80,6 +83,10 @@ jobs:
 
       - name: Test
         run: cargo test --locked --workspace --all-features
+
+      - name: Test native image previews and embedded shutdown
+        if: runner.os == 'Linux'
+        run: cargo test --locked --manifest-path apps/windows-cpui/Cargo.toml --lib -- inline_images::tests generated_images_ core_host::tests
 
       - name: Test production chat and HTTPS remote access in Edge
         if: runner.os == 'Windows'

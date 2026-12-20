@@ -37,7 +37,6 @@ import type {
 import type { RemoteSetParams } from "~/api/bindings/RemoteSetParams";
 import type { TailscaleStatus } from "~/api/bindings/TailscaleStatus";
 import { htmlLangTag, LOCALE_LABELS, LOCALES, useT } from "~/i18n";
-import { getDesktopChrome, getLaunchAtLogin, hasWindowsDesktopBridge, setLaunchAtLogin } from "~/lib/desktopChrome";
 import { relativeTime, shortVersion } from "~/lib/format";
 import {
   hasPopup,
@@ -75,13 +74,11 @@ import {
   setRunningSendMode,
   setSidebarActivityDays,
   setSidebarOrder,
-  setSshBackground,
   setTheme,
   setUsageDisplay,
   usePrefs,
-  useSshBackground,
 } from "~/state/prefs";
-import { type SettingsSection, actions, useIsLocalDesktop, useStore } from "~/state/store";
+import { type SettingsSection, actions, useStore } from "~/state/store";
 import { errorMessage, toast } from "~/state/toast";
 import { AgentIcon } from "../AgentIcon";
 import { BUILTIN_AGENT_IDS, CustomAgents } from "./CustomAgents";
@@ -91,7 +88,6 @@ import { Markdown } from "../chat/Markdown";
 import { limitBarTone, limitTone, rateLimitSource, resetLabel, shortLimitLabel, shownPercent, snapshotAge } from "../chat/RateLimits";
 import { QrCodeSvg } from "../QrCode";
 import { MobileSidebarButton } from "../Shell";
-import { useHeaderChromeClass, useWindowDragProps } from "../WindowChrome";
 import { ThemeGallery } from "./ThemeStudio";
 import { FontPicker } from "./FontPicker";
 import { useNow } from "../hooks";
@@ -123,8 +119,6 @@ const SECTIONS: { id: SettingsSection; icon: typeof BotIcon }[] = [
 
 export function SettingsView({ section }: { section: SettingsSection }) {
   const t = useT();
-  const drag = useWindowDragProps();
-  const chromeClass = useHeaderChromeClass("main-full");
   const updateAvailable = useStore((s) => !!s.updateCheck?.available);
   useEffect(() => {
     if (section !== "appearance" && section !== "threads" && section !== "about") {
@@ -133,7 +127,7 @@ export function SettingsView({ section }: { section: SettingsSection }) {
   }, [section]);
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      <header {...drag} className={cn("flex h-(--workspace-topbar-height) shrink-0 items-center gap-2 px-(--workspace-gutter)", chromeClass)}>
+      <header className="flex h-(--workspace-topbar-height) shrink-0 items-center gap-2 px-(--workspace-gutter)">
         <MobileSidebarButton />
         <h1 className="text-sm font-medium">{t("settings.title")}</h1>
       </header>
@@ -787,26 +781,6 @@ function CommitText({
   );
 }
 
-function CloseToTraySetting() {
-  const t = useT();
-  const { settings, update } = useSettings();
-  const [pending, setPending] = useState<boolean | null>(null);
-  const label = t("settings.keepRunning");
-  return (
-    <Row label={label} hint={t("settings.keepRunningHint")}>
-      <Switch
-        aria-label={label}
-        checked={pending ?? settings?.closeToTray ?? false}
-        disabled={!settings || pending !== null}
-        onCheckedChange={(closeToTray) => {
-          setPending(closeToTray);
-          void update({ closeToTray }).finally(() => setPending(null));
-        }}
-      />
-    </Row>
-  );
-}
-
 function RemoteResumeSetting({ error }: { error: string | null }) {
   const t = useT();
   const { settings, update } = useSettings();
@@ -827,34 +801,6 @@ function RemoteResumeSetting({ error }: { error: string | null }) {
         onCheckedChange={(remoteResume) => {
           setPending(remoteResume);
           void update({ remoteResume }).finally(() => setPending(null));
-        }}
-      />
-    </Row>
-  );
-}
-
-/** The system's login items are the only record; Arco keeps no copy of this choice. */
-function LaunchAtLoginSetting() {
-  const t = useT();
-  const [enabled, setEnabled] = useState<boolean | null>(null);
-  const [saving, setSaving] = useState(false);
-  useEffect(() => {
-    void getLaunchAtLogin().then(setEnabled);
-  }, []);
-  if (enabled === null) return null;
-  const label = t("settings.launchAtLogin");
-  return (
-    <Row label={label} hint={t("settings.launchAtLoginHint")}>
-      <Switch
-        aria-label={label}
-        checked={enabled}
-        disabled={saving}
-        onCheckedChange={(next) => {
-          setSaving(true);
-          setLaunchAtLogin(next)
-            .then(setEnabled)
-            .catch((error) => toast.error(errorMessage(error)))
-            .finally(() => setSaving(false));
         }}
       />
     </Row>
@@ -1280,7 +1226,6 @@ function GeneralSection() {
   const language = usePrefs((s) => s.language);
   const { settings, update } = useSettings();
   const remoteClient = useStore((s) => s.app?.remoteClient ?? false);
-  const { embeddedCore } = getDesktopChrome();
   const idleMinutes = settings?.idleReleaseMinutes;
   const [idle, setIdle] = useState(() => idleMinutes === undefined ? "" : String(idleMinutes));
   useEffect(() => {
@@ -1316,15 +1261,6 @@ function GeneralSection() {
           />
         </Row>
       </Group>
-      {embeddedCore && !remoteClient ? (
-        <>
-          <SubTitle>{t("settings.background")}</SubTitle>
-          <Group>
-            <LaunchAtLoginSetting />
-            <CloseToTraySetting />
-          </Group>
-        </>
-      ) : null}
     </section>
   );
 }
@@ -1455,48 +1391,8 @@ function FontFamilyRow({
   );
 }
 
-function SshBackgroundRow() {
-  const t = useT();
-  const background = useSshBackground();
-  const custom = usePrefs((state) => state.sshBackground);
-  const [draft, setDraft] = useState<string | null>(null);
-  return (
-    <Row label={t("ssh.background")}>
-      <div className="flex flex-wrap items-center justify-end gap-2">
-        <input
-          type="color"
-          value={background}
-          aria-label={t("ssh.background")}
-          className="size-7 cursor-pointer rounded-md bg-transparent"
-          onChange={(event) => { setDraft(null); setSshBackground(event.currentTarget.value); }}
-        />
-        <Input
-          value={draft ?? background}
-          aria-label={t("ssh.backgroundHex")}
-          spellCheck={false}
-          maxLength={7}
-          className="h-7 w-24 font-mono text-xs"
-          onChange={(event) => setDraft(event.currentTarget.value)}
-          onBlur={() => {
-            if (draft !== null) setSshBackground(draft.trim());
-            setDraft(null);
-          }}
-          onKeyDown={(event) => {
-            if (event.key === "Enter") event.currentTarget.blur();
-            if (event.key === "Escape") { event.stopPropagation(); setDraft(null); }
-          }}
-        />
-        <Button size="xs" variant="outline" disabled={custom === null} onClick={() => setSshBackground(null)}>
-          {t("ssh.followTheme")}
-        </Button>
-      </div>
-    </Row>
-  );
-}
-
 function AppearanceSection() {
   const t = useT();
-  const localDesktop = useIsLocalDesktop();
   const theme = usePrefs((s) => s.theme);
   const fontStyle = usePrefs((s) => s.fontStyle);
   const chatFontSize = usePrefs((s) => s.chatFontSize);
@@ -1539,7 +1435,6 @@ function AppearanceSection() {
             ]}
           />
         </Row>
-        {localDesktop && hasWindowsDesktopBridge() ? <SshBackgroundRow /> : null}
       </Group>
       <ThemeGallery />
       <Group className="mt-3">

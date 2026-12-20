@@ -556,11 +556,26 @@ impl Core {
                     purged.insert(entry.thread.id.clone());
                     continue;
                 }
+                let mut thread = entry.thread.clone();
+                let (title, delegated) = self.home.read_state(|state| {
+                    let overlay = state.threads.get(&thread.id);
+                    (
+                        overlay
+                            .and_then(|o| o.title.as_ref())
+                            .unwrap_or(&thread.title)
+                            .clone(),
+                        overlay.and_then(|o| o.delegated_parent.clone()),
+                    )
+                });
+                if let Some(id) = delegated {
+                    thread.parent = Some(arco_proto::ThreadParent::delegated(id));
+                    thread.preview = None;
+                }
                 marks.push(NativeMark {
-                    thread: entry.thread.clone(),
+                    thread,
                     hint: entry.hint.clone(),
                     mark: entry.mark.clone(),
-                    title: self.overlay(entry.thread.clone()).title,
+                    title,
                 });
             }
             start = end;

@@ -16,7 +16,8 @@ impl Conversation {
         } else {
             self.product.prefs["sidebarWidth"].as_f64().unwrap_or(256.) as f32
         };
-        let file_drawer = self.workspace.tab == "files" && ui.window_size().0 < 768.;
+        let file_drawer = (self.workspace.tab == "files" || self.workspace.turn.is_some())
+            && ui.window_size().0 < 768.;
         #[cfg(windows)]
         let stacked_over_ssh = self.ssh.open
             && ui.window_size().0 - sidebar < 768.
@@ -38,7 +39,13 @@ impl Conversation {
             ui.open_dialog("workspace-inspector");
             self.workspace.sheet_opened = true;
         }
-        let title = if self.workspace.tab == "files" {
+        let title = if self.workspace.turn.is_some() {
+            if assets::current_language().starts_with("zh") {
+                "本轮改动"
+            } else {
+                "Turn changes"
+            }
+        } else if self.workspace.tab == "files" {
             assets::t("files.title")
         } else {
             "Git"
@@ -86,6 +93,11 @@ impl Conversation {
         } else {
             12.
         };
+        if self.workspace.turn.is_some() {
+            self.turn_header(ui, caption);
+            self.workspace_body(ui);
+            return;
+        }
         // Keep the splitter and its resize hit target below the window controls.
         if self.workspace.preview_open() {
             self.preview_header(ui, caption);
@@ -269,7 +281,7 @@ impl Conversation {
         let width = ui.available_width();
         let (key, fallback) = if history {
             ("gitCommitWidth", (width * 0.4).clamp(208., 384.))
-        } else if self.workspace.tab == "changes" {
+        } else if self.workspace.turn.is_some() || self.workspace.tab == "changes" {
             ("gitTreeWidth", (width * 0.32).clamp(176., 320.))
         } else {
             ("fileTreeWidth", (width * 0.29).clamp(120., 184.))
@@ -281,7 +293,8 @@ impl Conversation {
             .clamp(120., (width - 241.).max(120.));
         let mut side = before;
         self.workspace.tree_width = Some(if history { width - before - 1. } else { before });
-        if self.workspace.preview_open()
+        if self.workspace.turn.is_some()
+            || self.workspace.preview_open()
             || matches!(
                 self.workspace.detail,
                 Detail::WorktreeReview | Detail::CommitDiff(_)
@@ -333,6 +346,10 @@ impl Conversation {
                 None => details,
             };
             details.children(|ui| {
+                if self.workspace.turn.is_some() {
+                    self.turn_details(ui);
+                    return;
+                }
                 self.file_toolbar(ui);
                 // Web: the saved comments sit in a bar above the code, the composer below it.
                 self.review_notes_bar(ui);
@@ -412,6 +429,10 @@ impl Conversation {
         }
     }
     pub(super) fn workspace_tree(&mut self, ui: &mut Ui<'_>) {
+        if self.workspace.turn.is_some() {
+            self.turn_tree(ui);
+            return;
+        }
         if matches!(self.workspace.tab.as_str(), "history" | "graph") {
             // A fixed width keeps a wide row from pushing the commit pane out of the
             // panel, which would otherwise widen the split on every frame.

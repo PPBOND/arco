@@ -408,6 +408,7 @@ impl Conversation {
         images: Vec<Arc<Blob>>,
     ) -> Saved {
         Saved {
+            child_model: self.product.composer.drafts.child_models.get(key).cloned(),
             target: self
                 .product
                 .continuity

@@ -84,9 +84,19 @@ impl Conversation {
                 .gap(12)
                 .items_center()
                 .children(|ui| {
-                    ui.spinner()
-                        .size(20)
-                        .aria_label(assets::t("common.loading"));
+                    // Keep the preview in place without flashing a spinner on a fast open.
+                    if let Some(wait) = self
+                        .history
+                        .show_loading_at
+                        .and_then(|at| at.checked_duration_since(std::time::Instant::now()))
+                    {
+                        ui.request_repaint_after(wait);
+                        ui.column().h(20).children(|_| {});
+                    } else {
+                        ui.spinner()
+                            .size(20)
+                            .aria_label(assets::t("common.loading"));
+                    }
                     if let Some(preview) = self.opening_preview() {
                         ui.text(preview)
                             .w_fill()

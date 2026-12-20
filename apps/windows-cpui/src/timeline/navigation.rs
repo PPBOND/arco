@@ -44,7 +44,7 @@ impl Timeline {
         Some(first)
     }
 
-    pub(crate) fn cache_bytes(&self, limit: usize) -> Option<usize> {
+    pub(crate) fn cache_bytes(&mut self, limit: usize) -> Option<usize> {
         let extra = self.user_folds.cache_bytes(limit)?;
         cache::estimate(self, limit - extra)?.checked_add(extra)
     }

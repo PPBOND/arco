@@ -91,9 +91,13 @@ pub(super) fn card(
                         ui.text(&request.title).w_fill().selectable();
                     }
                 });
-                if let Some(q) = current.filter(|q| q.allow_free_text) {
-                    let chosen = draft.selected.entry(q.id.clone()).or_default();
-                    let free = draft.free.entry(q.id.clone()).or_default();
+                if let Some(q) = current.filter(|q| {
+                    q.allow_free_text
+                        && (q.multi_select
+                            || q.choices.is_empty()
+                            || (draft.free.contains_key(&q.id)
+                                && draft.selected.get(&q.id).is_none_or(Vec::is_empty)))
+                }) {
                     let name = if q.multi_select && !q.choices.is_empty() {
                         tr("补充或自行回答", "Add a note or write your answer")
                     } else if !q.choices.is_empty() {
@@ -101,28 +105,13 @@ pub(super) fn card(
                     } else {
                         assets::t("request.otherPlaceholder")
                     };
-                    if !q.multi_select && !chosen.is_empty() && !free.trim().is_empty() {
-                        if ui
-                            .button(tr("改用自填答案", "Use my written answer"))
-                            .small()
-                            .outline()
-                            .clicked()
-                        {
-                            chosen.clear();
-                        }
-                    } else {
-                        let input = ui
-                            .text_input(free)
-                            .w_fill()
-                            .multiline(1)
-                            .max_rows(3)
-                            .placeholder(name)
-                            .aria_label(name)
-                            .response();
-                        if input.changed() && !q.multi_select && !free.trim().is_empty() {
-                            chosen.clear();
-                        }
-                    }
+                    ui.text_input(draft.free.entry(q.id.clone()).or_default())
+                        .w_fill()
+                        .multiline(1)
+                        .max_rows(3)
+                        .placeholder(name)
+                        .aria_label(name)
+                        .response();
                 }
             });
             ui.row().w_fill().items_center().gap(6).children(|ui| {
@@ -187,9 +176,24 @@ fn answered(q: &Question, draft: &AnswerDraft) -> bool {
 fn choices(ui: &mut Ui<'_>, q: &Question, draft: &mut AnswerDraft) {
     let theme = ui.theme();
     let chosen = draft.selected.entry(q.id.clone()).or_default();
-    for (index, choice) in q.choices.iter().enumerate() {
+    let own = q.allow_free_text && !q.multi_select && !q.choices.is_empty();
+    let custom = arco_proto::QuestionChoice {
+        label: if assets::current_language().starts_with("zh") {
+            "自己填写"
+        } else {
+            "Write my own answer"
+        }
+        .into(),
+        description: None,
+    };
+    for (index, choice) in q.choices.iter().chain(own.then_some(&custom)).enumerate() {
+        let write_in = index == q.choices.len();
         ui.key(index, |ui| {
-            let selected = chosen.contains(&choice.label);
+            let selected = if write_in {
+                chosen.is_empty() && draft.free.contains_key(&q.id)
+            } else {
+                chosen.contains(&choice.label)
+            };
             let bg = if selected {
                 theme.surface.mix(theme.accent, 0.09)
             } else {
@@ -217,7 +221,8 @@ fn choices(ui: &mut Ui<'_>, q: &Question, draft: &mut AnswerDraft) {
                             .aria_label(&choice.label)
                             .changed()
                     } else {
-                        ui.radio(chosen, vec![choice.label.clone()], "")
+                        let mut state = selected;
+                        ui.radio(&mut state, true, "")
                             .aria_label(&choice.label)
                             .changed()
                     };
@@ -232,7 +237,10 @@ fn choices(ui: &mut Ui<'_>, q: &Question, draft: &mut AnswerDraft) {
                     changed
                 });
             if changed || row.clicked() {
-                if !q.multi_select {
+                if write_in {
+                    chosen.clear();
+                    draft.free.entry(q.id.clone()).or_default();
+                } else if !q.multi_select {
                     *chosen = vec![choice.label.clone()];
                 } else if selected {
                     chosen.retain(|s| s != &choice.label);

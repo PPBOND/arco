@@ -6,6 +6,33 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct TurnEdit {
+    pub end: u64,
+    pub ordinal: u64,
+    pub part: usize,
+}
+
+impl TurnEdit {
+    pub(crate) fn label(&self) -> String {
+        if assets::current_language().starts_with("zh") {
+            format!(
+                "轮次结束位置 #{} · 编辑 #{} · 补丁 {}",
+                self.end,
+                self.ordinal,
+                self.part.saturating_add(1)
+            )
+        } else {
+            format!(
+                "Turn ending at #{} · edit #{} · patch {}",
+                self.end,
+                self.ordinal,
+                self.part.saturating_add(1)
+            )
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub(crate) enum Draft {
     // Preserve the existing flattened file draft format on disk.
@@ -15,6 +42,8 @@ pub(crate) enum Draft {
         #[serde(rename = "agentPath")]
         agent_path: String,
         commit: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn: Option<TurnEdit>,
     },
     Web {
         id: String,
@@ -58,9 +87,13 @@ impl Draft {
                 note,
                 agent_path,
                 commit,
+                turn,
             } => {
                 let range = describe(note);
                 let path = if agent { agent_path } else { &note.path };
+                if let Some(turn) = turn {
+                    return format!("{path}:{range} · {}", turn.label());
+                }
                 let commit = commit
                     .as_ref()
                     .map(|id| format!(" @ {}", id.chars().take(7).collect::<String>()))
@@ -112,6 +145,7 @@ pub(crate) enum Edit {
 pub(crate) fn card<R>(
     ui: &mut cpui::Ui<'_>,
     anchor: cpui::Rect,
+    follow: Option<&cpui::Response>,
     draw: impl FnOnce(&mut cpui::Ui<'_>) -> R,
 ) -> (R, cpui::Rect) {
     let mut theme = ui.theme();
@@ -122,8 +156,14 @@ pub(crate) fn card<R>(
     theme.font_size = 13.;
     theme.radius = 8.;
     let (result, response) = ui.with_theme(theme, |ui| {
-        ui.overlay(cpui::Place::Below(anchor))
-            .w(340)
+        let width = (ui.window_size().0 - 16.).clamp(1., 340.);
+        let place = cpui::Place::Below(anchor);
+        let overlay = match follow {
+            Some(line) => ui.overlay_for(line, place),
+            None => ui.overlay(place),
+        };
+        overlay
+            .w(width)
             .p(10)
             .gap(10)
             .bg(theme.surface)

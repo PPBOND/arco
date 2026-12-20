@@ -36,8 +36,42 @@ fn thread_directory<'a>(
         .and_then(|thread| thread.cwd.as_deref())
         .unwrap_or(fallback)
 }
+// A new list has no measured rows. Sample at most a screenful of blocks
+// without traversing the whole history or measuring strings a second time.
+fn tail_estimate(rows: &imbl::Vector<crate::timeline::Row>) -> i32 {
+    use crate::document::Block;
+    let mut compact = 0;
+    let mut prose = 0;
+    let mut structured = false;
+    for row in rows.iter().rev().take(12) {
+        if let Some(layout) = row.block.markup() {
+            structured |= !layout.markers.is_empty() || layout.table.is_some();
+        }
+        match row.block.content() {
+            Block::Highlighted(_) | Block::CodeHeader(..) | Block::CodeEnd => compact += 1,
+            Block::Table(..) => structured = true,
+            Block::Paragraph(runs, _) => {
+                // Byte lengths are already stored. Bound work even on link-heavy paragraphs.
+                if runs.iter().take(8).map(|run| run.text.len()).sum::<usize>() >= 96 {
+                    prose += 1;
+                }
+            }
+            Block::User(text) if text.len() >= 96 => prose += 1,
+            _ => {}
+        }
+    }
+    if compact >= 5 || (!structured && prose < 2) {
+        40
+    } else if structured || compact > 0 {
+        72
+    } else {
+        96
+    }
+}
+
 struct RowPainter<'a> {
     view: timeline_view::View<'a>,
+    snapshot_ready: bool,
     viewer: &'a mut crate::image_viewer::Viewer,
     actions: &'a history_actions::Index,
     caps: history_actions::Caps,
@@ -46,6 +80,7 @@ struct RowPainter<'a> {
     message_action: &'a mut Option<history_actions::Action>,
     group_toggle: &'a mut Option<u64>,
     changes: &'a mut Option<crate::turn_changes::Dialog>,
+    review: &'a mut Option<crate::workspace::turn::Review>,
     local: bool,
 }
 
@@ -115,6 +150,7 @@ impl Conversation {
         };
         let mut painter = RowPainter {
             view,
+            snapshot_ready: self.snapshot_ready,
             viewer: &mut self.viewer,
             actions: &self.timeline.actions,
             caps,
@@ -123,6 +159,7 @@ impl Conversation {
             message_action: &mut events.message_action,
             group_toggle: &mut events.group_toggle,
             changes: &mut self.product.dialogs.changes,
+            review: &mut events.review,
             local,
         };
         let zh = assets::language(&self.product.prefs).starts_with("zh");
@@ -157,9 +194,17 @@ impl RowPainter<'_> {
             .fill()
             .w(cpui::Sizing::Percent(1.))
             .bg(ui.theme().background);
+        // Keep the estimate stable across layout passes, older-page prepends
+        // and streaming deltas. Measured heights still take precedence.
+        let estimate = if self.snapshot_ready {
+            ui.local("history-row-height", || tail_estimate(self.view.rows))
+        } else {
+            // A partial page can still have a completely different tail.
+            40
+        };
         let list = ui
             .list(items + tail)
-            .estimated_row_height(40)
+            .estimated_row_height(estimate)
             .style(viewport)
             .stick_to_end()
             .row_key(|i| {
@@ -315,7 +360,14 @@ impl RowPainter<'_> {
                     crate::document::Block::TurnEnd
                 )
             {
-                crate::turn_changes::card(ui, &mut self.view, ordinal, self.changes, self.local);
+                crate::turn_changes::card(
+                    ui,
+                    &mut self.view,
+                    ordinal,
+                    self.changes,
+                    self.local,
+                    self.review,
+                );
                 return None;
             }
             self.view

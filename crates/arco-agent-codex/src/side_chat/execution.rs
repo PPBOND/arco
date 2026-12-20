@@ -303,6 +303,10 @@ impl Side {
             // Arco hosts dynamic tools and refuses every call (`deny_side_request`), so
             // the call never runs and the model can still answer without it.
             Some("dynamicToolCall") => {}
+            // Codex reports its own resource listings as MCP items even when the
+            // fork disables every configured server. Ignore only those notices.
+            // Resource reads and calls on external servers still end the chat.
+            Some("mcpToolCall") if codex_listing(item) => {}
             Some(
                 kind @ ("commandExecution"
                 | "fileChange"
@@ -320,6 +324,24 @@ impl Side {
             _ => {}
         }
         false
+    }
+}
+
+// This classifies notifications only. Never infer a trusted server from
+// the formatted error label or from a suffix on an external tool name.
+fn codex_listing(item: &Value) -> bool {
+    let Some(tool) = item["tool"].as_str() else {
+        return false;
+    };
+    match item.get("server") {
+        Some(Value::String(server)) if server == "codex" => {
+            matches!(tool, "list_mcp_resources" | "list_mcp_resource_templates")
+        }
+        None | Some(Value::Null) => matches!(
+            tool,
+            "codex.list_mcp_resources" | "codex.list_mcp_resource_templates"
+        ),
+        _ => false,
     }
 }
 

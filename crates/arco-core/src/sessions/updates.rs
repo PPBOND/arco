@@ -285,6 +285,9 @@ impl Timeline {
     }
 
     pub(super) fn changed_without_bump(&mut self, core: &Core) {
+        if let Some(waiter) = self.workflow_waiter.upgrade() {
+            waiter.notify_one();
+        }
         self.emit(
             core,
             ThreadEvent::Summary {

@@ -8,15 +8,34 @@ use super::{
 
 impl Timeline {
     pub(super) fn confirm_turn_end(&mut self, id: String) -> bool {
-        self.by_id.get(&id).is_some_and(|&index| {
-            matches!(
-                self.items[index].kind,
-                ItemKind::TurnEnd {
-                    stop_reason: StopReason::EndTurn | StopReason::MaxTokens | StopReason::Refusal,
-                    ..
-                }
-            )
-        }) && self.confirmed_turn_ends.insert(id)
+        let Some(&index) = self.by_id.get(&id) else {
+            return false;
+        };
+        if !matches!(
+            self.items[index].kind,
+            ItemKind::TurnEnd {
+                stop_reason: StopReason::EndTurn | StopReason::MaxTokens | StopReason::Refusal,
+                ..
+            }
+        ) || !self.confirmed_turn_ends.insert(id)
+        {
+            return false;
+        }
+        // Only a confirmed child turn can produce a report. Never send it to the parent agent.
+        if self.summary.parent.as_ref().is_some_and(|p| p.delegated) {
+            self.summary.preview = self.items[..index]
+                .iter()
+                .rev()
+                .take_while(|item| !matches!(item.kind, ItemKind::TurnEnd { .. }))
+                .find_map(|item| match &item.kind {
+                    ItemKind::AgentMessage {
+                        text,
+                        streaming: false,
+                    } if !text.trim().is_empty() => Some(text.trim().chars().take(240).collect()),
+                    _ => None,
+                });
+        }
+        true
     }
 
     pub(super) fn settle_tool(
@@ -84,6 +103,7 @@ impl Timeline {
             native_children: HashMap::new(),
             native_user_ids: HashMap::new(),
             confirmed_turn_ends: HashSet::new(),
+            workflow_waiter: Default::default(),
             index_source: 0,
             index_pending: Default::default(),
             options_live: false,

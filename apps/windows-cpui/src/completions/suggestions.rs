@@ -113,7 +113,7 @@ impl Conversation {
             .iter()
             .any(|agent| agent.id == owner.agent && agent.capabilities.mention_targets)
             && !owner.cwd.is_empty();
-        let changing = self.product.continuity.routes.get(&self.selected);
+        let changing = self.product.continuity.routes.get(self.draft_owner());
         let use_native = changing.is_none() && !self.product.commands.is_empty();
         if (trigger.command || can_target)
             && !state.fetching_commands
@@ -187,7 +187,7 @@ impl Conversation {
         if !can_target || state.tab == 4 {
             state.fetching_commands = true;
             let mut params = json!({"agentId":owner.agent,"cwd":owner.cwd,"prepare":true});
-            if let Some(route) = self.product.continuity.routes.get(&self.selected) {
+            if let Some(route) = self.product.continuity.routes.get(self.draft_owner()) {
                 params["selected"] = json!({(route.target.option_id.clone()):route.target.model});
             }
             self.rpc(
@@ -228,7 +228,7 @@ impl Conversation {
                     self.select_new_agent(target.agent_id.clone());
                 }
                 self.product.continuity.routes.insert(
-                    self.selected.clone(),
+                    owner.thread.clone(),
                     Selection::new(
                         target.clone(),
                         trigger.start,
@@ -242,11 +242,11 @@ impl Conversation {
                 self.product
                     .composer
                     .mentioned
-                    .entry(self.selected.clone())
+                    .entry(owner.thread.clone())
                     .or_default()
                     .insert(path.clone());
             }
-            self.mark_draft(&self.selected.clone());
+            self.mark_draft(&owner.thread);
             state.dismissed = Some(trigger);
             state.trigger = None;
         }

@@ -13,7 +13,6 @@ import { PaneResizeHandle } from "../PaneResizeHandle";
 import { Button } from "../ui/button";
 import { Input, Spinner } from "../ui/primitives";
 import { Segmented } from "../ui/segmented";
-import { useHeaderChromeClass, useWindowDragProps } from "../WindowChrome";
 import { ChangedFilesTree } from "./ChangedFilesTree";
 import { type CommitFile, CommitFileDiff } from "./CommitFileDiff";
 import { CommitDetail, CommitList, commitCount, useGitLog } from "./GitHistory";
@@ -155,8 +154,6 @@ function GitHistoryView({ cwd, status, revision, visible, sideVisible, selected,
 
 export function GitChangesWorkspace({ cwd, active, initialPath }: { cwd: string; active: boolean; initialPath?: string }) {
   const t = useT();
-  const drag = useWindowDragProps();
-  const chrome = useHeaderChromeClass("drawer", true);
   const status = useStore((s) => s.gitStatus[cwd]);
   const [selectedPath, setSelectedPath] = useState(initialPath);
   const [treeVisible, setTreeVisible] = useState(true);
@@ -190,7 +187,7 @@ export function GitChangesWorkspace({ cwd, active, initialPath }: { cwd: string;
 
   return (
     <section data-git-workspace className={cn("min-h-0 min-w-0 flex-1 flex-col", active ? "flex" : "hidden")}>
-      <header {...drag} className={cn("flex h-(--workspace-topbar-height) shrink-0 items-center gap-2 border-b px-3", chrome)}>
+      <header className="flex h-(--workspace-topbar-height) shrink-0 items-center gap-2 border-b px-3">
         <FileDiffIcon className="size-4 shrink-0 text-muted-foreground" />
         <Segmented
           value={tab}

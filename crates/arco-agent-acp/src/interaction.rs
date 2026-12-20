@@ -25,6 +25,7 @@ pub enum Interaction {
 }
 
 pub struct Field {
+    other: Option<String>,
     choices: BTreeMap<String, String>,
     kind: &'static str,
     multiple: bool,
@@ -36,8 +37,9 @@ impl Interaction {
         method: &str,
         params: &Value,
         request_id: String,
-        kiro: bool,
+        agent: &str,
     ) -> std::result::Result<(Self, InteractionRequest), RemoteError> {
+        let kiro = agent == "kiro";
         let (kind, call_id, title, detail, body) = if method == PERMISSION {
             let tool = &params["toolCall"];
             let context = &params["_meta"]["kiro"]["consent"];
@@ -67,6 +69,9 @@ impl Interaction {
                 let (field, question) = parse_field(id, property, required)?;
                 fields.insert(id.clone(), field);
                 questions.push(question);
+            }
+            if agent == "antigravity" {
+                join_other_answers(schema, &mut fields, &mut questions);
             }
             (
                 Self::Form(fields),
@@ -148,7 +153,17 @@ impl Interaction {
                 }
                 for (id, field) in fields {
                     if let Some(values) = answers.get(id).filter(|values| !values.is_empty()) {
-                        content.insert(id.clone(), field.answer(values)?);
+                        if let Some(other) = &field.other
+                            && let [value] = values.as_slice()
+                            && !field.choices.contains_key(value)
+                        {
+                            if value.trim().is_empty() {
+                                return Err(bad_answer());
+                            }
+                            content.insert(other.clone(), json!(value));
+                        } else {
+                            content.insert(id.clone(), field.answer(values)?);
+                        }
                     } else if field.required {
                         return Err(bad_answer());
                     }
@@ -164,7 +179,7 @@ impl Interaction {
 fn question_card_restores_acp_values_and_free_text() {
     let (form,req)=Interaction::parse("elicitation/create",&json!({"requestedSchema":{"type":"object",
         "properties":{"scope":{"type":"array","items":{"type":"string","enum":["a","b"],"enumNames":["First","Second"]}},
-            "notes":{"type":"string"}},"required":["scope"]}}),"q".into(),false).unwrap();
+            "notes":{"type":"string"}},"required":["scope"]}}),"q".into(),"fixture").unwrap();
     let reply = RequestResolution::Answered {
         answers: BTreeMap::from([
             ("scope".into(), vec!["First".into(), "Second".into()]),
@@ -236,6 +251,99 @@ fn permission(value: &Value) -> Option<PermissionOption> {
     })
 }
 
+#[test]
+fn agy_pairs_write_ins_and_sends_only_the_chosen_alternative() {
+    let mut params = json!({"requestedSchema":{"type":"object","properties":{
+        "q1":{"type":"string","title":"First?","oneOf":[{"const":"1","title":"A"},{"const":"2","title":"B"}]},
+        "q1_other":{"type":"string","title":"Other","description":"Optional free-form answer to: First?"},
+        "q2":{"type":"string","title":"Second?","oneOf":[{"const":"1","title":"X"},{"const":"2","title":"Y"},{"const":"3","title":"Z"}]},
+        "q2_other":{"type":"string","title":"Other","description":"Optional free-form answer to: Second?"}
+    }}});
+    let parse = |p: &Value, agent: &str| {
+        Interaction::parse("elicitation/create", p, "q".into(), agent).unwrap()
+    };
+    let (form, request) = parse(&params, "antigravity");
+    let RequestBody::Questions { questions } = &request.body else {
+        panic!()
+    };
+    assert_eq!(questions.len(), 2);
+    assert_eq!(
+        (questions[0].choices.len(), questions[1].choices.len()),
+        (2, 3)
+    );
+    assert!(questions.iter().all(|q| q.allow_free_text));
+    let reply = |key: &str, v: Vec<String>| {
+        form.reply(
+            &request.body,
+            &RequestResolution::Answered {
+                answers: BTreeMap::from([("q1".into(), vec!["B".into()]), (key.into(), v)]),
+            },
+        )
+    };
+    assert_eq!(
+        reply("q2", vec!["自己的回答".into()]).unwrap(),
+        json!({"action":"accept","content":{"q1":"2","q2_other":"自己的回答"}})
+    );
+    assert_eq!(
+        reply("q2", vec!["Z".into()]).unwrap()["content"],
+        json!({"q1":"2","q2":"3"})
+    );
+    assert!(reply("q2", vec!["X".into(), "extra".into()]).is_err());
+    assert!(reply("q2_other", vec!["x".into()]).is_err());
+    assert!(
+        matches!(parse(&params,"custom").1.body,RequestBody::Questions{questions} if questions.len()==4)
+    );
+    params["requestedSchema"]["required"] = json!(["q1_other"]);
+    params["requestedSchema"]["properties"]["q2_other"]["description"] =
+        json!("Independent question");
+    assert!(
+        matches!(parse(&params,"antigravity").1.body,RequestBody::Questions{questions} if questions.len()==4)
+    );
+}
+
+// AGY encodes the write-in alternative as a second optional property. Only
+// merge an exact pair so independent fields and required answers stay intact.
+fn join_other_answers(
+    schema: &Value,
+    fields: &mut BTreeMap<String, Field>,
+    questions: &mut Vec<Question>,
+) {
+    let properties = &schema["properties"];
+    for q in questions.iter_mut() {
+        if q.multi_select
+            || q.choices.is_empty()
+            || fields[&q.id].required
+            || fields[&q.id].kind != "string"
+        {
+            continue;
+        }
+        let other = format!("{}_other", q.id);
+        let Some(field) = fields.get(&other) else {
+            continue;
+        };
+        let Some(title) = properties[&q.id]["title"].as_str() else {
+            continue;
+        };
+        let companion = &properties[&other];
+        if field.required
+            || field.multiple
+            || field.kind != "string"
+            || !field.choices.is_empty()
+            || companion["title"] != "Other"
+            || companion["description"] != format!("Optional free-form answer to: {title}")
+        {
+            continue;
+        }
+        fields.remove(&other);
+        fields.get_mut(&q.id).unwrap().other = Some(other);
+        q.allow_free_text = true;
+        if q.header.as_deref() == Some(&q.text) {
+            q.header = None;
+        }
+    }
+    questions.retain(|q| fields.contains_key(&q.id));
+}
+
 fn parse_field(
     id: &str,
     property: &Value,
@@ -261,6 +369,7 @@ fn parse_field(
         .unwrap_or_else(|| id.to_owned());
     Ok((
         Field {
+            other: None,
             choices: values,
             kind,
             multiple,
@@ -383,7 +492,7 @@ mod tests {
             option_id: option_id.to_owned(),
         };
         let (protocol, request) =
-            Interaction::parse(PERMISSION, &params, "p".into(), true).unwrap();
+            Interaction::parse(PERMISSION, &params, "p".into(), "kiro").unwrap();
         assert_eq!(request.detail.as_deref(), Some("npm run test"));
         assert_eq!(
             protocol
@@ -402,7 +511,7 @@ mod tests {
         );
         params["_meta"]["kiro"]["consent"]["triggeringResource"] = Value::Null;
         let (protocol, request) =
-            Interaction::parse(PERMISSION, &params, "p".into(), true).unwrap();
+            Interaction::parse(PERMISSION, &params, "p".into(), "kiro").unwrap();
         assert!(
             protocol
                 .reply(&request.body, &selection("always-accept"))

@@ -4,6 +4,7 @@ use arco_proto::conversation::Preview;
 struct ReviewAction {
     more: bool,
     dismiss: bool,
+    confirm: bool,
 }
 impl Conversation {
     pub(crate) fn route_panel(&mut self, ui: &mut Ui<'_>, draft: &mut String, changed: &mut bool) {
@@ -12,15 +13,18 @@ impl Conversation {
         if self.show_route_status(ui, zh) {
             return;
         }
-        let Some(selection) = self.product.continuity.routes.get(&self.selected) else {
+        let owner = self.draft_owner();
+        let Some(selection) = self.product.continuity.routes.get(owner) else {
             return;
         };
-        let pending = self.product.pending_sends.contains(&self.selected)
- || self.product.pending.values().any(|request| {
- matches!(request, crate::application::Pending::RoutePreview(id, ..) if id == &self.selected)
- });
+        let pending = self.product.pending_sends.contains(owner)
+            || self.product.pending.values().any(|request| {
+                matches!(request, crate::application::Pending::RoutePreview(id, ..) if id == owner)
+            });
         if pending {
-            self.pending_route(ui, zh);
+            if !self.selected.is_empty() {
+                self.pending_route(ui, zh);
+            }
             return;
         }
         if let Some(error) = &selection.send_error {
@@ -37,7 +41,8 @@ impl Conversation {
             let at = draft.floor_char_boundary(*at);
             draft.insert_str(at, text);
             *changed = true;
-            self.product.continuity.routes.remove(&self.selected);
+            let key = owner.to_owned();
+            self.product.continuity.routes.remove(&key);
             return;
         }
         if self.selected.is_empty() {
@@ -60,13 +65,17 @@ impl Conversation {
         if selection
             .preview
             .as_ref()
-            .is_some_and(|(_, p)| !p.warning && p.tokens <= p.available)
+            .is_some_and(|(_, p)| selection.can_send_without_review(p))
             && !selection.details
         {
             return;
         }
         let (params, mut preview) = selection.preview.take().unwrap();
-        let ReviewAction { more, dismiss } = review_inline(ui, selection, &mut preview, zh);
+        let ReviewAction {
+            more,
+            dismiss,
+            confirm,
+        } = review_inline(ui, selection, &mut preview, zh);
         selection.preview = Some((params, preview));
         if more {
             selection.history_pages += 1;
@@ -82,6 +91,10 @@ impl Conversation {
                     crate::application::PreviewStep::Initial,
                 ),
             );
+            return;
+        }
+        if confirm {
+            selection.confirmed = true;
             return;
         }
         if dismiss {
@@ -171,7 +184,7 @@ impl Conversation {
             .product
             .continuity
             .routes
-            .get_mut(&self.selected)
+            .get_mut(&self.product.new_draft_key)
             .unwrap();
         let target = &selection.target;
         if self.product.agent != target.agent_id {
@@ -263,6 +276,12 @@ fn review_inline(
                 .text_sm()
                 .w_fill();
             }
+            if !selection.can_send_without_review(preview) {
+                ui.text(&preview.destination).text_sm().w_fill();
+                for label in &preview.access {
+                    ui.text(label).text_sm().w_fill();
+                }
+            }
             if selection.details {
                 ui.scroll().w_fill().max_h(208).gap(8).children(|ui| {
                     review_target(ui, selection, preview, zh);
@@ -288,6 +307,15 @@ fn review_inline(
                     selection.details = !selection.details;
                 }
                 ui.spacer();
+                if ready
+                    && !selection.can_send_without_review(preview)
+                    && selection.can_confirm_review(preview)
+                {
+                    action.confirm = ui
+                        .button(tr("确认并发送", "Confirm and send"))
+                        .small()
+                        .clicked();
+                }
                 action.dismiss = ui.button(tr("取消", "Cancel")).ghost().small().clicked();
             });
         });

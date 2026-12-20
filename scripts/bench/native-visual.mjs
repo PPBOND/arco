@@ -10,7 +10,7 @@ const root = resolve(process.argv[2] ?? ".orchestra/native-child-visual");
 assert(!existsSync(root), "Use a fresh native visual fixture");
 mkdirSync(root, { recursive: true });
 const fixture = createFixture(root);
-copyFileSync(resolve("apps/desktop/src-tauri/icons/128x128.png"), join(root, "workspace", "attachment.png"));
+copyFileSync(resolve("apps/desktop/icons/128x128.png"), join(root, "workspace", "attachment.png"));
 const baselineScenario = resolve(".orchestra/cpui-baseline/fixtures/scenario.mjs");
 const scenario = existsSync(baselineScenario) ? pathToFileURL(baselineScenario).href : new URL("./replay.mjs", import.meta.url).href;
 const config = JSON.parse(readFileSync(join(fixture.data, "config.json"), "utf8"));

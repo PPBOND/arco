@@ -90,16 +90,6 @@ struct RolloutMeter {
     active: Option<(String, u64)>,
 }
 
-/// Inspect a large command without materializing its escaped log. Unknown shapes,
-/// ambiguous lengths, whitespace-only values and unfinished commands take the normal path.
-#[derive(serde::Deserialize)]
-struct OutputProbe<'a> {
-    #[serde(flatten)]
-    fields: serde_json::Map<String, Value>,
-    #[serde(rename = "aggregatedOutput", borrow)]
-    output: &'a serde_json::value::RawValue,
-}
-
 #[path = "codex/tests.rs"]
 #[cfg(test)]
 mod tests;

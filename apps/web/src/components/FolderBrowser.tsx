@@ -1,11 +1,9 @@
-import { ChevronRightIcon, CornerLeftUpIcon, FileIcon, FolderIcon, FolderOpenIcon, HardDriveIcon } from "~/components/icons";
+import { ChevronRightIcon, CornerLeftUpIcon, FileIcon, FolderIcon, HardDriveIcon } from "~/components/icons";
 import { useEffect, useState } from "react";
 import { client } from "~/api/client";
 import type { FsEntry } from "~/api/types";
 import { useT } from "~/i18n";
-import { getDesktopChrome, pickSystemFolder } from "~/lib/desktopChrome";
 import { cn } from "~/lib/utils";
-import { useIsLocalDesktop } from "~/state/store";
 import { errorMessage, toast } from "~/state/toast";
 import { Button } from "./ui/button";
 import { Dialog, DialogPopup, DialogTitle } from "./ui/overlay";
@@ -13,8 +11,6 @@ import { Input, Spinner } from "./ui/primitives";
 
 export function FolderBrowser({ open, onOpenChange, onChoose }: { open: boolean; onOpenChange: (open: boolean) => void; onChoose: (path: string) => void }) {
   const t = useT();
-  const local = useIsLocalDesktop();
-  const { chrome } = getDesktopChrome();
   const [path, setPath] = useState<string | undefined>(undefined);
   const [listing, setListing] = useState<{ path: string; parent: string | null; entries: FsEntry[] } | null>(null);
   const [loading, setLoading] = useState(false);
@@ -42,7 +38,6 @@ export function FolderBrowser({ open, onOpenChange, onChoose }: { open: boolean;
   }, [open, path]);
 
   const atRoots = listing?.path === "";
-  const canSystemPick = local && chrome !== "web";
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -108,23 +103,6 @@ export function FolderBrowser({ open, onOpenChange, onChoose }: { open: boolean;
         </div>
         <div className="mt-4 flex items-center justify-between gap-2 rounded-b-2xl border-t bg-muted/60 px-5 py-3">
           <div>
-            {canSystemPick ? (
-              <Button
-                variant="ghost"
-                size="sm"
-                type="button"
-                onClick={async () => {
-                  const chosen = await pickSystemFolder(listing && !atRoots ? listing.path : undefined);
-                  if (chosen) {
-                    onChoose(chosen);
-                    onOpenChange(false);
-                  }
-                }}
-              >
-                <FolderOpenIcon />
-                {t("folder.systemPicker")}
-              </Button>
-            ) : null}
           </div>
           <div className="flex items-center gap-2">
             <Button variant="ghost" onClick={() => onOpenChange(false)}>

@@ -210,6 +210,8 @@ pub(super) fn paired_event(core: &crate::Core, event: &ServerEvent) -> bool {
         ServerEvent::ThreadsRemoved { thread_ids } => {
             !thread_ids.iter().any(|id| core.private_candidate(id))
         }
+        // The same folder check as workflows.list and workflows.get.
+        ServerEvent::WorkflowUpdated { run } => core.workflow_event_allowed(Path::new(&run.cwd)),
         _ => true,
     }
 }

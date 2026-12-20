@@ -28,6 +28,24 @@ impl Conversation {
         }
         let single = threads.len() == 1;
         for thread in threads {
+            if let Some(link) = thread.parent.as_ref().filter(|p| p.delegated) {
+                let catalogue = &mut self.product.catalogue;
+                let latest = catalogue.latest_child.get(&link.thread_id);
+                if thread.archived {
+                    if latest == Some(&thread.id) {
+                        catalogue.latest_child.remove(&link.thread_id);
+                    }
+                } else if latest != Some(&thread.id)
+                    && latest
+                        .and_then(|id| catalogue.ids.get(id))
+                        .and_then(|at| self.catalog.get(*at))
+                        .is_none_or(|old| old.updated_at <= thread.updated_at)
+                {
+                    catalogue
+                        .latest_child
+                        .insert(link.thread_id.clone(), thread.id.clone());
+                }
+            }
             if thread.archived || thread.parent.is_some() {
                 self.clear_unread(&thread.id);
             }
@@ -86,6 +104,10 @@ impl Conversation {
                 .remove(&crate::catalogue::Scope::Children(id.clone()));
         }
         let removed: HashSet<_> = ids.into_iter().collect();
+        self.product
+            .catalogue
+            .latest_child
+            .retain(|parent, child| !removed.contains(parent) && !removed.contains(child));
         if removed.contains(&self.child.id)
             || self
                 .child
@@ -112,6 +134,28 @@ impl Conversation {
         self.sync_subscriptions();
     }
     pub(crate) fn new_thread(&mut self, cwd: Option<String>) {
+        self.open_composer(cwd, String::new());
+    }
+
+    pub(crate) fn new_child(&mut self, parent: &str, cwd: String) {
+        // Native thread IDs always have a nonempty agent before the first colon.
+        self.open_composer(Some(cwd), format!(":child:{parent}"));
+    }
+
+    pub(crate) fn draft_owner(&self) -> &str {
+        if self.selected.is_empty() {
+            &self.product.new_draft_key
+        } else {
+            &self.selected
+        }
+    }
+
+    fn open_composer(&mut self, cwd: Option<String>, key: String) {
+        self.product.leave_child_draft();
+        if !key.is_empty() {
+            self.product.ordinary_agent = Some(self.product.agent.clone());
+        }
+        self.product.new_draft_key = key;
         self.restoring_thread = false;
         self.retain_current_session();
         self.cancel_main_history();
@@ -132,12 +176,29 @@ impl Conversation {
         self.product.queue.clear();
         self.product.usage = Default::default();
         self.product.new_options = Default::default();
+        if let Some(route) = self
+            .product
+            .continuity
+            .routes
+            .get(&self.product.new_draft_key)
+        {
+            self.product.agent.clone_from(&route.target.agent_id);
+        } else if let Some((agent, _)) = self
+            .product
+            .composer
+            .drafts
+            .child_models
+            .get(&self.product.new_draft_key)
+        {
+            self.product.agent.clone_from(agent);
+        }
         self.opening = false;
         self.open_error = None;
         if self.product.connected {
             self.status.clear();
         }
         self.product.settings_page = None;
+        self.product.workflows.page = None;
         self.sync_subscriptions();
         if let Some(cwd) = cwd {
             if crate::sidebar::path_key(&cwd) != crate::sidebar::path_key(&self.product.cwd) {
@@ -151,6 +212,19 @@ impl Conversation {
             self.request_worktrees(&cwd);
         }
         self.load_options(false);
+    }
+    pub(crate) fn use_default_model(&mut self) {
+        self.product.new_options.use_default();
+        if self.product.new_parent().is_some() {
+            self.product.new_options.child_model = None;
+            let key = self.product.new_draft_key.clone();
+            self.product
+                .composer
+                .drafts
+                .child_models
+                .insert(key.clone(), (self.product.agent.clone(), None));
+            self.mark_draft(&key);
+        }
     }
     pub(crate) fn load_options(&mut self, prepare: bool) {
         let agent = self
@@ -181,6 +255,14 @@ impl Conversation {
                     self.product.prefs["bypassMemoryScope"] == "global",
                 );
                 if changed {
+                    self.product.new_options.child_model = self
+                        .product
+                        .composer
+                        .drafts
+                        .child_models
+                        .get(&self.product.new_draft_key)
+                        .filter(|(owner, _)| *owner == agent)
+                        .and_then(|(_, model)| model.clone());
                     self.product.replace_options(Vec::new());
                 }
                 if prepare {

@@ -14,9 +14,9 @@ mod codex_manager;
 mod colors;
 mod completions;
 mod continuity;
-#[path = "../../desktop/src-tauri/src/core.rs"]
+#[path = "../../desktop/src/core.rs"]
 mod core_host;
-#[path = "../../desktop/src-tauri/src/desktop_state.rs"]
+#[path = "../../desktop/src/desktop_state.rs"]
 mod desktop_state;
 mod quit;
 #[cfg(windows)]
@@ -85,7 +85,7 @@ mod side_questions;
 mod sidebar;
 mod startup_trace;
 mod syntax;
-#[cfg(all(test, windows))]
+#[cfg(test)]
 #[allow(dead_code)]
 mod test_driver;
 mod theme_editor;
@@ -108,16 +108,17 @@ mod wheel_glide_tests;
 mod work_header;
 mod work_log;
 mod work_projection;
+mod workflows;
 mod workspace;
 #[cfg(windows)]
 mod workspace_watch;
 mod worktree_cache;
 use math::Math;
 #[cfg(windows)]
-#[path = "../../desktop/src-tauri/src/autostart.rs"]
+#[path = "../../desktop/src/autostart.rs"]
 mod autostart;
 #[cfg(windows)]
-#[path = "../../desktop/src-tauri/src/fonts.rs"]
+#[path = "../../desktop/src/fonts.rs"]
 #[allow(dead_code)]
 mod fonts;
 #[cfg(windows)]
@@ -156,6 +157,8 @@ enum ExitAction {
 
 #[derive(Default)]
 struct Conversation {
+    #[cfg(target_os = "macos")]
+    fitted_window: bool,
     #[cfg(windows)]
     relay: relay::Panel,
     /// Set when this view shows a paired computer inside the local window.
@@ -201,7 +204,7 @@ struct Conversation {
     snapshot_seq: u64,
     history_before: Option<u64>,
     seq: u64,
-    pending: Vec<(u64, ThreadEvent)>,
+    pending: Vec<(u64, ThreadEvent, usize)>,
     history: history_load::History,
     upward: history_load::Upward,
     timeline: Timeline,

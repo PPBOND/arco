@@ -1,6 +1,5 @@
 import { create } from "zustand";
 import type { ThreadSendMode, ThreadSource } from "~/api/types";
-import { setDesktopZoom } from "~/lib/desktopChrome";
 import { cssFontFamilies, DEFAULT_MONO_FONT_STACK, DEFAULT_SANS_FONT_STACK } from "~/lib/fonts";
 import {
   type CustomTheme,
@@ -147,12 +146,6 @@ export interface PrefsData {
   unreadCompleted?: Record<string, boolean>;
   /** Opaque background of the active palette; the desktop shell paints its window with it. */
   themeBg?: string;
-  sshBackground?: string | null;
-  sshRecent?: string[];
-  /** Whether the list of SSH sessions beside the terminal is shown. */
-  sshSessionList?: boolean;
-  /** Last sign-in choice per SSH target; the password itself lives in the Windows credential store. */
-  sshLogins?: Record<string, SshLoginPref>;
   /** Where dangerous/bypass permission modes are remembered: per project (default) or globally per agent. */
   bypassMemoryScope?: BypassMemoryScope;
   /** Show the agent's rate-limit windows in the composer footer. */
@@ -166,10 +159,6 @@ export interface PrefsData {
   agentOptions?: Record<string, AgentOptionMemory>;
 }
 
-export type SshLoginPref = { auth: "private_key" | "password"; remember?: boolean; identity?: string };
-
-const SSH_RECENT = 6;
-const SSH_LOGINS = 32;
 const CACHE_KEY = "arco:prefs";
 const query = new URLSearchParams(location.search);
 
@@ -350,10 +339,6 @@ function customThemes(value: unknown): CustomTheme[] {
 
 interface UiPrefs {
   theme: ThemePref;
-  sshBackground: string | null;
-  sshRecent: string[];
-  sshSessionList: boolean;
-  sshLogins: Record<string, SshLoginPref>;
   language: LanguagePref;
   sidebarActivityDays: number;
   hideDisabledAgentHistory: boolean;
@@ -399,10 +384,6 @@ function paletteOverride(prefs: PrefsData): string | null {
 function derived(prefs: PrefsData): UiPrefs {
   return {
     theme: pick(prefs.theme, THEMES, "system", query.get("theme")),
-    sshBackground: sshBackgroundOf(prefs.sshBackground),
-    sshRecent: Array.isArray(prefs.sshRecent) ? prefs.sshRecent.filter((target) => typeof target === "string" && target.length <= 255).slice(0, SSH_RECENT) : [],
-    sshSessionList: prefs.sshSessionList ?? true,
-    sshLogins: sshLoginsOf(prefs.sshLogins),
     language: normalizeLanguagePref(query.get("lang")) ?? normalizeLanguagePref(prefs.language) ?? "system",
     sidebarActivityDays: activityDays(prefs.sidebarActivityDays),
     hideDisabledAgentHistory: prefs.hideDisabledAgentHistory ?? true,
@@ -439,60 +420,6 @@ function derived(prefs: PrefsData): UiPrefs {
 
 export const usePrefs = create<UiPrefs>(() => derived(data));
 
-function sshBackgroundOf(value: unknown): string | null {
-  return typeof value === "string" && /^#[\da-f]{6}$/i.test(value) ? value.toLowerCase() : null;
-}
-
-export function setSshBackground(value: string | null) {
-  const sshBackground = sshBackgroundOf(value);
-  if (value !== null && sshBackground === null) return;
-  savePrefs({ sshBackground });
-  usePrefs.setState({ sshBackground });
-}
-
-export function rememberSshTarget(target: string) {
-  const sshRecent = [target, ...usePrefs.getState().sshRecent.filter((item) => item !== target)].slice(0, SSH_RECENT);
-  savePrefs({ sshRecent });
-  usePrefs.setState({ sshRecent });
-}
-
-function sshLoginsOf(value: unknown): Record<string, SshLoginPref> {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return {};
-  const logins: Record<string, SshLoginPref> = {};
-  for (const [target, raw] of Object.entries(value).slice(-SSH_LOGINS)) {
-    if (target.length > 255 || !raw || typeof raw !== "object") continue;
-    const { auth, remember, identity } = raw as Record<string, unknown>;
-    if (auth === "password") logins[target] = remember === true ? { auth, remember } : { auth };
-    else if (auth === "private_key") logins[target] = typeof identity === "string" && identity ? { auth, identity } : { auth };
-  }
-  return logins;
-}
-
-/** Most recent last, so the oldest choice drops out first. */
-export function saveSshLogin(target: string, login: SshLoginPref) {
-  const others = Object.entries(usePrefs.getState().sshLogins).filter(([key]) => key !== target);
-  const sshLogins = sshLoginsOf(Object.fromEntries([...others, [target, login]]));
-  savePrefs({ sshLogins });
-  usePrefs.setState({ sshLogins });
-}
-
-/** Drops a host from the recent list and forgets how it signs in. */
-export function forgetSshTarget(target: string) {
-  const state = usePrefs.getState();
-  const sshRecent = state.sshRecent.filter((item) => item !== target);
-  const sshLogins = Object.fromEntries(Object.entries(state.sshLogins).filter(([key]) => key !== target));
-  savePrefs({ sshRecent, sshLogins });
-  usePrefs.setState({ sshRecent, sshLogins });
-}
-
-export function useSshBackground() {
-  return usePrefs((state) => {
-    if (state.sshBackground) return state.sshBackground;
-    const resolved = resolveTheme(state.themeId, state.customThemes);
-    const mode = themeMode(resolved, preferredMode(state.theme, state.systemDark));
-    return themeTokens(resolved, mode).bgHex;
-  });
-}
 
 const FONT_FAMILIES: Record<FontStyle, string> = { sans: "var(--font-sans)", serif: "var(--font-serif)", mono: "var(--font-mono)" };
 const CHAT_MAX_WIDTHS: Record<ChatWidth, string> = { standard: "46rem", wide: "60rem", full: "100%" };
@@ -551,7 +478,6 @@ export function applyTheme() {
   root.style.setProperty("--chat-font-size", `${state.chatFontSize / 16}rem`);
   root.style.setProperty("--chat-content-max-width", CHAT_MAX_WIDTHS[state.chatWidth]);
   root.style.setProperty("--sidebar-width", `${state.sidebarWidth}px`);
-  void setDesktopZoom(state.uiZoom);
   setAppearanceFlag("paperGrain", state.paperGrain);
   if (switching) requestAnimationFrame(() => root.classList.remove("no-transitions"));
   if (paletteOverride(data) !== null) return;
@@ -671,7 +597,6 @@ export function setUiZoom(zoom: number) {
   const uiZoom = clampUiZoom(zoom);
   savePrefs({ uiZoom });
   usePrefs.setState({ uiZoom });
-  void setDesktopZoom(uiZoom);
 }
 
 export function getStoredUnreadCompleted(): Record<string, boolean> {
@@ -779,11 +704,6 @@ export function setBlameWidth(width: number | null) {
   const blameWidth = clampBlameWidth(width);
   savePrefs({ blameWidth });
   usePrefs.setState({ blameWidth });
-}
-
-export function setSshSessionList(sshSessionList: boolean) {
-  savePrefs({ sshSessionList });
-  usePrefs.setState({ sshSessionList });
 }
 
 export function setBypassMemoryScope(bypassMemoryScope: BypassMemoryScope) {

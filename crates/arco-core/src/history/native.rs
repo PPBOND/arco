@@ -239,7 +239,7 @@ pub(super) fn file_record(
     Ok(None)
 }
 
-#[cfg(feature = "acp")]
+#[cfg(any(feature = "acp", feature = "codex"))]
 fn blank(id: String, path: &Path, title: &str) -> SessionRecord {
     blank_at(id, modified_ms(path), title)
 }

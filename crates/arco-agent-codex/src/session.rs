@@ -50,6 +50,7 @@ struct State {
     closed_turns: HashSet<String>,
     revision: u64,
     settings_revision: u64,
+    model_revision: u64,
     counter: u64,
     usage: ThreadUsage,
     usage_turn: Option<String>,

@@ -270,6 +270,7 @@ fn visible(nodes: Vec<(cpui::accesskit::NodeId, cpui::accesskit::Node)>) -> Stri
         .collect()
 }
 
+#[cfg(windows)]
 fn assert_piece_copy(d: &crate::test_driver::Driver<Page>, source: &str) {
     let row = &d.app.diff.rows[0];
     let piece = &row.pieces[100];

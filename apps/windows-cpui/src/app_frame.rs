@@ -269,6 +269,28 @@ impl App for Conversation {
         false
     }
     fn ui(&mut self, ui: &mut Ui<'_>) {
+        // The initial window can extend past a small display. Fit it once, before
+        // showing it, leaving subsequent moves and resizes to the user.
+        #[cfg(target_os = "macos")]
+        if !self.fitted_window
+            && let Some(screen) = ui
+                .window_monitor()
+                .or_else(|| ui.monitors().first().copied())
+        {
+            self.fitted_window = true;
+            let area = screen.work_area;
+            let (w, h) = ui.window_size();
+            let (w, h) = (w * ui.zoom(), h * ui.zoom());
+            if w > area.w || h > area.h {
+                let width = w.min(area.w.floor());
+                let height = h.min(area.h.floor());
+                ui.set_window_size(width, height);
+                ui.set_window_position(
+                    area.x + (area.w - width) * 0.5,
+                    area.y + (area.h - height) * 0.5,
+                );
+            }
+        }
         #[cfg(windows)]
         shell::track_main(ui);
         if self.shutting_down() {

@@ -19,23 +19,41 @@ impl Core {
             snapshot.options = thread.confirmed_options();
             arco_agent_api::normalize_option_danger(&mut snapshot.options);
         }
-        let option = snapshot
-            .options
+        let mut original = thread.confirmed_route_options(&p.target.option_id).await?;
+        arco_agent_api::normalize_option_danger(&mut original);
+        if arco_agent_api::reviewed_access(&original)
+            != arco_agent_api::reviewed_access(&snapshot.options)
+            || (id == p.thread_id
+                && !inherited.iter().all(|(key, value)| {
+                    original
+                        .iter()
+                        .any(|o| is_access_option(o) && &o.id == key && &o.current_value == value)
+                }))
+        {
+            return Err(bad_request(arco_agent_api::TARGET_ACCESS_CHANGED));
+        }
+        ensure_idle(&thread.snapshot(Some(1)))?;
+        let option = original
             .iter()
             .find(|o| {
                 o.category == ConfigCategory::Model
                     && o.id == p.target.option_id
-                    && (o
+                    && match o
                         .choices
                         .iter()
-                        .any(|c| c.value == p.target.model && !c.danger)
-                        || (snapshot.thread.live
-                            && crate::history::is_codex(&snapshot.thread.agent_id)
-                            && snapshot
-                                .thread
-                                .cwd
-                                .as_deref()
-                                .is_some_and(|cwd| self.valid_target(cwd, &p.target))))
+                        .find(|choice| choice.value == p.target.model)
+                    {
+                        Some(choice) => !choice.danger,
+                        None => {
+                            crate::history::is_codex(&snapshot.thread.agent_id)
+                                && snapshot.thread.agent_id == p.target.agent_id
+                                && snapshot
+                                    .thread
+                                    .cwd
+                                    .as_deref()
+                                    .is_some_and(|cwd| self.valid_target(cwd, &p.target))
+                        }
+                    }
             })
             .ok_or_else(|| bad_request("Model no longer available"))?;
         let change = |value: String| ThreadSetOptionParams {
@@ -57,7 +75,7 @@ impl Core {
             }
         };
         let saved = self.home.saved_thread_options(id);
-        let mut before = None;
+        let mut before = Some(original.clone());
         let model_change = if option.current_value != p.target.model || !snapshot.thread.live {
             Some(
                 thread
@@ -65,7 +83,6 @@ impl Core {
                     .await,
             )
         } else {
-            before = thread.reported_options();
             None
         };
         let model_applied = model_change.as_ref().is_some_and(|result| result.is_ok());
@@ -76,6 +93,13 @@ impl Core {
             .iter()
             .map(|(model, _)| model.clone())
             .collect::<Vec<_>>();
+        restore.extend(
+            before
+                .iter()
+                .flatten()
+                .filter(|o| super::membership::inference_option(o))
+                .cloned(),
+        );
         let mut touched = model_change.is_some();
         let rollback = async |options: &[arco_proto::ConfigOption], touched: bool| {
             // A provider can restore a live value as a side effect, while the temporary
@@ -90,6 +114,19 @@ impl Core {
                     .restore_live_options(id, options, previous_access)
                     .await
                     .map_err(|_| self.target_restore_failed())?;
+                if thread.live_options().is_none_or(|current| {
+                    before
+                        .iter()
+                        .flatten()
+                        .filter(|o| super::membership::inference_option(o))
+                        .any(|old| {
+                            !current.iter().any(|option| {
+                                option.id == old.id && option.current_value == old.current_value
+                            })
+                        })
+                }) {
+                    return Err(self.target_restore_failed());
+                }
             }
             persisted.map_err(|_| self.target_restore_failed())
         };
@@ -111,7 +148,7 @@ impl Core {
             }
             applied.options
         } else {
-            snapshot.options.clone()
+            original.clone()
         };
         // Only the core can supply access changes. Picker input remains inference-only.
         for (key, value) in p.target.inference.iter().chain(inherited) {
@@ -131,14 +168,9 @@ impl Core {
             if &current.current_value == value {
                 continue;
             }
-            if !inherited.contains_key(key) {
-                if let Some(previous) = before.iter().flatten().find(|o| &o.id == key && allowed(o))
-                {
-                    restore.push(previous.clone());
-                } else {
-                    // Restore model-specific controls before they disappear.
-                    restore.insert(0, current.clone());
-                }
+            if !inherited.contains_key(key) && !restore.iter().any(|o| &o.id == key) {
+                // Restore model-specific controls before they disappear.
+                restore.insert(0, current.clone());
             }
             touched = true;
             match thread

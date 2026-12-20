@@ -64,6 +64,72 @@ fn tool(n: u64) -> Item {
 }
 
 #[test]
+fn an_open_turn_review_gains_earlier_files_without_retargeting_comments() {
+    let change = |n, path: &str| {
+        let mut row = tool(n);
+        let ItemKind::ToolCall(call) = &mut row.kind else {
+            unreachable!()
+        };
+        call.kind = ToolKind::Edit;
+        call.content.push(arco_proto::ToolContent::Diff {
+            path: path.to_owned(),
+            old_text: Some("old".into()),
+            new_text: Some("new".into()),
+            unified: None,
+        });
+        row
+    };
+    let mut f = fixture();
+    f.0.timeline.set(change(5, "src/b.rs"));
+    f.0.timeline.set(item(
+        6,
+        ItemKind::TurnEnd {
+            stop_reason: arco_proto::StopReason::EndTurn,
+            usage: None,
+            duration_ms: None,
+        },
+    ));
+    let mut d = crate::test_driver::Driver::with_size(f, 1450., 800.);
+    for _ in 0..4 {
+        d.frame();
+    }
+    d.click(Role::Button, "查看");
+    d.frame();
+    assert_eq!(d.app.0.workspace.review["snapshot"], "turn:6:5:0");
+    let app = &mut d.app.0;
+    app.workspace.note = "keep draft".into();
+    app.begin_history_earlier(
+        app.generation,
+        arco_proto::rpc::ThreadItemsResult {
+            items: vec![change(1, "src/a.rs"), change(2, "src/b.rs")],
+            has_more: false,
+        },
+    );
+    app.finish_history_for_test();
+    for _ in 0..5 {
+        d.frame();
+    }
+    assert_eq!(d.app.0.workspace.path, "src/b.rs");
+    assert_eq!(d.app.0.workspace.review["snapshot"], "turn:6:5:0");
+    assert_eq!(d.app.0.workspace.note, "keep draft");
+    assert!(has(&d, "2 / 2"));
+    crate::render_tests::save(&d.r, "turn-paged");
+    let (_, file) = d
+        .nodes()
+        .into_iter()
+        .find(|(_, node)| {
+            node.role() == Role::Button
+                && node.label() == Some("src/a.rs")
+                && node.bounds().is_some_and(|b| b.x0 > 1000.)
+        })
+        .expect("new file in the right-hand tree");
+    d.click_node(&file);
+    d.frame();
+    assert_eq!(d.app.0.workspace.path, "src/a.rs");
+    assert_eq!(d.app.0.workspace.review["snapshot"], "turn:6:1:0");
+}
+
+#[test]
 fn completed_turn_groups_file_changes_and_keeps_other_turns_out() {
     let mut f = fixture();
     f.0.product.host.app_info = Some(arco_proto::rpc::AppInfo {
@@ -140,6 +206,55 @@ fn completed_turn_groups_file_changes_and_keeps_other_turns_out() {
         d.frame();
     }
     assert!(has(&d, "updated"));
+    assert_eq!(d.app.0.workspace.tab, "turn");
+    assert_eq!(d.app.0.workspace.path, "src/main.rs");
+    assert!(!has(&d, "failed.rs") && !has(&d, "different.rs"));
+    crate::render_tests::save(&d.r, "turn-review");
+    d.click(Role::Button, "1");
+    d.frame();
+    d.node(Role::MultilineTextInput, crate::assets::t("review.add"));
+    d.type_text("Keep this change local");
+    d.frame();
+    crate::render_tests::save(&d.r, "turn-comment");
+    d.key(cpui::Key::Enter);
+    assert!(d.app.0.product.pending_sends.is_empty());
+    d.frame();
+    let note = &d.app.0.product.composer.reviews["fixture"][0];
+    assert!(note.message().contains("main.rs:1"));
+    assert_eq!(note.text(), "Keep this change local");
+    assert!(note.message().contains("#10") && note.message().contains("编辑 #1 "));
+    let saved = serde_json::to_vec(note).unwrap();
+    let restored: crate::review::Draft = serde_json::from_slice(&saved).unwrap();
+    assert_eq!(&restored, note);
+    assert!(d.app.0.workspace.selection.is_none());
+    d.frame();
+    crate::render_tests::save(&d.r, "turn-comment-staged");
+    d.click(Role::Button, "src");
+    d.frame();
+    assert!(!has(&d, "worker.rs"));
+    d.click(Role::Button, "src");
+    d.frame();
+    d.click(Role::Button, "›");
+    d.frame();
+    assert_eq!(d.app.0.workspace.review["snapshot"], "turn:10:3:0");
+    assert!(
+        d.app.0.workspace.review["notes"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    d.click(Role::Button, "1");
+    d.frame();
+    d.click(Role::MultilineTextInput, crate::assets::t("review.add"));
+    d.type_text("Keep this change local");
+    d.frame();
+    d.click(Role::Button, crate::assets::t("common.save"));
+    d.frame();
+    let notes = &d.app.0.product.composer.reviews["fixture"];
+    assert_eq!(notes.len(), 2);
+    assert_ne!(notes[0].label(false), notes[1].label(false));
+    assert!(notes[1].message().contains("#10") && notes[1].message().contains("编辑 #3 "));
+    d.app.0.workspace.open = false;
     d.app
         .0
         .product
@@ -154,7 +269,13 @@ fn completed_turn_groups_file_changes_and_keeps_other_turns_out() {
             .iter()
             .any(|(_, node)| node.label() == Some("撤销更改"))
     );
-    d.node(Role::Button, "查看");
+    d.click(Role::Button, "查看");
+    for _ in 0..4 {
+        d.frame();
+    }
+    assert!(d.app.0.workspace.open);
+    assert_eq!(d.app.0.workspace.path, "docs/guide.md");
+    d.app.0.workspace.open = false;
     d.app
         .0
         .product
@@ -682,9 +803,7 @@ fn more_tool_images_expand_and_collapse_without_opening_a_preview() {
 #[test]
 fn generated_images_remain_visible_and_open_across_tool_groups() {
     use base64::{Engine, engine::general_purpose::STANDARD};
-    let payload = STANDARD.encode(include_bytes!(
-        "../../../desktop/src-tauri/icons/128x128.png"
-    ));
+    let payload = STANDARD.encode(include_bytes!("../../../desktop/icons/128x128.png"));
     let files = [test_diagram(144, false), diagram_png(2048, 341, true)];
     let mut app = fixture();
     let (backend, mut requests) = crate::backend::Backend::recording();

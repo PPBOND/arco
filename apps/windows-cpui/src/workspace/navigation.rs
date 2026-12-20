@@ -15,7 +15,7 @@ impl Conversation {
 
     #[cfg(windows)]
     pub(crate) fn watch_workspace(&mut self, ui: &mut Ui<'_>, regained: bool) {
-        if !self.workspace.open {
+        if !self.workspace.open || self.workspace.turn.is_some() {
             self.workspace.watcher = Default::default();
             self.workspace.refresh_pending = false;
             self.workspace.side_paused = false;
@@ -80,7 +80,8 @@ impl Conversation {
     }
 
     pub(crate) fn request_workspace_status(&mut self) {
-        if self.workspace.cwd.is_empty() || self.status_in_flight() {
+        if self.workspace.turn.is_some() || self.workspace.cwd.is_empty() || self.status_in_flight()
+        {
             return;
         }
         self.workspace_files_status_start();
@@ -148,7 +149,7 @@ impl Conversation {
         self.close_child();
         let revision = self.workspace.revision + 1;
         let detail_revision = self.workspace.detail_revision + 1;
-        if cwd != self.workspace.cwd {
+        if self.workspace.turn.is_some() || cwd != self.workspace.cwd {
             self.workspace = Workspace::default();
             self.workspace.detail_revision = detail_revision;
         }

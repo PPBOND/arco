@@ -1,7 +1,46 @@
 use super::*;
 
 #[test]
-fn inline_preview_requires_a_workspace_raster_file() {
+fn large_local_tool_and_markdown_images_have_bounded_previews() {
+    let root = tempfile::tempdir_in(files::normalize(&std::env::temp_dir())).unwrap();
+    let project = root.path().join("workspace");
+    fs::create_dir(&project).unwrap();
+    let image = root.path().join("pages-1-4.png");
+    let mut original = Vec::new();
+    use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+    let encoder = PngEncoder::new_with_quality(
+        &mut original,
+        CompressionType::Uncompressed,
+        FilterType::NoFilter,
+    );
+    image::RgbaImage::new(2304, 512)
+        .write_with_encoder(encoder)
+        .unwrap();
+    assert!(original.len() > IMAGE_LIMIT);
+    fs::write(&image, &original).unwrap();
+    let raw = image.to_str().unwrap();
+    for content in [
+        read_file(None, raw, false).unwrap().content,
+        read_inline_image(&project, raw).unwrap(),
+    ] {
+        let FilePreviewContent::Image { mime_type, base64 } = content else {
+            panic!("missing thumbnail")
+        };
+        assert_eq!(mime_type, "image/png");
+        let bytes = STANDARD.decode(base64).unwrap();
+        assert!(bytes.len() <= IMAGE_LIMIT);
+        assert_eq!(image::load_from_memory(&bytes).unwrap().width(), 2048);
+    }
+    assert_eq!(fs::read(&image).unwrap(), original);
+    let private = Private::new(vec![], vec![]);
+    assert!(matches!(
+        read_shared(None, raw, &private).unwrap().content,
+        FilePreviewContent::Unsupported { .. }
+    ));
+}
+
+#[test]
+fn inline_preview_accepts_local_images_outside_the_workspace_but_not_links() {
     // macOS spells the system temp directory through /var, a symlink.
     // Only the explicit link inside this fixture should fail O_NOFOLLOW.
     let root = tempfile::tempdir_in(files::normalize(&std::env::temp_dir())).unwrap();
@@ -10,11 +49,25 @@ fn inline_preview_requires_a_workspace_raster_file() {
         read_inline_image(root.path(), "diagram.png").unwrap(),
         FilePreviewContent::Image { .. }
     ));
-    assert!(read_inline_image(root.path(), "../diagram.png").is_err());
+    assert!(read_inline_image(root.path(), "https://example.org/photo.jpg").is_err());
+    assert!(read_inline_image(root.path(), "//host/share/photo.jpg").is_err());
     assert!(read_inline_image(root.path(), "document.svg").is_err());
 
     let nested = root.path().join("nested");
     fs::create_dir(&nested).unwrap();
+    let photo = root.path().join("AGY result.jpg");
+    fs::write(&photo, b"\xff\xd8\xff\xe0data").unwrap();
+    for path in ["../AGY result.jpg", photo.to_str().unwrap()] {
+        assert!(matches!(
+            read_inline_image(&nested, path).unwrap(),
+            FilePreviewContent::Image { .. }
+        ));
+    }
+    fs::write(&photo, b"not an image").unwrap();
+    assert!(matches!(
+        read_inline_image(&nested, "../AGY result.jpg").unwrap(),
+        FilePreviewContent::Unsupported { .. }
+    ));
     fs::copy(root.path().join("diagram.png"), nested.join("diagram.png")).unwrap();
     let link = root.path().join("linked");
     #[cfg(unix)]

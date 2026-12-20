@@ -52,6 +52,14 @@ fn validate_delivery(
             if thread.id.is_empty() {
                 return Err(invalid);
             }
+            if let Some(parent) = params["parentId"].as_str()
+                && !thread
+                    .parent
+                    .as_ref()
+                    .is_some_and(|p| p.delegated && p.thread_id == parent)
+            {
+                return Err(invalid);
+            }
             Ok(accepted(thread, false))
         }
         _ if value.is_object() => Ok(Delivery {
@@ -114,7 +122,7 @@ impl Conversation {
         let follow = !delivery.awaiting
             && params["recoverOnly"] != true
             && self.generation == generation
-            && self.selected == thread;
+            && self.draft_owner() == thread;
         if let Some(summary) = delivery.destination {
             self.open_destination(
                 method,
@@ -176,12 +184,16 @@ impl Conversation {
         awaiting: bool,
     ) {
         self.product.continuity.routes.remove(thread);
+        self.product.composer.drafts.child_models.remove(thread);
         let target = summary.id.clone();
         if method == "threads.start" {
-            self.product.worktrees.draft.started(params["cwd"].as_str());
+            let parent = params["parentId"].as_str();
+            if parent.is_none() {
+                self.product.worktrees.draft.started(params["cwd"].as_str());
+            }
             self.upsert(vec![summary]);
             if self.generation == generation {
-                self.open(target);
+                self.open(parent.map(str::to_owned).unwrap_or(target));
             }
             return;
         }

@@ -35,6 +35,30 @@ impl Conversation {
     }
 
     fn new_title(&self, ui: &mut Ui<'_>, inset: f32) {
+        if let Some(parent) = self.product.new_parent() {
+            let title = self
+                .product
+                .catalogue
+                .ids
+                .get(parent)
+                .and_then(|i| self.catalog.get(*i))
+                .map_or(parent, |t| t.title.as_str());
+            ui.column()
+                .w_fill()
+                .px(inset)
+                .gap(6)
+                .items_center()
+                .children(|ui| {
+                    ui.text(assets::t("thread.newChild"))
+                        .text_size(24.)
+                        .font_semibold();
+                    ui.text(title).truncate();
+                    ui.text(assets::t("thread.childHint"))
+                        .text_size(12.)
+                        .muted();
+                });
+            return;
+        }
         let project = self
             .product
             .catalogue
@@ -156,7 +180,7 @@ impl Conversation {
                         .disabled(!self.new_agent_can_send())
                         .clicked()
                     {
-                        self.product.new_options.use_default();
+                        self.use_default_model();
                         if option_error.as_ref() == Some(&self.status)
                             || self.status
                                 == assets::text(&self.product.prefs, "composer.modelUnavailable")
@@ -258,14 +282,15 @@ impl Conversation {
     }
 
     pub(crate) fn composer_enabled(&self) -> bool {
-        let sending = self.product.pending_sends.contains(&self.selected)
-            || self.product.recovery.contains_key(&self.selected)
-            || self.product.continuity.routes.get(&self.selected)
+        let owner = self.draft_owner();
+        let sending = self.product.pending_sends.contains(owner)
+            || self.product.recovery.contains_key(owner)
+            || self.product.continuity.routes.get(owner)
                 .and_then(|route| route.preview.as_ref())
                 .is_some_and(|(_, preview)| preview.tokens > preview.available)
             || self.product.pending.values().any(|pending| {
                 matches!(pending, Pending::Attachment { thread, .. } | Pending::RoutePreview(thread, ..)
-                    if thread == &self.selected)
+                    if thread == owner)
             });
         let target_can_send = if self.selected.is_empty() {
             !self.product.new_options.loading() && self.new_agent_can_send()
@@ -278,7 +303,7 @@ impl Conversation {
         self.product.connected
             && !self.opening
             && !(self.selected.is_empty() && self.product.worktrees.draft.creating)
-            && !self.drafts_send_blocked(&self.selected)
+            && !self.drafts_send_blocked(owner)
             && !sending
             && target_can_send
             && (!self.selected.is_empty() || self.product.new_thread_open)

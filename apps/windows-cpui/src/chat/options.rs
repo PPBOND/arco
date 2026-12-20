@@ -148,7 +148,17 @@ impl Conversation {
         self.cancel_voice();
         self.product.agent = next;
         self.product.composer.request_focus = true;
-        self.pref("lastAgent", json!(self.product.agent));
+        if self.product.new_parent().is_none() {
+            self.pref("lastAgent", json!(self.product.agent));
+        } else {
+            let key = self.product.new_draft_key.clone();
+            self.product
+                .composer
+                .drafts
+                .child_models
+                .insert(key.clone(), (self.product.agent.clone(), None));
+            self.mark_draft(&key);
+        }
         self.load_options(false);
     }
     pub(super) fn option_controls(&mut self, ui: &mut Ui<'_>, budget: f32) {

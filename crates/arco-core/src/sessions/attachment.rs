@@ -10,6 +10,13 @@ enum Attachment {
     Existing(Arc<dyn Session>),
     Resume(Box<ThreadSummary>),
 }
+#[derive(Clone, Copy)]
+pub(super) enum RestoreMode<'a> {
+    All,
+    Replace(&'a str),
+    AllowMissingModel(&'a str),
+}
+
 struct Restoration<'a> {
     core: &'a Arc<Core>,
     registry: &'a Arc<Registry>,
@@ -21,7 +28,7 @@ impl Restoration<'_> {
     async fn apply(
         &self,
         mut choices: Vec<(String, String)>,
-        replacing: Option<&str>,
+        mode: RestoreMode<'_>,
     ) -> Result<Option<Vec<ConfigOption>>> {
         choices.sort_by_key(|(id, _)| match id.as_str() {
             "model" => 0,
@@ -32,10 +39,19 @@ impl Restoration<'_> {
         for (id, value) in choices {
             // A deliberate replacement must still be possible when the old
             // model has disappeared. Never relax restoration of other options.
-            if self.strict && replacing == Some(id.as_str()) {
+            if self.strict && matches!(mode, RestoreMode::Replace(key) if key == id) {
                 continue;
             }
             let options = self.session.current_options();
+            if matches!(mode, RestoreMode::AllowMissingModel(key) if key == id)
+                && options.as_ref().is_some_and(|values| {
+                    values
+                        .iter()
+                        .any(|o| o.id == id && o.current_value == value)
+                })
+            {
+                continue;
+            }
             let critical = self.strict
                 && (matches!(
                     id.as_str(),
@@ -50,7 +66,7 @@ impl Restoration<'_> {
                     option.id == id && option.choices.iter().any(|choice| choice.value == value)
                 })
             }) {
-                if critical {
+                if critical && !matches!(mode, RestoreMode::AllowMissingModel(key) if key == id) {
                     self.session.detach().await;
                     return Err(bad_request(
                         "Saved model or access is unavailable. Select the destination again.",
@@ -118,13 +134,28 @@ impl Thread {
         self: &Arc<Self>,
         change: Option<(&str, &str)>,
     ) -> Result<Arc<dyn Session>> {
-        self.attach_for(change, None, true).await
+        self.attach_for(change, RestoreMode::All, true).await
+    }
+
+    /// Directory defaults can populate a dormant picker, but only the native
+    /// thread can confirm which settings a failed change must restore.
+    pub(crate) async fn confirmed_route_options(
+        self: &Arc<Self>,
+        model_id: &str,
+    ) -> Result<Vec<ConfigOption>> {
+        let _operation = self.operations.lock().await;
+        let session = self
+            .attach_for(None, RestoreMode::AllowMissingModel(model_id), false)
+            .await?;
+        session
+            .current_options()
+            .ok_or_else(|| bad_request(arco_agent_api::TARGET_ACCESS_CHANGED))
     }
 
     pub(super) async fn attach_for(
         self: &Arc<Self>,
         change: Option<(&str, &str)>,
-        replacing: Option<&str>,
+        mode: RestoreMode<'_>,
         persist: bool,
     ) -> Result<Arc<dyn Session>> {
         let summary = match self.attachment_target(change)? {
@@ -173,7 +204,7 @@ impl Thread {
             session: session.as_ref(),
             strict: core.managed_thread(&summary.id) && change.is_none(),
         };
-        let restored = restoration.apply(choices, replacing).await?;
+        let restored = restoration.apply(choices, mode).await?;
         if let Some(options) = restored {
             let _ = sink.send(SessionEvent::Options(options));
         }

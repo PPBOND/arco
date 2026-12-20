@@ -188,6 +188,10 @@ impl Conversation {
         let Some((side, start, end)) = self.workspace.selection.clone() else {
             return;
         };
+        if self.workspace.turn.is_some() {
+            self.stage_turn_note(side, start, end);
+            return;
+        }
         let review = match &self.workspace.detail {
             Detail::WorktreeReview | Detail::CommitDiff(_) => &self.workspace.review,
             Detail::File { .. } => &self.workspace.file["review"],

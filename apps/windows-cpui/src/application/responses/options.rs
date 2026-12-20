@@ -108,7 +108,7 @@ impl Conversation {
             .iter()
             .any(|option| option.id == change.option.id && option.current_value == change.value);
         if current && self.product.revisions.get("options") == Some(&change.revision) {
-            self.product.replace_options(result.options);
+            self.replace_session_options(result.options);
         } else if current && !applied {
             self.restore_option(&change);
         }
@@ -176,7 +176,7 @@ impl Conversation {
             }
         }
         if !unconfirmed {
-            self.product.replace_options(result.options);
+            self.replace_session_options(result.options);
         }
         self.product.commands = result.commands;
         self.invalidate_completions();
@@ -210,6 +210,16 @@ impl Conversation {
                         })
                         .cloned()
                 {
+                    if self.product.new_parent().is_some() {
+                        let key = self.product.new_draft_key.clone();
+                        self.product.new_options.child_model = Some(option.current_value.clone());
+                        self.product.composer.drafts.child_models.insert(
+                            key.clone(),
+                            (self.product.agent.clone(), Some(option.current_value)),
+                        );
+                        self.mark_draft(&key);
+                        return;
+                    }
                     let memory = crate::options::remember(
                         &self.product.prefs,
                         &self.product.agent,

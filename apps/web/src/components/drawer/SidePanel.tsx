@@ -7,14 +7,11 @@ import { ThreadCwdContext } from "../chat/threadContext";
 import { Button } from "../ui/button";
 import { Tip } from "../ui/overlay";
 import { Spinner } from "../ui/primitives";
-import { useHeaderChromeClass, useWindowDragProps } from "../WindowChrome";
 
 const NONE: SideQuestion[] = [];
 
 export function SidePanel({ threadId }: { threadId: string }) {
   const t = useT();
-  const drag = useWindowDragProps();
-  const chromeClass = useHeaderChromeClass("drawer");
   const entries = useStore((s) => s.sideQuestions[threadId] ?? NONE);
   const cwd = useStore((s) => (s.threads[threadId] ?? s.open[threadId]?.summary)?.cwd ?? null);
   const supported = useStore((s) => {
@@ -44,7 +41,7 @@ export function SidePanel({ threadId }: { threadId: string }) {
 
   return (
     <>
-      <div {...drag} className={`flex h-(--workspace-topbar-height) shrink-0 items-center gap-2 border-b ps-4 pe-2 ${chromeClass}`}>
+      <div className={`flex h-(--workspace-topbar-height) shrink-0 items-center gap-2 border-b ps-4 pe-2`}>
         <span className="min-w-0 flex-1 truncate text-sm font-medium">{t("side.title")}</span>
         {entries.length > 0 ? (
           <Tip label={t("side.clear")}>

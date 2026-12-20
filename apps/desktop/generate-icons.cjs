@@ -4,7 +4,7 @@ const { readFile, writeFile } = require("node:fs/promises");
 const { join } = require("node:path");
 const sharp = require("sharp");
 
-const icons = join(__dirname, "src-tauri/icons");
+const icons = join(__dirname, "icons");
 const master = join(__dirname, "icon.png");
 const backdrop = "#080c24";
 const sizes = new Map();

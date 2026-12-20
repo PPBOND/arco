@@ -1,11 +1,36 @@
 use super::*;
 
 impl Tool {
-    pub(crate) fn cache_bytes(&self, limit: usize) -> Option<usize> {
-        if self.view.is_some() {
-            return None;
-        }
+    pub(crate) fn compact_for_cache(&mut self, limit: usize) -> Option<usize> {
         let mut budget = crate::hot_sessions::Budget::new(limit);
+        // Text and terminal views can be rebuilt. Image preparation moves
+        // the payload out of the tool call, so its view owns the only copy.
+        if let Some(mut view) = self.view.take() {
+            view.content
+                .retain(|_, part| matches!(part, View::Image(_)));
+            if !view.content.is_empty() {
+                view.raw = None;
+                view.raw_pending = None;
+                view.budget = Default::default();
+                self.view = Some(view);
+                let content = &self.view.as_ref().unwrap().content;
+                budget.add(
+                    content
+                        .capacity()
+                        .checked_mul(std::mem::size_of::<(usize, View)>())?,
+                )?;
+                for part in content.values() {
+                    if let View::Image(pic) = part {
+                        let pic = pic.try_borrow().ok()?;
+                        if pic.pending_decode() {
+                            return None;
+                        }
+                        budget.add(std::mem::size_of::<Picture>())?;
+                        budget.add(pic.memory_usage())?;
+                    }
+                }
+            }
+        }
         budget.add(std::mem::size_of::<Self>())?;
         crate::timeline::cache::tool_call(&mut budget, &self.call)?;
         if let Some(summary) = self.summary.get() {
@@ -49,19 +74,6 @@ impl Tool {
     pub(crate) fn changes(&self) -> &crate::tool_diff::Summary {
         self.summary
             .get_or_init(|| crate::tool_diff::summarize(&self.call.content))
-    }
-
-    pub(crate) fn show_diff(
-        &mut self,
-        ui: &mut Ui<'_>,
-        index: usize,
-        group: impl std::hash::Hash,
-        options: Options<'_>,
-    ) -> Option<String> {
-        self.prepare();
-        let mut result = ShowResult::default();
-        self.paint_part(ui, index, &group, options, &mut result);
-        result.open_file
     }
 
     pub fn caption(&self) -> &str {

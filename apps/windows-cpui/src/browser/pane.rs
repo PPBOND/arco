@@ -61,7 +61,7 @@ impl Conversation {
     pub(super) fn reveal_browser(&mut self) -> &mut Browser {
         let zh = assets::language(&self.product.prefs).starts_with("zh");
         self.panel_picker = false;
-        self.pause_side_for_browser();
+        self.pause_side_for_preview();
         if self.child.visible() {
             self.close_child();
         }

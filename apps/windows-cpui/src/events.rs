@@ -55,7 +55,7 @@ impl Conversation {
             }
             ThreadEvent::Options { options } => {
                 *self.product.revisions.entry("options").or_default() += 1;
-                self.product.replace_options(options);
+                self.replace_session_options(options);
             }
             ThreadEvent::Commands { commands } => {
                 self.product.commands = commands;
@@ -92,6 +92,7 @@ impl Conversation {
                 self.replace_projects(projects);
             }
             ServerEvent::AppNavigate { thread_id } => self.open(thread_id),
+            ServerEvent::WorkflowUpdated { run } => self.workflow_updated(run),
             ServerEvent::UpdateProgress {
                 stage,
                 downloaded_bytes,
@@ -119,7 +120,10 @@ impl Conversation {
                 self.supersede_fetch("remote");
                 self.product.host.remote = serde_json::to_value(status).unwrap_or_default()
             }
-            ServerEvent::AppResync {} => self.resync_application(),
+            ServerEvent::AppResync {} => {
+                self.reload_workflows();
+                self.resync_application()
+            }
             _ => {}
         }
     }
@@ -359,6 +363,7 @@ impl Conversation {
             self.reopen();
         }
         self.reload_child();
+        self.workflows_connected();
     }
 
     fn backend_error(&mut self, message: String) {

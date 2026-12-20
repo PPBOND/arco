@@ -26,6 +26,7 @@ impl App for Gallery {
             ui.open_dialog(key);
         }
         // An opened computer renders in place of the local view, as in the window.
+        #[cfg(windows)]
         if self.app.show_computer(ui) {
             return;
         }
@@ -238,6 +239,7 @@ fn relay_device_list_displays_platforms_and_keeps_actions_bound_to_the_right_dev
     assert!(detail.contains("iPhone") && detail.contains("F8xd6B"));
 }
 
+#[cfg(windows)]
 #[test]
 fn relay_offscreen_local_host_and_controller() {
     use arco_mobile::{Entry, View};
@@ -339,6 +341,7 @@ const STUDIO: &str = "4b7d2e6a-61a4-4c8e-9f1d-2a5c7e0b3d91";
 const LAPTOP: &str = "9e3f1c52-08b7-4d6a-b2e4-71c9a0f5d863";
 
 /// A paired computer's view over the conversation fixture, with the tool rows of a real turn.
+#[cfg(windows)]
 fn computer_view(card: &str, name: &str, home: &std::path::Path, title: &str) -> Box<Conversation> {
     use arco_proto::{Item, ItemKind, ToolCall, ToolKind, ToolStatus};
     let mut view = crate::render_tests::conversation_fixture();
@@ -387,6 +390,7 @@ fn computer_view(card: &str, name: &str, home: &std::path::Path, title: &str) ->
 }
 
 /// Frames until the shown computer has read its drafts, as it does once after opening.
+#[cfg(windows)]
 fn settle(gallery: &mut Gallery) {
     let mut target = Offscreen::new(1024., 760., 1.).unwrap();
     let mut context = Context::new(Theme::light());
@@ -406,6 +410,7 @@ fn settle(gallery: &mut Gallery) {
     }
 }
 
+#[cfg(windows)]
 #[test]
 fn computers_replace_the_whole_window_and_keep_their_own_state() {
     use arco_mobile::{Entry, View};
@@ -495,6 +500,7 @@ fn computers_replace_the_whole_window_and_keep_their_own_state() {
     assert_eq!(view.computer_name(), Some("Studio"));
 }
 
+#[cfg(windows)]
 #[test]
 fn computer_views_share_this_pcs_look_and_keep_it_off_the_computer() {
     let home = tempfile::tempdir().unwrap();
@@ -929,6 +935,7 @@ fn settings_frame_cost() {
     }
 }
 
+#[cfg(windows)]
 #[test]
 fn opened_computers_reconnect_in_the_background_once_the_local_view_settles() {
     use arco_mobile::{Entry, View};

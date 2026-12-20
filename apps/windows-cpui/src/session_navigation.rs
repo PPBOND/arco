@@ -28,6 +28,7 @@ impl Conversation {
             return;
         }
         if !refresh {
+            self.product.workflows.page = None;
             self.restoring_thread = false;
         }
         if !refresh && id == self.selected && (self.snapshot_ready || self.opening) {
@@ -96,6 +97,8 @@ impl Conversation {
                 self.product.thread.as_ref(),
             ));
         self.open_error = None;
+        self.history.show_loading_at = (self.opening && self.timeline.oldest.is_none())
+            .then(|| Instant::now() + std::time::Duration::from_millis(120));
         if self.opening {
             self.snapshot_ready = false;
             self.seq = 0;
@@ -138,6 +141,7 @@ impl Conversation {
         self.arrivals.clear();
         self.product.tools.raw.clear();
         self.product.new_thread_open = false;
+        self.product.leave_child_draft();
         self.selected = id;
         self.product.continuity.past = Default::default();
         source

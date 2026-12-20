@@ -117,7 +117,7 @@ pub(super) async fn authenticated(
                 session.outgoing.push_back(frame);
             },
             event = events.recv() => {
-                if !session.event(event) {
+                if !session.event(event).await {
                     break;
                 }
             },
@@ -448,7 +448,7 @@ impl<'a> SocketSession<'a> {
         }
     }
 
-    fn event(
+    async fn event(
         &mut self,
         event: std::result::Result<Arc<ServerEvent>, broadcast::error::RecvError>,
     ) -> bool {
@@ -456,6 +456,23 @@ impl<'a> SocketSession<'a> {
             return false;
         }
         let frame = match event {
+            Ok(event)
+                if self.client.remote()
+                    && matches!(&*event, ServerEvent::WorkflowUpdated { .. }) =>
+            {
+                let core = self.state.core.clone();
+                let checked = tokio::task::spawn_blocking(move || {
+                    rpc::paired_event(&core, &event).then_some(event)
+                })
+                .await;
+                let Ok(Some(event)) = checked else {
+                    return true;
+                };
+                if !self.client.valid(self.state) || !self.connection.accepts(&event) {
+                    return true;
+                }
+                DesktopFrame::Event(event)
+            }
             Ok(event) if self.client.remote() && !rpc::paired_event(&self.state.core, &event) => {
                 return true;
             }

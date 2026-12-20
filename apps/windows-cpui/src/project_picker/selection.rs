@@ -53,22 +53,30 @@ impl Conversation {
 
     /// The tray's left side: a new conversation picks its project and worktree, an open one
     /// shows where it runs.
-    pub(crate) fn place_controls(&mut self, ui: &mut Ui<'_>, new: bool) {
+    pub(crate) fn place_controls(&mut self, ui: &mut Ui<'_>, new: bool, max_width: f32) {
         let creating = new && self.product.worktrees.draft.creating;
         ui.row()
             .w_fill()
+            .max_w(max_width)
             .gap(4)
             .flex_wrap()
             .items_center()
             .disabled(creating)
             .children(|ui| {
-                if new {
+                if new && self.product.new_parent().is_some() {
+                    self.agent_picker(ui);
+                    ui.text(&self.product.cwd)
+                        .muted()
+                        .text_size(12.)
+                        .truncate()
+                        .w_fill();
+                } else if new {
                     let available = ui.available_width();
                     let used = self.project_picker(ui, available);
                     self.worktree_controls(ui, (available - used - 4.).max(0.), available);
                     self.agent_picker(ui);
                 } else {
-                    self.thread_place(ui);
+                    self.thread_place(ui, max_width);
                 }
             });
     }
@@ -76,7 +84,7 @@ impl Conversation {
     /// The open conversation's project and branch, drawn as a new conversation's triggers. The
     /// project's menu shows its files or hands the folder to outside tools; the branch's shows
     /// its history and changes. Neither moves the conversation: its agent runs in that folder.
-    pub(super) fn thread_place(&mut self, ui: &mut Ui<'_>) {
+    fn thread_place(&mut self, ui: &mut Ui<'_>, max_width: f32) {
         let Some(cwd) = self.product.thread.as_ref().and_then(|t| t.cwd.clone()) else {
             return;
         };
@@ -98,11 +106,16 @@ impl Conversation {
         let look = look(ui);
         let size = ui.theme().text_size(13.);
         let medium = Font::ui(size).weight(FontWeight::MEDIUM);
+        let label_room = (ui.available_width().min(max_width) - PLACE_CHROME).max(0.);
         let fonts = ui.font_system();
-        let name_width = (fonts.measure(medium, &name).ceil() + 1.).min(PROJECT_NAME_MAX);
-        let branch_width = branch
-            .as_deref()
-            .map(|branch| (fonts.measure(Font::ui(size), branch).ceil() + 1.).min(BRANCH_NAME_MAX));
+        let name_width = (fonts.measure(medium, &name).ceil() + 1.)
+            .min(PROJECT_NAME_MAX)
+            .min(label_room);
+        let branch_width = branch.as_deref().map(|branch| {
+            (fonts.measure(Font::ui(size), branch).ceil() + 1.)
+                .min(BRANCH_NAME_MAX)
+                .min(label_room)
+        });
         let mut action = None;
         Self::project_actions(ui, &look, &name, name_width, medium, &mut action);
         if let (Some(branch), Some(width)) = (&branch, branch_width) {

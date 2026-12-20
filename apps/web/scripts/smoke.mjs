@@ -556,62 +556,7 @@ try {
   await waitFor(() => evaluate(`document.documentElement.scrollWidth <= window.innerWidth`), "mobile viewport without horizontal overflow");
   await send("Emulation.setTouchEmulationEnabled", { enabled: false });
   await send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
-  const notePath = join(profile, "attachment notes.txt");
-  writeFileSync(notePath, "Path attachment fixture");
-  await send("Page.addScriptToEvaluateOnNewDocument", { source: `(() => {
-    const callbacks = new Map();
-    const subscriptions = new Map();
-    let nextId = 0;
-    window.__ARCO_DESKTOP__ = { platform: "windows", chrome: "custom" };
-    window.__TAURI_INTERNALS__ = {
-      transformCallback(callback) {
-        callbacks.set(++nextId, callback);
-        return nextId;
-      },
-      async invoke(method, args) {
-        if (method === "plugin:event|listen") {
-          subscriptions.set(args.handler, args.event);
-          return args.handler;
-        }
-        if (method === "plugin:event|unlisten") subscriptions.delete(args.eventId);
-        if (method === "plugin:dialog|open") {
-          return new Promise((resolve) => {
-            window.finishFilePicker = () => resolve(${JSON.stringify([notePath])});
-          });
-        }
-      }
-    };
-    const dropHandlers = () => [...subscriptions]
-      .filter(([, event]) => event === "tauri://drag-drop")
-      .map(([id]) => callbacks.get(id));
-    window.desktopDropReady = () => dropHandlers().length > 0;
-    window.dropDesktopFiles = (paths) => {
-      for (const handleDrop of dropHandlers()) handleDrop({ payload: { paths } });
-    };
-  })()` });
-  await send("Page.navigate", { url: new URL("/t/fake%3Alive?lang=en", endpoint).href });
-  await textOnScreen("Keep an active thread visible through filters");
-  await waitFor(() => evaluate("window.desktopDropReady?.()"), "desktop file drop subscription");
-  await evaluate(`dropDesktopFiles(${JSON.stringify([imagePath])})`);
-  const composerImage = `document.querySelector('img[alt=""][src^="data:image/png"]')?.naturalWidth === 1`;
-  await waitFor(() => evaluate(composerImage), "native bridge image preview");
-  await click('button[aria-label="Add"]');
-  await click('[role="menuitem"]', "Attach");
-  await waitFor(() => evaluate(`typeof finishFilePicker === "function"`), "native file picker");
-  await click('button[aria-label="New thread"]');
-  await waitFor(() => evaluate(`location.pathname.startsWith("/new")`), "new thread view");
-  await evaluate(`finishFilePicker()`);
-  assert.equal(await evaluate(`document.querySelector("textarea")?.value ?? ""`), "", "The file picker must not edit the new draft");
-  await evaluate(`history.back()`);
-  await waitFor(() => evaluate(composerImage), "original attachment after navigating back");
-  await waitFor(() => evaluate(`document.querySelector("textarea")?.value.includes(${JSON.stringify(`@${notePath}`)})`), "native file mention in the original draft");
-  await click("textarea");
-  await press("End", 35);
-  await send("Input.insertText", { text: "Desktop attachment regression" });
-  await press("Enter", 13);
-  await textOnScreen("Desktop attachment regression");
-  await waitFor(() => evaluate(`[...document.querySelectorAll(".truncate")].some((node) => node.textContent === ${JSON.stringify(notePath)})`), "sent path attachment");
-  await click('button[aria-label="Stop"]');
+  await waitFor(() => evaluate(`!document.querySelector('button[aria-label="Stop"]')`), "idle composer after touch test");
   await sendPrompt("Request approval before stop");
   await visiblePoint("[data-docked-request] button", "Allow once");
   await click('button[aria-label="Stop"]');

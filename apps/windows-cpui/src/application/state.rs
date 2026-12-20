@@ -2,6 +2,8 @@ use super::*;
 
 #[derive(Default)]
 pub(crate) struct Composer {
+    /// Keep a rejected send readable after its toast disappears, only in the originating view.
+    pub send_failure: Option<(u64, String, String)>,
     pub stopping: Option<StopRequest>,
     pub request_focus: bool,
     pub focused: bool,
@@ -133,6 +135,7 @@ pub(crate) struct ToolViews {
 
 #[derive(Default)]
 pub(crate) struct Catalogue {
+    pub latest_child: HashMap<String, String>,
     pub projects: Vec<Project>,
     pub(crate) project_index: std::sync::OnceLock<HashMap<String, usize>>,
     pub ids: HashMap<String, usize>,

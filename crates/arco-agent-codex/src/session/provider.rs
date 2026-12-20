@@ -265,23 +265,32 @@ impl Live {
         revision: u64,
         refreshed: Option<Catalog>,
     ) -> Result<Vec<ConfigOption>> {
-        selected.insert(option_id.into(), value.into());
         let mut state = self.state.lock().unwrap();
         check_open(&state)?;
         if state.settings_revision != revision {
-            if let Some(catalog) = refreshed
-                && state
-                    .selected
-                    .get("model")
-                    .is_some_and(|model| model == value)
-            {
-                state.catalog = catalog;
-                let options = state.catalog.options(&state.selected);
-                self.emit(SessionEvent::Options(options.clone()));
-                return Ok(options);
+            // A notification about access can arrive before the model update's empty ACK.
+            // Only an authoritative model notification supersedes the requested model.
+            if option_id != "model" {
+                return Ok(state.catalog.options(&state.selected));
             }
-            return Ok(state.catalog.options(&state.selected));
+            if state.model_revision > revision {
+                if state.selected.get("model").map(String::as_str) != Some(value) {
+                    return Err(AgentError::new(
+                        ErrorCode::Busy,
+                        "Codex reported a different live model",
+                    ));
+                }
+                if let Some(catalog) = refreshed {
+                    state.catalog = catalog;
+                    self.emit(SessionEvent::Options(
+                        state.catalog.options(&state.selected),
+                    ));
+                }
+                return Ok(state.catalog.options(&state.selected));
+            }
+            selected.clone_from(&state.selected);
         }
+        selected.insert(option_id.into(), value.into());
         if let Some(catalog) = refreshed {
             state.catalog = catalog;
         }

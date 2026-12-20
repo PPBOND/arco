@@ -20,6 +20,7 @@ pub enum PreviewStep {
 
 pub enum Pending {
     Workspace(WorkspaceRequest),
+    Workflow(crate::workflows::Request),
     Settings(SettingsRequest),
     Suggestions(SuggestionsRequest),
     Catalogue(CatalogueRequest),
@@ -238,12 +239,15 @@ pub struct Product {
     pub cwd: String,
     pub new_options: crate::options::Draft,
     pub new_thread_open: bool,
+    pub(crate) new_draft_key: String,
+    ordinary_agent: Option<String>,
     pub option_edits: HashMap<(String, String), u64>,
     pub(crate) usage_view: crate::completions::UsageView,
     pub completions: crate::completions::State,
     pub side_questions: crate::side_questions::State,
     pub search: crate::search::Search,
     pub settings_page: Option<String>,
+    pub(crate) workflows: crate::workflows::State,
     pub(crate) mcp: Option<Box<crate::settings::mcp::Center>>,
     pub pending: HashMap<u64, Pending>,
     pub next: u64,
@@ -290,12 +294,15 @@ impl Default for Product {
             new_options: Default::default(),
             preload: Default::default(),
             new_thread_open: false,
+            new_draft_key: String::new(),
+            ordinary_agent: None,
             option_edits: HashMap::new(),
             usage_view: Default::default(),
             completions: Default::default(),
             side_questions: Default::default(),
             search: Default::default(),
             settings_page: None,
+            workflows: Default::default(),
             mcp: None,
             pending: HashMap::new(),
             next: 0,
@@ -309,6 +316,17 @@ impl Default for Product {
     }
 }
 impl Product {
+    pub(crate) fn leave_child_draft(&mut self) {
+        if let Some(agent) = self.ordinary_agent.take() {
+            self.agent = agent;
+        }
+        self.new_draft_key.clear();
+    }
+
+    pub(crate) fn new_parent(&self) -> Option<&str> {
+        self.new_draft_key.strip_prefix(":child:")
+    }
+
     pub(crate) fn disabled_agents(&self) -> HashSet<&str> {
         self.settings["agents"]
             .as_object()

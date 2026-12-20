@@ -148,6 +148,7 @@ impl Conversation {
                         self.reload_child();
                         return;
                     }
+                    self.child.queued = open.queue.len();
                     self.upsert(vec![open.thread]);
                     self.child.preparing = true;
                     self.child.seq = open.seq;
@@ -353,7 +354,7 @@ impl Conversation {
         true
     }
 
-    pub(crate) fn take_child_history_events(&mut self) -> Vec<(u64, ThreadEvent)> {
+    pub(crate) fn take_child_history_events(&mut self) -> Vec<(u64, ThreadEvent, usize)> {
         self.child.pending_bytes = 0;
         std::mem::take(&mut self.child.pending)
     }

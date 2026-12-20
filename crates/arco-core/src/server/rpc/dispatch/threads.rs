@@ -202,7 +202,10 @@ impl RpcCall<'_> {
         } else {
             core.start(params).await?
         };
-        connection.subscribe(summary.id.clone(), thread, 0);
+        // Delegated starts return to the parent. The catalogue carries progress until opened.
+        if !summary.parent.as_ref().is_some_and(|p| p.delegated) {
+            connection.subscribe(summary.id.clone(), thread, 0);
+        }
         output(ThreadResult { thread: summary }).map_err(|_| delivery_unknown())
     }
 

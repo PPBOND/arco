@@ -182,6 +182,7 @@ pub enum Accepted {
 
 #[derive(Default)]
 pub struct Draft {
+    pub(crate) child_model: Option<String>,
     target: Option<(String, String, Option<String>, bool)>,
     defaults: BTreeMap<String, String>,
     pub selected: BTreeMap<String, String>,
@@ -380,8 +381,10 @@ impl Draft {
                 .iter()
                 .find(|option| option.category == ConfigCategory::Model);
             let memory = &prefs["agentOptions"][agent];
-            let requested = memory["model"]
-                .as_str()
+            let requested = self
+                .child_model
+                .as_deref()
+                .or_else(|| memory["model"].as_str())
                 .or_else(|| {
                     memory["options"][model.map(|option| option.id.as_str()).unwrap_or("model")]
                         .as_str()
@@ -411,6 +414,14 @@ impl Draft {
             .map(|option| (option.id.clone(), option.current_value.clone()))
             .collect();
         self.selected.extend(saved(prefs, agent, cwd, options));
+        if let Some(value) = &self.child_model
+            && let Some(model) = options.iter().find(|o| o.category == ConfigCategory::Model)
+        {
+            self.selected.remove(&model.id);
+            if model.choices.iter().any(|c| c.value == *value && !c.danger) {
+                self.selected.insert(model.id.clone(), value.clone());
+            }
+        }
         if options.iter().any(|option| {
             option.category == ConfigCategory::Model
                 && self

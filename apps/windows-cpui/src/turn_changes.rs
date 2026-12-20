@@ -1,5 +1,5 @@
 //! File changes recorded by completed tools, independent of the current worktree.
-use crate::{Conversation, assets, timeline_view::View, tool_log};
+use crate::{Conversation, assets, timeline_view::View};
 use arco_proto::{ToolContent, ToolStatus};
 use cpui::Ui;
 use std::collections::BTreeMap;
@@ -8,30 +8,39 @@ mod git;
 pub(crate) use dialog::Dialog;
 
 #[derive(Default)]
-struct File {
-    parts: Vec<(usize, usize)>,
-    added: u64,
-    deleted: u64,
+pub(crate) struct File {
+    pub(crate) parts: Vec<(usize, usize)>,
+    pub(crate) added: u64,
+    pub(crate) deleted: u64,
 }
 
-type Files = BTreeMap<String, File>;
+pub(crate) type Files = BTreeMap<String, File>;
 
-fn files(view: &View<'_>, start: u64, end: u64) -> Files {
-    let tools = &view.tools;
+pub(crate) fn files(
+    projection: &crate::work_projection::Projection,
+    rows: &imbl::Vector<(u64, String)>,
+    tools: &std::collections::HashMap<String, crate::tool_log::Tool>,
+    cwd: &str,
+    end: u64,
+) -> Files {
     let mut files = Files::new();
-    let first = tools
-        .rows
+    let Some(start) = projection.change_start(end) else {
+        return files;
+    };
+    let first = rows
         .binary_search_by(|(n, _)| n.cmp(&start))
         .unwrap_or_else(|i| i);
-    for i in first..tools.rows.len() {
-        let (n, id) = &tools.rows[i];
+    // imbl's iterator skips linearly. Seek directly to the first tool
+    // instead of visiting every preceding turn on each paint.
+    for i in first..rows.len() {
+        let (n, id) = &rows[i];
         if *n >= end {
             break;
         }
-        let Some(tool) = tools.tools.get(id) else {
+        let Some(tool) = tools.get(id) else {
             continue;
         };
-        if tool.call.status != ToolStatus::Completed || !view.projection.belongs_to_turn(*n, end) {
+        if tool.call.status != ToolStatus::Completed || !projection.belongs_to_turn(*n, end) {
             continue;
         }
         for &(part, added, deleted) in &tool.changes().parts {
@@ -42,7 +51,7 @@ fn files(view: &View<'_>, start: u64, end: u64) -> Files {
                 continue;
             }
             let file = files
-                .entry(crate::tool_panel::relative_path(path, view.cwd))
+                .entry(crate::tool_panel::relative_path(path, cwd))
                 .or_default();
             file.parts.push((i, part));
             file.added += added;
@@ -52,7 +61,7 @@ fn files(view: &View<'_>, start: u64, end: u64) -> Files {
     files
 }
 
-fn counts(ui: &mut Ui<'_>, added: u64, deleted: u64) {
+pub(crate) fn counts(ui: &mut Ui<'_>, added: u64, deleted: u64) {
     ui.text(format!("+{added}"))
         .text_size(12.)
         .tabular_nums(true)
@@ -67,8 +76,6 @@ fn counts(ui: &mut Ui<'_>, added: u64, deleted: u64) {
 struct Display {
     folded: bool,
     all: bool,
-    review: bool,
-    file: Option<String>,
 }
 
 pub(crate) fn card(
@@ -77,11 +84,15 @@ pub(crate) fn card(
     end: u64,
     dialog: &mut Option<Dialog>,
     local: bool,
+    review: &mut Option<crate::workspace::turn::Review>,
 ) {
-    let Some(start) = view.projection.change_start(end) else {
-        return;
-    };
-    let files = files(view, start, end);
+    let files = files(
+        view.projection,
+        view.tools.rows,
+        view.tools.tools,
+        view.cwd,
+        end,
+    );
     if files.is_empty() {
         return;
     }
@@ -98,6 +109,7 @@ pub(crate) fn card(
     let key = ("turn-changes", view.group, end);
     let mut display = ui.local(key, Display::default);
     let mut action = None;
+    let mut requested = None;
     let room = ui.available_width();
     let narrow = room < 540. * theme.text_scale;
     ui.column()
@@ -111,7 +123,7 @@ pub(crate) fn card(
         .py(7)
         .gap(3)
         .children(|ui| {
-            let mut controls = |ui: &mut Ui<'_>, display: &mut Display| {
+            let mut controls = |ui: &mut Ui<'_>| {
                 if local
                     && ui
                         .button(if zh { "撤销更改" } else { "Undo" })
@@ -123,21 +135,12 @@ pub(crate) fn card(
                     action = Some(git::Action::Undo);
                 }
                 if ui
-                    .button(if display.review {
-                        if zh { "收起差异" } else { "Hide diff" }
-                    } else if zh {
-                        "查看"
-                    } else {
-                        "Review"
-                    })
+                    .button(if zh { "查看" } else { "Review" })
                     .ghost()
                     .small()
                     .clicked()
                 {
-                    display.folded = false;
-                    display.all = true;
-                    display.review = !display.review;
-                    display.file = None;
+                    requested = files.keys().next().cloned();
                 }
                 if local
                     && ui.with_theme(
@@ -181,7 +184,7 @@ pub(crate) fn card(
                 );
                 if !narrow {
                     ui.spacer();
-                    controls(ui, &mut display);
+                    controls(ui);
                 }
             });
             if narrow {
@@ -189,7 +192,7 @@ pub(crate) fn card(
                     .w_fill()
                     .gap(3)
                     .flex_wrap()
-                    .children(|ui| controls(ui, &mut display));
+                    .children(|ui| controls(ui));
             }
             if display.folded {
                 return;
@@ -220,27 +223,7 @@ pub(crate) fn card(
                     });
                     ui.tooltip(&response, path);
                     if response.clicked() {
-                        let was_open = display.review || display.file.as_ref() == Some(path);
-                        display.review = false;
-                        display.file = (!was_open).then(|| path.clone());
-                    }
-                    if display.review || display.file.as_ref() == Some(path) {
-                        for &(index, part) in &file.parts {
-                            let (ordinal, id) = &view.tools.rows[index];
-                            let tool = view.tools.tools.get_mut(id).unwrap();
-                            let options = tool_log::Options {
-                                cwd: view.cwd,
-                                wrap: view.tools.wrap,
-                                connected: view.tools.connected,
-                                running: false,
-                                surface: tool_log::Surface::Inline,
-                            };
-                            if let Some(path) = ui.key((*ordinal, part), |ui| {
-                                tool.show_diff(ui, part, (key, *ordinal, part), options)
-                            }) {
-                                *view.tools.open_file = Some(path);
-                            }
-                        }
+                        requested = Some(path.clone());
                     }
                 });
             }
@@ -262,7 +245,16 @@ pub(crate) fn card(
             }
         });
     ui.local_mut(key, Display::default, |s| *s = display);
-    if let Some(action) = action {
+    if let Some(selected) = requested {
+        *review = Some(crate::workspace::turn::Review::new(
+            view.group,
+            view.cwd,
+            end,
+            files,
+            &selected,
+            view.tools.rows,
+        ));
+    } else if let Some(action) = action {
         *dialog = Some(Dialog::new(ui, view, &files, action));
     }
 }

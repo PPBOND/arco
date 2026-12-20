@@ -46,7 +46,7 @@ impl Thread {
     }
 
     pub(crate) fn snapshot(&self, limit: Option<u32>) -> ThreadOpenResult {
-        self.snapshot_with_page(limit, None, false)
+        self.snapshot_with_page(limit, None, false, true)
     }
 
     pub(super) fn snapshot_with_page(
@@ -54,6 +54,7 @@ impl Thread {
         limit: Option<u32>,
         stored: Option<ThreadItemsResult>,
         defer: bool,
+        include_idle_settings: bool,
     ) -> ThreadOpenResult {
         let mut state = self.state.lock().unwrap();
         state.last_access = Instant::now();
@@ -66,13 +67,21 @@ impl Thread {
             }
             None => state.page(state.items.len(), limit, defer),
         };
+        let thread = self.core().overlay(state.summary.clone());
+        // Opens resolve dormant settings against the detected adapter version.
+        // Avoid cloning entire model catalogues just to immediately replace them.
+        let (options, commands) = if thread.live || include_idle_settings {
+            (state.options.clone(), state.commands.clone())
+        } else {
+            (Vec::new(), Vec::new())
+        };
         ThreadOpenResult {
-            thread: self.core().overlay(state.summary.clone()),
+            thread,
             items: page.items,
             has_more: page.has_more,
             seq: state.seq,
-            options: state.options.clone(),
-            commands: state.commands.clone(),
+            options,
+            commands,
             usage: state.usage.clone(),
             queue: state.queue.iter().cloned().collect(),
         }

@@ -39,7 +39,6 @@ import { isQuickChatFolder, isScratchOrTempPath } from "../sidebar/Sidebar";
 import { Button } from "../ui/button";
 import { Menu, MenuItem, MenuPopup, MenuSeparator, MenuTrigger, Tip } from "../ui/overlay";
 import { Badge, Spinner } from "../ui/primitives";
-import { useHeaderChromeClass, useWindowDragProps } from "../WindowChrome";
 import { RpcFailure } from "~/api/protocol";
 import { Composer } from "./Composer";
 import { RequestItem } from "./Items";
@@ -96,7 +95,7 @@ export function ThreadView({ threadId }: { threadId: string }) {
             ? "@min-[48rem]/thread:[--thread-rail-width:10px] @min-[48rem]/thread:[--thread-rail-end:8px]"
             : "md:[--thread-rail-width:10px] md:[--thread-rail-end:8px]"),
         )}>
-          {summary ? <ThreadHeader thread={thread} threadId={threadId} gitOpen={gitOpen} /> : <BareHeader />}
+          {summary ? <ThreadHeader thread={thread} threadId={threadId} /> : <BareHeader />}
           {failure && !thread ? (
             <div className="flex flex-1 flex-col items-center justify-center gap-3 px-(--workspace-gutter) text-sm text-muted-foreground">
               {needsAuth(failure) && agent ? (
@@ -152,7 +151,6 @@ function DockedRequests({ thread }: { thread: OpenThread }) {
     const options = first.body.options;
     const onKey = (event: KeyboardEvent) => {
       if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey || !/^[1-9]$/.test(event.key)) return;
-      if (event.target instanceof Element && event.target.closest("[data-ssh-terminal-surface]")) return;
       const field = editable(event.target);
       if (field && !(field instanceof HTMLTextAreaElement && field.value === "")) return;
       if (document.querySelector('[role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"]')) return;
@@ -178,10 +176,8 @@ function DockedRequests({ thread }: { thread: OpenThread }) {
 }
 
 function BareHeader() {
-  const drag = useWindowDragProps();
-  const chromeClass = useHeaderChromeClass("main");
   return (
-    <header {...drag} className={cn("flex h-(--workspace-topbar-height) shrink-0 items-center gap-2 px-(--workspace-gutter)", chromeClass)}>
+    <header className="flex h-(--workspace-topbar-height) shrink-0 items-center gap-2 px-(--workspace-gutter)">
       <MobileSidebarButton />
       <Spinner className="size-3.5 text-muted-foreground" />
     </header>
@@ -236,14 +232,12 @@ function InlineTitle({ threadId, title, editing, onEditingChange }: { threadId: 
   );
 }
 
-function useChildren(threadId: string) {
-  const threads = useStore((s) => s.threads);
-  return useMemo(() => Object.values(threads).filter((thread) => thread.parent?.threadId === threadId), [threads, threadId]);
-}
-
 function SubSessionsPill({ summary }: { summary: ThreadSummary }) {
   const t = useT();
-  const children = useChildren(summary.id);
+  const threads = useStore((s) => s.threads);
+  const children = useMemo(() => Object.values(threads).filter((thread) => thread.parent?.threadId === summary.id), [threads, summary.id]);
+  const latest = children.reduce<ThreadSummary | null>((best, child) =>
+    child.parent?.delegated && !child.archived && (!best || child.updatedAt > best.updatedAt) ? child : best, null);
   const drawer = useStore((s) => s.rightDrawer);
   const count = Math.max(summary.childCount, children.length);
   if (count === 0) return null;
@@ -252,6 +246,17 @@ function SubSessionsPill({ summary }: { summary: ThreadSummary }) {
     (drawer?.kind === "child" && children.some((child) => child.id === drawer.threadId));
   const running = children.some((child) => child.status === "running" || child.status === "awaiting_input");
   return (
+    <>
+    {latest && (
+      <button type="button" className="flex max-w-[min(30vw,280px)] min-w-0 cursor-pointer items-center gap-1.5 rounded-xl bg-primary/8 px-2.5 py-1.5 text-xs text-primary hover:bg-primary/15"
+        title={latest.preview || latest.title}
+        onClick={() => actions.navigate({ view: "thread", threadId: latest.id })}>
+        <span className="shrink-0">{t(latest.status === "running" ? "workflow.status.running"
+          : latest.status === "awaiting_input" ? "workflow.status.awaiting_input" : latest.status === "error"
+          ? "workflow.status.needs_attention" : latest.preview ? "workflow.status.done" : "drawer.child")}</span>
+        <span className="truncate">{latest.status === "idle" && latest.preview || latest.title}</span>
+      </button>
+    )}
     <Tip label={t("thread.subSessions", { n: count })}>
       <Button
         size="sm"
@@ -268,6 +273,7 @@ function SubSessionsPill({ summary }: { summary: ThreadSummary }) {
         {count}
       </Button>
     </Tip>
+    </>
   );
 }
 
@@ -338,7 +344,7 @@ function OpenMenu({ cwd }: { cwd: string }) {
   );
 }
 
-function ThreadHeader({ thread, threadId, gitOpen }: { thread: OpenThread | undefined; threadId: string; gitOpen: boolean }) {
+function ThreadHeader({ thread, threadId }: { thread: OpenThread | undefined; threadId: string }) {
   const t = useT();
   const summary = useStore((s) => s.threads[threadId] ?? s.open[threadId]?.summary)!;
   const agent = useStore((s) => s.agents.find((a) => a.id === summary.agentId));
@@ -352,8 +358,6 @@ function ThreadHeader({ thread, threadId, gitOpen }: { thread: OpenThread | unde
   });
   const local = useIsLocalDesktop();
   const [editing, setEditing] = useState(false);
-  const drag = useWindowDragProps();
-  const chromeClass = useHeaderChromeClass("main", gitOpen);
   const cwd = summary.cwd?.trim() ? summary.cwd : null;
   const quickChat = isQuickChatFolder(cwd, projects, app);
   const branch = useStore((s) => (cwd && !quickChat ? s.gitStatus[cwd]?.branch : null));
@@ -397,7 +401,7 @@ function ThreadHeader({ thread, threadId, gitOpen }: { thread: OpenThread | unde
   );
 
   return (
-    <header {...drag} className={cn("@container/header flex h-(--workspace-topbar-height) shrink-0 items-center gap-1 px-(--workspace-gutter) sm:gap-2", chromeClass)}>
+    <header className="@container/header flex h-(--workspace-topbar-height) shrink-0 items-center gap-1 px-(--workspace-gutter) sm:gap-2">
       <MobileSidebarButton className="size-9 sm:size-8 [&_svg:not([class*='size-'])]:size-5 sm:[&_svg:not([class*='size-'])]:size-5" />
       <div className="flex min-w-0 flex-1 items-center gap-1.5">
         <Tip label={where}>
@@ -443,7 +447,7 @@ function ThreadHeader({ thread, threadId, gitOpen }: { thread: OpenThread | unde
           </Tip>
         ) : null}
         {summary.archived ? <Badge variant="secondary">{t("sidebar.archived")}</Badge> : null}
-        <SubSessionsPill summary={summary} />
+        {summary.childCount > 0 && <SubSessionsPill summary={summary} />}
         <ChangesPill threadId={threadId} cwd={cwd} />
         {cwd ? (
           <Tip label={t("files.open")}>
@@ -488,6 +492,12 @@ function ThreadHeader({ thread, threadId, gitOpen }: { thread: OpenThread | unde
                 <span className="min-w-0 truncate">{t("sidebar.newThreadIn", { name: projectLabel ?? basename(cwd) })}</span>
               </MenuItem>
             ) : null}
+            {cwd && (
+              <MenuItem onClick={() => actions.navigate({ view: "new", projectPath: cwd, agentId: summary.agentId, parentId: summary.id })}>
+                <CornerDownRightIcon />
+                {t("thread.newChild")}
+              </MenuItem>
+            )}
             {agent?.capabilities.fork.whole && summary.resumable ? (
               <MenuItem disabled={!idle} onClick={() => void actions.forkThread(threadId)}>
                 <GitForkIcon />

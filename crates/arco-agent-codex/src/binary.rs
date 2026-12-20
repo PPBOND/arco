@@ -80,10 +80,7 @@ fn resolve_sibling(path: &Path) -> Option<PathBuf> {
         _ => return None,
     };
     let package = format!("@openai/codex-{platform}-{}", arch.0);
-    let relative = PathBuf::from("vendor")
-        .join(format!("{}-{target}", arch.1))
-        .join("bin")
-        .join(EXE);
+    let vendor = PathBuf::from("vendor").join(format!("{}-{target}", arch.1));
     [
         directory.join("node_modules"),
         directory.join("../lib/node_modules"),
@@ -105,23 +102,34 @@ fn resolve_sibling(path: &Path) -> Option<PathBuf> {
         .into_iter()
         .flatten()
         .find_map(|root| {
-            root.join(&relative)
-                .canonicalize()
-                .ok()
-                .filter(|path| usable(path))
+            ["bin", "codex"].into_iter().find_map(|dir| {
+                root.join(&vendor)
+                    .join(dir)
+                    .join(EXE)
+                    .canonicalize()
+                    .ok()
+                    .filter(|path| usable(path))
+            })
         })
+    })
+}
+
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn mac_bundle(applications: &Path) -> Option<PathBuf> {
+    ["ChatGPT.app", "Codex.app"].into_iter().find_map(|app| {
+        let resources = applications.join(app).join("Contents/Resources");
+        ["codex-cli/bin/codex", "codex"]
+            .into_iter()
+            .map(|relative| resources.join(relative))
+            .find(|path| usable(path))
     })
 }
 
 fn desktop() -> Option<PathBuf> {
     #[cfg(target_os = "macos")]
     {
-        ["ChatGPT", "Codex"].into_iter().find_map(|app| {
-            let path = PathBuf::from(format!(
-                "/Applications/{app}.app/Contents/Resources/codex-cli/bin/codex"
-            ));
-            usable(&path).then_some(path)
-        })
+        mac_bundle(Path::new("/Applications"))
+            .or_else(|| mac_bundle(&env::home_dir()?.join("Applications")))
     }
     #[cfg(windows)]
     {
@@ -268,6 +276,25 @@ pub(crate) fn missing_binary_message(configured: Option<&Path>) -> &'static str 
     } else {
         "Codex executable not found"
     }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn mac_bundle_requires_an_executable_and_accepts_both_layouts() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = env::temp_dir().join(format!("arco-codex-bundle-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let resources = root.join("Codex.app/Contents/Resources");
+    std::fs::create_dir_all(resources.join("codex-cli/bin")).unwrap();
+    for relative in ["codex", "codex-cli/bin/codex"] {
+        let path = resources.join(relative);
+        std::fs::write(&path, b"fixture").unwrap();
+        assert!(mac_bundle(&root).is_none());
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(mac_bundle(&root).as_ref(), Some(&path));
+        std::fs::remove_file(path).unwrap();
+    }
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[cfg(all(test, windows, target_arch = "x86_64"))]

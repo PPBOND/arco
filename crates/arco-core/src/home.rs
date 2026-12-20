@@ -95,6 +95,8 @@ pub(crate) struct Device {
 #[derive(Clone, Default, Deserialize, Serialize)]
 pub(crate) struct ThreadOverlay {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegated_parent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fork_origin: Option<String>,
     pub title: Option<String>,
     pub archived: Option<bool>,
@@ -112,6 +114,16 @@ pub(crate) struct ThreadOverlay {
     pub history_rolled_back: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub created_here: bool,
+    /// The workflow run and step that started this session. The session is listed under the
+    /// run instead of among root threads. Kept here because index links are recomputed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow: Option<WorkflowLink>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub(crate) struct WorkflowLink {
+    pub run: String,
+    pub step: String,
 }
 
 #[derive(Clone, Default, Deserialize, Serialize)]
@@ -263,6 +275,22 @@ impl Home {
             )));
         }
         Ok(crate::files::normalize(&actual))
+    }
+
+    /// `workflows/<kind>` (`templates` or `runs`): one JSON file per template or run.
+    pub(crate) fn workflows_dir(&self, kind: &str) -> Result<PathBuf> {
+        let path = self.private_subdir("workflows")?.join(kind);
+        private_dir(&path).map_err(internal)?;
+        Ok(path)
+    }
+
+    pub(crate) fn read_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
+        read(path)
+    }
+
+    /// Replaces the file atomically, so a crash leaves the old or the new content.
+    pub(crate) fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
+        write(path, value)
     }
 
     /// A new empty `worktrees/<id>` folder, `id` being 4 random hexadecimal digits as in Codex's

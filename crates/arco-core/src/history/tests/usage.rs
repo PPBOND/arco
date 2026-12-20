@@ -46,6 +46,7 @@ async fn verify_usage_persistence(
     let mut events = core.events.subscribe();
     let (_, _thread) = core
         .start(ThreadStartParams {
+            parent_id: None,
             agent_id: "claude".into(),
             cwd: root.path().to_string_lossy().into_owned(),
             options: BTreeMap::new(),

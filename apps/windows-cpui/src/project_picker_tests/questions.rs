@@ -104,6 +104,9 @@ fn single_choice_and_custom_answer_are_exclusive_and_retryable() {
                 "questions-single"
             },
         );
+        assert!(!has(&d, Role::MultilineTextInput, "或自行回答"));
+        d.click(Role::RadioButton, "自己填写");
+        settle(&mut d);
         d.click(Role::MultilineTextInput, "或自行回答");
         d.type_text("参考团队已有的检查规则");
         settle(&mut d);
@@ -119,7 +122,7 @@ fn single_choice_and_custom_answer_are_exclusive_and_retryable() {
         );
         d.app.0.reject_reply(id, "busy".into(), "busy".into());
         settle(&mut d);
-        d.click(Role::Button, "改用自填答案");
+        d.click(Role::RadioButton, "自己填写");
         settle(&mut d);
         d.click(Role::Button, submit);
         let (_, value) = response(&mut rx);
@@ -204,6 +207,9 @@ fn closed_choice_hides_text_and_cancel_does_not_send() {
 fn custom_answer_enter_keeps_the_main_draft_and_does_not_send_it() {
     let (mut d, mut rx) = form(json!([question("q", false, true)]), false);
     d.click(Role::RadioButton, "提交前检查");
+    settle(&mut d);
+    assert!(!has(&d, Role::MultilineTextInput, "或自行回答"));
+    d.click(Role::RadioButton, "自己填写");
     settle(&mut d);
     d.click(Role::MultilineTextInput, "或自行回答");
     d.type_text("先检查");

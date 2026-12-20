@@ -54,6 +54,7 @@ pub(crate) fn spare_cores() -> bool {
 
 #[derive(Default)]
 pub struct Workspace {
+    turn: Option<turn::Review>,
     #[cfg(windows)]
     watcher: crate::workspace_watch::Watch,
     #[cfg(windows)]
@@ -554,6 +555,7 @@ mod panel;
 mod responses;
 mod source;
 mod toolbar;
+pub(crate) mod turn;
 /// Reading Markdown temporarily borrows a quarter of the visible chat width.
 pub(crate) fn markdown_split(available: f32, ordinary: f32, manual: Option<f32>) -> f32 {
     manual

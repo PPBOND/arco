@@ -175,6 +175,7 @@ impl Conversation {
                 note,
                 agent_path,
                 commit,
+                turn: None,
             },
         );
     }
@@ -287,6 +288,9 @@ impl Conversation {
         }
     }
     fn note_review(&self) -> Option<&Value> {
+        if self.workspace.turn.is_some() {
+            return Some(&self.workspace.review);
+        }
         match self.workspace.detail {
             Detail::WorktreeReview | Detail::CommitDiff(_) => Some(&self.workspace.review),
             Detail::File { .. } => Some(&self.workspace.file["review"]),

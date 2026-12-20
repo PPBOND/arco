@@ -5,7 +5,7 @@ use std::{cell::RefCell, collections::HashMap, sync::OnceLock};
 // Give startup and the asset cache a single copy across codegen units.
 pub(crate) static INTER_REGULAR: &[u8] =
     include_bytes!("../../../.orchestra/cpui-sdk/assets/fonts/Inter-Regular.ttf");
-pub(crate) static APP_MARK: &[u8] = include_bytes!("../../desktop/src-tauri/icons/128x128.png");
+pub(crate) static APP_MARK: &[u8] = include_bytes!("../../desktop/icons/128x128.png");
 
 #[derive(Clone)]
 pub enum Palette {
@@ -156,7 +156,6 @@ pub fn text(prefs: &Value, key: &str) -> String {
 pub fn t(key: &'static str) -> &'static str {
     localized(key)
 }
-#[cfg(windows)]
 pub(crate) fn current_language() -> &'static str {
     LANGUAGE.get()
 }

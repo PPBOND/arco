@@ -11,7 +11,6 @@ import { PaneResizeHandle } from "../PaneResizeHandle";
 import { Button } from "../ui/button";
 import { Tip } from "../ui/overlay";
 import { Spinner } from "../ui/primitives";
-import { useHeaderChromeClass, useWindowDragProps } from "../WindowChrome";
 import { PreviewPanel } from "./PreviewPanel";
 
 const ROW = "flex h-8 w-full min-w-0 items-center gap-2 rounded-md px-2 text-start text-xs outline-none hover:bg-accent/60 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring";
@@ -85,8 +84,6 @@ type SearchState = { query: string; paths: string[]; error?: string };
 
 export function FilesPanel({ cwd, focus, file }: { cwd: string; focus: number; file?: { path: string; line?: number } }) {
   const t = useT();
-  const drag = useWindowDragProps();
-  const chrome = useHeaderChromeClass("drawer");
   const savedWidth = usePrefs((s) => s.fileTreeWidth);
   const treeWidth = savedWidth === null
     ? `clamp(${FILE_TREE_MIN}px, 29%, 11.5rem)`
@@ -145,7 +142,7 @@ export function FilesPanel({ cwd, focus, file }: { cwd: string; focus: number; f
             onReset={() => setFileTreeWidth(null)}
           />
         ) : null}
-        <div {...drag} className={cn("flex h-(--workspace-topbar-height) shrink-0 items-center gap-2 border-b ps-4 pe-2", chrome)}>
+        <div className="flex h-(--workspace-topbar-height) shrink-0 items-center gap-2 border-b ps-4 pe-2">
           <FolderIcon className="size-4 shrink-0 text-muted-foreground" />
           <span className="min-w-0 flex-1 truncate text-sm font-medium" title={cwd}>{t("files.title")}</span>
           {!file ? <Tip label={t("common.close")}>

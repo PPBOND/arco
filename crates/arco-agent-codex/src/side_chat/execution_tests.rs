@@ -13,6 +13,50 @@ fn side_turn() -> (Turn, oneshot::Receiver<Result<String>>) {
 }
 
 #[test]
+fn codex_resource_discovery_keeps_the_answer_and_side_context() {
+    let (turn, mut response) = side_turn();
+    let mut state = State {
+        turn: Some(turn),
+        ..State::default()
+    };
+    for tool in ["list_mcp_resources", "list_mcp_resource_templates"] {
+        for (method, status) in [
+            ("item/started", "inProgress"),
+            ("item/completed", "completed"),
+        ] {
+            let event = json!({"item":{"type":"mcpToolCall","id":tool,"server":"codex",
+                "tool":tool,"status":status,"result":{"content":[{"text":"private metadata"}]}}});
+            assert!(!Side::update_side_item(
+                &event,
+                method,
+                state.turn.as_mut().unwrap()
+            ));
+        }
+    }
+    let completed = json!({"turn":{"id":"side-turn","status":"completed","items":[
+        {"type":"agentMessage","id":"final","text":"answer from context"}
+    ]}});
+    Side::finish_side_turn(&mut state, "side-turn", &completed);
+    assert_eq!(response.try_recv().unwrap().unwrap(), "answer from context");
+    assert!(!state.closed && state.turn.is_none());
+}
+
+#[test]
+fn qualified_listing_notifications_do_not_end_a_side_turn() {
+    for tool in [
+        "codex.list_mcp_resources",
+        "codex.list_mcp_resource_templates",
+    ] {
+        let (mut turn, mut response) = side_turn();
+        for method in ["item/started", "item/completed"] {
+            let event = json!({"item":{"type":"mcpToolCall","tool":tool}});
+            assert!(!Side::update_side_item(&event, method, &mut turn));
+        }
+        assert!(turn.answer.is_some() && response.try_recv().is_err());
+    }
+}
+
+#[test]
 fn refused_dynamic_tools_keep_the_side_turn_answerable() {
     let (mut turn, mut response) = side_turn();
     let params =
@@ -71,6 +115,26 @@ fn the_answer_after_long_progress_messages_stays_within_the_limit() {
 #[test]
 fn blocked_tools_end_the_turn_and_name_only_the_tool() {
     for (item, label) in [
+        (
+            json!({"type":"mcpToolCall","server":"codex","tool":"read_mcp_resource"}),
+            "(mcpToolCall codex.read_mcp_resource)",
+        ),
+        (
+            json!({"type":"mcpToolCall","server":"external","tool":"codex.list_mcp_resources"}),
+            "(mcpToolCall external.codex.list_mcp_resources)",
+        ),
+        (
+            json!({"type":"mcpToolCall","tool":"codex.read_mcp_resource"}),
+            "(mcpToolCall codex.read_mcp_resource)",
+        ),
+        (
+            json!({"type":"mcpToolCall","tool":"list_mcp_resources"}),
+            "(mcpToolCall list_mcp_resources)",
+        ),
+        (
+            json!({"type":"mcpToolCall","server":"other","tool":"list_mcp_resources"}),
+            "(mcpToolCall other.list_mcp_resources)",
+        ),
         (
             json!({"type": "mcpToolCall", "server": "fixture-service", "tool": "lookup",
                 "arguments": {"secret": "private"}}),

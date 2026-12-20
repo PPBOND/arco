@@ -49,9 +49,8 @@ try {
     XDG_CACHE_HOME: join(scratch, "cache"),
     XDG_CONFIG_HOME: join(scratch, "config"),
     XDG_DATA_HOME: join(scratch, "data"),
-    GDK_BACKEND: "x11",
+    WINIT_UNIX_BACKEND: "x11",
     LIBGL_ALWAYS_SOFTWARE: "1",
-    WEBKIT_DISABLE_DMABUF_RENDERER: "1",
     ARCO_HOME: appHome,
     PATH: `${bin}:${process.env.PATH}`,
   };

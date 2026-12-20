@@ -57,7 +57,9 @@ pub(crate) fn prepare_history(item: &Item) -> Prepared {
         }
     } else {
         let blocks = match &item.kind {
-            ItemKind::AgentMessage { text, .. } => crate::document::prepare_answer(text),
+            ItemKind::AgentMessage { text, .. } => crate::document::history_markdown(text),
+            // These are localized or indexed directly from the original item.
+            ItemKind::Reasoning { .. } | ItemKind::Request(_) => Vec::new(),
             ItemKind::UserMessage { content } => crate::document::prepare_history_user(content),
             kind => crate::document::prepare(kind.clone()),
         };

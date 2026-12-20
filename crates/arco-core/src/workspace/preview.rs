@@ -105,18 +105,27 @@ fn preview(
 
     let extension = file_extension(&target);
     let image = image_format(&extension);
-    let limit = if image.is_some() {
+    let local = private.is_none() && relative.is_none();
+    let limit = if image.is_some() && local {
+        LOCAL_IMAGE_LIMIT
+    } else if image.is_some() {
         IMAGE_LIMIT
     } else {
         TEXT_LIMIT
     };
     let mut data = Vec::new();
-    file.take(limit as u64 + 1)
-        .read_to_end(&mut data)
-        .map_err(internal)?;
+    if image.is_none() || metadata.len() <= limit as u64 {
+        file.take(limit as u64 + 1)
+            .read_to_end(&mut data)
+            .map_err(internal)?;
+    }
     let size_bytes = metadata.len().max(data.len() as u64);
     let content = if let Some(format) = image {
-        image_content(&data, size_bytes, format)
+        if local {
+            local_image_content(&data, size_bytes, format)
+        } else {
+            image_content(&data, size_bytes, format)
+        }
     } else {
         text_preview(&data, &extension)
     };
@@ -178,26 +187,103 @@ pub(super) fn image_content(
     }
 }
 
+// Large local screenshots are decoded on the blocking reader and reduced
+// before crossing the RPC boundary. Paired clients retain the original limit.
+const LOCAL_IMAGE_LIMIT: usize = 64 * 1024 * 1024;
+
+fn local_image_content(data: &[u8], size: u64, format: ImageFormat) -> FilePreviewContent {
+    if size <= IMAGE_LIMIT as u64 {
+        return image_content(data, size, format);
+    }
+    if size > LOCAL_IMAGE_LIMIT as u64 {
+        return unsupported("Local image exceeds 64 MiB");
+    }
+    let Some(kind) = image::ImageFormat::from_mime_type(format.0) else {
+        return unsupported("Unsupported image format");
+    };
+    let reader = || image::ImageReader::with_format(io::Cursor::new(data), kind);
+    let Ok((width, height)) = reader().into_dimensions() else {
+        return unsupported("Invalid image header");
+    };
+    if u64::from(width) * u64::from(height) > 64_000_000 || width.max(height) > 32768 {
+        return unsupported("Image dimensions exceed the preview limit");
+    }
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(256 * 1024 * 1024);
+    let mut decoder = reader();
+    decoder.limits(limits);
+    let Ok(decoded) = decoder.decode() else {
+        return unsupported("Cannot decode the image");
+    };
+    for edge in [2048, 1280, 640] {
+        let preview = decoded
+            .thumbnail(edge.min(width), edge.min(height))
+            .to_rgba8();
+        let mut bytes = io::Cursor::new(Vec::new());
+        if image::DynamicImage::ImageRgba8(preview)
+            .write_to(&mut bytes, image::ImageFormat::Png)
+            .is_err()
+        {
+            return unsupported("Cannot encode the image preview");
+        }
+        let bytes = bytes.into_inner();
+        if bytes.len() <= IMAGE_LIMIT {
+            return image_content(&bytes, bytes.len() as u64, image_format("png").unwrap());
+        }
+    }
+    unsupported("Cannot fit the image into a preview")
+}
+
 pub(crate) fn read_inline_image(cwd: &Path, raw: &str) -> Result<FilePreviewContent> {
-    let cwd = files::display_path(cwd.to_owned());
-    let path = relative_path(raw)?;
-    let format = image_format(&file_extension(&path))
+    // This RPC is desktop-only. Resolve local agent output outside the project
+    // without granting general file reads or following a link to another volume.
+    if raw.is_empty() || raw.starts_with('\\') || raw.starts_with("//") || raw.contains("://") {
+        return Err(bad_request("Expected a local image path"));
+    }
+    let path = expand_tilde(raw)?;
+    if !path.is_absolute()
+        && matches!(
+            path.components().next(),
+            Some(Component::Prefix(_) | Component::RootDir)
+        )
+    {
+        return Err(bad_request("Expected a local image path"));
+    }
+    let mut target = PathBuf::new();
+    for part in files::display_path(cwd.to_owned()).join(path).components() {
+        match part {
+            Component::ParentDir => {
+                if !target.pop() {
+                    return Err(bad_request("Invalid image path"));
+                }
+            }
+            Component::CurDir => {}
+            part => target.push(part.as_os_str()),
+        }
+    }
+    check_preview_target(&target, None)?;
+    // The system temp directories on macOS are aliases under /private.
+    #[cfg(target_os = "macos")]
+    let target = if target.starts_with("/tmp") || target.starts_with("/var") {
+        Path::new("/private").join(target.strip_prefix("/").unwrap())
+    } else {
+        target
+    };
+    let format = image_format(&file_extension(&target))
         .ok_or_else(|| bad_request("Expected a raster image"))?;
-    let target = cwd.join(path);
-    check_preview_target(&target, Some(&cwd))?;
     let file = open_inline_image(&target).map_err(internal)?;
     let metadata = file.metadata().map_err(internal)?;
     if !metadata.is_file() {
         return Err(bad_request("Expected a regular file"));
     }
-    if metadata.len() > IMAGE_LIMIT as u64 {
-        return Ok(unsupported("Image exceeds 4 MB preview limit"));
+    if metadata.len() > LOCAL_IMAGE_LIMIT as u64 {
+        return Ok(unsupported("Local image exceeds 64 MiB"));
     }
     let mut data = Vec::new();
-    file.take(IMAGE_LIMIT as u64 + 1)
+    file.take(LOCAL_IMAGE_LIMIT as u64 + 1)
         .read_to_end(&mut data)
         .map_err(internal)?;
-    Ok(image_content(&data, data.len() as u64, format))
+    Ok(local_image_content(&data, data.len() as u64, format))
 }
 
 #[cfg(windows)]

@@ -31,7 +31,7 @@ impl Conversation {
         let mut message = message;
         let affected = match &pending {
             Pending::Sent { thread, .. } | Pending::RoutePreview(thread, ..) => {
-                thread == &self.selected
+                thread == self.draft_owner()
             }
             _ => false,
         };
@@ -66,7 +66,17 @@ impl Conversation {
             }
             _ => None,
         };
+        let ordinary_send = matches!(&pending,
+            Pending::Sent { method: "threads.send" | "threads.start", generation, .. }
+                if affected && *generation == self.generation);
         self.reject_tracked(id, pending, code, message);
+        if ordinary_send && !self.product.recovery.contains_key(self.draft_owner()) {
+            self.product.composer.send_failure = Some((
+                self.generation,
+                self.draft_owner().to_owned(),
+                self.status.clone(),
+            ));
+        }
         if let Some(thread) = switch
             && let Some(selection) = self.product.continuity.routes.get_mut(&thread)
         {
@@ -74,6 +84,26 @@ impl Conversation {
         }
     }
     fn reject_tracked(&mut self, id: u64, pending: Pending, code: String, message: String) {
+        if let Pending::Workflow(crate::workflows::Request::Interrupted { thread, .. }) = &pending {
+            self.product.pending_sends.remove(thread);
+        }
+        if self.product.workflows.popup.is_some() {
+            match &pending {
+                Pending::Sent { thread, .. }
+                | Pending::Workflow(crate::workflows::Request::Interrupted { thread, .. })
+                    if *thread == self.child.id =>
+                {
+                    self.workflow_message_error(&message)
+                }
+                Pending::Workflow(crate::workflows::Request::Run) => {
+                    self.workflow_message_error(&message)
+                }
+                _ => {}
+            }
+        }
+        if let Pending::Workflow(request) = &pending {
+            self.workflow_failed(request);
+        }
         match pending {
             Pending::Data(key, generation, revision) => {
                 if key == "mcp-save" {
@@ -257,9 +287,10 @@ impl Conversation {
             return true;
         }
         if let Pending::InlineImage(key) = pending {
-            self.inline_images.failed(
+            self.inline_images.read_error(
                 key.clone(),
                 matches!(code, "busy" | "disconnected" | "delivery_unknown"),
+                std::mem::take(message),
             );
             return true;
         }

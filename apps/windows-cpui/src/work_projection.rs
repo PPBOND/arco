@@ -273,7 +273,7 @@ impl Projection {
 mod tests;
 
 #[path = "work_projection/render_tests.rs"]
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod render_tests;
 
 #[path = "work_projection/projection.rs"]

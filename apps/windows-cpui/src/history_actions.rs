@@ -117,7 +117,7 @@ impl Index {
         if matches!(item.kind, ItemKind::UserMessage { .. }) {
             self.set_user(std::sync::Arc::new(item.clone()));
         } else {
-            self.set_prepared(item, &[]);
+            self.set_prepared(&mut item.clone(), None);
         }
     }
 
@@ -156,12 +156,16 @@ impl Index {
         }
     }
 
-    pub(crate) fn set_prepared(&mut self, item: &Item, blocks: &[crate::document::PreparedBlock]) {
+    pub(crate) fn set_prepared(
+        &mut self,
+        item: &mut Item,
+        blocks: Option<&[crate::document::PreparedBlock]>,
+    ) {
         self.update_work(item);
-        match &item.kind {
+        match &mut item.kind {
             ItemKind::UserMessage { .. } => unreachable!("user items are shared with image rows"),
             ItemKind::AgentMessage { text, streaming } => {
-                self.prepare_answer(streaming, text, item, blocks);
+                self.prepare_answer(*streaming, text, item.ordinal, &item.id, blocks);
             }
             ItemKind::Notice { .. } if item.id.starts_with("arco:disconnect:") => {
                 self.last_disconnect = Some(self.last_disconnect.unwrap_or(0).max(item.ordinal));
@@ -175,50 +179,55 @@ impl Index {
 
     fn prepare_answer(
         &mut self,
-        streaming: &bool,
-        text: &String,
-        item: &Item,
-        blocks: &[crate::document::PreparedBlock],
+        streaming: bool,
+        text: &mut String,
+        ordinal: u64,
+        id: &str,
+        blocks: Option<&[crate::document::PreparedBlock]>,
     ) {
-        if !*streaming && !text.trim().is_empty() {
-            self.settled.insert(item.ordinal);
+        if !streaming && !text.trim().is_empty() {
+            self.settled.insert(ordinal);
         } else {
-            self.settled.remove(&item.ordinal);
+            self.settled.remove(&ordinal);
         }
         let unchanged = self
             .answers
-            .get(&item.ordinal)
-            .filter(|answer| answer.id == item.id && answer.text.as_str() == text)
+            .get(&ordinal)
+            .filter(|answer| answer.id == id && answer.text.as_str() == text)
             .map(|answer| answer.replacement);
         let replacement = unchanged.unwrap_or_else(|| {
             self.next_answer_revision += 1;
             self.next_answer_revision
         });
         if let Some(previous) = self.answers.insert(
-            item.ordinal,
+            ordinal,
             Answer {
-                id: item.id.clone(),
-                text: match blocks {
-                    [block] if !streaming => {
-                        use crate::document::{Block, ParagraphRuns};
-                        match block.content() {
-                            Block::Paragraph(ParagraphRuns::Shared(run, _), _)
-                                if run.text == *text =>
-                            {
-                                AnswerText::Paragraph(run.clone())
-                            }
-                            _ => AnswerText::Owned(text.clone()),
-                        }
+                id: id.to_owned(),
+                // The prepared rows already own everything needed to paint.
+                // Move the Markdown source into the copy/search index. Only
+                // streaming or unprepared rows still need the input string.
+                text: if let Some(blocks) = blocks
+                    && !streaming
+                {
+                    use crate::document::{Block, ParagraphRuns};
+                    if let [block] = blocks
+                        && let Block::Paragraph(ParagraphRuns::Shared(run, _), _) = block.content()
+                        && run.text == *text
+                    {
+                        AnswerText::Paragraph(run.clone())
+                    } else {
+                        AnswerText::Owned(std::mem::take(text))
                     }
-                    _ => AnswerText::Owned(text.clone()),
+                } else {
+                    AnswerText::Owned(text.clone())
                 },
-                streaming: *streaming,
+                streaming,
                 replacement,
             },
         ) {
             self.answer_ids.remove(&previous.id);
         }
-        self.answer_ids.insert(item.id.clone(), item.ordinal);
+        self.answer_ids.insert(id.to_owned(), ordinal);
     }
 
     fn update_work(&mut self, item: &Item) {

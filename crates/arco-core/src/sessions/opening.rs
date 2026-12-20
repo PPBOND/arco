@@ -36,7 +36,7 @@ impl Core {
                 self.home
                     .log(&format!("Opening {id} failed ({:?}): {error}", error.code));
             })?;
-            (thread.snapshot_with_page(limit, None, defer), thread)
+            (thread.snapshot_with_page(limit, None, defer, false), thread)
         };
         Ok((self.with_current_options(snapshot).await?, thread))
     }
@@ -260,58 +260,69 @@ impl Core {
             return Ok(None);
         };
         let size = page_limit(limit, 200, 2000);
-        let mut view = None;
-        let page = if let Some(thread) = &existing
-            && summary.agent_id == "claude"
-        {
-            let reader = thread.state.lock().unwrap().history_view.clone();
-            let Some(reader) = reader else {
-                return Ok(None);
-            };
-            reader.page(u64::MAX, size).await?
-        } else if summary.agent_id == "claude" {
-            let registry = self.registry();
-            let agent = registry.get(&summary.agent_id)?;
-            let Some(reader) = self
-                .user_agent_call_on(&registry, &summary.agent_id, || {
+        let view = if summary.agent_id == "claude" {
+            let reader = if let Some(thread) = &existing {
+                thread.state.lock().unwrap().history_view.clone()
+            } else {
+                let registry = self.registry();
+                let agent = registry.get(&summary.agent_id)?;
+                self.user_agent_call_on(&registry, &summary.agent_id, || {
                     agent.history_view(&summary.native_id)
                 })
                 .await?
-            else {
+            };
+            let Some(reader) = reader else {
                 return Ok(None);
             };
-            view = Some(reader.clone());
-            reader.page(u64::MAX, size).await?
+            Some(reader)
         } else {
-            self.read_history_page(&summary, u64::MAX, size, defer)
-                .await
+            None
         };
-        let Some(page) = page else { return Ok(None) };
-        if page.items.is_empty() {
-            return Ok(None);
-        }
-        let thread = if let Some(thread) = existing {
-            thread
+        let page = async {
+            match &view {
+                Some(reader) => reader.clone().page(u64::MAX, size).await,
+                None => Ok(self
+                    .read_history_page(&summary, u64::MAX, size, defer)
+                    .await),
+            }
+        };
+        let (page, thread) = if let Some(thread) = existing {
+            let Some(page) = page.await?.filter(|page| !page.items.is_empty()) else {
+                return Ok(None);
+            };
+            (page, thread)
         } else {
-            let original = summary.clone();
-            let mut state = Timeline::new(summary);
+            // The native history and the local index use different connections.
+            // Overlap their reads on cold opens without holding a session lock.
             let store = self.store.clone();
             let key = id.to_owned();
-            let (children, usage) = tokio::task::spawn_blocking(move || {
+            let needs_stored_usage = view.is_none();
+            let metadata = tokio::task::spawn_blocking(move || {
                 let children = store.children(&key)?;
-                let usage = store.history_usage(&key).ok().flatten().unwrap_or_default();
+                let usage = if needs_stored_usage {
+                    store.history_usage(&key).ok().flatten().unwrap_or_default()
+                } else {
+                    ThreadUsage::default()
+                };
                 Ok::<_, arco_agent_api::AgentError>((children, usage))
-            })
-            .await
-            .map_err(internal)??;
+            });
+            let (page, metadata) = tokio::join!(page, metadata);
+            let Some(page) = page?.filter(|page| !page.items.is_empty()) else {
+                return Ok(None);
+            };
+            let (children, usage) = metadata.map_err(internal)??;
+            let mut state = Timeline::new(summary);
             state.set_children(children);
             state.usage = view.as_ref().map_or(usage, |v| v.usage());
             let needs_usage = view.is_none() && state.usage == ThreadUsage::default();
+            let original = needs_usage.then(|| state.summary.clone());
             state.history_view = view;
             state.paged_history = true;
             let candidate = Arc::new(Thread::new(self, state));
             let thread = self.sessions.insert(candidate.clone());
-            if needs_usage && Arc::ptr_eq(&candidate, &thread) {
+            if let Some(original) = original
+                && Arc::ptr_eq(&candidate, &thread)
+            {
                 let core = self.clone();
                 let actor = Arc::downgrade(&thread);
                 tokio::spawn(async move {
@@ -326,10 +337,10 @@ impl Core {
                     }
                 });
             }
-            thread
+            (page, thread)
         };
         Ok(Some((
-            thread.snapshot_with_page(limit, Some(page), defer),
+            thread.snapshot_with_page(limit, Some(page), defer, false),
             thread,
         )))
     }

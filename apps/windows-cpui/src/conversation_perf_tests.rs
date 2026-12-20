@@ -266,7 +266,7 @@ fn item(ordinal: u64, turn: usize, kind: ItemKind) -> Item {
 /// `count` items of a conversation: turns of a user message, sometimes tool calls, an answer
 /// in one of eight markdown shapes, and the turn's end. The last answer reads `tail`.
 fn conversation_items(count: usize, tail: &str) -> Vec<Item> {
-    let icon = STANDARD.encode(include_bytes!("../../desktop/src-tauri/icons/128x128.png"));
+    let icon = STANDARD.encode(include_bytes!("../../desktop/icons/128x128.png"));
     let mut items = Vec::with_capacity(count);
     let mut turn = 0;
     while items.len() < count {

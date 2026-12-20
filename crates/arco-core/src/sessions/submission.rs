@@ -29,16 +29,65 @@ impl Thread {
         attempt: Option<(String, String)>,
         managed: bool,
     ) -> Result<bool> {
+        self.submit_content(content, mode, attempt, managed, None)
+            .await
+    }
+
+    pub(crate) async fn send_workflow(
+        self: &Arc<Self>,
+        text: String,
+        cancelled: &std::sync::atomic::AtomicBool,
+    ) -> Result<usize> {
+        let _gate = self
+            .route_gate
+            .try_read()
+            .map_err(|_| crate::conversation::busy())?;
+        let mut first = 0;
+        self.submit_content(
+            vec![ContentBlock::Text { text }],
+            Some(ThreadSendMode::Queue),
+            None,
+            false,
+            Some((&mut first, cancelled)),
+        )
+        .await?;
+        Ok(first)
+    }
+
+    async fn submit_content(
+        self: &Arc<Self>,
+        content: Vec<ContentBlock>,
+        mode: Option<ThreadSendMode>,
+        attempt: Option<(String, String)>,
+        managed: bool,
+        workflow: Option<(&mut usize, &std::sync::atomic::AtomicBool)>,
+    ) -> Result<bool> {
         let core = self.core();
         let id = self.state.lock().unwrap().summary.id.clone();
         let bound = !managed && core.membership_ready(&id).await;
         let operation = self.operations.lock().await;
         core.check_thread_visible(&id)?;
-        if attempt
-            .as_ref()
-            .is_some_and(|key| self.state.lock().unwrap().accepted_sends.contains(key))
+        if let Some((first, cancelled)) = workflow {
+            // Capture the boundary under the same lock as dispatch, after any competing send.
+            *first = self.workflow_cursor()?;
+            if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+                return Err(bad_request("Step stopped"));
+            }
+        }
         {
-            return Ok(false);
+            let state = self.state.lock().unwrap();
+            if attempt
+                .as_ref()
+                .is_some_and(|key| state.accepted_sends.contains(key))
+            {
+                return Ok(false);
+            }
+            if state.queue_stopped && state.queue_held {
+                return Err(AgentError::new(
+                    ErrorCode::Busy,
+                    "Resume or discard stopped messages before sending again.",
+                ));
+            }
         }
         if managed {
             return self.send_managed(&core, content, attempt).await;

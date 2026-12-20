@@ -1,5 +1,5 @@
 import { type RefObject, useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { pageVisible } from "~/lib/desktopChrome";
+import { pageVisible } from "~/lib/pageVisible";
 
 const OVERSCAN = 440;
 const WINDOW_MARGIN = OVERSCAN / 2;

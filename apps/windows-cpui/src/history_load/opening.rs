@@ -78,6 +78,7 @@ impl Opening {
                 .unwrap()
                 .unwrap()
                 .into_iter()
+                .flatten()
                 .map(|p| p.item)
                 .collect();
         }

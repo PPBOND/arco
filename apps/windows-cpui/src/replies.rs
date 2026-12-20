@@ -229,7 +229,7 @@ impl Conversation {
             .remove("reply:text")
             .unwrap_or_default();
         let (action, bounds) = ui.scoped_key("reply-selection", |ui| {
-            crate::review::card(ui, anchor, |ui| {
+            crate::review::card(ui, anchor, None, |ui| {
                 let icon =
                     assets::icon_color_at(ui, "quote", false, ui.theme().muted_foreground, 14.);
                 ui.row().w_fill().gap(6).items_center().children(|ui| {

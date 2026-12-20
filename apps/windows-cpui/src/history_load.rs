@@ -43,8 +43,8 @@ fn available_cpus() -> usize {
 const QUEUED: usize = 2;
 const APPLY_TIME: Duration = Duration::from_millis(4);
 const APPLY_PAUSE: Duration = Duration::from_millis(8);
-const PENDING_EVENTS: usize = 512;
-const PENDING_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) const PENDING_EVENTS: usize = 512;
+pub(crate) const PENDING_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Lane {
@@ -70,7 +70,7 @@ struct PreparedItem {
     prepared: timeline::Prepared,
 }
 type Chunk = VecDeque<PreparedItem>;
-type PreparedPage = Result<Chunk, String>;
+type PreparedPage = Result<VecDeque<Chunk>, String>;
 struct Job {
     items: Vec<Item>,
     cancelled: Arc<AtomicBool>,
@@ -83,48 +83,45 @@ struct PageParts {
     shared: Arc<PageResult>,
 }
 
-struct PendingChunks {
-    slots: Vec<Option<Chunk>>,
-    remaining: usize,
-    result: oneshot::Sender<PreparedPage>,
-}
-
 struct PageResult {
-    // Only workers acquire this lock. The last completion takes the entire
-    // batch, then assembles it and wakes the UI outside the critical section.
-    pending: Mutex<Option<PendingChunks>>,
+    // Each worker owns a distinct slot. The queue transfers its last Arc to
+    // the last dispatched chunk. No observer may keep an extra strong handle.
+    slots: Vec<Mutex<Option<Chunk>>>,
+    result: oneshot::Sender<PreparedPage>,
     cancelled: Arc<AtomicBool>,
     waker: Option<Waker>,
     started: Instant,
 }
 
 impl PageResult {
-    fn finish(&self, index: usize, prepared: Option<Chunk>) {
+    fn finish(self: Arc<Self>, index: usize, prepared: Option<Chunk>) {
         if self.cancelled.load(Ordering::Acquire) {
             return;
         }
-        let complete = {
-            let mut guard = self.pending.lock().unwrap_or_else(|err| err.into_inner());
-            let batch = guard.as_mut().expect("one completion per chunk");
-            batch.slots[index] = prepared;
-            batch.remaining -= 1;
-            if batch.remaining != 0 {
-                return;
-            }
-            guard.take().unwrap()
+        if let Some(chunk) = prepared {
+            // Syntax state is Send but not Sync. Each slot has exactly one
+            // writer, and the final reader consumes the slots without locking.
+            let mut slot = self.slots[index].try_lock().expect("unique chunk writer");
+            debug_assert!(slot.is_none());
+            *slot = Some(chunk);
+        }
+        // Every non-cancelled dispatch consumes its handle here, including a
+        // failed preparation. Exactly one worker owns the completed page.
+        let Some(complete) = Arc::into_inner(self) else {
+            return;
         };
-        let result = join_chunks(complete.slots);
-        if self.cancelled.load(Ordering::Acquire) {
+        let result = take_chunks(complete.slots);
+        if complete.cancelled.load(Ordering::Acquire) {
             return;
         }
         if std::env::var_os("CPUI_TRACE").is_some() {
             eprintln!(
                 "arco-ui: phase=history-prepare end elapsed_ms={:.3}",
-                self.started.elapsed().as_secs_f64() * 1000.
+                complete.started.elapsed().as_secs_f64() * 1000.
             );
         }
         if complete.result.send(result).is_ok()
-            && let Some(waker) = &self.waker
+            && let Some(waker) = &complete.waker
         {
             waker.wake();
         }
@@ -135,19 +132,51 @@ fn preparation_error() -> String {
     "History preparation failed; retry opening the conversation".to_owned()
 }
 
-fn join_chunks(slots: Vec<Option<Chunk>>) -> PreparedPage {
-    let mut chunks = slots.into_iter();
-    let mut page = chunks.next().flatten().ok_or_else(preparation_error)?;
-    page.reserve(chunks.as_slice().iter().flatten().map(VecDeque::len).sum());
-    for chunk in chunks {
-        page.append(&mut chunk.ok_or_else(preparation_error)?);
+// Transfer just the queue headers. Keep each worker's allocation until
+// its last row is consumed. A failed slot still rejects the entire page.
+fn take_chunks(slots: Vec<Mutex<Option<Chunk>>>) -> PreparedPage {
+    let mut chunks = VecDeque::with_capacity(slots.len());
+    for slot in slots {
+        let chunk = slot
+            .into_inner()
+            .unwrap_or_else(|e| e.into_inner())
+            .ok_or_else(preparation_error)?;
+        if !chunk.is_empty() {
+            chunks.push_back(chunk);
+        }
     }
-    Ok(page)
+    Ok(chunks)
 }
 
 type BackgroundTask = Box<dyn FnOnce() + Send>;
+
+// A queued page already owns its items and completion. Move that work out of
+// the queue without allocating another closure for each chunk under the lock.
+enum Task {
+    Page(Vec<Item>, usize, Arc<PageResult>),
+    Discard(PageParts),
+    Background(BackgroundTask),
+}
+
+impl Task {
+    fn run(self) {
+        match self {
+            Self::Page(items, index, target) => {
+                let prepared = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    prepare_items(items, &target.cancelled)
+                }))
+                .ok()
+                .flatten();
+                target.finish(index, prepared);
+            }
+            Self::Discard(page) => drop(page),
+            Self::Background(task) => task(),
+        }
+    }
+}
 #[derive(Default)]
 struct Queue {
+    preparing: usize,
     pages: VecDeque<PageParts>,
     tasks: VecDeque<BackgroundTask>,
 }
@@ -165,13 +194,13 @@ impl Pool {
                 .name(format!("arco-history-{index}"))
                 .spawn(move || {
                     loop {
-                        let task: BackgroundTask = {
+                        let task = {
                             let (queue, ready) = &*shared;
                             let mut queue = queue.lock().unwrap_or_else(|e| e.into_inner());
                             loop {
                                 if let Some(mut page) = queue.pages.pop_front() {
                                     if page.shared.cancelled.load(Ordering::Acquire) {
-                                        continue;
+                                        break Task::Discard(page);
                                     }
                                     let items = page.chunks.pop_front().expect("non-empty page");
                                     let index = page.next;
@@ -184,23 +213,16 @@ impl Pool {
                                         queue.pages.push_back(page);
                                         target
                                     };
-                                    break Box::new(move || {
-                                        let prepared =
-                                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-                                                || prepare_items(items, &target.cancelled),
-                                            ))
-                                            .ok()
-                                            .flatten();
-                                        target.finish(index, prepared);
-                                    }) as BackgroundTask;
+                                    break Task::Page(items, index, target);
                                 }
                                 if let Some(task) = queue.tasks.pop_front() {
-                                    break task;
+                                    break Task::Background(task);
                                 }
                                 queue = ready.wait(queue).unwrap_or_else(|e| e.into_inner());
                             }
                         };
-                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(task));
+                        let _ =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| task.run()));
                     }
                 })
                 .is_ok()
@@ -213,12 +235,20 @@ impl Pool {
 
     fn submit(&self, job: Job) -> Result<(), Job> {
         let (queue, ready) = &*self.shared;
-        let mut queue = queue.lock().unwrap_or_else(|e| e.into_inner());
-        queue
-            .pages
-            .retain(|page| !page.shared.cancelled.load(Ordering::Acquire));
-        if queue.pages.len() >= QUEUED {
-            return Err(job);
+        // Reserve a position before splitting. Destructors, allocations and
+        // item moves must not hold up workers dispatching another page.
+        {
+            let mut discarded = [const { None }; QUEUED];
+            let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
+            for i in (0..q.pages.len()).rev() {
+                if q.pages[i].shared.cancelled.load(Ordering::Acquire) {
+                    discarded[i] = q.pages.remove(i);
+                }
+            }
+            if q.pages.len() + q.preparing >= QUEUED {
+                return Err(job);
+            }
+            q.preparing += 1;
         }
         let Job {
             mut items,
@@ -232,7 +262,8 @@ impl Pool {
             .min(items.len().div_ceil(24).max(self.workers))
             .min(items.len() / 4)
             .max(1);
-        let chunk_size = items.len().div_ceil(parts);
+        let total = items.len();
+        let chunk_size = total.div_ceil(parts);
         let mut chunks = VecDeque::with_capacity(parts);
         while items.len() > chunk_size {
             chunks.push_front(items.split_off(items.len() - chunk_size));
@@ -240,15 +271,14 @@ impl Pool {
         chunks.push_front(items);
         let count = chunks.len();
         let shared = Arc::new(PageResult {
-            pending: Mutex::new(Some(PendingChunks {
-                slots: (0..count).map(|_| None).collect(),
-                remaining: count,
-                result,
-            })),
+            slots: (0..count).map(|_| Mutex::new(None)).collect(),
+            result,
             cancelled,
             waker,
             started: Instant::now(),
         });
+        let mut queue = queue.lock().unwrap_or_else(|e| e.into_inner());
+        queue.preparing -= 1;
         queue.pages.push_back(PageParts {
             chunks,
             next: 0,
@@ -268,7 +298,7 @@ fn prepare_items(items: Vec<Item>, cancelled: &AtomicBool) -> Option<VecDeque<Pr
     // text, parsing state, or per-session data survives in the worker pool.
     let repeats = {
         let mut seen = std::collections::HashMap::new();
-        let mut repeats = Vec::with_capacity(items.len());
+        let mut repeats = Vec::new();
         for (at, item) in items.iter().enumerate() {
             if cancelled.load(Ordering::Acquire) {
                 return None;
@@ -280,17 +310,20 @@ fn prepare_items(items: Vec<Item>, cancelled: &AtomicBool) -> Option<VecDeque<Pr
                 } if (32..=65536).contains(&text.len()) => seen.insert(text.as_str(), at),
                 _ => None,
             };
-            repeats.push(previous);
+            if let Some(previous) = previous {
+                repeats.push((at, previous));
+            }
         }
         repeats
     };
     let mut prepared: VecDeque<PreparedItem> = VecDeque::with_capacity(items.len());
-    for (item, previous) in items.into_iter().zip(repeats) {
+    let mut repeats = repeats.into_iter().peekable();
+    for (at, item) in items.into_iter().enumerate() {
         if cancelled.load(Ordering::Acquire) {
             return None;
         }
-        let rows = match previous {
-            Some(index) => prepared[index].prepared.copy_answer(),
+        let rows = match repeats.next_if(|&(row, _)| row == at) {
+            Some((_, index)) => prepared[index].prepared.copy_answer(),
             None => timeline::prepare_history(&item),
         };
         prepared.push_back(PreparedItem {
@@ -331,7 +364,7 @@ pub(crate) fn try_background<F: FnOnce() + Send + 'static>(task: F) -> Result<()
     Ok(())
 }
 
-fn event_bytes(event: &ThreadEvent) -> Option<usize> {
+pub(crate) fn event_bytes(event: &ThreadEvent) -> Option<usize> {
     struct Count(usize);
     impl std::io::Write for Count {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
@@ -356,8 +389,8 @@ struct Batch {
     cancelled: Arc<AtomicBool>,
     waiting: Option<Job>,
     result: oneshot::Receiver<PreparedPage>,
-    ready: Option<VecDeque<PreparedItem>>,
-    replay: VecDeque<(u64, ThreadEvent)>,
+    ready: Option<VecDeque<Chunk>>,
+    replay: VecDeque<(u64, ThreadEvent, usize)>,
     replay_seq: Option<u64>,
     replay_bytes: usize,
     staged: Option<timeline::Timeline>,
@@ -370,6 +403,7 @@ impl Drop for Batch {
 
 #[derive(Default)]
 pub(crate) struct History {
+    pub(crate) show_loading_at: Option<Instant>,
     lanes: [Option<Batch>; 2],
     replaying: Option<Lane>,
     due: Option<Instant>,
@@ -463,9 +497,43 @@ pub(crate) struct Upward {
     generation: u64,
     offset: Option<f32>,
     until: Option<Instant>,
+    short_page: bool,
+    measuring_before: Option<u64>,
+    fill_before: Option<u64>,
+    fills: u8,
 }
 
 impl Upward {
+    const AUTO_PAGES: u8 = 2;
+
+    /// Once the reader navigates, only their input may request more history.
+    /// The next conversation generation starts with a fresh budget.
+    pub(crate) fn stop_filling(&mut self) {
+        self.fills = Self::AUTO_PAGES;
+    }
+
+    /// A folded tool group can make a full page shorter than the viewport.
+    /// Read at most two pages without input, once per advancing cursor. The
+    /// normal scrolling path stays available after an error or the limit.
+    pub(crate) fn fill_short_page(&mut self, before: Option<u64>, repaint: impl FnOnce()) -> bool {
+        let Some(before) = before else { return false };
+        if !self.short_page
+            || self.fills >= Self::AUTO_PAGES
+            || self.fill_before.is_some_and(|last| before >= last)
+        {
+            return false;
+        }
+        // Metrics describe the last layout. After prepending a page they may
+        // still describe the shorter list, so confirm on the next pass.
+        if self.measuring_before.replace(before) != Some(before) {
+            repaint();
+            return false;
+        }
+        self.fills += 1;
+        self.fill_before = Some(before);
+        true
+    }
+
     /// Takes this frame's scroll `offset` and `viewport` of the list of `generation`, and
     /// whether there was input that can scroll; returns whether to load the previous page.
     pub(crate) fn reached(

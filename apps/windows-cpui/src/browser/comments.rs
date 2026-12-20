@@ -413,13 +413,19 @@ impl Conversation {
                 text,
             } => (id, page, quote, text),
             Draft::File {
-                note, agent_path, ..
+                note,
+                agent_path,
+                turn,
+                ..
             } => {
-                let label = format!(
+                let mut label = format!(
                     "{} · {}",
                     crate::document::image_name(&note.path),
                     crate::review::describe(&note)
                 );
+                if let Some(turn) = turn {
+                    label.push_str(&format!(" · {}", turn.label()));
+                }
                 (note.id, agent_path, WebQuote::Text(label), note.text)
             }
         };
@@ -464,7 +470,7 @@ impl Conversation {
             }
         }
         let (action, bounds) = ui.scoped_key("web-comment-card", |ui| {
-            crate::review::card(ui, form.anchor, |ui| form.content(ui, self))
+            crate::review::card(ui, form.anchor, None, |ui| form.content(ui, self))
         });
         form.opened = true;
         if bounds.w > 0. && bounds.h > 0. {
@@ -488,6 +494,9 @@ impl Conversation {
                         };
                         *text = form.text.trim().into();
                         self.mark_draft(&form.thread);
+                        if form.thread == self.selected {
+                            self.sync_turn_notes();
+                        }
                     }
                     return;
                 }

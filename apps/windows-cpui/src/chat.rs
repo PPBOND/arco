@@ -30,7 +30,7 @@ impl Conversation {
             .product
             .continuity
             .routes
-            .get(&self.selected)
+            .get(self.draft_owner())
             .map(|route| &route.target)
             .filter(|target| thread.is_some_and(|t| t.agent_id != target.agent_id));
         let native = thread.filter(|_| destination.is_none());
@@ -108,8 +108,8 @@ impl Conversation {
             || self.opening
             || self.selecting_codex()
             || self.wants_new_worktree()
-            || self.product.pending_sends.contains(&self.selected)
-            || self.product.recovery.contains_key(&self.selected)
+            || self.product.pending_sends.contains(self.draft_owner())
+            || self.product.recovery.contains_key(self.draft_owner())
             || !agent.installed
             || agent.error.is_some()
             || agent.auth.state == arco_proto::AuthState::Required

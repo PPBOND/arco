@@ -69,7 +69,27 @@ impl Conversation {
             }
         }
         self.approvals(ui, inset);
-        self.incomplete_turn(ui, inset);
+        if let Some((generation, owner, error)) = &self.product.composer.send_failure
+            && *generation == self.generation
+            && owner == selected
+            && !self.product.continuity.routes.contains_key(selected)
+        {
+            let mut dismiss = false;
+            ui.row().w_fill().mx(inset).gap(6).children(|ui| {
+                let danger = ui.theme().danger;
+                ui.text(error.clone())
+                    .text_sm()
+                    .text_color(danger)
+                    .w_fill()
+                    .selectable();
+                dismiss = assets::button(ui, "x", assets::t("common.close"));
+            });
+            if dismiss {
+                self.product.composer.send_failure = None;
+            }
+        } else {
+            self.incomplete_turn(ui, inset);
+        }
         self.queued(ui, inset);
         if self.product.pending.values().any(|pending| {
             matches!(pending,
@@ -95,7 +115,7 @@ impl Conversation {
             .find(|agent| agent.id == agent_id)
             .map(|agent| agent.name.as_str())
             .unwrap_or(agent_id);
-        assets::t(if selected.is_empty() {
+        assets::t(if self.selected.is_empty() {
             "composer.placeholderNew"
         } else {
             "composer.placeholder"

@@ -553,7 +553,7 @@ fn save(conn: &Connection, thread: &ThreadSummary, internal_flag: bool) -> Resul
     summary.live = false;
     summary.status = ThreadStatus::Idle;
     summary.unseen_failure_id = None;
-    summary.parent = None;
+    summary.parent = summary.parent.filter(|p| p.delegated);
     summary.child_count = 0;
     conn.execute(
         "INSERT INTO threads(id,agent,cwd,source,updated,archived,summary,internal)

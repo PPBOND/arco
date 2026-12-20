@@ -32,7 +32,7 @@ import type {
   WorktreesResult,
 } from "~/api/types";
 import { translate } from "~/i18n";
-import { pageVisible } from "~/lib/desktopChrome";
+import { pageVisible } from "~/lib/pageVisible";
 import { normalizePathKey } from "~/lib/format";
 import { lowerBound } from "~/lib/lowerBound";
 import { randomId } from "~/lib/utils";
@@ -50,6 +50,7 @@ import { connectPrefs, type Filters, flushPrefs, getPrefs, getStoredUnreadComple
 import { errorMessage, toast } from "./toast";
 import { emitLiveText, resetThreadEvents, threadEvents, trackTextDelta } from "./liveText";
 import { prependHistory, readOlderBatch, THREAD_PAGE_SIZE } from "./threadHistory";
+import { upsertRun, useWorkflows, workflowActions } from "./workflows";
 
 export interface OpenThread {
   summary: ThreadSummary;
@@ -110,8 +111,9 @@ let sideQuestionSeq = 0;
 export type Route =
   | { view: "empty" }
   | { view: "thread"; threadId: string }
-  | { view: "new"; projectPath: string | null; agentId: string | null }
-  | { view: "settings"; section: SettingsSection };
+  | { view: "new"; projectPath: string | null; agentId: string | null; parentId?: string }
+  | { view: "settings"; section: SettingsSection }
+  | { view: "workflow"; runId: string | null; templateId: string | null; stepId?: string };
 
 export type SettingsSection = "general" | "threads" | "appearance" | "notifications" | "agents" | "voice" | "remote" | "about";
 
@@ -194,7 +196,12 @@ export function routeFromLocation(): Route {
   const query = new URLSearchParams(location.search);
   const thread = /^\/t\/(.+)$/.exec(path);
   if (thread) return { view: "thread", threadId: decodeURIComponent(thread[1]!) };
-  if (path === "/new") return { view: "new", projectPath: query.get("project"), agentId: query.get("agent") };
+  if (path === "/new") return { view: "new", projectPath: query.get("project"), agentId: query.get("agent"), parentId: query.get("parent") || undefined };
+  const workflow = /^\/w(?:\/(run|template)\/(.+))?$/.exec(path);
+  if (workflow) {
+    const id = workflow[2] ? decodeURIComponent(workflow[2]) : null;
+    return { view: "workflow", runId: workflow[1] === "run" ? id : null, templateId: workflow[1] === "template" ? id : null };
+  }
   const settings = /^\/settings(?:\/(\w+))?$/.exec(path);
   if (settings) {
     const section = (settings[1] ?? "general") as SettingsSection;
@@ -205,14 +212,22 @@ export function routeFromLocation(): Route {
 
 function routeToUrl(route: Route) {
   const keep = new URLSearchParams(location.search);
-  for (const key of ["project", "agent"]) keep.delete(key);
+  for (const key of ["project", "agent", "parent"]) keep.delete(key);
   let path = "/";
   if (route.view === "thread") path = `/t/${encodeURIComponent(route.threadId)}`;
   if (route.view === "settings") path = `/settings/${route.section}`;
+  if (route.view === "workflow") {
+    path = route.runId
+      ? `/w/run/${encodeURIComponent(route.runId)}`
+      : route.templateId
+        ? `/w/template/${encodeURIComponent(route.templateId)}`
+        : "/w";
+  }
   if (route.view === "new") {
     path = "/new";
     if (route.projectPath) keep.set("project", route.projectPath);
     if (route.agentId) keep.set("agent", route.agentId);
+    if (route.parentId) keep.set("parent", route.parentId);
   }
   const search = keep.toString();
   return `${path}${search ? `?${search}` : ""}`;
@@ -494,6 +509,9 @@ function handleEvent(event: ServerEvent) {
     case "thread.completed":
       noticeCompletion(event.data.thread);
       break;
+    case "workflows.updated":
+      upsertRun(event.data.run);
+      break;
     case "threads.removed": {
       const version = ++summaryVersion;
       const threads = { ...get().threads };
@@ -550,6 +568,7 @@ function handleEvent(event: ServerEvent) {
       break;
     case "app.resync":
       void loadLists().catch((error) => toast.error(errorMessage(error)));
+      if (useWorkflows.getState().loaded) void workflowActions.load();
       for (const id of Object.keys(get().open)) void actions.openThread(id, true).catch(() => undefined);
       break;
   }
@@ -863,6 +882,7 @@ export function startSync() {
     lastBadgeCount = null;
     syncBadge();
     void syncLists().catch((error) => toast.error(errorMessage(error)));
+    if (useWorkflows.getState().loaded) void workflowActions.load();
     if (info && !info.remoteClient && !updateCheckDone && !updateCheckTimer) {
       updateCheckTimer = setTimeout(() => {
         updateCheckTimer = null;
@@ -1456,12 +1476,19 @@ export const actions = {
     }
   },
 
-  async start(agentId: string, cwd: string, content: ContentBlock[], options: Record<string, string>) {
+  async start(agentId: string, cwd: string, content: ContentBlock[], options: Record<string, string>, parentId?: string) {
     const target = JSON.stringify([agentId, cwd, Object.entries(options).sort()]);
-    const { thread } = await submitDraft("new", target, (receipt) =>
-      client().request("threads.start", { agentId, cwd, content, options, ...receipt }),
+    const { thread } = await submitDraft(parentId ? `child:${parentId}` : "new", target, (receipt) =>
+      client().request("threads.start", { agentId, cwd, content, options, parentId, ...receipt }),
     );
     mergeSummaries([thread]);
+    if (parentId) {
+      const route = get().route;
+      if (route.view === "new" && route.parentId === parentId) {
+        actions.navigate({ view: "thread", threadId: parentId }, true);
+      }
+      return thread;
+    }
     await actions.openThread(thread.id, true);
     actions.navigate({ view: "thread", threadId: thread.id });
     return thread;

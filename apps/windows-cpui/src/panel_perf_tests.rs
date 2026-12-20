@@ -320,7 +320,7 @@ fn app() -> Conversation {
         last_root_activity_at: Some(1_767_225_600_000),
     }];
     populate_catalogue(&mut app);
-    let png = include_bytes!("../../desktop/src-tauri/icons/128x128.png");
+    let png = include_bytes!("../../desktop/icons/128x128.png");
     use base64::Engine;
     let encoded = base64::engine::general_purpose::STANDARD.encode(png);
     populate_timeline(app, encoded)
@@ -410,7 +410,7 @@ fn image_hook() -> Hook {
     Box::new(|app, ui| {
         use base64::Engine;
         let data = base64::engine::general_purpose::STANDARD
-            .encode(include_bytes!("../../desktop/src-tauri/icons/128x128.png"));
+            .encode(include_bytes!("../../desktop/icons/128x128.png"));
         let picture = Picture::Encoded {
             mime: "image/png".into(),
             data,

@@ -21,6 +21,7 @@ fn secondary_click_opens_real_sidebar_menus_and_delete_still_requires_confirmati
         child.child_count = 0;
         child.title = "检查切换逻辑".into();
         child.parent = Some(arco_proto::ThreadParent {
+            delegated: false,
             thread_id: root.id.clone(),
             call_id: None,
             confidence: arco_proto::LinkConfidence::Exact,

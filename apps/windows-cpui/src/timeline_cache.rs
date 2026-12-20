@@ -259,7 +259,7 @@ pub(crate) fn item(budget: &mut Budget, item: &Item) -> Option<()> {
     }
     Some(())
 }
-pub(super) fn estimate(timeline: &Timeline, limit: usize) -> Option<usize> {
+pub(super) fn estimate(timeline: &mut Timeline, limit: usize) -> Option<usize> {
     let mut budget = Budget::new(limit);
     let mut pending = vec![timeline];
     while let Some(timeline) = pending.pop() {
@@ -288,17 +288,17 @@ pub(super) fn estimate(timeline: &Timeline, limit: usize) -> Option<usize> {
             budget.string(selection)?;
         }
         slots::<(String, crate::reasoning::Thought)>(&mut budget, timeline.thoughts.capacity())?;
-        for (id, thought) in &timeline.thoughts {
+        for (id, thought) in &mut timeline.thoughts {
             budget.string(id)?;
             budget.add(thought.cache_text_bytes(budget.remaining())?)?;
-            if let Some(content) = &thought.content {
+            if let Some(content) = &mut thought.content {
                 pending.push(content);
             }
         }
         slots::<(String, crate::tool_log::Tool)>(&mut budget, timeline.tools.capacity())?;
-        for (id, tool) in &timeline.tools {
+        for (id, tool) in &mut timeline.tools {
             budget.string(id)?;
-            budget.add(tool.cache_bytes(budget.remaining())?)?;
+            budget.add(tool.compact_for_cache(budget.remaining())?)?;
         }
         for rows in [&timeline.tool_rows, &timeline.thought_rows] {
             slots::<(u64, String)>(&mut budget, rows.len())?;

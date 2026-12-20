@@ -92,7 +92,7 @@ impl Conversation {
     }
 
     fn selected_agent(&self, selected: &str) -> (bool, String) {
-        let new = selected.is_empty();
+        let new = selected.is_empty() || selected == self.product.new_draft_key;
         let agent = if new {
             self.product.agent.clone()
         } else {
@@ -197,7 +197,11 @@ impl Conversation {
         let palette = assets::current_palette();
         let hover = assets::color(&palette["accent"]);
         let muted = ui.theme().muted_foreground;
-        let switching = self.product.continuity.routes.contains_key(&self.selected);
+        let switching = self
+            .product
+            .continuity
+            .routes
+            .contains_key(self.draft_owner());
         let accent = assets::color(&palette["primary"]);
         let foreground = if switching {
             accent
@@ -311,7 +315,7 @@ impl Conversation {
         shortened: bool,
         label: &str,
     ) {
-        if let Some(route) = self.product.continuity.routes.get(&self.selected) {
+        if let Some(route) = self.product.continuity.routes.get(self.draft_owner()) {
             let target = &route.target;
             ui.tooltip(
                 trigger,
@@ -427,7 +431,7 @@ impl Conversation {
                         .disabled(!self.new_agent_can_send())
                         .clicked()
                 {
-                    self.product.new_options.use_default();
+                    self.use_default_model();
                     if option_error.as_ref() == Some(&self.status)
                         || self.status
                             == assets::text(&self.product.prefs, "composer.modelUnavailable")

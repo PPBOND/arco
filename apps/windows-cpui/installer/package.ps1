@@ -17,7 +17,7 @@ $compiler = (Get-Command $MakeNsis -CommandType Application -ErrorAction Stop).S
 $dir = [IO.Directory]::CreateDirectory($OutputDirectory).FullName
 $standalone = Join-Path $dir "Arco-$version-windows-x64.exe"
 $installer = Join-Path $dir "Arco-$version-windows-x64-setup.exe"
-$icon = Join-Path $PSScriptRoot '../../desktop/src-tauri/icons/icon.ico'
+$icon = Join-Path $PSScriptRoot '../../desktop/icons/icon.ico'
 $iconId = (Get-FileHash -LiteralPath $icon -Algorithm SHA256).Hash.Substring(0, 12).ToLowerInvariant()
 $defines = @("/DVERSION=$version", "/DOUTPUT=$installer", "/DPROGRAM=$standalone", "/DICON_ID=$iconId")
 . (Join-Path $PSScriptRoot 'webview-loader.ps1')

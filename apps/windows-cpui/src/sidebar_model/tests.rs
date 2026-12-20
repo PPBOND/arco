@@ -165,6 +165,7 @@ fn project_nesting_is_attached_to_each_displayed_row_instead_of_its_cwd() {
     parent.child_count = 2;
     let mut child = thread("child", Some("C:/work"), now);
     child.parent = Some(ThreadParent {
+        delegated: false,
         thread_id: "parent".into(),
         call_id: None,
         confidence: LinkConfidence::Exact,
@@ -337,6 +338,7 @@ fn older_children_are_nested_and_offer_the_remaining_page() {
     parent.child_count = 250;
     let mut child = thread("old-child", Some("C:/work"), 1);
     child.parent = Some(ThreadParent {
+        delegated: false,
         thread_id: "parent".into(),
         call_id: None,
         confidence: LinkConfidence::Exact,

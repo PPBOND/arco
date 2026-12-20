@@ -105,6 +105,9 @@ pub enum ServerEvent {
     },
     #[serde(rename = "remote.updated")]
     RemoteUpdated { status: RemoteStatus },
+    /// A workflow run changed. Sent to connections that may see its project.
+    #[serde(rename = "workflows.updated")]
+    WorkflowUpdated { run: WorkflowRun },
     /// Local desktop shell request to focus a specific thread (e.g. notification click).
     #[serde(rename = "app.navigate")]
     AppNavigate { thread_id: String },
@@ -339,3 +342,6 @@ pub use history::*;
 #[path = "rpc/settings.rs"]
 mod settings;
 pub use settings::*;
+#[path = "rpc/workflows.rs"]
+mod workflows;
+pub use workflows::*;

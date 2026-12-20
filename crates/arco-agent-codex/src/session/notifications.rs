@@ -136,6 +136,9 @@ impl Live {
     fn settings_changed(&self, state: &mut State, params: &Value) {
         let settings = &params["threadSettings"];
         state.settings_revision += 1;
+        if settings["model"].is_string() {
+            state.model_revision = state.settings_revision;
+        }
         state.inference.observe(settings, "effort");
         for (id, value) in [
             ("model", &settings["model"]),

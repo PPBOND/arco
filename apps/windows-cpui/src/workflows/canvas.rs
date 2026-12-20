@@ -1,0 +1,903 @@
+//! The workflow canvas: cards in rows by longest path, forward lines, and red send-back lines
+//! with a badge per edge. The same layout as the browser client's `layout.ts`.
+
+use std::collections::HashMap;
+
+use arco_proto::rpc::{
+    WorkflowRun, WorkflowStep, WorkflowStepKind, WorkflowStepState, WorkflowStepStatus,
+};
+use cpui::{Color, LineCap, Path, StrokeStyle, Ui};
+
+use crate::assets;
+
+const COL_GAP: f32 = 48.;
+const TOP: f32 = 82.;
+const WRAPPED_HEIGHT: f32 = 167.;
+
+pub(super) fn board(theme: &cpui::Theme) -> Color {
+    if theme.is_dark() {
+        Color::hex(0x101013)
+    } else {
+        Color::hex(0xf5f5f7)
+    }
+}
+
+fn well(theme: &cpui::Theme) -> Color {
+    if theme.is_dark() {
+        Color::hex(0x313136)
+    } else {
+        Color::hex(0xf5f5f8)
+    }
+}
+
+pub(super) fn mark(ui: &mut Ui<'_>, agent: Option<&str>) {
+    sized_mark(ui, agent, 26.);
+}
+
+pub(super) fn sized_mark(ui: &mut Ui<'_>, agent: Option<&str>, size: f32) {
+    let theme = ui.theme();
+    let ink = match agent {
+        Some("codex") => Color::hex(0x10a37f),
+        Some("claude") => Color::hex(0xd96743),
+        Some(_) => theme.foreground,
+        None => Color::hex(0xffffff),
+    };
+    let glyph = (size * 0.65).round();
+    let icon = assets::icon_color_at(ui, agent.unwrap_or("hand"), agent.is_some(), ink, glyph);
+    let bg = if agent.is_some() {
+        theme.surface
+    } else {
+        Color::hex(0xff9500)
+    };
+    ui.row()
+        .w(size)
+        .h(size)
+        .rounded((size * 0.31).round())
+        .bg(bg)
+        .border(1, theme.foreground.alpha(0.06))
+        .items_center()
+        .justify_center()
+        .children(|ui| {
+            ui.image(&icon).size(glyph, glyph);
+        });
+}
+
+pub(super) fn display_model(id: &str) -> String {
+    let family = match id {
+        "codex" => "Codex",
+        "claude" => "Claude",
+        "opus" => "Claude Opus",
+        "sonnet" => "Claude Sonnet",
+        "haiku" => "Claude Haiku",
+        _ if id.starts_with("gpt-") || id.starts_with("claude-") => {
+            return id
+                .split('-')
+                .map(|word| match word {
+                    "gpt" => "GPT".to_owned(),
+                    _ => first_upper(word),
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+                .replacen("GPT ", "GPT-", 1);
+        }
+        _ => id,
+    };
+    family.to_owned()
+}
+
+pub(super) fn first_upper(value: &str) -> String {
+    let mut chars = value.chars();
+    chars.next().map_or_else(String::new, |c| {
+        format!("{}{}", c.to_uppercase(), chars.as_str())
+    })
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Box {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+}
+
+impl Box {
+    fn cx(self) -> f32 {
+        self.x + self.w / 2.
+    }
+    fn cy(self) -> f32 {
+        self.y + self.h / 2.
+    }
+}
+
+pub(super) struct Layout {
+    boxes: HashMap<String, Box>,
+    row_gap: f32,
+    width: f32,
+    height: f32,
+}
+
+/// Rows by longest path along `next`, so a merge sits below all of its branches.
+pub(super) fn layout(steps: &[WorkflowStep], run: Option<&WorkflowRun>, available: f32) -> Layout {
+    let mut rank: HashMap<&str, usize> = steps.iter().map(|s| (s.id.as_str(), 0)).collect();
+    // `next` is acyclic (the core checks it), so steps.len() passes settle every rank.
+    for _ in 0..steps.len() {
+        let mut changed = false;
+        for step in steps {
+            let from = rank[step.id.as_str()];
+            for next in &step.next {
+                if let Some(at) = rank.get_mut(next.as_str())
+                    && *at < from + 1
+                {
+                    *at = from + 1;
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let rows = rank.values().copied().max().map_or(0, |r| r + 1);
+    let mut by_row: Vec<Vec<&WorkflowStep>> = vec![Vec::new(); rows];
+    for step in steps {
+        by_row[rank[step.id.as_str()]].push(step);
+    }
+    let widest = by_row.iter().map(Vec::len).max().unwrap_or(1).max(1) as f32;
+    // Reserve the outer lanes before sizing the cards. On smaller canvases the
+    // badges sit in the row gap, so the inspector never covers the second branch.
+    let gap = if available < 790. { 38. } else { COL_GAP };
+    let card_w = ((available - 112. - (widest - 1.) * gap) / widest).clamp(218., 296.);
+    let width = available.max(widest * card_w + (widest - 1.) * gap + 104.);
+    // The live view reserves a bottom bar for decisions and stop controls.
+    let row_gap = if run.is_some() { 42. } else { 54. };
+    let mut boxes = HashMap::new();
+    let mut y = TOP;
+    for row_steps in by_row {
+        let count = row_steps.len() as f32;
+        let span = count * card_w + (count - 1.).max(0.) * gap;
+        let mut row_height: f32 = 0.;
+        for (column, step) in row_steps.iter().enumerate() {
+            let x = (width - span) / 2. + column as f32 * (card_w + gap);
+            let state = run.and_then(|r| r.steps.iter().find(|s| s.step_id == step.id));
+            let h = match state.map(|s| s.status) {
+                Some(WorkflowStepStatus::NeedsAttention)
+                    if run.is_some_and(|r| {
+                        r.attention.iter().any(|a| {
+                            a.step_id == step.id
+                                && a.remedy == arco_proto::rpc::WorkflowRemedy::Decide
+                        })
+                    }) =>
+                {
+                    222.
+                }
+                Some(WorkflowStepStatus::AwaitingDecision) if !step.send_back.is_empty() => 202.,
+                Some(WorkflowStepStatus::NeedsAttention) => 178.,
+                Some(
+                    WorkflowStepStatus::Running
+                    | WorkflowStepStatus::Queued
+                    | WorkflowStepStatus::AwaitingDecision
+                    | WorkflowStepStatus::AwaitingInput,
+                ) => 158.,
+                None if card_w < 280. => WRAPPED_HEIGHT,
+                _ => 148.,
+            };
+            boxes.insert(step.id.clone(), Box { x, y, w: card_w, h });
+            row_height = row_height.max(h);
+        }
+        y += row_height + row_gap;
+    }
+    Layout {
+        boxes,
+        row_gap,
+        width,
+        height: y,
+    }
+}
+
+/// What the user did on the canvas this frame.
+pub(super) enum Hit {
+    Card(String),
+    /// The badge of a send-back edge from this step.
+    Badge(String),
+    Beside(String),
+}
+
+struct Back<'s> {
+    from: &'s WorkflowStep,
+    target: &'s str,
+    to: Box,
+    from_box: Box,
+    lane: usize,
+    left: bool,
+}
+
+pub(super) struct Canvas<'a> {
+    pub steps: &'a [WorkflowStep],
+    pub run: Option<&'a WorkflowRun>,
+    pub selected: Option<&'a str>,
+    pub editing: bool,
+}
+
+impl Canvas<'_> {
+    fn state(&self, id: &str) -> Option<&WorkflowStepState> {
+        self.run?.steps.iter().find(|s| s.step_id == id)
+    }
+
+    /// Draws the canvas and returns what was clicked. `extra` adds buttons under a card.
+    pub(super) fn show(
+        &self,
+        ui: &mut Ui<'_>,
+        hits: &mut Vec<Hit>,
+        mut extra: impl FnMut(&mut Ui<'_>, &str),
+    ) {
+        let layout = layout(self.steps, self.run, ui.available_width());
+        let backs = self.backs(&layout);
+        let theme = ui.theme();
+        let idle = if theme.is_dark() {
+            Color::hex(0x636369)
+        } else {
+            Color::hex(0xc6c6ce)
+        };
+        let danger = Color::hex(0xff3b30);
+        ui.column().w(layout.width).h(layout.height).children(|ui| {
+            ui.canvas(layout.width, layout.height).paint(|p| {
+                let dot = theme.foreground.alpha(0.075);
+                // One dashed stroke per row keeps the number of draw commands bounded.
+                for y in (11..layout.height as usize).step_by(22) {
+                    let mut row = Path::new();
+                    row.move_to(11., y as f32).line_to(layout.width, y as f32);
+                    p.stroke_path(&row, StrokeStyle::new(1.35).dash(&[1.35, 20.65], 0.), dot);
+                }
+                self.paint_edges(p, &layout, &backs, idle, theme.success, danger);
+                for b in layout.boxes.values() {
+                    if b.y == TOP {
+                        let cx = layout.width / 2.;
+                        let mut path = Path::new();
+                        path.move_to(cx, 42.)
+                            .cubic_to(cx, 66., b.cx(), 58., b.cx(), b.y - 4.);
+                        p.stroke_path(&path, StrokeStyle::new(1.6), idle);
+                        arrow(p, (b.cx(), b.y - 4.), (0., 1.), idle);
+                    }
+                }
+            });
+            ui.row()
+                .absolute()
+                .top(8)
+                .left((layout.width - 132.) / 2.)
+                .w(132)
+                .h(34)
+                .rounded_full()
+                .bg(theme.surface)
+                .border(1, theme.foreground.alpha(0.1))
+                .shadow(10, 3, Color::hex(0).alpha(0.07))
+                .items_center()
+                .justify_center()
+                .gap(6)
+                .children(|ui| {
+                    ui.text("▶").text_size(10.);
+                    ui.text(assets::t("workflow.start"))
+                        .text_size(12.)
+                        .font_semibold();
+                });
+            for step in self.steps {
+                let at = layout.boxes[&step.id];
+                self.card(ui, step, at, hits, &mut extra);
+                for y in [at.y, at.y + at.h] {
+                    if y == at.y || !step.next.is_empty() {
+                        ui.row()
+                            .absolute()
+                            .left(at.cx() - 3.5)
+                            .top(y - 3.5)
+                            .w(7)
+                            .h(7)
+                            .rounded_full()
+                            .bg(theme.surface)
+                            .border(1.5, idle)
+                            .children(|_| {});
+                    }
+                }
+            }
+            for back in &backs {
+                self.badge(ui, &layout, back, hits);
+            }
+        });
+    }
+
+    fn backs<'s>(&'s self, layout: &Layout) -> Vec<Back<'s>> {
+        let (mut left_lanes, mut right_lanes) = (0, 0);
+        let mut backs = Vec::new();
+        for step in self.steps {
+            for target in &step.send_back {
+                let (Some(&from_box), Some(&to)) =
+                    (layout.boxes.get(&step.id), layout.boxes.get(target))
+                else {
+                    continue;
+                };
+                let left = (from_box.cx() + to.cx()) / 2. < layout.width / 2.;
+                let lane = if left {
+                    &mut left_lanes
+                } else {
+                    &mut right_lanes
+                };
+                backs.push(Back {
+                    from: step,
+                    target,
+                    to,
+                    from_box,
+                    lane: *lane,
+                    left,
+                });
+                *lane += 1;
+            }
+        }
+        backs
+    }
+
+    /// The control x of a send-back curve, outside every card between its two ends.
+    fn back_control(layout: &Layout, back: &Back<'_>) -> f32 {
+        let top = back.from_box.y.min(back.to.y);
+        let bottom = back.from_box.y.max(back.to.y) + back.from_box.h;
+        let between = layout
+            .boxes
+            .values()
+            .filter(|b| b.y + b.h >= top && b.y <= bottom);
+        let lane = back.lane as f32 * 16.;
+        if back.left {
+            between.map(|b| b.x).fold(f32::MAX, f32::min) - 56. - lane
+        } else {
+            between.map(|b| b.x + b.w).fold(f32::MIN, f32::max) + 56. + lane
+        }
+    }
+
+    fn back_ends(back: &Back<'_>) -> ((f32, f32), (f32, f32)) {
+        let sx = if back.left {
+            back.from_box.x
+        } else {
+            back.from_box.x + back.from_box.w
+        };
+        let tx = if back.left {
+            back.to.x
+        } else {
+            back.to.x + back.to.w
+        };
+        ((sx, back.from_box.cy() + 12.), (tx, back.to.cy() - 12.))
+    }
+
+    fn paint_edges(
+        &self,
+        p: &mut cpui::Painter<'_>,
+        layout: &Layout,
+        backs: &[Back<'_>],
+        idle: Color,
+        done: Color,
+        danger: Color,
+    ) {
+        for step in self.steps {
+            let from = layout.boxes[&step.id];
+            let finished = self
+                .state(&step.id)
+                .is_some_and(|s| s.status == WorkflowStepStatus::Done);
+            for next in &step.next {
+                let Some(&to) = layout.boxes.get(next) else {
+                    continue;
+                };
+                let (x1, y1, x2, y2) = (from.cx(), from.y + from.h, to.cx(), to.y - 4.);
+                let bend = ((y2 - y1) * 0.55).max(28.);
+                let mut path = Path::new();
+                path.move_to(x1, y1)
+                    .cubic_to(x1, y1 + bend, x2, y2 - bend, x2, y2);
+                let color = if finished { done.alpha(0.8) } else { idle };
+                p.stroke_path(
+                    &path,
+                    StrokeStyle::new(if finished { 2. } else { 1.6 }).cap(LineCap::Round),
+                    color,
+                );
+                arrow(p, (x2, y2), (0., 1.), color);
+            }
+        }
+        let dashes = [5., 5.];
+        for back in backs {
+            let control = Self::back_control(layout, back);
+            let ((sx, sy), (tx, ty)) = Self::back_ends(back);
+            let mut path = Path::new();
+            path.move_to(sx, sy)
+                .cubic_to(control, sy, control, ty, tx, ty);
+            let focused = self
+                .selected
+                .is_some_and(|s| s == back.from.id || s == back.target);
+            let color = danger.alpha(if focused { 0.9 } else { 0.5 });
+            p.stroke_path(
+                &path,
+                StrokeStyle::new(if focused { 2. } else { 1.5 }).dash(&dashes, 0.),
+                color,
+            );
+            arrow(p, (tx, ty), (if back.left { 1. } else { -1. }, 0.), color);
+        }
+    }
+
+    fn badge(&self, ui: &mut Ui<'_>, layout: &Layout, back: &Back<'_>, hits: &mut Vec<Hit>) {
+        let control = Self::back_control(layout, back);
+        let ((sx, sy), (tx, ty)) = Self::back_ends(back);
+        let x = 0.125 * sx + 0.75 * control + 0.125 * tx;
+        let y = (sy + ty) / 2.;
+        let target = back.target;
+        let used = self
+            .run
+            .and_then(|run| run.send_backs.get(&format!("{}>{target}", back.from.id)))
+            .copied()
+            .unwrap_or(0);
+        let limit = back.from.send_back_limit;
+        let width = if limit > 5 {
+            100.
+        } else {
+            88. + limit as f32 * 7.
+        } + if assets::t("workflow.back").chars().count() > 4 {
+            28.
+        } else {
+            0.
+        };
+        let outer = if back.left { x - width - 6. } else { x + 6. };
+        let clamped = outer.clamp(8., layout.width - width - 8.);
+        let mut left = clamped;
+        let y = if clamped != outer {
+            if back.to.x > back.to.w && layout.width - back.to.x - back.to.w > back.to.w {
+                left = back.to.cx() - width / 2.;
+            }
+            layout
+                .boxes
+                .values()
+                .filter(|b| b.y == back.to.y)
+                .map(|b| b.y + b.h)
+                .fold(0., f32::max)
+                + layout.row_gap * 0.5
+        } else {
+            y
+        };
+        let theme = ui.theme();
+        let label = format!("{used}/{limit}");
+        ui.column()
+            .absolute()
+            .left(left)
+            .top(y - 11.)
+            .w(width)
+            .h(22)
+            .children(|ui| {
+                let response = ui.action_row(&label, None, |ui, _| {
+                    ui.row()
+                        .w_fill()
+                        .h(22)
+                        .px(6)
+                        .gap(4)
+                        .items_center()
+                        .rounded(11)
+                        .bg(theme.surface)
+                        .border(1, theme.foreground.alpha(0.09))
+                        .shadow(6, 2, Color::hex(0).alpha(0.07))
+                        .children(|ui| {
+                            let icon =
+                                assets::icon_color_at(ui, "undo-2", false, theme.danger, 11.);
+                            ui.row()
+                                .w(15)
+                                .h(15)
+                                .items_center()
+                                .justify_center()
+                                .rounded_full()
+                                .bg(theme.danger.alpha(0.09))
+                                .children(|ui| {
+                                    ui.image(&icon).size(11, 11);
+                                });
+                            ui.text(assets::t("workflow.back"))
+                                .text_size(10.5)
+                                .font_medium();
+                            used_meter(ui, used, limit, theme.danger);
+                            ui.text(&label)
+                                .text_size(11.)
+                                .tabular_nums(true)
+                                .text_color(if used > 0 {
+                                    theme.danger
+                                } else {
+                                    theme.muted_foreground
+                                });
+                        });
+                });
+                ui.tooltip(
+                    &response,
+                    &assets::t("workflow.backBadgeTitle")
+                        .replace("{used}", &used.to_string())
+                        .replace("{limit}", &limit.to_string()),
+                );
+                if response.clicked() {
+                    hits.push(Hit::Badge(back.from.id.clone()));
+                }
+            });
+    }
+
+    fn card(
+        &self,
+        ui: &mut Ui<'_>,
+        step: &WorkflowStep,
+        at: Box,
+        hits: &mut Vec<Hit>,
+        extra: &mut impl FnMut(&mut Ui<'_>, &str),
+    ) {
+        let theme = ui.theme();
+        let state = self.state(&step.id);
+        let status = state.map(|s| s.status);
+        let selected = self.selected == Some(step.id.as_str());
+        let human = step.kind == WorkflowStepKind::Human;
+        let tone = status
+            .map(|s| status_color(&theme, s))
+            .unwrap_or(theme.accent);
+        let urgent = matches!(
+            status,
+            Some(
+                WorkflowStepStatus::NeedsAttention
+                    | WorkflowStepStatus::Running
+                    | WorkflowStepStatus::AwaitingDecision
+                    | WorkflowStepStatus::AwaitingInput
+            )
+        );
+        let tint = if selected { theme.accent } else { tone };
+        let edge = if selected || urgent {
+            tint.alpha(0.85)
+        } else {
+            theme.foreground.alpha(0.12)
+        };
+        ui.column()
+            .absolute()
+            .left(at.x)
+            .top(at.y)
+            .w(at.w)
+            .h(at.h)
+            .children(|ui| {
+                let clicked = ui
+                    .action_row(&step.title, None, |ui, _| {
+                        ui.column()
+                            .w(at.w)
+                            .h(at.h)
+                            .px(15)
+                            .py(13)
+                            .gap(9)
+                            .rounded(20)
+                            .bg(theme.surface)
+                            .when(human, |s| {
+                                s.bg_gradient(cpui::Gradient::linear(
+                                    180.,
+                                    if theme.is_dark() {
+                                        Color::hex(0x473323)
+                                    } else {
+                                        Color::hex(0xfff0df)
+                                    },
+                                    theme.surface,
+                                ))
+                            })
+                            .border(1, edge)
+                            .when(selected || urgent, |s| s.ring(3, tint.alpha(0.15)))
+                            .shadow(
+                                14,
+                                5,
+                                if selected {
+                                    theme.accent.alpha(0.12)
+                                } else {
+                                    Color::hex(0).alpha(0.065)
+                                },
+                            )
+                            .children(|ui| self.card_body(ui, step, state, at.h == WRAPPED_HEIGHT));
+                    })
+                    .clicked();
+                if clicked {
+                    hits.push(Hit::Card(step.id.clone()));
+                }
+                ui.column()
+                    .absolute()
+                    .left(15)
+                    .bottom(12)
+                    .w(at.w - 30.)
+                    .children(|ui| extra(ui, &step.id));
+            });
+        if self.editing && (selected || self.selected.is_none()) {
+            ui.row()
+                .absolute()
+                .left(at.x + at.w + 6.)
+                .top(at.y + 22.)
+                .w(26)
+                .h(26)
+                .rounded_full()
+                .bg(theme.surface)
+                .border(1, theme.foreground.alpha(0.08))
+                .shadow_sm()
+                .items_center()
+                .justify_center()
+                .children(|ui| {
+                    let icon = assets::icon_color_at(ui, "plus", false, theme.accent, 15.);
+                    if ui
+                        .button(assets::t("workflow.addBeside"))
+                        .icon(&icon)
+                        .icon_only()
+                        .ghost()
+                        .small()
+                        .tooltip(assets::t("workflow.addBeside"))
+                        .clicked()
+                    {
+                        hits.push(Hit::Beside(step.id.clone()));
+                    }
+                });
+        }
+    }
+
+    fn card_body(
+        &self,
+        ui: &mut Ui<'_>,
+        step: &WorkflowStep,
+        state: Option<&WorkflowStepState>,
+        wrap: bool,
+    ) {
+        let theme = ui.theme();
+        let human = step.kind == WorkflowStepKind::Human;
+        let status = state.map(|s| s.status);
+        ui.row()
+            .h(19)
+            .w_fill()
+            .gap(5)
+            .items_center()
+            .children(|ui| {
+                ui.text(&step.title)
+                    .text_size(13.5)
+                    .font_semibold()
+                    .truncate()
+                    .w_fill();
+                if let Some(path) = state.and_then(|s| s.cwd.as_deref()) {
+                    let icon =
+                        assets::icon_color_at(ui, "git-branch", false, theme.muted_foreground, 14.);
+                    let response = ui.image(&icon).size(14, 14).response();
+                    ui.tooltip(&response, path);
+                }
+                if let Some(s) = status.filter(|s| *s != WorkflowStepStatus::Pending) {
+                    let color = status_color(&theme, s);
+                    ui.row()
+                        .rounded_full()
+                        .bg(color.alpha(0.11))
+                        .h(19)
+                        .px(7)
+                        .gap(4)
+                        .items_center()
+                        .children(|ui| {
+                            ui.canvas(5, 5)
+                                .paint(|p| p.rounded(cpui::Rect::new(0., 0., 5., 5.), 2.5, color));
+                            ui.text(assets::t(status_key(s)))
+                                .text_size(10.5)
+                                .font_medium()
+                                .text_color(color);
+                        });
+                }
+            });
+        ui.row()
+            .w_fill()
+            .h(39)
+            .px(7)
+            .gap(8)
+            .items_center()
+            .rounded(11)
+            .bg(well(&theme))
+            .border(1, theme.foreground.alpha(0.06))
+            .children(|ui| {
+                let (model, effort) = option_labels(step);
+                let agent = step.agent_id.as_deref().unwrap_or("bot");
+                mark(ui, (!human).then_some(agent));
+                let name = if human {
+                    assets::t("workflow.humanStep").to_owned()
+                } else {
+                    display_model(model.as_deref().unwrap_or(agent))
+                };
+                ui.text(name)
+                    .font_semibold()
+                    .text_size(12.5)
+                    .truncate()
+                    .w_fill();
+                let level = if human {
+                    Some(assets::t("common.confirm").to_owned())
+                } else {
+                    effort.map(|s| first_upper(&s))
+                };
+                if let Some(level) = level {
+                    ui.row()
+                        .h(21)
+                        .px(7)
+                        .items_center()
+                        .rounded_full()
+                        .bg(theme.surface)
+                        .border(1, theme.foreground.alpha(0.06))
+                        .children(|ui| {
+                            ui.text(level).text_size(10.5).font_medium().muted();
+                        });
+                }
+            });
+        ui.column()
+            .h(if wrap { 36. } else { 17. })
+            .w_fill()
+            .children(|ui| {
+                ui.text(&step.prompt)
+                    .text_size(12.)
+                    .muted()
+                    .w_fill()
+                    .line_clamp(if wrap { 2 } else { 1 });
+            });
+        if matches!(
+            status,
+            None | Some(
+                WorkflowStepStatus::Done
+                    | WorkflowStepStatus::Pending
+                    | WorkflowStepStatus::AwaitingFix
+                    | WorkflowStepStatus::Stopped
+            )
+        ) {
+            ui.separator();
+            ui.row()
+                .h(15)
+                .items_center()
+                .gap(6)
+                .w_fill()
+                .children(|ui| {
+                    if let Some(live) = state.filter(|s| s.thread_id.is_some()) {
+                        ui.text(
+                            assets::t("workflow.round").replace("{n}", &live.rounds.to_string()),
+                        )
+                        .text_size(11.)
+                        .muted();
+                        if !step.send_back.is_empty() {
+                            ui.text(format!("{}/{}", live.send_back_used, step.send_back_limit))
+                                .text_size(11.)
+                                .text_color(theme.danger);
+                        }
+                        ui.spacer();
+                        ui.text(format_args!("{} ›", assets::t("drawer.child")))
+                            .text_size(11.)
+                            .text_color(theme.accent);
+                    } else if step.send_back.is_empty() {
+                        if step.next.is_empty() {
+                            ui.text(assets::t("workflow.end")).text_size(11.).muted();
+                        } else {
+                            let parallel = step.next.len() > 1;
+                            let icon = assets::icon_color_at(
+                                ui,
+                                if parallel { "git-branch" } else { "arrow-down" },
+                                false,
+                                theme.muted_foreground,
+                                12.,
+                            );
+                            ui.image(&icon).size(12, 12);
+                            ui.text(assets::t(if parallel {
+                                "workflow.parallel"
+                            } else {
+                                "workflow.next"
+                            }))
+                            .text_size(11.)
+                            .muted();
+                            ui.spacer();
+                            let next = self
+                                .steps
+                                .iter()
+                                .find(|s| s.id == step.next[0])
+                                .map_or("", |s| s.title.as_str());
+                            let label = if parallel {
+                                format!("× {}", step.next.len())
+                            } else {
+                                next.to_owned()
+                            };
+                            ui.row().max_w(128).children(|ui| {
+                                ui.text(label).text_size(11.).muted().truncate();
+                            });
+                        }
+                    } else {
+                        let used = state.map_or(0, |s| s.send_back_used);
+                        ui.text(
+                            assets::t("workflow.sentBackCount")
+                                .replace("{used}", &used.to_string())
+                                .replace("{limit}", &step.send_back_limit.to_string()),
+                        )
+                        .text_size(10.5)
+                        .muted();
+                        ui.spacer();
+                        ui.text(
+                            assets::t("workflow.sendsBackTo")
+                                .replace("{n}", &step.send_back.len().to_string()),
+                        )
+                        .text_size(10.5)
+                        .text_color(theme.danger)
+                        .truncate();
+                    }
+                });
+        }
+    }
+}
+
+fn arrow(p: &mut cpui::Painter<'_>, tip: (f32, f32), dir: (f32, f32), color: Color) {
+    let (dx, dy) = dir;
+    let back = (tip.0 - dx * 6., tip.1 - dy * 6.);
+    let side = (-dy * 4., dx * 4.);
+    p.line((back.0 + side.0, back.1 + side.1), tip, 1.6, color);
+    p.line((back.0 - side.0, back.1 - side.1), tip, 1.6, color);
+}
+
+/// Dots for small limits, a ring above five; the count is written beside it.
+fn used_meter(ui: &mut Ui<'_>, used: u32, limit: u32, color: Color) {
+    if limit > 5 {
+        ui.canvas(12, 12).paint(|p| {
+            p.circle((6., 6.), 4.5, 1.6, color.alpha(0.25));
+            let share = used.min(limit) as f32 / limit as f32;
+            let point = |a: f32| (6. + a.cos() * 4.5, 6. + a.sin() * 4.5);
+            let mut start = point(-std::f32::consts::FRAC_PI_2);
+            for step in 0..(share * 40.).ceil() as usize {
+                let a =
+                    (step + 1) as f32 / 40. * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
+                let end = point(a);
+                p.line(start, end, 1.6, color);
+                start = end;
+            }
+        });
+        return;
+    }
+    let width = (limit.max(1) * 7) as f32;
+    ui.canvas(width, 12.).paint(|p| {
+        for i in 0..limit {
+            let center = (3.5 + i as f32 * 7., 6.);
+            if i < used {
+                p.rounded(cpui::Rect::new(center.0 - 3., 3., 6., 6.), 3., color);
+            } else {
+                p.circle(center, 2.5, 1.1, color.alpha(0.6));
+            }
+        }
+    });
+}
+
+/// The model and effort values a step chose, for its card.
+pub(super) fn option_labels(step: &WorkflowStep) -> (Option<String>, Option<String>) {
+    let model = step
+        .options
+        .get("model")
+        .or_else(|| {
+            step.options
+                .iter()
+                .find(|(id, _)| id.to_ascii_lowercase().contains("model"))
+                .map(|(_, v)| v)
+        })
+        .cloned();
+    let effort = step
+        .options
+        .iter()
+        .find(|(id, _)| {
+            let id = id.to_ascii_lowercase();
+            ["effort", "reason", "thought", "think"]
+                .iter()
+                .any(|w| id.contains(w))
+        })
+        .map(|(_, v)| v.clone());
+    (model, effort)
+}
+
+pub(super) fn status_key(status: WorkflowStepStatus) -> &'static str {
+    match status {
+        WorkflowStepStatus::Pending => "workflow.status.pending",
+        WorkflowStepStatus::Queued => "workflow.status.queued",
+        WorkflowStepStatus::Running => "workflow.status.running",
+        WorkflowStepStatus::AwaitingInput => "workflow.status.awaiting_input",
+        WorkflowStepStatus::AwaitingDecision => "workflow.status.awaiting_decision",
+        WorkflowStepStatus::Rejected => "workflow.status.rejected",
+        WorkflowStepStatus::AwaitingFix => "workflow.status.awaiting_fix",
+        WorkflowStepStatus::NeedsAttention => "workflow.status.needs_attention",
+        WorkflowStepStatus::Done => "workflow.status.done",
+        WorkflowStepStatus::Stopped => "workflow.status.stopped",
+    }
+}
+
+pub(super) fn status_color(theme: &cpui::Theme, status: WorkflowStepStatus) -> Color {
+    match status {
+        WorkflowStepStatus::Done => theme.success,
+        WorkflowStepStatus::NeedsAttention | WorkflowStepStatus::Rejected => theme.danger,
+        WorkflowStepStatus::AwaitingInput
+        | WorkflowStepStatus::AwaitingDecision
+        | WorkflowStepStatus::AwaitingFix => theme.warning,
+        WorkflowStepStatus::Stopped | WorkflowStepStatus::Pending => theme.muted_foreground,
+        WorkflowStepStatus::Running | WorkflowStepStatus::Queued => theme.accent,
+    }
+}

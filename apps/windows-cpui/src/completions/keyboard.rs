@@ -2,7 +2,7 @@ use super::*;
 
 impl Conversation {
     pub(super) fn completion_owner(&self) -> std::rc::Rc<Owner> {
-        let route = self.product.continuity.routes.get(&self.selected);
+        let route = self.product.continuity.routes.get(self.draft_owner());
         let id = route
             .map(|selection| selection.target.agent_id.as_str())
             .or_else(|| {
@@ -33,7 +33,7 @@ impl Conversation {
         let model = route.map(|s| s.target.model.as_str()).unwrap_or_default();
         if let Some(owner) = &self.product.completions.owner
             && owner.generation == self.generation
-            && owner.thread == self.selected
+            && owner.thread == self.draft_owner()
             && owner.agent == id
             && owner.cwd == cwd
             && owner.model == model
@@ -47,7 +47,7 @@ impl Conversation {
         }
         std::rc::Rc::new(Owner {
             generation: self.generation,
-            thread: self.selected.clone(),
+            thread: self.draft_owner().to_owned(),
             agent: id.to_owned(),
             cwd: cwd.to_owned(),
             model: model.to_owned(),

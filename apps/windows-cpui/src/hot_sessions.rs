@@ -305,13 +305,12 @@ struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            // Let short conversations share the same aggregate budget. A
-            // rotation through five threads should not miss on every switch.
-            count: 8,
-            ttl: Some(Duration::from_secs(30)),
-            items: 600,
-            rows: 4096,
-            bytes: 8 * 1024 * 1024,
+            // These are shared limits across all retained conversations.
+            count: 16,
+            ttl: Some(Duration::from_secs(600)),
+            items: 2400,
+            rows: 16_384,
+            bytes: 32 * 1024 * 1024,
         }
     }
 }
@@ -334,8 +333,9 @@ impl Cache {
         state: &mut State,
         anchor: Option<(u64, usize, f32)>,
     ) -> Option<()> {
-        if state.timeline.item_count() <= self.limits.items
-            && state.timeline.rows.len() <= self.limits.rows
+        // Bound per-switch measurement work even with a larger total cache.
+        if state.timeline.item_count() <= self.limits.items.min(600)
+            && state.timeline.rows.len() <= self.limits.rows.min(4096)
         {
             return Some(());
         }

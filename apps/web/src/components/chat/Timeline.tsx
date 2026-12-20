@@ -4,7 +4,7 @@ import { ArrowDownIcon, FilePenIcon, GlobeIcon, LayersIcon, TerminalIcon } from 
 import { Fragment, memo, type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ContentBlock, Item, ItemOf, RewindFilesResult } from "~/api/types";
 import { type MessageKey, type Translate, useT } from "~/i18n";
-import { pageVisible } from "~/lib/desktopChrome";
+import { pageVisible } from "~/lib/pageVisible";
 import { formatDuration } from "~/lib/format";
 import { lowerBound } from "~/lib/lowerBound";
 import { cn } from "~/lib/utils";

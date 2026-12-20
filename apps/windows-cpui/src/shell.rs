@@ -167,9 +167,8 @@ impl Shell {
         let Some(menu) = self.menu.take() else {
             return Ok(());
         };
-        let tray = resvg::tiny_skia::Pixmap::decode_png(include_bytes!(
-            "../../desktop/src-tauri/icons/32x32.png"
-        ))?;
+        let tray =
+            resvg::tiny_skia::Pixmap::decode_png(include_bytes!("../../desktop/icons/32x32.png"))?;
         let (width, height) = (tray.width(), tray.height());
         let icon = tray_icon::Icon::from_rgba(crate::assets::straight_rgba(tray), width, height)?;
         self._tray = Some(

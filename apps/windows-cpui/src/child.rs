@@ -20,6 +20,7 @@ pub(crate) struct State {
     pub from_parent: Option<String>,
     pub list: Option<String>,
     pub sheet_opened: bool,
+    pub(crate) queued: usize,
     opening: bool,
     preparing: bool,
     replaying: bool,
@@ -28,7 +29,7 @@ pub(crate) struct State {
     seq: u64,
     snapshot_seq: u64,
     history_before: Option<u64>,
-    pending: Vec<(u64, ThreadEvent)>,
+    pending: Vec<(u64, ThreadEvent, usize)>,
     pending_bytes: usize,
     resync: bool,
     directory: Directory,
@@ -55,6 +56,12 @@ enum ErrorKind {
     Response(String),
 }
 impl State {
+    pub(crate) fn ready_to_send(&self) -> bool {
+        !self.id.is_empty()
+            && !self.opening
+            && !self.preparing
+            && self.error_kind != Some(ErrorKind::Open)
+    }
     fn fail(&mut self, kind: ErrorKind, message: String) {
         self.error_kind = Some(kind);
         self.error = message;
@@ -73,26 +80,19 @@ impl State {
             if self.resync {
                 return false;
             }
-            struct Bytes(usize);
-            impl std::io::Write for Bytes {
-                fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-                    self.0 = self.0.saturating_add(bytes.len());
-                    Ok(bytes.len())
-                }
-                fn flush(&mut self) -> std::io::Result<()> {
-                    Ok(())
-                }
-            }
-            let mut bytes = Bytes(0);
-            let _ = serde_json::to_writer(&mut bytes, &event);
-            self.pending_bytes = self.pending_bytes.saturating_add(bytes.0);
-            if self.pending.len() >= 512 || self.pending_bytes > 4 * 1024 * 1024 {
+            use crate::history_load::{PENDING_BYTES, PENDING_EVENTS, event_bytes};
+            let bytes = event_bytes(&event);
+            if self.pending.len() >= PENDING_EVENTS
+                || bytes.is_none_or(|n| self.pending_bytes.saturating_add(n) > PENDING_BYTES)
+            {
                 self.pending.clear();
                 self.pending_bytes = 0;
                 self.resync = true;
                 return false;
             }
-            self.pending.push((seq, event));
+            let bytes = bytes.unwrap();
+            self.pending_bytes += bytes;
+            self.pending.push((seq, event, bytes));
             return false;
         }
         if seq <= self.seq {
@@ -110,6 +110,7 @@ impl State {
                 self.timeline.set_live(item)
             }
             ThreadEvent::TextDelta { item_id, delta } => self.timeline.delta(&item_id, &delta),
+            ThreadEvent::Queue { messages } => self.queued = messages.len(),
             _ => {}
         }
         false
@@ -350,6 +351,10 @@ impl Conversation {
         }
     }
     pub(crate) fn child_sheet(&mut self, ui: &mut Ui<'_>) {
+        if self.product.workflows.popup.is_some() {
+            self.workflow_session_dialog(ui);
+            return;
+        }
         // The original child drawer uses the window breakpoint, independent of the workspace.
         let narrow = ui.window_size().0 < 768.;
         if self.panel_picker

@@ -364,18 +364,18 @@ function WorkspaceImage({ cwd, path, alt }: { cwd: string; path: string; alt: st
 function WorkspaceImagePreviews({ candidates }: { candidates: readonly (Tokens.Link | Tokens.Image)[] }) {
   const cwd = useThreadCwd();
   const local = useIsLocalDesktop();
-  const root = cwd?.replace(/^\\\\\?\\(?=[A-Za-z]:[\\/])/, "");
-  if (!local || !root || /^[\\/]{2}/.test(root)) return null;
+  const root = cwd?.replace(/^\\\\\?\\(?=[A-Za-z]:[\\/])/, "") ?? "";
+  if (!local) return null;
   const windows = WINDOWS_ABSOLUTE.test(root);
   const paths = new Map<string, string>();
   for (const { href, text } of candidates) {
-    const target = linkPath(href, true);
+    const target = linkPath(href, !!root);
     if (!target || !RASTER_IMAGE.test(target.path)) continue;
     const prefix = root.replace(/\/$/, "") + "/";
     const raw = windows ? target.path.replace(/^(?:\/|\\\\\?\\)(?=[A-Za-z]:[\\/])/, "") : target.path;
     if (/^[\\/]{2}/.test(raw)) continue;
-    const path = (windows ? relativeToCwd(raw, root) : raw.startsWith(prefix) ? raw.slice(prefix.length) : raw).replace(/^\.\//, "");
-    if (isAbsolutePath(path) || (windows && /^[A-Za-z]:/.test(path)) || path.split("/").includes("..")) continue;
+    const path = (windows ? relativeToCwd(raw, root) : root && raw.startsWith(prefix) ? raw.slice(prefix.length) : raw).replace(/^\.\//, "");
+    if ((!isAbsolutePath(path) && (!root || /^[\\/]{2}/.test(root))) || (/^[A-Za-z]:/.test(path) && !WINDOWS_ABSOLUTE.test(path))) continue;
     if (!paths.has(path)) paths.set(path, decode(text) || basename(path));
   }
   return [...paths].map(([path, alt]) => <WorkspaceImage key={JSON.stringify([root, path])} cwd={root} path={path} alt={alt} />);

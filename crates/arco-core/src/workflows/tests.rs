@@ -1,0 +1,1086 @@
+use std::{
+    collections::{BTreeMap, HashMap, VecDeque},
+    path::Path,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use arco_agent_api::{
+    Agent, AgentOptions, EventSink, ItemDraft, Result, Session, SessionEvent, SessionPage,
+    StartRequest, Transcript, WireLog, async_trait,
+};
+use arco_proto::{
+    AgentInfo, ConfigOption, ContentBlock, ItemKind, RequestResolution, StopReason, ThreadStatus,
+    rpc::*,
+};
+
+use super::{
+    engine::{Effect, Machine},
+    texts::{self, Lang, Verdict},
+    *,
+};
+use crate::{Core, home::Home, registry::Registry};
+
+const AGENT: &str = "script";
+
+/// Answers each turn with the next scripted reply for the step named in its label. `None`
+/// keeps the turn running until it is interrupted.
+#[derive(Default)]
+struct Script {
+    replies: HashMap<String, VecDeque<Option<String>>>,
+    /// Every message the workflow wrote, by step title.
+    received: HashMap<String, Vec<String>>,
+    sessions: usize,
+    interrupts: usize,
+    start_gate: Option<Arc<tokio::sync::Notify>>,
+}
+
+impl Script {
+    fn reply(&mut self, text: &str) -> Option<String> {
+        let step = step_title(text);
+        self.received
+            .entry(step.clone())
+            .or_default()
+            .push(text.into());
+        self.replies
+            .get_mut(&step)
+            .and_then(VecDeque::pop_front)
+            .flatten()
+    }
+}
+
+fn step_title(text: &str) -> String {
+    let start = text.find("Step \"").map(|at| at + 6).unwrap_or_default();
+    let end = text[start..].find('"').map_or(start, |len| start + len);
+    text[start..end].to_owned()
+}
+
+struct ScriptAgent(Arc<Mutex<Script>>);
+
+#[async_trait]
+impl Agent for ScriptAgent {
+    fn id(&self) -> &str {
+        AGENT
+    }
+    async fn info(&self) -> AgentInfo {
+        let mut info = crate::registry::disabled_info(AGENT);
+        info.installed = true;
+        info
+    }
+    async fn authenticate(&self, _: &str) -> Result<AuthenticateResult> {
+        unreachable!()
+    }
+    async fn options(
+        &self,
+        _: Option<&Path>,
+        _: &BTreeMap<String, String>,
+    ) -> Result<AgentOptions> {
+        unreachable!()
+    }
+    async fn list(&self, _: Option<String>) -> Result<SessionPage> {
+        Ok(SessionPage::default())
+    }
+    async fn read(&self, _: &str, _: Option<&Path>) -> Result<Transcript> {
+        Ok(Transcript::default())
+    }
+    async fn start(&self, request: StartRequest, sink: EventSink) -> Result<Arc<dyn Session>> {
+        let native = {
+            let mut script = self.0.lock().unwrap();
+            script.sessions += 1;
+            format!("session-{}", script.sessions)
+        };
+        let session = Arc::new(ScriptSession {
+            native,
+            script: self.0.clone(),
+            sink,
+            turns: Mutex::new(0),
+        });
+        session.turn(&request.content);
+        let gate = self.0.lock().unwrap().start_gate.take();
+        if let Some(gate) = gate {
+            gate.notified().await;
+        }
+        Ok(session)
+    }
+    async fn attach(&self, _: &str, _: Option<&Path>, _: EventSink) -> Result<Arc<dyn Session>> {
+        unreachable!()
+    }
+    async fn fork(
+        &self,
+        _: &str,
+        _: Option<&Path>,
+        _: Option<&str>,
+        _: EventSink,
+    ) -> Result<Arc<dyn Session>> {
+        unreachable!()
+    }
+    async fn shutdown(&self) {}
+}
+
+struct ScriptSession {
+    native: String,
+    script: Arc<Mutex<Script>>,
+    sink: EventSink,
+    turns: Mutex<u32>,
+}
+
+impl ScriptSession {
+    /// Emits a whole turn the way a native runtime confirms one.
+    fn turn(&self, content: &[ContentBlock]) {
+        let text: String = content
+            .iter()
+            .filter_map(|block| match block {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        let reply = self.script.lock().unwrap().reply(&text);
+        let turn = {
+            let mut turns = self.turns.lock().unwrap();
+            *turns += 1;
+            format!("{}-{}", self.native, turns)
+        };
+        let send = |event| {
+            let _ = self.sink.send(event);
+        };
+        send(SessionEvent::Status(ThreadStatus::Running));
+        let Some(reply) = reply else { return };
+        send(SessionEvent::Item(draft(
+            &format!("{turn}-a"),
+            &turn,
+            ItemKind::AgentMessage {
+                text: reply,
+                streaming: false,
+            },
+        )));
+        let end = format!("{turn}-end");
+        send(SessionEvent::Item(draft(
+            &end,
+            &turn,
+            ItemKind::TurnEnd {
+                stop_reason: StopReason::EndTurn,
+                usage: None,
+                duration_ms: None,
+            },
+        )));
+        send(SessionEvent::TurnConfirmed { end_item_id: end });
+        send(SessionEvent::Status(ThreadStatus::Idle));
+    }
+}
+
+fn draft(id: &str, turn: &str, kind: ItemKind) -> ItemDraft {
+    ItemDraft {
+        id: id.into(),
+        ts: None,
+        turn_id: Some(turn.into()),
+        kind,
+    }
+}
+
+#[async_trait]
+impl Session for ScriptSession {
+    fn native_id(&self) -> &str {
+        &self.native
+    }
+    async fn send(&self, content: Vec<ContentBlock>) -> Result<()> {
+        self.turn(&content);
+        Ok(())
+    }
+    async fn interrupt(&self) -> Result<()> {
+        self.script.lock().unwrap().interrupts += 1;
+        let _ = self.sink.send(SessionEvent::Status(ThreadStatus::Idle));
+        Ok(())
+    }
+    async fn set_option(&self, _: &str, _: &str) -> Result<Vec<ConfigOption>> {
+        Ok(Vec::new())
+    }
+    async fn respond(&self, _: &str, _: RequestResolution) -> Result<()> {
+        Ok(())
+    }
+    async fn detach(&self) {}
+    fn wire_log(&self) -> Arc<WireLog> {
+        Arc::new(WireLog::default())
+    }
+}
+
+struct Fixture {
+    core: Arc<Core>,
+    script: Arc<Mutex<Script>>,
+    project: tempfile::TempDir,
+    _home: tempfile::TempDir,
+}
+
+fn fixture(replies: &[(&str, &[Option<&str>])]) -> Fixture {
+    let script = Arc::new(Mutex::new(Script::default()));
+    for (step, answers) in replies {
+        let answers = answers.iter().map(|a| a.map(str::to_owned)).collect();
+        script
+            .lock()
+            .unwrap()
+            .replies
+            .insert((*step).into(), answers);
+    }
+    let home = tempfile::tempdir().unwrap();
+    let core = Core::new(
+        Home::open(home.path().join("arco"), home.path().into()).unwrap(),
+        Registry::new([Arc::new(ScriptAgent(script.clone())) as Arc<dyn Agent>]).unwrap(),
+    );
+    Fixture {
+        core,
+        script,
+        project: tempfile::tempdir().unwrap(),
+        _home: home,
+    }
+}
+
+#[tokio::test]
+async fn delegated_thread_reports_without_injecting_into_parent() {
+    let f = fixture(&[("", &[None, Some("Review complete")])]);
+    let start = |parent_id: Option<String>, text: &str| ThreadStartParams {
+        parent_id,
+        agent_id: AGENT.into(),
+        cwd: f.project.path().to_string_lossy().into_owned(),
+        content: vec![ContentBlock::Text { text: text.into() }],
+        options: BTreeMap::new(),
+        client_message_id: None,
+        recover_only: None,
+    };
+    let (parent, _) = f.core.start(start(None, "Parent task")).await.unwrap();
+    let mut invalid = start(Some(parent.id.clone()), "Wrong project");
+    invalid.cwd = f._home.path().to_string_lossy().into_owned();
+    assert!(f.core.start(invalid).await.is_err());
+    assert!(
+        f.core
+            .start(start(Some("missing".into()), "Missing"))
+            .await
+            .is_err()
+    );
+    let (child, actor) = f
+        .core
+        .start(start(Some(parent.id.clone()), "Review only"))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while actor.snapshot(Some(1)).thread.status != ThreadStatus::Idle {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let summary = actor.snapshot(Some(1)).thread;
+    assert_eq!(summary.preview.as_deref(), Some("Review complete"));
+    assert_eq!(
+        f.core.store.get(&parent.id).unwrap().unwrap().child_count,
+        1
+    );
+    let linked = f
+        .core
+        .store
+        .get(&child.id)
+        .unwrap()
+        .unwrap()
+        .parent
+        .unwrap();
+    assert!(linked.delegated);
+    assert_eq!(linked.thread_id, parent.id);
+    let roots = f.core.threads(ThreadsListParams::default()).unwrap();
+    assert_eq!(roots.threads.len(), 1);
+    assert_eq!(roots.threads[0].id, parent.id);
+    assert_eq!(roots.threads[0].child_count, 1);
+    let children = f
+        .core
+        .threads(ThreadsListParams {
+            parent_id: Some(parent.id.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(children.threads.len(), 1);
+    assert_eq!(children.threads[0].id, child.id);
+    assert_eq!(
+        children.threads[0].preview.as_deref(),
+        Some("Review complete")
+    );
+    actor.flush_index(true).unwrap();
+    let mut native = child.clone();
+    native.parent = None;
+    native.live = false;
+    native.preview = Some("Review only".into());
+    f.core
+        .store
+        .mark(&native, None, "native", &native.title)
+        .unwrap();
+    let refreshed = f.core.store.get_catalog(&child.id).unwrap().unwrap();
+    assert!(refreshed.parent.unwrap().delegated);
+    assert_eq!(refreshed.preview.as_deref(), Some("Review complete"));
+    assert_eq!(
+        f.script.lock().unwrap().received[""],
+        ["Parent task", "Review only"]
+    );
+}
+
+fn agent(id: &str, title: &str, next: &[&str]) -> WorkflowStep {
+    WorkflowStep {
+        id: id.into(),
+        title: title.into(),
+        kind: WorkflowStepKind::Agent,
+        prompt: format!("Do {title}"),
+        agent_id: Some(AGENT.into()),
+        options: BTreeMap::new(),
+        next: next.iter().map(|s| (*s).into()).collect(),
+        send_back: Vec::new(),
+        send_back_limit: 3,
+        carry_feedback: true,
+        x: 0.0,
+        y: 0.0,
+    }
+}
+
+fn review(id: &str, title: &str, back: &[&str], limit: u32) -> WorkflowStep {
+    WorkflowStep {
+        send_back: back.iter().map(|s| (*s).into()).collect(),
+        send_back_limit: limit,
+        ..agent(id, title, &[])
+    }
+}
+
+/// Design, then Code and Proto at once, then a Review that may send either back.
+fn parallel_review(limit: u32) -> WorkflowTemplate {
+    WorkflowTemplate {
+        id: "flow".into(),
+        name: "Flow".into(),
+        start: Vec::new(),
+        steps: vec![
+            agent("design", "Design", &["code", "proto"]),
+            agent("code", "Code", &["review"]),
+            agent("proto", "Proto", &["review"]),
+            review("review", "Review", &["code", "proto"], limit),
+        ],
+        updated_at: 0,
+    }
+}
+
+fn verdict(pass: bool, comments: &[(&str, &str)]) -> String {
+    let comments: Vec<_> = comments
+        .iter()
+        .map(|(step, text)| serde_json::json!({"step": step, "text": text}))
+        .collect();
+    let body = serde_json::json!({"pass": pass, "comments": comments});
+    format!("Reviewed.\n```arco-review\n{body}\n```")
+}
+
+impl Fixture {
+    async fn start(&self, template: WorkflowTemplate) -> WorkflowRun {
+        self.core.save_workflow_template(template.clone()).unwrap();
+        self.core
+            .start_workflow(WorkflowStartParams {
+                template_id: template.id,
+                template_updated_at: None,
+                cwd: self.project.path().to_string_lossy().into_owned(),
+                task: Some("Add retries".into()),
+                isolate_parallel: None,
+            })
+            .await
+            .unwrap()
+    }
+
+    async fn wait(&self, run: &str, done: impl Fn(&WorkflowRun) -> bool) -> WorkflowRun {
+        for _ in 0..250 {
+            let current = self.core.workflow_run(run).unwrap();
+            if done(&current) {
+                return current;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!(
+            "run did not settle: {:#?}",
+            self.core.workflow_run(run).unwrap()
+        );
+    }
+
+    fn received(&self, step: &str) -> Vec<String> {
+        self.script
+            .lock()
+            .unwrap()
+            .received
+            .get(step)
+            .cloned()
+            .unwrap_or_default()
+    }
+}
+
+fn state<'r>(run: &'r WorkflowRun, step: &str) -> &'r WorkflowStepState {
+    run.steps.iter().find(|s| s.step_id == step).unwrap()
+}
+
+fn is(status: WorkflowRunStatus) -> impl Fn(&WorkflowRun) -> bool {
+    move |run| run.status == status
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn review_sends_back_only_the_named_steps_and_reuses_their_sessions() {
+    let first = verdict(
+        false,
+        &[
+            ("code", "Return the write error"),
+            ("proto", "Add the failed state"),
+        ],
+    );
+    let second = verdict(false, &[("code", "Cover the retry path")]);
+    let pass = verdict(true, &[]);
+    let f = fixture(&[
+        ("Design", &[Some("plan")]),
+        ("Code", &[Some("code v1"), Some("code v2"), Some("code v3")]),
+        ("Proto", &[Some("proto v1"), Some("proto v2")]),
+        ("Review", &[Some(&first), Some(&second), Some(&pass)]),
+    ]);
+    let run = f.start(parallel_review(3)).await;
+    let run = f.wait(&run.id, is(WorkflowRunStatus::Done)).await;
+
+    assert_eq!(state(&run, "code").rounds, 3);
+    assert_eq!(state(&run, "proto").rounds, 2);
+    assert_eq!(state(&run, "review").rounds, 3);
+    assert_eq!(state(&run, "review").send_back_used, 2);
+    assert_eq!(run.send_backs["review>code"], 2);
+    assert_eq!(run.send_backs["review>proto"], 1);
+    // One session per step: later rounds continue it.
+    assert_eq!(f.script.lock().unwrap().sessions, 4);
+
+    let code = f.received("Code");
+    assert!(code[0].starts_with("[Workflow \"Flow\" · Step \"Code\"]"));
+    assert!(code[0].contains("Add retries") && code[0].contains("plan"));
+    assert!(code[1].contains("[Feedback from \"Review\" · 1/3]"));
+    assert!(code[1].contains("Return the write error") && !code[1].contains("failed state"));
+    assert!(code[2].contains("Cover the retry path"));
+    let proto = f.received("Proto");
+    assert!(proto[1].contains("Add the failed state") && !proto[1].contains("write error"));
+    // The review ran again only after both steps it sent back had finished.
+    let reviews = f.received("Review");
+    assert!(reviews[1].contains("code v2") && reviews[1].contains("proto v2"));
+    assert!(reviews[0].contains("```arco-review"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn exhausted_limit_pauses_and_raising_it_resumes() {
+    let fail = verdict(false, &[("code", "Still wrong")]);
+    let pass = verdict(true, &[]);
+    let f = fixture(&[
+        ("Design", &[Some("plan")]),
+        // The second failing verdict waits for the raised limit, then sends Code back again.
+        ("Code", &[Some("c1"), Some("c2"), Some("c3")]),
+        ("Proto", &[Some("p1")]),
+        ("Review", &[Some(&fail), Some(&fail), Some(&pass)]),
+    ]);
+    let run = f.start(parallel_review(1)).await;
+    let paused = f.wait(&run.id, is(WorkflowRunStatus::NeedsAttention)).await;
+    assert_eq!(paused.attention[0].step_id, "review");
+    assert_eq!(paused.attention[0].remedy, WorkflowRemedy::RaiseLimit);
+    assert_eq!(state(&paused, "review").send_back_used, 1);
+    assert_eq!(f.received("Code").len(), 2);
+
+    let lowered = f.core.set_workflow_limit(WorkflowSetLimitParams {
+        run_id: run.id.clone(),
+        step_id: "review".into(),
+        limit: 0,
+    });
+    assert!(lowered.is_err(), "a limit below the used count is refused");
+    f.core
+        .set_workflow_limit(WorkflowSetLimitParams {
+            run_id: run.id.clone(),
+            step_id: "review".into(),
+            limit: 2,
+        })
+        .unwrap();
+    let done = f.wait(&run.id, is(WorkflowRunStatus::Done)).await;
+    assert_eq!(state(&done, "review").send_back_used, 2);
+    assert_eq!(engine::step_of(&done, "review").send_back_limit, 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unreadable_verdict_waits_for_a_decision() {
+    let f = fixture(&[
+        ("Design", &[Some("plan")]),
+        ("Code", &[Some("c1")]),
+        ("Proto", &[Some("p1")]),
+        ("Review", &[Some("Looks fine to me")]),
+    ]);
+    let run = f.start(parallel_review(3)).await;
+    let paused = f.wait(&run.id, is(WorkflowRunStatus::NeedsAttention)).await;
+    assert_eq!(paused.attention[0].remedy, WorkflowRemedy::Decide);
+    f.core
+        .decide_workflow(WorkflowDecideParams {
+            run_id: run.id.clone(),
+            step_id: "review".into(),
+            decision: WorkflowDecision::Approve,
+            note: None,
+        })
+        .unwrap();
+    f.wait(&run.id, is(WorkflowRunStatus::Done)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn human_send_back_without_a_target_is_not_an_approval() {
+    let f = fixture(&[("Build", &[Some("built")])]);
+    let human = WorkflowStep {
+        kind: WorkflowStepKind::Human,
+        agent_id: None,
+        ..agent("confirm", "Confirm", &[])
+    };
+    let template = WorkflowTemplate {
+        id: "human".into(),
+        name: "Human".into(),
+        start: Vec::new(),
+        steps: vec![agent("build", "Build", &["confirm"]), human],
+        updated_at: 0,
+    };
+    let run = f.start(template).await;
+    f.wait(&run.id, |r| {
+        state(r, "confirm").status == WorkflowStepStatus::AwaitingDecision
+    })
+    .await;
+    let decide = |decision| WorkflowDecideParams {
+        run_id: run.id.clone(),
+        step_id: "confirm".into(),
+        decision,
+        note: Some("not yet".into()),
+    };
+    let paused = f
+        .core
+        .decide_workflow(decide(WorkflowDecision::SendBack))
+        .unwrap();
+    assert_eq!(paused.status, WorkflowRunStatus::NeedsAttention);
+    assert_eq!(paused.attention[0].remedy, WorkflowRemedy::Decide);
+    let done = f
+        .core
+        .decide_workflow(decide(WorkflowDecision::Approve))
+        .unwrap();
+    assert_eq!(done.status, WorkflowRunStatus::Done);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stopping_a_step_pauses_the_run_and_continue_resumes_it() {
+    let f = fixture(&[("Build", &[None, Some("built")])]);
+    let template = WorkflowTemplate {
+        id: "stop".into(),
+        name: "Stop".into(),
+        start: Vec::new(),
+        steps: vec![agent("build", "Build", &[])],
+        updated_at: 0,
+    };
+    let run = f.start(template).await;
+    f.wait(&run.id, |r| {
+        state(r, "build").status == WorkflowStepStatus::Running
+    })
+    .await;
+    let params = WorkflowStepParams {
+        run_id: run.id.clone(),
+        step_id: "build".into(),
+    };
+    let stopped = f.core.stop_workflow_step(params.clone()).unwrap();
+    assert_eq!(stopped.attention[0].remedy, WorkflowRemedy::Continue);
+    f.wait(&run.id, |_| f.script.lock().unwrap().interrupts == 1)
+        .await;
+    f.core.resume_workflow_step(params).unwrap();
+    let done = f.wait(&run.id, is(WorkflowRunStatus::Done)).await;
+    assert_eq!(state(&done, "build").result.as_deref(), Some("built"));
+    assert!(f.received("Build")[1].contains("Please continue and finish this step."));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stopping_workflow_holds_an_accepted_followup_for_the_user() {
+    let f = fixture(&[("Design", &[None])]);
+    let run = f.start(parallel_review(3)).await;
+    let run = f
+        .wait(&run.id, |r| state(r, "design").thread_id.is_some())
+        .await;
+    let id = state(&run, "design").thread_id.as_deref().unwrap();
+    let thread = f.core.thread(id).await.unwrap();
+    let content = vec![ContentBlock::Text {
+        text: "manual followup".into(),
+    }];
+    thread
+        .send(
+            content.clone(),
+            Some(arco_proto::rpc::ThreadSendMode::Queue),
+            None,
+        )
+        .await
+        .unwrap();
+    f.core.stop_workflow(&run.id).unwrap();
+    f.wait(&run.id, |_| f.script.lock().unwrap().interrupts == 1)
+        .await;
+    assert!(thread.queue_blocked());
+    let error = thread
+        .send(
+            vec![ContentBlock::Text {
+                text: "next".into(),
+            }],
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::Busy);
+    assert!(thread.queue_blocked());
+    let queued = thread.snapshot(Some(1)).queue;
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0].content, content);
+    assert_eq!(f.received("Design").len(), 1);
+    thread
+        .cancel_queued(&queued[0].id, "local", false)
+        .await
+        .unwrap();
+    assert!(thread.snapshot(Some(1)).queue.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stopping_before_start_returns_interrupts_the_late_session() {
+    let f = fixture(&[("Design", &[None])]);
+    let gate = Arc::new(tokio::sync::Notify::new());
+    f.script.lock().unwrap().start_gate = Some(gate.clone());
+    let run = f.start(parallel_review(3)).await;
+    f.wait(&run.id, |_| f.script.lock().unwrap().sessions == 1)
+        .await;
+    let stopped = f.core.stop_workflow(&run.id).unwrap();
+    assert_eq!(stopped.status, WorkflowRunStatus::Stopped);
+    gate.notify_one();
+    let final_state = f
+        .wait(&run.id, |_| f.script.lock().unwrap().interrupts == 1)
+        .await;
+    assert_eq!(final_state.status, WorkflowRunStatus::Stopped);
+    assert!(state(&final_state, "design").thread_id.is_some());
+    assert_eq!(f.script.lock().unwrap().sessions, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stopping_the_run_interrupts_every_active_step() {
+    let f = fixture(&[
+        ("Design", &[Some("plan")]),
+        ("Code", &[None]),
+        ("Proto", &[None]),
+    ]);
+    let run = f.start(parallel_review(3)).await;
+    f.wait(&run.id, |r| {
+        ["code", "proto"]
+            .iter()
+            .all(|s| state(r, s).status == WorkflowStepStatus::Running)
+    })
+    .await;
+    let stopped = f.core.stop_workflow(&run.id).unwrap();
+    assert_eq!(stopped.status, WorkflowRunStatus::Stopped);
+    assert_eq!(state(&stopped, "code").status, WorkflowStepStatus::Stopped);
+    assert_eq!(
+        state(&stopped, "review").status,
+        WorkflowStepStatus::Pending
+    );
+    f.wait(&run.id, |_| f.script.lock().unwrap().interrupts == 2)
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn step_sessions_are_listed_under_their_run() {
+    let pass = verdict(true, &[]);
+    let f = fixture(&[
+        ("Design", &[Some("plan")]),
+        ("Code", &[Some("c1")]),
+        ("Proto", &[Some("p1")]),
+        ("Review", &[Some(&pass)]),
+    ]);
+    let run = f.start(parallel_review(3)).await;
+    let run = f.wait(&run.id, is(WorkflowRunStatus::Done)).await;
+    let ids: Vec<String> = run
+        .steps
+        .iter()
+        .filter_map(|s| s.thread_id.clone())
+        .collect();
+    assert_eq!(ids.len(), 4);
+    let listed = |params: ThreadsListParams| -> Vec<String> {
+        let mut ids: Vec<_> = f
+            .core
+            .threads(params)
+            .unwrap()
+            .threads
+            .into_iter()
+            .map(|t| t.id)
+            .collect();
+        ids.sort();
+        ids
+    };
+    let under_run = ThreadsListParams {
+        parent_id: Some(parent_id(&run.id)),
+        ..Default::default()
+    };
+    for _ in 0..100 {
+        if listed(under_run.clone()).len() == 4 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let mut expected = ids.clone();
+    expected.sort();
+    assert_eq!(listed(under_run), expected);
+    assert!(
+        listed(ThreadsListParams::default()).is_empty(),
+        "steps stay out of the root list"
+    );
+    let summary = f.core.overlay(f.core.store.get(&ids[0]).unwrap().unwrap());
+    assert_eq!(summary.parent.unwrap().thread_id, parent_id(&run.id));
+    assert_eq!(summary.title, "Design · Flow");
+}
+
+#[test]
+fn templates_are_checked_before_they_are_saved() {
+    let f = fixture(&[]);
+    let mut cycle = parallel_review(3);
+    cycle.steps[3].next = vec!["design".into()];
+    assert!(f.core.save_workflow_template(cycle).is_err());
+    let mut unreachable = parallel_review(3);
+    unreachable.start = vec!["code".into()];
+    assert!(f.core.save_workflow_template(unreachable).is_err());
+    let mut policy = parallel_review(3);
+    policy.steps[1].agent_id = Some("antigravity".into());
+    let refused = f.core.save_workflow_template(policy).unwrap_err();
+    assert!(refused.message.contains("docs/agents/antigravity.md"));
+    let mut path = parallel_review(3);
+    path.id = "../escape".into();
+    assert!(f.core.save_workflow_template(path).is_err());
+    assert!(f.core.save_workflow_template(parallel_review(3)).is_ok());
+}
+
+#[tokio::test]
+async fn outdated_confirmation_and_removed_projects_cannot_launch_or_receive_updates() {
+    let f = fixture(&[]);
+    let cwd = f.project.path().to_string_lossy().into_owned();
+    let t = f.core.save_workflow_template(parallel_review(3)).unwrap();
+    let mut revision = parallel_review(4);
+    revision.updated_at = t.updated_at;
+    let newer = f.core.save_workflow_template(revision).unwrap();
+    assert!(newer.updated_at > t.updated_at);
+    assert!(f.core.save_workflow_template(t.clone()).is_err());
+    assert!(f.core.save_workflow_template(parallel_review(1)).is_err());
+    assert_eq!(f.core.workflow_templates().unwrap().templates, [newer]);
+    let result = f
+        .core
+        .start_workflow(WorkflowStartParams {
+            template_id: t.id,
+            template_updated_at: Some(t.updated_at),
+            cwd: cwd.clone(),
+            task: None,
+            isolate_parallel: None,
+        })
+        .await;
+    assert!(result.is_err());
+    assert_eq!(f.script.lock().unwrap().sessions, 0);
+    let p = ProjectAddParams { path: cwd };
+    assert!(!f.core.workflow_event_allowed(f.project.path()));
+    f.core.add_project(p.clone()).unwrap();
+    assert!(f.core.workflow_event_allowed(f.project.path()));
+    f.core.remove_project(p).unwrap();
+    assert!(!f.core.workflow_event_allowed(f.project.path()));
+}
+
+#[tokio::test]
+async fn workflow_respects_trailing_spaces_in_the_authorized_directory() {
+    let f = fixture(&[("Design", &[None])]);
+    let name = if cfg!(windows) {
+        "project\u{3000}"
+    } else {
+        "project "
+    };
+    let path = f.project.path().join(name);
+    std::fs::create_dir(&path).unwrap();
+    std::fs::create_dir(f.project.path().join("project")).unwrap();
+    let template = f.core.save_workflow_template(parallel_review(3)).unwrap();
+    let run = f
+        .core
+        .start_workflow(WorkflowStartParams {
+            template_id: template.id,
+            template_updated_at: Some(template.updated_at),
+            cwd: path.to_string_lossy().into_owned(),
+            task: None,
+            isolate_parallel: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(Path::new(&run.cwd), files::directory(&path).unwrap());
+    f.core.stop_workflow(&run.id).unwrap();
+}
+
+#[test]
+fn a_restart_pauses_running_steps_without_resending() {
+    let mut run = new_run(parallel_review(3), "/repo".into(), None).unwrap();
+    let mut machine = Machine::new(&mut run, Lang::En);
+    machine.begin();
+    let effects = std::mem::take(&mut machine.effects);
+    assert!(matches!(&effects[..], [Effect::Start { step, .. }] if step == "design"));
+    machine.started("design", "script:session-1".into());
+    machine.restore();
+    machine.refresh();
+    assert!(machine.effects.is_empty(), "a restart never resends");
+    assert_eq!(run.status, WorkflowRunStatus::NeedsAttention);
+    assert_eq!(run.attention[0].remedy, WorkflowRemedy::Continue);
+}
+
+#[test]
+fn a_merge_starts_once_and_waits_for_steps_reset_by_a_send_back() {
+    let mut template = parallel_review(3);
+    // Code feeds Proto as well, so a send-back to Code must make the review wait for Proto.
+    template.steps[1].next = vec!["proto".into(), "review".into()];
+    template.steps[0].next = vec!["code".into()];
+    let mut run = new_run(template, "/repo".into(), None).unwrap();
+    let mut machine = Machine::new(&mut run, Lang::En);
+    machine.begin();
+    for (step, thread) in [("design", "t1"), ("code", "t2")] {
+        machine.started(step, thread.into());
+        machine.completed(step, "ok");
+    }
+    machine.started("proto", "t3".into());
+    machine.completed("proto", "ok");
+    machine.started("review", "t4".into());
+    machine.effects.clear();
+    machine.completed("review", &verdict(false, &[("code", "fix")]));
+    assert!(matches!(&machine.effects[..], [Effect::Send { step, .. }] if step == "code"));
+    machine.effects.clear();
+    machine.completed("code", "fixed");
+    // Proto runs again; the review does not start on Proto's old result.
+    assert!(matches!(&machine.effects[..], [Effect::Send { step, .. }] if step == "proto"));
+    machine.effects.clear();
+    machine.completed("proto", "again");
+    assert!(matches!(&machine.effects[..], [Effect::Send { step, .. }] if step == "review"));
+}
+
+#[test]
+fn verdicts_name_the_steps_their_comments_are_for() {
+    let targets = vec!["code".to_owned(), "proto".to_owned()];
+    assert_eq!(
+        texts::parse_verdict(&verdict(true, &[]), &targets),
+        Verdict::Pass
+    );
+    assert_eq!(
+        texts::parse_verdict("no block", &targets),
+        Verdict::Unreadable
+    );
+    assert_eq!(
+        texts::parse_verdict(&verdict(false, &[("proto", "a"), ("other", "b")]), &targets),
+        Verdict::Unreadable
+    );
+    let all = texts::parse_verdict(&verdict(false, &[]), &targets);
+    assert_eq!(all, Verdict::Unreadable);
+    assert_eq!(
+        texts::parse_verdict(&(verdict(true, &[]) + "\nCorrection"), &targets),
+        Verdict::Unreadable
+    );
+    assert_eq!(
+        texts::parse_verdict(&verdict(true, &[("code", "fix")]), &targets),
+        Verdict::Unreadable
+    );
+}
+
+#[test]
+fn stopped_decisions_and_invalid_steps_never_dispatch() {
+    let mut template = parallel_review(3);
+    template.steps[0].kind = WorkflowStepKind::Human;
+    let mut run = new_run(template, "/repo".into(), None).unwrap();
+    let mut m = Machine::new(&mut run, Lang::En);
+    m.begin();
+    assert!(
+        m.decide("missing", WorkflowDecision::Approve, None)
+            .is_err()
+    );
+    assert!(m.stop_step("missing").is_err());
+    assert!(m.resume("missing").is_err());
+    assert!(m.set_limit("missing", 1).is_err());
+    m.stop();
+    assert!(m.decide("design", WorkflowDecision::Approve, None).is_err());
+    assert!(m.effects.is_empty());
+    assert_eq!(state(&run, "design").status, WorkflowStepStatus::Stopped);
+}
+
+#[test]
+fn validate_edges_and_isolate_nested_branches() {
+    let mut t = parallel_review(3);
+    t.start = vec!["design".into(), "review".into()];
+    assert!(check_shape(&t).is_err());
+    t.start.clear();
+    t.steps[3].send_back = vec!["review".into()];
+    assert!(check_shape(&t).is_err());
+    t.steps[3].send_back.clear();
+    t.steps[1].next = vec!["a".into()];
+    t.steps[2].next = vec!["b".into()];
+    t.steps.push(agent("a", "A", &["review"]));
+    t.steps.push(agent("b", "B", &["review"]));
+    check_shape(&t).unwrap();
+    let run = new_run(t, ".".into(), None).unwrap();
+    assert_eq!(parallel_steps(&run), ["code", "proto", "a", "b"]);
+}
+
+#[tokio::test]
+async fn detached_branches_keep_their_own_edits() {
+    let f = fixture(&[]);
+    let dir = f.project.path();
+    for args in [
+        vec!["init", "-q"],
+        vec!["commit", "-q", "--allow-empty", "-m", "fixture"],
+    ] {
+        let result = std::process::Command::new("git")
+            .current_dir(dir)
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+    let mut t = parallel_review(3);
+    t.steps[1].next = vec!["a".into()];
+    t.steps[2].next = vec!["b".into()];
+    t.steps.push(agent("a", "A", &["review"]));
+    t.steps.push(agent("b", "B", &["review"]));
+    let mut run = new_run(t, dir.to_string_lossy().into_owned(), None).unwrap();
+    f.core.isolate_parallel(&mut run).await.unwrap();
+    let path = |id| Path::new(state(&run, id).cwd.as_ref().unwrap()).join("probe");
+    std::fs::write(path("code"), "a").unwrap();
+    assert_eq!(std::fs::read_to_string(path("a")).unwrap(), "a");
+    assert!(!path("b").exists() && !dir.join("probe").exists());
+    assert_eq!(path("b"), path("proto"));
+}
+
+#[tokio::test]
+async fn history_pages_and_restart_use_the_run_file() {
+    let f = fixture(&[]);
+    let mut t = parallel_review(3);
+    t.steps[0].kind = WorkflowStepKind::Human;
+    let first = f.start(t).await;
+    let second = f.start(first.template.clone()).await;
+    let page = |before_id| {
+        f.core
+            .workflow_runs(
+                WorkflowRunsParams {
+                    limit: Some(1),
+                    before_id,
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap()
+    };
+    let one = page(None);
+    let two = page(one.next_before.clone());
+    assert!(one.next_before.is_some() && two.next_before.is_none());
+    assert_ne!(one.runs[0].id, two.runs[0].id);
+    let mut saved = first;
+    saved.steps[0].status = WorkflowStepStatus::Queued;
+    store::save(&f.core.home, store::RUNS, &saved.id, &saved).unwrap();
+    let restored = f.core.workflow_run(&saved.id).unwrap();
+    assert_eq!(restored.steps[0].status, WorkflowStepStatus::NeedsAttention);
+    assert_eq!(restored, f.core.workflow_run(&saved.id).unwrap());
+    assert_eq!(second, f.core.workflow_run(&second.id).unwrap());
+    assert!(f.core.workflows.book.lock().unwrap().jobs.is_empty());
+}
+
+#[test]
+fn serial_targets_wait_and_unrelated_steps_stay_done() {
+    let mut t = parallel_review(3);
+    t.steps[0].next = vec!["code".into()];
+    t.steps[1].next = vec!["proto".into(), "other".into()];
+    t.steps.push(agent("other", "Other", &[]));
+    let mut run = new_run(t, ".".into(), None).unwrap();
+    let mut m = Machine::new(&mut run, Lang::En);
+    m.begin();
+    for id in ["design", "code", "other", "proto"] {
+        m.started(id, id.into());
+        m.completed(id, "v1");
+    }
+    m.started("review", "review".into());
+    m.effects.clear();
+    m.completed(
+        "review",
+        &verdict(false, &[("code", "fix"), ("proto", "change")]),
+    );
+    assert!(matches!(&m.effects[..],[Effect::Send{step,..}] if step=="code"));
+    m.effects.clear();
+    m.delivery_failed("code", "rejected");
+    m.resume("code").unwrap();
+    assert!(matches!(&m.effects[..],[Effect::Send{text,..}] if text.contains("fix")));
+    m.effects.clear();
+    m.completed("code", "v2");
+    assert!(
+        matches!(&m.effects[..],[Effect::Send{step,text,..}] if step=="proto" && text.contains("v2"))
+    );
+}
+
+#[test]
+fn concurrent_reviews_wait_for_the_second_revision() {
+    let mut t = parallel_review(3);
+    t.steps = vec![
+        agent("a", "A", &["r1", "r2"]),
+        review("r1", "R1", &["a"], 3),
+        review("r2", "R2", &["a"], 3),
+    ];
+    let mut run = new_run(t, ".".into(), None).unwrap();
+    let mut m = Machine::new(&mut run, Lang::En);
+    m.begin();
+    m.started("a", "a".into());
+    m.completed("a", "v1");
+    m.started("r1", "r1".into());
+    m.started("r2", "r2".into());
+    m.effects.clear();
+    m.completed("r1", &verdict(false, &[("a", "fix1")]));
+    m.sent("a");
+    m.completed("r2", &verdict(false, &[("a", "fix2")]));
+    assert_eq!(m.effects.len(), 1);
+    m.effects.clear();
+    m.completed("a", "fixed 1");
+    assert!(
+        matches!(&m.effects[..],[Effect::Send{step,text,..}] if step=="a" && text.contains("fix2"))
+    );
+    m.effects.clear();
+    m.completed("a", "fixed 2");
+    assert_eq!(m.effects.len(), 2);
+}
+
+#[test]
+fn resume_cannot_exceed_the_hard_limit() {
+    let mut run = new_run(parallel_review(MAX_LIMIT), ".".into(), None).unwrap();
+    run.steps[3].send_back_used = MAX_LIMIT;
+    let mut m = Machine::new(&mut run, Lang::En);
+    m.attention("review", WorkflowRemedy::RaiseLimit, "limit".into());
+    assert!(m.resume("review").is_err());
+    assert!(m.effects.is_empty());
+}
+
+#[tokio::test]
+async fn failed_write_never_dispatches_a_turn() {
+    let f = fixture(&[]);
+    let mut t = parallel_review(3);
+    t.steps[0].kind = WorkflowStepKind::Human;
+    let run = f.start(t).await;
+    let file = f
+        .core
+        .home
+        .workflows_dir(store::RUNS)
+        .unwrap()
+        .join(format!("{}.json", run.id));
+    // An existing directory cannot be atomically replaced by a file.
+    let mut book = f.core.workflows.book.lock().unwrap();
+    let mut copy = run.clone();
+    let mut m = Machine::new(&mut copy, Lang::En);
+    m.decide("design", WorkflowDecision::Approve, None).unwrap();
+    let effects = m.effects;
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    assert!(f.core.commit_run(&mut book, copy, effects).is_err());
+    assert!(book.jobs.is_empty());
+    assert_eq!(f.script.lock().unwrap().sessions, 0);
+}

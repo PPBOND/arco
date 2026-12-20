@@ -1,14 +1,48 @@
 use super::*;
 
 #[test]
+fn a_failed_chunk_wakes_the_reader_once_and_a_cancelled_page_does_not() {
+    for cancel in [false, true] {
+        let (result, mut receiver) = oneshot::channel();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let page = Arc::new(PageResult {
+            slots: (0..3).map(|_| Mutex::new(None)).collect(),
+            result,
+            cancelled: cancelled.clone(),
+            started: Instant::now(),
+            waker: Some(Waker::new(move || {
+                tx.send(()).unwrap();
+            })),
+        });
+        page.clone().finish(1, None);
+        cancelled.store(cancel, Ordering::Release);
+        let other = page.clone();
+        std::thread::scope(|scope| {
+            scope.spawn(move || other.finish(0, Some(Chunk::new())));
+            page.finish(2, Some(Chunk::new()));
+        });
+        if cancel {
+            assert!(matches!(
+                receiver.try_recv(),
+                Err(oneshot::error::TryRecvError::Closed)
+            ));
+        } else {
+            assert_eq!(
+                receiver.try_recv().unwrap().err().unwrap(),
+                preparation_error()
+            );
+        }
+        assert_eq!(rx.try_iter().count(), usize::from(!cancel));
+    }
+}
+
+#[test]
 fn last_worker_publishes_once_in_input_order() {
     let (sender, mut receiver) = oneshot::channel();
     let page = Arc::new(PageResult {
-        pending: Mutex::new(Some(PendingChunks {
-            slots: (0..3).map(|_| None).collect(),
-            remaining: 3,
-            result: sender,
-        })),
+        slots: (0..3).map(|_| Mutex::new(None)).collect(),
+        result: sender,
         cancelled: Arc::new(AtomicBool::new(false)),
         started: Instant::now(),
         waker: None,
@@ -31,7 +65,13 @@ fn last_worker_publishes_once_in_input_order() {
         }
     }
     let ready = receiver.try_recv().unwrap().unwrap();
-    assert!(ready.into_iter().map(|entry| entry.item.ordinal).eq(0..3));
+    assert!(
+        ready
+            .into_iter()
+            .flatten()
+            .map(|entry| entry.item.ordinal)
+            .eq(0..3)
+    );
     assert!(matches!(
         receiver.try_recv(),
         Err(oneshot::error::TryRecvError::Closed)
@@ -137,14 +177,20 @@ fn compare_workers(
                 if round >= 2 {
                     spawned += threads;
                 }
-                prepared
+                VecDeque::from([prepared])
             } else {
                 prepare_shared(shared, items)
             };
             if round >= 2 {
                 samples[variant].push(started.elapsed().as_micros());
             }
-            assert!(prepared.iter().map(|p| p.item.ordinal).eq(1..=count));
+            assert!(
+                prepared
+                    .iter()
+                    .flatten()
+                    .map(|p| p.item.ordinal)
+                    .eq(1..=count)
+            );
         }
     }
     println!(
@@ -154,7 +200,7 @@ fn compare_workers(
             "previous_us":samples[0],"shared_us":samples[1]})
     );
 }
-fn prepare_shared(shared: &Pool, items: Vec<Item>) -> VecDeque<PreparedItem> {
+fn prepare_shared(shared: &Pool, items: Vec<Item>) -> VecDeque<Chunk> {
     let (tx, rx) = std::sync::mpsc::channel();
     let (result, mut receiver) = oneshot::channel();
     let job = Job {
@@ -215,7 +261,13 @@ fn concurrent_history_pages_share_workers_and_keep_ordinal_order() {
     }
     for (count, mut result) in pages {
         let prepared = result.try_recv().unwrap().unwrap();
-        assert!(prepared.into_iter().map(|p| p.item.ordinal).eq(1..=count));
+        assert!(
+            prepared
+                .into_iter()
+                .flatten()
+                .map(|p| p.item.ordinal)
+                .eq(1..=count)
+        );
     }
 }
 
@@ -268,6 +320,25 @@ fn shutdown_discards_late_history_before_starting_work() {
     assert!(cancelled.load(Ordering::Acquire));
     assert!(!app.history.active(Lane::Main));
     assert!(app.timeline.rows.is_empty());
+}
+
+#[test]
+fn short_history_prefetch_is_bounded_and_never_retries_a_stuck_cursor() {
+    let mut reader = Upward::default();
+    assert!(!reader.fill_short_page(Some(500), || panic!()));
+    reader.short_page = true;
+    assert!(!reader.fill_short_page(None, || panic!()));
+    assert!(!reader.fill_short_page(Some(500), || {}));
+    assert!(reader.fill_short_page(Some(500), || panic!()));
+    assert!(!reader.fill_short_page(Some(500), || panic!()));
+    assert!(!reader.fill_short_page(Some(501), || panic!()));
+    assert!(!reader.fill_short_page(Some(300), || {}));
+    assert!(reader.fill_short_page(Some(300), || panic!()));
+    assert!(!reader.fill_short_page(Some(100), || panic!()));
+    reader.reached(9, None, false, Instant::now());
+    reader.short_page = true;
+    assert!(!reader.fill_short_page(Some(500), || {}));
+    assert!(reader.fill_short_page(Some(500), || panic!()));
 }
 
 #[test]

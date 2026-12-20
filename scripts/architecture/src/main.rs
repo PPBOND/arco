@@ -110,8 +110,8 @@ fn main() -> Result<ExitCode, String> {
                 "crates",
                 "apps/windows-cpui/src",
                 "apps/windows-cpui/tests",
-                "apps/desktop/src-tauri/src",
-                "apps/desktop/src-tauri/build.rs",
+                "apps/desktop/src",
+                "apps/desktop/build.rs",
                 "scripts/architecture/src",
             ]
             .map(Into::into),

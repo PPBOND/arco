@@ -31,6 +31,7 @@ impl Conversation {
     fn dispatch_reply(&mut self, id: u64, pending: Pending, value: Value) {
         match pending {
             Pending::Workspace(request) => self.dispatch_workspace(id, request, value),
+            Pending::Workflow(request) => self.workflow_reply(request, value),
             Pending::Settings(request) => self.dispatch_settings(request, value),
             Pending::Suggestions(request) => self.dispatch_suggestions(request, value),
             Pending::Catalogue(request) => self.dispatch_catalogue(request, value),

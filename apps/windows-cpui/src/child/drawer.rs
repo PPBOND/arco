@@ -44,8 +44,10 @@ impl Conversation {
             );
         }
         ui.column().fill().gap(0).children(|ui| {
-            self.drawer_header(ui, &mut action);
-            ui.separator();
+            if !self.workflows_open() {
+                self.drawer_header(ui, &mut action);
+                ui.separator();
+            }
             if !self.child.error.is_empty() {
                 ui.text(&self.child.error).w_fill().selectable();
                 action.retry = ui
@@ -269,10 +271,14 @@ impl Conversation {
         if let Some(link) = &child.parent
             && link.call_id.is_none()
         {
-            ui.text(assets::t(match link.confidence {
-                arco_proto::LinkConfidence::Exact => "drawer.link.exact",
-                arco_proto::LinkConfidence::Prompt => "drawer.link.prompt",
-                arco_proto::LinkConfidence::Heuristic => "drawer.link.heuristic",
+            ui.text(assets::t(if link.delegated {
+                "drawer.child"
+            } else {
+                match link.confidence {
+                    arco_proto::LinkConfidence::Exact => "drawer.link.exact",
+                    arco_proto::LinkConfidence::Prompt => "drawer.link.prompt",
+                    arco_proto::LinkConfidence::Heuristic => "drawer.link.heuristic",
+                }
             }))
             .text_size(11.)
             .text_color(theme.muted_foreground.alpha(0.8));

@@ -16,10 +16,6 @@ Thumbs.db
 /.orchestra/
 /.devin/
 
-# tauri
-/apps/desktop/src-tauri/gen/
-/apps/desktop/src-tauri/target/
-
 # editor
 .idea/
 .vscode/*

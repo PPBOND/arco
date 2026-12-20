@@ -292,6 +292,20 @@ pub struct ThreadParent {
     /// The tool call in the parent that started this session, when known.
     pub call_id: Option<String>,
     pub confidence: LinkConfidence,
+    // A separate task the user launched from the parent in Arco.
+    #[serde(default)]
+    pub delegated: bool,
+}
+
+impl ThreadParent {
+    pub fn delegated(thread_id: String) -> Self {
+        Self {
+            thread_id,
+            delegated: true,
+            call_id: None,
+            confidence: LinkConfidence::Exact,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]

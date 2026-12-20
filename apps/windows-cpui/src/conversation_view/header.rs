@@ -1,45 +1,33 @@
 use super::*;
 
 impl Conversation {
-    pub(super) fn conversation_header(&mut self, ui: &mut Ui<'_>, width: f32) {
-        let title = self.product.thread.as_ref().map_or_else(
-            || "Arco".into(),
-            |t| single_line(&self.title_owner(t).title),
-        );
-        let sidebar = if self.product.prefs["sidebarCollapsed"] == true {
-            48.
-        } else {
-            self.product.prefs["sidebarWidth"].as_f64().unwrap_or(256.) as f32
-        };
-        let horizontal = if self.side_open() {
-            ui.window_size().0 - sidebar >= side_questions::SPLIT_MIN
-        } else {
-            self.workspace.open && ui.window_size().0 - sidebar >= 768.
-                || self.child.visible() && ui.window_size().0 >= 768.
-        };
-        #[cfg(windows)]
-        let horizontal = horizontal || self.panel_picker || self.browser_open();
-        let place = self.header_place();
-        // The original hides the project below a 30rem header.
-        let roomy = width >= 480.;
+    pub(super) fn conversation_header(&mut self, ui: &mut Ui<'_>, width: f32, right: f32) {
+        // Budget the icon buttons before the breadcrumb and title. A truncated
+        // title still has a minimum width, so omit it in the smallest slot.
+        let room = width - right;
+        let compact = room < 236.;
         ui.row()
             .w_fill()
             .h(48)
             .items_center()
-            .px(18)
-            .pr(if horizontal {
-                8.
-            } else {
-                chrome::CAPTION_WIDTH
-            })
+            .pl(if compact { 8. } else { 18. })
+            .pr(right)
+            .gap(0)
             .drag_window()
             .children(|ui| {
-                // The original's breadcrumb: the agent's mark and the project, then the title.
-                if let Some((agent, project)) = &place {
-                    Self::breadcrumb(ui, agent, project.as_deref(), roomy);
+                if room >= 136. {
+                    if let Some((agent, project)) = self.header_place() {
+                        Self::breadcrumb(ui, &agent, project.as_deref(), room >= 380.);
+                    }
+                    let title = self.product.thread.as_ref().map_or_else(
+                        || "Arco".into(),
+                        |t| single_line(&self.title_owner(t).title),
+                    );
+                    Self::conversation_title(ui, &title);
+                } else {
+                    ui.spacer();
                 }
-                Self::conversation_title(ui, &title);
-                self.header_controls(ui);
+                self.header_controls(ui, compact);
             });
     }
     fn breadcrumb(ui: &mut Ui<'_>, agent: &str, project: Option<&str>, roomy: bool) {
@@ -84,19 +72,33 @@ impl Conversation {
         let font = cpui::Font::ui(ui.theme().font_size).weight(cpui::FontWeight::MEDIUM);
         assets::tooltip_if_clipped(ui, &shown, title, font, shown.rect().w);
     }
-    fn header_controls(&mut self, ui: &mut Ui<'_>) {
-        if header_button(ui, "git-diff", crate::assets::t("changes.title")) {
+    fn header_actions(&mut self, ui: &mut Ui<'_>, menu: bool) {
+        let mut action = |name: &str, key| {
+            let label = assets::t(key);
+            if menu {
+                let icon = assets::icon(ui, name, false);
+                ui.menu_item(label).icon(&icon).clicked()
+            } else {
+                header_button(ui, name, label)
+            }
+        };
+        if action("git-diff", "changes.title") {
             self.show_workspace("changes");
         }
-        if header_button(ui, "file-search", crate::assets::t("files.title")) {
+        if action("file-search", "files.title") {
             self.show_workspace("files");
         }
-        if header_button(ui, "search", crate::assets::t("find.placeholder")) {
+        if action("search", "find.placeholder") {
             if self.product.finder.open {
                 self.close_find();
             } else {
                 self.product.finder.open = true;
             }
+        }
+    }
+    fn header_controls(&mut self, ui: &mut Ui<'_>, compact: bool) {
+        if !compact {
+            self.header_actions(ui, false);
         }
         let more_icon = assets::icon(ui, "ellipsis", false);
         let more = ui
@@ -108,6 +110,10 @@ impl Conversation {
             .ghost()
             .response();
         ui.dropdown_menu(&more).children(|ui| {
+            if compact {
+                self.header_actions(ui, true);
+                ui.menu_separator();
+            }
             self.thread_menu(ui);
         });
         #[cfg(windows)]
@@ -115,6 +121,17 @@ impl Conversation {
     }
     fn thread_menu(&mut self, ui: &mut Ui<'_>) {
         let children = assets::icon(ui, "layers", false);
+        if let Some(thread) = &self.product.thread
+            && let Some(cwd) = &thread.cwd
+            && ui
+                .menu_item(assets::t("thread.newChild"))
+                .icon(&children)
+                .clicked()
+        {
+            let parent = thread.id.clone();
+            self.new_child(&parent, cwd.clone());
+            return;
+        }
         let log = assets::icon(ui, "file-text", false);
         let side = assets::icon(ui, "message-square", false);
         let fork = assets::icon(ui, "git-fork", false);

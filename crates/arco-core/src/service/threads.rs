@@ -20,6 +20,16 @@ impl Core {
                 if let Some(pinned) = overlay.pinned {
                     thread.pinned = pinned;
                 }
+                if let Some(link) = &overlay.workflow
+                    && thread.parent.is_none()
+                {
+                    thread.parent = Some(arco_proto::ThreadParent {
+                        delegated: false,
+                        thread_id: crate::workflows::parent_id(&link.run),
+                        call_id: Some(link.step.clone()),
+                        confidence: arco_proto::LinkConfidence::Exact,
+                    });
+                }
             }
         });
         thread
@@ -56,12 +66,18 @@ impl Core {
         if self.thread_purged(&thread.id) {
             return;
         }
-        if let Err(error) = self
+        match self
             .store
             .attached(&thread, &self.overlay(thread.clone()).title)
         {
-            self.home
-                .log(&format!("Could not save attached thread: {error}"));
+            Ok(changes) if thread.parent.as_ref().is_some_and(|p| p.delegated) => {
+                self.publish_history(changes);
+                return;
+            }
+            Ok(_) => {}
+            Err(error) => self
+                .home
+                .log(&format!("Could not save attached thread: {error}")),
         }
         self.publish_thread_change(thread);
     }
@@ -367,7 +383,9 @@ impl Core {
             .lookup_catalog(&ids)?
             .into_iter()
             .filter(|thread| thread.parent.is_none() && !self.thread_deleted(&thread.id))
+            // Overlay first: it adds the workflow run as parent of step sessions.
             .map(|thread| self.overlay_with_live(thread))
+            .filter(|thread| thread.parent.is_none())
             .filter(crate::sessions::is_active_summary)
             .collect();
         Ok(ThreadsListResult {

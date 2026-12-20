@@ -11,9 +11,34 @@ fn can_preload(agent: &arco_proto::AgentInfo) -> bool {
         && agent.auth.state != AuthState::Required
 }
 
+fn merge_model_choices(
+    current: &mut arco_proto::ConfigOption,
+    catalogue: &arco_proto::ConfigOption,
+) -> bool {
+    if current.choices == catalogue.choices {
+        return false;
+    }
+    let mut choices = catalogue.choices.clone();
+    if !choices
+        .iter()
+        .any(|choice| choice.value == current.current_value)
+        && let Some(kept) = current
+            .choices
+            .iter()
+            .find(|choice| choice.value == current.current_value)
+    {
+        choices.push(kept.clone());
+    }
+    if current.choices == choices {
+        return false;
+    }
+    current.choices = choices;
+    true
+}
+
 #[derive(Default)]
 pub(crate) struct Preload {
-    menu_read: Option<(u64, String, Instant)>,
+    menu_read: Option<(u64, String, Instant, arco_proto::ConfigOption)>,
     cwd: String,
     since: Option<Instant>,
     done: Option<(u64, String)>,
@@ -79,6 +104,7 @@ mod tests {
             })),
         );
         let preload = app.product.next;
+        let old_live = app.product.options.clone();
         app.refresh_menu_models();
         let request = app.product.next;
         assert_ne!(request, preload);
@@ -88,11 +114,18 @@ mod tests {
         ));
         app.refresh_menu_models();
         assert_eq!(request, app.product.next);
-        app.receive_reply(preload, options("opus"));
-        assert_eq!(app.product.options[0].choices[0].value, "legacy");
         app.receive_reply(request, options("fable"));
+        app.receive_reply(preload, options("opus"));
+        let agent = &app.product.thread.as_ref().unwrap().agent_id;
+        assert_eq!(
+            app.product.preload.defaults[agent].options[0].current_value,
+            "fable"
+        );
         assert_eq!(app.product.options[0].current_value, "legacy");
         assert_eq!(app.product.options[0].choices.len(), 3);
+        app.replace_session_options(old_live);
+        assert_eq!(app.product.options[0].choices.len(), 3);
+        assert_eq!(app.product.options[0].current_value, "legacy");
         app.refresh_menu_models();
         assert_eq!(request, app.product.next);
         app.generation += 1;
@@ -223,7 +256,7 @@ impl Conversation {
                 .preload
                 .menu_read
                 .as_ref()
-                .is_some_and(|(generation, id, at)| {
+                .is_some_and(|(generation, id, at, _)| {
                     *generation == self.generation && id == agent && at.elapsed() < MODEL_LIST_TTL
                 })
             || self.product.pending.values().any(|p| match p {
@@ -258,12 +291,24 @@ impl Conversation {
         };
         let Some(mut fresh) = result
             .options
-            .into_iter()
+            .iter()
             .find(|o| o.category == ConfigCategory::Model && !o.choices.is_empty())
+            .cloned()
         else {
             return;
         };
-        self.product.preload.menu_read = Some((generation, agent, Instant::now()));
+        if thread.cwd.as_deref() == Some(self.product.preload.cwd.as_str()) {
+            // A menu read uses prepare=true. Supersede the older speculative default,
+            // including its pending reply, so a later new chat sees the refreshed list.
+            self.product.pending.retain(|_, pending| !matches!(pending,
+                Pending::Suggestions(SuggestionsRequest::Preload(req))
+                    if req.agent == agent && req.model.is_none() && Some(req.since) == self.product.preload.since));
+            if result.needs_session {
+                self.product.preload.defaults.remove(&agent);
+            } else {
+                self.product.preload.defaults.insert(agent.clone(), result);
+            }
+        }
         // A catalogue reply is authoritative for choices only, never for session settings.
         if let Some(current) = self
             .product
@@ -274,27 +319,37 @@ impl Conversation {
             if current.id != fresh.id {
                 return;
             }
-            if !fresh
-                .choices
-                .iter()
-                .any(|c| c.value == current.current_value)
-                && let Some(kept) = current
-                    .choices
-                    .iter()
-                    .find(|c| c.value == current.current_value)
-            {
-                fresh.choices.push(kept.clone());
-            }
-            if current.choices == fresh.choices {
+            self.product.preload.menu_read =
+                Some((generation, agent, Instant::now(), fresh.clone()));
+            if !merge_model_choices(current, &fresh) {
                 return;
             }
-            current.choices = fresh.choices;
         } else {
             fresh.current_value = thread.model.clone().unwrap_or_default();
+            self.product.preload.menu_read =
+                Some((generation, agent, Instant::now(), fresh.clone()));
             self.product.options.push(fresh);
         }
         self.product.model_catalog = Default::default();
         self.invalidate_completions();
+    }
+
+    pub(crate) fn replace_session_options(&mut self, mut options: Vec<arco_proto::ConfigOption>) {
+        if let Some((generation, agent, at, catalogue)) = &self.product.preload.menu_read
+            && *generation == self.generation
+            && at.elapsed() < MODEL_LIST_TTL
+            && self
+                .product
+                .thread
+                .as_ref()
+                .is_some_and(|t| t.id == self.selected && t.agent_id == *agent)
+            && let Some(model) = options
+                .iter_mut()
+                .find(|o| o.category == ConfigCategory::Model && o.id == catalogue.id)
+        {
+            merge_model_choices(model, catalogue);
+        }
+        self.product.replace_options(options);
     }
 
     pub(crate) fn preload_models(&mut self, ui: &mut Ui<'_>) {

@@ -515,8 +515,9 @@ mod takeover;
 mod target;
 
 mod reconciliation;
+pub(crate) use reconciliation::proven_rejection;
 use reconciliation::{
-    align_resolved, align_segments, apply_reply, ensure_idle, proven_rejection, reconcile_proof,
+    align_resolved, align_segments, apply_reply, ensure_idle, reconcile_proof,
     require_route_choice, select_survivor,
 };
 

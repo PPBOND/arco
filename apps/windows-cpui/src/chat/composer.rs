@@ -43,7 +43,7 @@ impl Conversation {
         self.preload_models(ui);
         let owner = (
             self.generation,
-            self.selected.as_str(),
+            self.draft_owner(),
             self.product.agent.as_str(),
             self.product.cwd.as_str(),
         );
@@ -63,7 +63,7 @@ impl Conversation {
         });
     }
     fn composer_inner(&mut self, ui: &mut Ui<'_>, inset: f32, height: f32) {
-        let selected = self.selected.clone();
+        let selected = self.draft_owner().to_owned();
         // The first message of a conversation waiting for its new worktree is sent as it was
         // when the user sent it, so the card stays as it is until then.
         let creating = selected.is_empty() && self.product.worktrees.draft.creating;
@@ -131,8 +131,8 @@ impl Conversation {
         // An opaque tray avoids blending or repainting a shadow on each keystroke.
         // Release both side insets when the compact Plan switch needs the last two pixels.
         let tray_width = ui.available_width() - 2. * inset;
-        let compact_usage =
-            tray_width < 540. * theme.text_scale && self.product.usage.output_speed.is_some();
+        let compact_usage = (!self.selected.is_empty() && tray_width < 360.)
+            || (tray_width < 540. * theme.text_scale && self.product.usage.output_speed.is_some());
         let tray_padding = if tray_width < 360. { 0 } else { 1 };
         let tray = theme
             .background
@@ -173,11 +173,16 @@ impl Conversation {
                     ui.focus(&input);
                     self.product.composer.focused = true;
                 }
-                self.tray_footer(ui, frame.selected.is_empty(), compact_usage);
+                self.tray_footer(
+                    ui,
+                    self.selected.is_empty(),
+                    compact_usage,
+                    tray_width - 2. * tray_padding as f32,
+                );
             });
     }
 
-    fn tray_footer(&mut self, ui: &mut Ui<'_>, new_thread: bool, compact_usage: bool) {
+    fn tray_footer(&mut self, ui: &mut Ui<'_>, new_thread: bool, compact_usage: bool, width: f32) {
         // Keep the project icon aligned with Add and center full-size controls vertically.
         ui.row()
             .w_fill()
@@ -186,7 +191,14 @@ impl Conversation {
             .gap(if compact_usage { 4 } else { 12 })
             .items_center()
             .children(|ui| {
-                self.place_controls(ui, new_thread);
+                // The wrapping project row can measure itself wider than its
+                // parent. Reserve both insets, gap and the compact usage icon.
+                let place_width = if compact_usage && !new_thread {
+                    (width - 16. - 4. - ui.theme().control_height_sm).max(0.)
+                } else {
+                    width
+                };
+                self.place_controls(ui, new_thread, place_width);
                 self.usage_footer(ui);
                 if !new_thread {
                     self.usage_button(ui, compact_usage);
@@ -259,8 +271,8 @@ impl Conversation {
             && !draft.trim().is_empty()
             && !draft.trim_start().starts_with(['/', '@'])
             && !self.product.completions.completing()
-            && (!selected.is_empty() || !frame.switching)
-            && selected == self.selected
+            && (!self.selected.is_empty() || !frame.switching)
+            && selected == self.draft_owner()
         {
             self.warm_typed_draft();
         }
@@ -308,8 +320,20 @@ impl Conversation {
             if let Some(backend) = &mut self.backend {
                 backend.resume_foreground();
             }
-        } else if !stop && selected == self.selected && send {
+        } else if !stop
+            && selected == self.draft_owner()
+            && (send
+                || self
+                    .product
+                    .continuity
+                    .routes
+                    .get(selected)
+                    .is_some_and(|route| route.confirmed))
+        {
             self.send_draft_mode(send_mode);
+        }
+        if let Some(route) = self.product.continuity.routes.get_mut(selected) {
+            route.confirmed = false;
         }
     }
 }

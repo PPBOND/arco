@@ -38,7 +38,20 @@ impl Conversation {
         let upward = self
             .upward
             .observe(ui, list, generation, top, &input, "main");
-        older |= native_more && !history_busy && (upward || input.at_top);
+        if self.restore.is_some() || self.product.finder.open || jump || input.wheel != 0. {
+            self.upward.stop_filling();
+        }
+        older |= native_more
+            && !history_busy
+            && self.product.connected
+            && (upward
+                || input.at_top
+                || (!jump
+                    && self.snapshot_ready
+                    && self.restore.is_none()
+                    && self
+                        .upward
+                        .fill_short_page(self.history_before, || ui.request_repaint())));
         previous |= !native_more
             && past.next.is_some()
             && !past.failed

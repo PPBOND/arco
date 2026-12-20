@@ -1,3 +1,4 @@
+import { MockWorkflows } from "./workflows";
 import type {
   AgentInfo,
   ContentBlock,
@@ -297,7 +298,10 @@ export class MockTransport implements Transport {
       this.addItem(thread, { ...this.base(thread, turnId), type: "turn_end", stopReason, durationMs: Date.now() - started, usage: LIVE_USAGE });
       thread.usage = { ...thread.usage, lastTurn: LIVE_USAGE };
       this.threadEvent(thread.summary.id, { type: "usage", usage: thread.usage });
-      this.updateSummary(thread, { status: "idle" });
+      const last = thread.summary.parent?.delegated && stopReason === "end_turn"
+        ? thread.items.findLast((item) => item.type === "agent_message" && item.turnId === turnId) : null;
+      this.updateSummary(thread, { status: "idle", ...(thread.summary.parent?.delegated
+        ? { preview: last?.type === "agent_message" ? last.text.slice(0, 240) : null } : {}) });
       if (stopReason === "end_turn") this.emit({ event: "thread.completed", data: { thread: thread.summary } });
       this.runs.delete(thread.summary.id);
       this.drainQueue(thread);
@@ -468,6 +472,8 @@ export class MockTransport implements Transport {
     const nativeId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
     const id = `${params.agentId}:${nativeId}`;
     const cwd = trimmed || `${HOME}\\.arco\\scratch\\${new Date().toISOString().slice(0, 10)}-${nativeId.slice(-6)}`;
+    const parent = params.parentId ? this.thread(params.parentId) : null;
+    if (parent && parent.summary.cwd !== cwd) throw new RpcFailure("bad_request", "Parent project mismatch");
     const base = agentOptions[params.agentId] ?? { options: [], commands: [] };
     const options = structuredClone(base.options).map((option) => {
       const value = params.options[option.id];
@@ -493,7 +499,7 @@ export class MockTransport implements Transport {
         unseenFailureId: null,
         live: true,
         resumable: true,
-        parent: null,
+        parent: parent ? { threadId: parent.summary.id, delegated: true, callId: null, confidence: "exact" } : null,
         childCount: 0,
         model: model?.currentValue ?? null,
         archived: false,
@@ -507,7 +513,8 @@ export class MockTransport implements Transport {
       raw: [{ ts: Date.now(), direction: "spawn", text: `"${agent.path}" ${launch}   (cwd ${params.cwd}; env overrides: none)` }],
     };
     this.threads.set(id, thread);
-    this.opened.add(id);
+    if (parent) this.updateSummary(parent, { childCount: parent.summary.childCount + 1 });
+    else this.opened.add(id);
     if (!this.projects.some((p) => p.path === params.cwd)) this.handlers["projects.add"]({ path: params.cwd });
     this.refreshProjectCounts();
     this.emit({ event: "threads.upserted", data: { threads: [thread.summary] } });
@@ -543,7 +550,7 @@ export class MockTransport implements Transport {
     }
     this.addItem(thread, { ...this.base(thread, turnId), type: "agent_message", text: reply, streaming: false });
     this.addItem(thread, { ...this.base(thread, turnId), type: "turn_end", stopReason: "end_turn", usage: null, durationMs: 4200 });
-    this.updateSummary(thread, { status: "idle" });
+    this.updateSummary(thread, { status: "idle", ...(thread.summary.parent?.delegated ? { preview: reply.slice(0, 240) } : {}) });
     this.emit({ event: "thread.completed", data: { thread: thread.summary } });
     this.drainQueue(thread);
     return {};
@@ -608,7 +615,18 @@ export class MockTransport implements Transport {
     return { paths: scored.slice(0, params.limit ?? 20).map((entry) => entry.path) };
   }
 
+  private workflows = new MockWorkflows({
+    emit: (event) => this.emit(event),
+    startThread: (agentId, cwd, text, link) => {
+      const { id } = this.startThread({ agentId, cwd, content: [{ type: "text", text }], options: {} }).thread;
+      const parent = { threadId: `workflow:${link.runId}`, delegated: false, callId: link.stepId, confidence: "exact" as const };
+      this.updateSummary(this.thread(id), { parent, title: link.title });
+      return id;
+    },
+  });
+
   private handlers: { [M in Method]: (params: Params<M>) => Result<M> | Promise<Result<M>> } = {
+    ...this.workflows.handlers(),
     "app.hello": () => ({
       relayActionsV1: false,
       version: "0.1.0-mock",

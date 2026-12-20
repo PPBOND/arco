@@ -1,6 +1,84 @@
 use super::*;
 
 #[test]
+fn delegated_start_returns_to_parent_and_keeps_its_draft() {
+    let (mut d, mut rx) = existing_picker(false);
+    let owner = d.app.0.selected.clone();
+    d.app
+        .0
+        .drafts
+        .insert(String::new(), "ordinary draft".into());
+    d.app.0.product.composer.attachments.insert(
+        String::new(),
+        vec![arco_proto::ContentBlock::File {
+            name: Some("ordinary.txt".into()),
+            path: "ordinary.txt".into(),
+        }],
+    );
+    let mut parent = d.app.0.product.thread.clone().unwrap();
+    parent.title = "工作流重设计与调研".into();
+    parent.cwd = Some(CWD.into());
+    d.app.0.upsert(vec![parent.clone()]);
+    settle(&mut d);
+    d.click(Role::Button, t("thread.more"));
+    settle(&mut d);
+    d.click(Role::MenuItem, t("thread.newChild"));
+    settle(&mut d);
+    assert_eq!(d.app.0.product.new_parent(), Some(owner.as_str()));
+    let key = d.app.0.draft_owner().to_owned();
+    assert!(d.app.0.drafts.get(&key).is_none_or(String::is_empty));
+    let prefs = d.app.0.product.prefs.clone();
+    let product = &mut d.app.0.product;
+    product
+        .new_options
+        .accept(&prefs, "codex", CWD, &mut product.options, false);
+    d.app
+        .0
+        .drafts
+        .insert(key.clone(), "独立评审 · 子会话弹窗".into());
+    settle(&mut d);
+    save(&mut d, "delegate-new");
+    d.app.0.send_draft();
+    let (id, _, params) = rpcs(&mut rx)
+        .into_iter()
+        .find(|(_, m, _)| *m == "threads.start")
+        .unwrap();
+    assert_eq!(params["parentId"], owner);
+    assert_eq!(params["cwd"], CWD);
+    assert_eq!(
+        params["content"],
+        json!([{"type":"text","text":"独立评审 · 子会话弹窗"}])
+    );
+    let mut child = parent.clone();
+    child.id = "codex:review".into();
+    child.native_id = "review".into();
+    child.title = "独立评审 · 子会话弹窗".into();
+    child.child_count = 0;
+    child.parent = Some(arco_proto::ThreadParent::delegated(owner.clone()));
+    child.preview = Some("已检查弹窗，草稿与阅读位置均已保留。".into());
+    d.app.0.receive_reply(id, json!({"thread":child}));
+    assert_eq!(d.app.0.selected, owner);
+    assert_eq!(d.app.0.drafts[&owner], "  继续上一步  ");
+    assert!(d.app.0.product.new_parent().is_none());
+    assert!(!d.app.0.drafts.contains_key(&key));
+    assert_eq!(d.app.0.drafts[""], "ordinary draft");
+    assert_eq!(
+        d.app.0.product.composer.attachments.get("").unwrap().len(),
+        1
+    );
+    d.app.0.product.prefs["sidebarCollapsed"] = json!(false);
+    d.app.0.product.sidebar.children_open.insert(owner.clone());
+    d.app.0.product.sidebar.dirty = true;
+    d.app.0.snapshot_ready = true;
+    d.app.0.opening = false;
+    settle(&mut d);
+    save(&mut d, "delegate-result");
+    assert_eq!(d.app.0.product.catalogue.latest_child[&owner], child.id);
+    d.app.0.new_thread(Some(CWD.into()));
+    assert!(d.app.0.product.new_parent().is_none());
+}
+
+#[test]
 fn sent_chips_leave_the_composer_and_new_attachments_survive_the_receipt() {
     let (mut d, mut rx) = existing_picker(true);
     let owner = d.app.0.selected.clone();
@@ -247,10 +325,20 @@ fn file_tree_resize_stays_below_window_controls() {
         let close = bounds(&d, Role::Button, "common.close");
         let toggle = bounds(&d, Role::Button, "preview.source");
         assert!(divider.y0 >= minimize.y1, "{divider:?} {minimize:?}");
-        assert!(
-            toggle.x1 < close.x0 && close.x1 < minimize.x0,
-            "{toggle:?} {close:?} {minimize:?}"
-        );
+        assert!(toggle.x1 < close.x0, "{toggle:?} {close:?}");
+        // Only the pane in the top-right corner shares a row with the
+        // caption. The narrow preview is stacked below the conversation.
+        let panel = bounds(&d, Role::Button, "panel.switch");
+        if width == 850. {
+            assert!(close.y0 >= minimize.y1 && close.x1 < width as f64 / 1.1);
+            assert!(panel.x1 < minimize.x0, "{panel:?} {minimize:?}");
+        } else {
+            assert!(
+                close.y0 < minimize.y1 && close.x1 < minimize.x0,
+                "{close:?} {minimize:?}"
+            );
+            assert!(panel.x1 < toggle.x0, "{panel:?} {toggle:?}");
+        }
         save(&mut d, &format!("preview-caption-{width}"));
 
         let x = ((divider.x0 + divider.x1) * 0.5) as f32;
@@ -432,10 +520,8 @@ fn image_and_text_leave_in_one_frame_before_ack_by_click_or_enter() {
         data: Some(STANDARD.encode(bytes)),
         uri: None,
     };
-    let first = png(include_bytes!(
-        "../../../desktop/src-tauri/icons/128x128.png"
-    ));
-    let next = png(include_bytes!("../../../desktop/src-tauri/icons/32x32.png"));
+    let first = png(include_bytes!("../../../desktop/icons/128x128.png"));
+    let next = png(include_bytes!("../../../desktop/icons/32x32.png"));
     for enter in [false, true] {
         let (mut d, mut rx) = existing_picker(true);
         let owner = d.app.0.selected.clone();

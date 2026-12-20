@@ -198,6 +198,7 @@ impl<'a> Matcher<'a> {
             return;
         };
         let candidate = ThreadParent {
+            delegated: false,
             thread_id: parent,
             call_id: Some(call.id.clone()),
             confidence,
@@ -217,6 +218,7 @@ impl<'a> Matcher<'a> {
             return Some(candidate);
         }
         self.hint.map(|hint| ThreadParent {
+            delegated: false,
             thread_id: hint.into(),
             call_id: None,
             confidence: LinkConfidence::Exact,

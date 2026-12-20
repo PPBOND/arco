@@ -308,7 +308,7 @@ pub(super) fn select_survivor(db: &Connection, thread: &str, expected: &str) -> 
     Ok(())
 }
 
-pub(super) fn proven_rejection(code: ErrorCode) -> bool {
+pub(crate) fn proven_rejection(code: ErrorCode) -> bool {
     matches!(
         code,
         ErrorCode::BadRequest

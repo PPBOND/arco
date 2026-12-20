@@ -1,6 +1,32 @@
 use super::*;
 
 #[test]
+fn rejected_send_keeps_its_reason_and_draft_until_manual_retry() {
+    let mut app = Conversation::default();
+    app.selected = "chat".into();
+    app.product.connected = true;
+    app.drafts.insert("chat".into(), "retry me".into());
+    app.send_draft();
+    let id = app.product.next;
+    app.reject_reply(id, "rejected".into(), "offline fixture".into());
+    assert_eq!(app.drafts["chat"], "retry me");
+    assert_eq!(
+        app.product.composer.send_failure.as_ref().unwrap(),
+        &(app.generation, "chat".into(), "offline fixture".into())
+    );
+    app.send_draft();
+    assert!(app.product.composer.send_failure.is_none());
+    assert!(app.product.pending_sends.contains("chat"));
+    app.reject_reply(
+        app.product.next,
+        "delivery_unknown".into(),
+        "uncertain".into(),
+    );
+    assert!(app.product.composer.send_failure.is_none());
+    assert!(app.product.recovery.contains_key("chat"));
+}
+
+#[test]
 fn an_unconfirmed_model_reply_cannot_send_a_different_model_implicitly() {
     let mut app = Conversation::default();
     app.product.ready = true;

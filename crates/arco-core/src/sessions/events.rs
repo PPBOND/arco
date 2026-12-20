@@ -168,6 +168,12 @@ impl Thread {
         }
         if let SessionEvent::TurnConfirmed { end_item_id } = event {
             if state.confirm_turn_end(end_item_id) {
+                if state.summary.parent.as_ref().is_some_and(|p| p.delegated) {
+                    state.changed(&core);
+                }
+                if let Some(waiter) = state.workflow_waiter.upgrade() {
+                    waiter.notify_one();
+                }
                 core.publish(ServerEvent::ThreadCompleted {
                     thread: core.overlay(state.summary.clone()),
                 });

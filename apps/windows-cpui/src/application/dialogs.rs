@@ -199,7 +199,7 @@ impl Conversation {
                 let Some((thread, (method, params))) = self
                     .product
                     .recovery
-                    .get_key_value(&self.selected)
+                    .get_key_value(self.draft_owner())
                     .or_else(|| self.product.recovery.iter().next())
                 else {
                     return;
@@ -215,7 +215,9 @@ impl Conversation {
                     }
                     self.mark_draft(&thread);
                     ui.close_dialog("recover-send");
-                    if !thread.is_empty() {
+                    if let Some(parent) = thread.strip_prefix(":child:") {
+                        self.open(parent.to_owned());
+                    } else if !thread.is_empty() {
                         self.open(thread);
                     } else {
                         ui.open_dialog("search");

@@ -5,4 +5,4 @@ export type ThreadParent = { threadId: string,
 /**
  * The tool call in the parent that started this session, when known.
  */
-callId: string | null, confidence: LinkConfidence, };
+callId: string | null, confidence: LinkConfidence, delegated: boolean, };

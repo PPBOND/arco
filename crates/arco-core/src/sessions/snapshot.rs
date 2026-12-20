@@ -35,6 +35,10 @@ impl Thread {
         self.state.lock().unwrap().session.is_some()
     }
 
+    pub(crate) fn live_options(&self) -> Option<Vec<arco_proto::ConfigOption>> {
+        self.session()?.current_options()
+    }
+
     pub(super) fn session(&self) -> Option<Arc<dyn Session>> {
         self.state.lock().unwrap().session.clone()
     }
@@ -62,12 +66,72 @@ impl Thread {
         self.state.lock().unwrap().history_reload_needed
     }
 
+    pub(crate) fn workflow_cursor(&self) -> arco_agent_api::Result<usize> {
+        let state = self.state.lock().unwrap();
+        if state.active() || !state.pending.is_empty() || !state.queue.is_empty() {
+            return Err(crate::conversation::busy());
+        }
+        Ok(state.items.len())
+    }
+
+    /// Register and read under one lock. A fast turn can finish before start/send returns.
+    pub(crate) fn workflow_progress(
+        &self,
+        first: usize,
+        wake: &Arc<tokio::sync::Notify>,
+    ) -> (ThreadStatus, Option<String>) {
+        use arco_proto::{ItemKind, StopReason};
+        let mut state = self.state.lock().unwrap();
+        state.workflow_waiter = Arc::downgrade(wake);
+        let status = state.summary.status;
+        let Some(items) = state.items.get(first..) else {
+            return (ThreadStatus::Error, None);
+        };
+        // Later user turns may already have finished by the time the waiter runs.
+        let Some(at) = items
+            .iter()
+            .position(|item| matches!(item.kind, ItemKind::TurnEnd { .. }))
+        else {
+            return (status, None);
+        };
+        let end = &items[at];
+        if !state.confirmed_turn_ends.contains(&end.id) {
+            return (status, None);
+        }
+        if !matches!(
+            items[at].kind,
+            ItemKind::TurnEnd {
+                stop_reason: StopReason::EndTurn,
+                ..
+            }
+        ) {
+            return (ThreadStatus::Error, None);
+        }
+        // Claude's end event carries the assistant UUID, while messages use the request ID.
+        let match_turn = state.summary.agent_id != "claude" && end.turn_id.is_some();
+        let answer = items[..at]
+            .iter()
+            .rev()
+            .filter(|i| !match_turn || i.turn_id == end.turn_id)
+            .find_map(|i| match &i.kind {
+                ItemKind::AgentMessage {
+                    text,
+                    streaming: false,
+                } if !text.trim().is_empty() => Some(text.clone()),
+                _ => None,
+            });
+        (status, Some(answer.unwrap_or_default()))
+    }
+
     pub(crate) fn live_overlay_into(&self, summary: &mut ThreadSummary) {
         let state = self.state.lock().unwrap();
         let live = &state.summary;
         if state.session.is_some() || live.status != ThreadStatus::Idle {
             summary.live = live.live;
             summary.status = live.status;
+            if live.parent.as_ref().is_some_and(|p| p.delegated) {
+                summary.preview.clone_from(&live.preview);
+            }
             summary
                 .unseen_failure_id
                 .clone_from(&live.unseen_failure_id);

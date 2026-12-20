@@ -22,9 +22,29 @@ impl Core {
         let agent = registry.get(&params.agent_id)?;
         let title = Self::initial_title(&params.content, managed);
         let path = params.cwd.clone();
+        let parent_id = params.parent_id.clone();
         let scratch_title = title.clone();
         let core = self.clone();
         let cwd = tokio::task::spawn_blocking(move || {
+            if let Some(parent_id) = parent_id {
+                core.check_thread_visible(&parent_id)?;
+                let parent = core
+                    .store
+                    .get(&parent_id)?
+                    .filter(|p| !core.private_summary(p))
+                    .ok_or_else(|| crate::bad_request("Parent session unavailable"))?;
+                let project = parent
+                    .cwd
+                    .as_deref()
+                    .ok_or_else(|| crate::bad_request("Parent session has no project"))?;
+                let cwd = crate::files::directory(Path::new(&path))?;
+                if cwd != crate::files::directory(Path::new(project))? {
+                    return Err(crate::bad_request(
+                        "A child session must use its parent's project",
+                    ));
+                }
+                return Ok(cwd);
+            }
             if path.trim().is_empty() {
                 core.home.create_scratch_dir(&scratch_title)
             } else {
@@ -65,6 +85,13 @@ impl Core {
         );
         summary.live = true;
         summary.status = ThreadStatus::Running;
+        if let Some(parent) = &params.parent_id {
+            if *parent == summary.id {
+                session.detach().await;
+                return Err(internal("Agent reused the parent session id"));
+            }
+            summary.parent = Some(arco_proto::ThreadParent::delegated(parent.clone()));
+        }
         self.remember_start(params, &summary, &cwd, session.as_ref())
             .await;
         let mut state = self.new_timeline(summary, session.as_ref());
@@ -100,6 +127,9 @@ impl Core {
         if let Err(error) = self.home.change_state(|state| {
             let overlay = state.threads.entry(summary.id.clone()).or_default();
             overlay.created_here = true;
+            if params.parent_id.is_some() {
+                overlay.delegated_parent = params.parent_id;
+            }
             if !params.options.is_empty() {
                 overlay.options = params.options;
             }

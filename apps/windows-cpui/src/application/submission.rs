@@ -79,7 +79,7 @@ impl Conversation {
         self.send_draft_mode(None);
     }
     pub(crate) fn send_draft_mode(&mut self, mode: Option<String>) {
-        let thread = self.selected.clone();
+        let thread = self.draft_owner().to_owned();
         if self.try_side_command(&thread) || !self.can_submit_draft(&thread) {
             return;
         }
@@ -124,13 +124,46 @@ impl Conversation {
         };
         if !self.product.connected
             || send.params["agentId"] != self.product.agent
-            || !self.selected.is_empty()
+            || !self.draft_owner().is_empty()
             || self.product.pending_sends.contains("")
         {
             return;
         }
         send.params["cwd"] = Value::String(path);
         self.dispatch_submission(String::new(), "threads.start", *send);
+    }
+
+    /// Only the visible text belongs to the popup. The main composer's attachments
+    /// and quoted replies are not part of this send.
+    pub(crate) fn send_workflow_text(&mut self, thread: String, text: String, mode: &str) {
+        if text.trim().is_empty()
+            || self.product.pending_sends.contains(&thread)
+            || self.product.recovery.contains_key(&thread)
+            || self.drafts_send_blocked(&thread)
+            || !self.product.connected
+        {
+            return;
+        }
+        let receipt = uuid::Uuid::new_v4().to_string();
+        let params = json!({
+            "threadId":thread,"mode":mode,"clientMessageId":receipt,
+            "content":[{"type":"text","text":text}]
+        });
+        let draft = OutgoingDraft {
+            text,
+            attachments: Vec::new(),
+            reviews: Vec::new(),
+            replies: Vec::new(),
+        };
+        self.dispatch_submission(
+            thread,
+            "threads.send",
+            FirstSend {
+                draft,
+                params,
+                receipt,
+            },
+        );
     }
 
     fn dispatch_submission(&mut self, thread: String, method: &'static str, send: FirstSend) {
@@ -157,7 +190,12 @@ impl Conversation {
                 .invalidate(&thread);
         }
         self.product.pending_sends.insert(thread.clone());
-        self.show_outgoing(&thread, method, &params);
+        if self.draft_owner() == thread {
+            self.product.composer.send_failure = None;
+        }
+        if self.draft_owner() == thread && !self.workflows_open() {
+            self.show_outgoing(&thread, method, &params);
+        }
         // Worktree creation can finish after the user has changed the draft.
         let cleared_text = self.drafts.get(&thread) == Some(&text);
         if cleared_text {
@@ -309,7 +347,9 @@ impl Conversation {
         {
             return false;
         }
-        if thread.is_empty() && (self.product.new_options.loading() || !self.new_agent_can_send()) {
+        if self.selected.is_empty()
+            && (self.product.new_options.loading() || !self.new_agent_can_send())
+        {
             return false;
         }
         let composer = &self.product.composer;
@@ -391,7 +431,7 @@ impl Conversation {
             .filter(|mode| matches!(*mode, "queue" | "steer"))
             .unwrap_or_else(|| self.default_send_mode());
         let mode = if self.can_steer() { mode } else { "queue" };
-        if thread.is_empty() {
+        if self.selected.is_empty() {
             if !self.valid_initial_model() {
                 return None;
             }
@@ -401,6 +441,9 @@ impl Conversation {
                "options":self.product.new_options.submitted(&self.product.options),
                "clientMessageId":receipt
             });
+            if let Some(parent) = self.product.new_parent() {
+                params["parentId"] = json!(parent);
+            }
             params["content"] = content;
             return Some(("threads.start", params));
         }
@@ -413,7 +456,7 @@ impl Conversation {
     }
 
     fn valid_initial_model(&mut self) -> bool {
-        let Some(selection) = self.product.continuity.routes.get("") else {
+        let Some(selection) = self.product.continuity.routes.get(self.draft_owner()) else {
             return true;
         };
         let target = &selection.target;
@@ -459,12 +502,7 @@ impl Conversation {
             if preview.tokens > preview.available {
                 return None;
             }
-            let error = if !compatible_switch_access(&selection.target, preview) {
-                Some((
-                    "目标权限无法沿用。请选择兼容的模型或账号。",
-                    "Destination permissions could not be carried over. Choose a compatible model or account.",
-                ))
-            } else if !preview.text.is_empty()
+            let error = if !preview.text.is_empty()
                 && preview
                     .access
                     .iter()
@@ -474,6 +512,20 @@ impl Conversation {
                     "预览含未经审核的早期账号历史。请重新选择目标。",
                     "The preview contains unreviewed history from an earlier account. Select the destination again.",
                 ))
+            } else if !(selection.can_send_without_review(preview)
+                || (selection.confirmed && selection.can_confirm_review(preview)))
+            {
+                Some(if selection.can_confirm_review(preview) {
+                    (
+                        "请先核对切换详情并确认发送。",
+                        "Review the switch details and confirm before sending.",
+                    )
+                } else {
+                    (
+                        "目标权限无法沿用。请选择兼容的模型或账号。",
+                        "Destination permissions could not be carried over. Choose a compatible model or account.",
+                    )
+                })
             } else {
                 None
             };
@@ -651,42 +703,6 @@ impl Conversation {
         self.mark_draft(&thread);
         true
     }
-}
-
-fn compatible_switch_access(
-    target: &arco_proto::conversation::Target,
-    preview: &arco_proto::conversation::Preview,
-) -> bool {
-    if !preview.requires_access {
-        return true;
-    }
-    let account = target.account.as_deref();
-    if preview.destination != format!("{} · {}", target.agent_id, account.unwrap_or("?")) {
-        return false;
-    }
-    let mut access = preview
-        .access
-        .iter()
-        .map(String::as_str)
-        .filter(|v| !v.starts_with("Source · ") && !v.starts_with("Earlier source · "))
-        .peekable();
-    if access.peek().is_none() {
-        return false;
-    }
-    let inherited = access.clone().all(|v| v.starts_with("Target inherited · "));
-    if account.is_none() {
-        // AGY does not identify the current sign-in.
-        let default_mode = matches!(
-            access.next(),
-            Some("Target default · mode=default" | "Target · mode=default")
-        ) && access.next().is_none();
-        return target.agent_id == "antigravity" && (inherited || default_mode);
-    }
-    inherited
-        || access.all(|v| {
-            (v.starts_with("Target · ") || v.starts_with("Target default · "))
-                && !v.contains("(elevated)")
-        })
 }
 
 /// The start of a long message: at most eight lines and 4 KiB with the ellipsis. The outgoing

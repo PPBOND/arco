@@ -92,13 +92,42 @@ fn opening_many_tool_parts_is_bounded_and_keeps_late_output() {
     assert!(!views.content.contains_key(&30));
 }
 #[test]
-fn prepared_tool_views_are_not_admitted_to_the_session_cache_or_modified_by_estimation() {
+fn caching_an_open_tool_preserves_the_only_image_copy_and_charges_it() {
+    let data = "a".repeat(8192);
+    let call: ToolCall = serde_json::from_value(serde_json::json!({
+        "callId":"photo", "title":"Photo", "kind":"read", "status":"completed",
+        "locations":[],"childThreadIds":[],"content":[
+            {"type":"text","text":"caption"},
+            {"type":"image","mimeType":"image/png","data":data}
+        ]
+    }))
+    .unwrap();
+    let mut tool = Tool::new(call);
+    tool.prepare();
+    let view = tool.view.as_mut().unwrap();
+    view.part(0, &mut tool.call.content[0]);
+    view.part(1, &mut tool.call.content[1]);
+    assert!(tool.compact_for_cache(4096).is_none());
+    assert!(tool.compact_for_cache(1 << 20).unwrap() >= data.len());
+    tool.prepare();
+    let view = tool.view.as_mut().unwrap();
+    assert!(!view.content.contains_key(&0));
+    let View::Image(pic) = view.part(1, &mut tool.call.content[1]) else {
+        panic!("missing image")
+    };
+    assert!(matches!(&*pic.borrow(), Picture::Encoded{data:encoded,..} if encoded==&data));
+}
+#[test]
+fn inactive_sessions_drop_only_the_derived_tool_view() {
     let call: ToolCall = serde_json::from_value(serde_json::json!({"callId":"cache-tool","kind":"execute","title":"Command","status":"completed","content":[{"type":"text","text":"retained output"}],"locations":[],"childThreadIds":[]})).unwrap();
     let mut tool = Tool::new(call.clone());
-    assert!(tool.cache_bytes(1024 * 1024).is_some());
+    let initial = tool.compact_for_cache(1024 * 1024).unwrap();
     tool.prepare();
-    assert_eq!(tool.cache_bytes(1024 * 1024), None);
+    assert!(tool.view.is_some());
+    assert_eq!(tool.compact_for_cache(1024 * 1024), Some(initial));
     assert_eq!(tool.call, call);
+    assert!(tool.view.is_none());
+    tool.prepare();
     assert!(tool.view.is_some());
 }
 #[test]

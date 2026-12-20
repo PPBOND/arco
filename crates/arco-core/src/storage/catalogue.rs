@@ -8,6 +8,19 @@ use super::{
 #[cfg(feature = "acp")]
 use super::{HashSet, cancellable_transaction};
 
+/// A workflow step session has its run as parent, recorded in its Arco overlay
+/// (`crate::workflows::parent_id` writes the same `workflow:` prefix).
+const EFFECTIVE_PARENT: &str = "coalesce(l.parent, 'workflow:' || (o.value->>'$.workflow.run'))";
+// The overlay is serde_json's compact ThreadOverlay map. Keep the original
+// query plan (no extra JSON extraction per row) on ordinary catalogues.
+fn workflow_filter(overlays: &str) -> &'static str {
+    if memchr::memmem::find(overlays.as_bytes(), br#""workflow":{"#).is_some() {
+        " AND o.value->>'$.workflow.run' IS NULL"
+    } else {
+        ""
+    }
+}
+
 impl Index {
     pub fn get(&self, id: &str) -> Result<Option<ThreadSummary>> {
         get(&self.0.lock().unwrap(), id)
@@ -113,11 +126,12 @@ impl Index {
     ) -> Result<(u64, u64)> {
         let visible = self.visible_history();
         let conn = self.foreground();
+        let workflow = workflow_filter(overlays);
         let mut query = conn
             .prepare_cached(&format!(
                 "WITH overlay AS MATERIALIZED (SELECT key,value FROM json_each(?1))
              SELECT t.id FROM {JOIN} LEFT JOIN overlay o ON o.key=t.id
-             WHERE l.parent IS NULL AND t.internal=0 AND {visible}
+             WHERE l.parent IS NULL{workflow} AND t.internal=0 AND {visible}
                AND NOT ({CATALOG_STUB}) AND NOT ({EFFECTIVE_ARCHIVED})
                AND NOT coalesce(o.value->>'deleted',0)"
             ))
@@ -134,13 +148,14 @@ impl Index {
     }
 
     pub fn projects(&self, overlays: &str) -> Result<Vec<ProjectActivity>> {
+        let workflow = workflow_filter(overlays);
         let visible = self.visible_history();
         let conn = self.foreground();
         let mut stmt = conn
             .prepare_cached(&format!(
                 "WITH overlay AS MATERIALIZED (SELECT key, value FROM json_each(?1)),
                     project_threads AS (
-                SELECT t.cwd, t.updated, l.child IS NULL AND t.internal=0
+                SELECT t.cwd, t.updated, l.child IS NULL{workflow} AND t.internal=0
                     AND NOT ({EFFECTIVE_ARCHIVED}) AS root
                 FROM threads t LEFT JOIN links l ON l.child=t.id
                 LEFT JOIN overlay o ON o.key=t.id
@@ -196,6 +211,17 @@ impl Index {
         overlays: &str,
     ) -> Result<Vec<ThreadSummary>> {
         let visible = self.visible_history();
+        let workflow = workflow_filter(overlays);
+        let parent = if workflow.is_empty() {
+            "l.parent"
+        } else {
+            EFFECTIVE_PARENT
+        };
+        let root = if workflow.is_empty() {
+            "l.parent IS NULL"
+        } else {
+            "(l.parent IS NULL AND o.value->>'$.workflow.run' IS NULL)"
+        };
         let mut stmt = conn.prepare_cached(&format!(
             "WITH f AS (SELECT ?1 AS v), overlay AS MATERIALIZED (SELECT key, value FROM json_each(?2))
              SELECT {summary} FROM {JOIN} CROSS JOIN f LEFT JOIN overlay o ON o.key=t.id
@@ -208,8 +234,8 @@ impl Index {
                AND {visible}
                AND NOT coalesce(o.value->>'deleted', 0)
                AND (NOT {CATALOG_STUB} OR f.v->>'include_internal')
-               AND (CASE WHEN f.v->>'parent' IS NOT NULL THEN l.parent=f.v->>'parent'
-                    ELSE f.v->>'children' OR l.parent IS NULL END)
+               AND (CASE WHEN f.v->>'parent' IS NOT NULL THEN {parent}=f.v->>'parent'
+                    ELSE f.v->>'children' OR {root} END)
                AND (f.v->>'cursor' IS NULL OR t.updated < f.v->>'$.cursor[0]'
                     OR (t.updated=f.v->>'$.cursor[0]' AND t.id>f.v->>'$.cursor[1]'))
              ORDER BY t.updated DESC, t.id LIMIT ?3"

@@ -1,3 +1,4 @@
+import { WorkflowSidebarSection } from "~/components/workflow/WorkflowSidebar";
 import {
   ArchiveIcon,
   ArchiveRestoreIcon,
@@ -68,7 +69,6 @@ import {
   Tip,
 } from "../ui/overlay";
 import { Spinner } from "../ui/primitives";
-import { useHeaderChromeClass, useWindowDragProps } from "../WindowChrome";
 import { ArcoMark } from "../ArcoMark";
 
 const PAGE = 5;
@@ -313,7 +313,7 @@ const ThreadRow = memo(function ThreadRow({
         type="button"
         aria-current={active ? "page" : undefined}
         onClick={() => {
-          if (!parentId) {
+          if (!parentId || thread.parent?.delegated) {
             actions.navigate({ view: "thread", threadId: thread.id });
             return;
           }
@@ -360,7 +360,7 @@ const ThreadRow = memo(function ThreadRow({
             onKeyDown={(event) => (event.key === "Enter" || event.key === " ") && toggle(event)}
             className={cn(
               "inline-flex h-5 shrink-0 items-center gap-0.5 rounded px-1 text-[11px] tabular-nums text-sidebar-muted-foreground/80 outline-none transition-opacity hover:bg-sidebar-row-active hover:text-sidebar-foreground focus-visible:opacity-100 focus-visible:ring-1 focus-visible:ring-ring",
-              childrenOpen ? "opacity-100" : "opacity-0 group-focus-within/sidebar-row:opacity-100 group-hover/sidebar-row:opacity-100 pointer-coarse:opacity-100",
+              childrenOpen ? "opacity-100" : "opacity-75 group-focus-within/sidebar-row:opacity-100 group-hover/sidebar-row:opacity-100 pointer-coarse:opacity-100",
             )}
           >
             <ChevronDownIcon className={cn("size-3 transition-transform", !childrenOpen && "-rotate-90")} />
@@ -1036,8 +1036,6 @@ function FilterMenu() {
 export function SidebarContent() {
   const t = useT();
   const now = useNow(30_000);
-  const drag = useWindowDragProps();
-  const chromeClass = useHeaderChromeClass("sidebar");
   const projects = useStore((s) => s.projects);
   const threads = useStore((s) => s.threads);
   const unreadCompleted = useStore((s) => s.unreadCompleted);
@@ -1473,7 +1471,7 @@ export function SidebarContent() {
   return (
     <ThreadMenuContext value={threadMenu}>
       <div className="flex h-full min-h-0 flex-col select-none">
-        <div {...drag} className={cn("flex h-(--workspace-topbar-height) shrink-0 items-center gap-1 ps-4 pe-2", chromeClass)}>
+        <div className="flex h-(--workspace-topbar-height) shrink-0 items-center gap-1 ps-4 pe-2">
           <ArcoMark className="size-4.5" />
           <span className="ms-1 flex-1 truncate font-medium text-sm tracking-tight">{t("app.name")}</span>
           <Tip label={`${t("sidebar.collapse")} · ${isMac ? "⌘B" : "Ctrl B"}`}>
@@ -1524,6 +1522,7 @@ export function SidebarContent() {
             </div>
           ) : null}
         </div>
+        <WorkflowSidebarSection />
         <VirtualRows
           rows={rows}
           activeId={activeId}

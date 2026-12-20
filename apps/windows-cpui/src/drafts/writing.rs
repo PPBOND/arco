@@ -12,6 +12,7 @@ pub(super) fn save(
     directory(root)?;
     let path = root.join(filename(key));
     let empty = draft.target.is_none()
+        && draft.child_model.is_none()
         && draft.text.is_empty()
         && draft.attachments.is_empty()
         && draft.reviews.is_empty()
@@ -32,6 +33,7 @@ pub(super) fn save(
     let mut stored;
     let draft = if draft.attempt.is_some() || !draft.queued_edits.is_empty() {
         stored = Saved {
+            child_model: draft.child_model.clone(),
             target: draft.target.clone(),
             text: draft.text.clone(),
             mentioned: draft.mentioned.clone(),

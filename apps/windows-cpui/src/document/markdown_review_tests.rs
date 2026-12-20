@@ -116,6 +116,14 @@ fn long_settled_code_folds_to_its_first_lines_and_reopens_with_identical_lines_i
         assert_eq!(whole.iter().filter(|s| s.contains("rule")).count(), 1);
         let header = whole.iter().position(|s| s.contains("code:rust")).unwrap();
         fold_code(&mut blocks, |_| false);
+        let lazy: Vec<Block> = history_markdown(&source)
+            .into_iter()
+            .map(localize)
+            .collect();
+        assert_eq!(
+            lazy.iter().map(signature).collect::<Vec<_>>(),
+            blocks.iter().map(signature).collect::<Vec<_>>()
+        );
         let fold = header + 1 + CODE_SHOWN;
         assert!(matches!(blocks[fold].content(), Block::CodeFold(13)));
         assert!(matches!(blocks[fold + 1].content(), Block::CodeEnd));

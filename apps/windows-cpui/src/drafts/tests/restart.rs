@@ -198,7 +198,7 @@ fn foreground_restart_opens_before_the_window_is_shown_even_when_drafts_arrive_l
     app.product.host.visible = false;
     app.foreground_launch = true;
     app.product.composer.drafts.loaded = false;
-    app.initial_preferences(serde_json::json!({"prefs":{}}));
+    app.initial_preferences(serde_json::json!({"prefs":{"unreadCompleted":{"codex:recent":true}}}));
     assert!(app.selected.is_empty());
     app.draft_reply(Reply::Loaded(Load {
         last_thread: "codex:recent".into(),
@@ -206,6 +206,8 @@ fn foreground_restart_opens_before_the_window_is_shown_even_when_drafts_arrive_l
     }));
     assert_eq!(app.selected, "codex:recent");
     assert!(!app.product.host.visible);
+    app.sync_notices();
+    assert_eq!(app.product.prefs["unreadCompleted"]["codex:recent"], true);
     app.product.host.visible = true;
     app.restore_last_thread();
     let mut opens = 0;

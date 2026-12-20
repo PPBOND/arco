@@ -150,6 +150,9 @@ pub struct ThreadStartParams {
     pub client_message_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recover_only: Option<bool>,
+    // Explicitly start an independent child in the parent's project.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]

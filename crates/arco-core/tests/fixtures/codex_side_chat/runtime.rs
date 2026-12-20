@@ -261,6 +261,20 @@ impl SideServer {
         let item = format!("side-answer-{side_turns}");
         notify("turn/started", json!({"threadId":child,"turn":{"id":turn}}));
         if side_turns == 1 {
+            // Resource discovery is reported even with all configured MCP servers disabled.
+            // The next questions must still use this same ephemeral thread.
+            for (method, status) in [
+                ("item/started", "inProgress"),
+                ("item/completed", "completed"),
+            ] {
+                notify(
+                    method,
+                    json!({"threadId":child,"turnId":turn,"item":{
+                        "type":"mcpToolCall","id":"discovery","server":"codex",
+                        "tool":"list_mcp_resources","status":status
+                    }}),
+                );
+            }
             emit(
                 json!({"id":"side-request","method":"item/commandExecution/requestApproval",
                         "params":{"threadId":"side-1","turnId":turn,"itemId":"approval"}}),

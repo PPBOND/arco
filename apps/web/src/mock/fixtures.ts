@@ -276,7 +276,7 @@ export const projects: Project[] = [
   { path: "D:\\Dev\\Projects\\arco", name: "arco", exists: true, pinned: true, hidden: false, added: false, threadCount: 0, lastActivityAt: null, rootThreadCount: 0, lastRootActivityAt: null },
   { path: "D:\\Dev\\Projects\\atlas-api", name: "atlas-api", exists: true, pinned: false, hidden: false, added: false, threadCount: 0, lastActivityAt: null, rootThreadCount: 0, lastRootActivityAt: null },
   { path: "D:\\Dev\\Projects\\field-notes", name: "field-notes", exists: true, pinned: false, hidden: false, added: false, threadCount: 0, lastActivityAt: null, rootThreadCount: 0, lastRootActivityAt: null },
-  { path: `${HOME}\\scratch\\tauri-spike`, name: "tauri-spike", exists: false, pinned: false, hidden: false, added: false, threadCount: 0, lastActivityAt: null, rootThreadCount: 0, lastRootActivityAt: null },
+  { path: `${HOME}\\scratch\\desktop-spike`, name: "desktop-spike", exists: false, pinned: false, hidden: false, added: false, threadCount: 0, lastActivityAt: null, rootThreadCount: 0, lastRootActivityAt: null },
   { path: "D:\\Dev\\Sandbox\\tmp.scratch-run", name: "tmp.scratch-run", exists: true, pinned: false, hidden: false, added: false, threadCount: 0, lastActivityAt: null, rootThreadCount: 0, lastRootActivityAt: null },
   { path: `${HOME}\\Documents\\Codex\\2026-11-20\\regex-help`, name: "regex-help", exists: true, pinned: false, hidden: false, added: false, threadCount: 0, lastActivityAt: null, rootThreadCount: 0, lastRootActivityAt: null },
 ];
@@ -765,7 +765,7 @@ function childThreads(): { parent: MockThread; child: MockThread } {
       unseenFailureId: null,
       live: false,
       resumable: true,
-      parent: { threadId: parent.summary.id, callId: "toolu_01exec", confidence: "exact" },
+      parent: { threadId: parent.summary.id, delegated: false, callId: "toolu_01exec", confidence: "exact" },
       childCount: 0,
       model: "gpt-5.5-codex",
       archived: false,
@@ -785,20 +785,20 @@ function pendingThread(): MockThread {
   const start = now - 9 * MIN;
   const b = new Builder(start, "d");
   b.user("Delete the generated `target/` folders in this repo and rebuild the release binary.")
-    .reasoning("Two `target` folders exist: the workspace one and `apps/desktop/src-tauri/target`. Removing them is destructive, so ask first.")
+    .reasoning("Two `target` folders exist: the workspace one and `apps/windows-cpui/target`. Removing them is destructive, so ask first.")
     .tool({
       kind: "execute",
       name: "run_command",
       callId: "devin-call-7",
-      title: "Remove-Item -Recurse -Force target, apps/desktop/src-tauri/target",
+      title: "Remove-Item -Recurse -Force target, apps/windows-cpui/target",
       status: "pending",
-      input: { command: "Remove-Item -Recurse -Force target, apps/desktop/src-tauri/target" },
+      input: { command: "Remove-Item -Recurse -Force target, apps/windows-cpui/target" },
     })
     .request({
       requestId: "req-devin-1",
       callId: "devin-call-7",
       title: "Allow Devin to run a command?",
-      detail: "Remove-Item -Recurse -Force target, apps/desktop/src-tauri/target",
+      detail: "Remove-Item -Recurse -Force target, apps/windows-cpui/target",
       body: {
         type: "permission",
         options: [
@@ -1182,7 +1182,7 @@ export function buildThreads(): MockThread[] {
         id: "devin:brisk-otter-1180",
         agentId: "devin",
         nativeId: "brisk-otter-1180",
-        title: "Tauri window state on Windows",
+        title: "CPUI window state on Windows",
         preview: "The window position is restored",
         cwd: SPIKE,
         updatedAt: now - 6 * DAY,
@@ -1192,7 +1192,7 @@ export function buildThreads(): MockThread[] {
         model: "swe-2",
       },
       "Make the window remember its size and position on Windows.",
-      "The window position is restored with `tauri-plugin-window-state`. Multi-monitor setups fall back to the primary display when the saved monitor is gone.",
+      "The window position is restored by the desktop. Multi-monitor setups fall back to the primary display when the saved monitor is gone.",
     ),
     simpleThread(
       {
@@ -1253,7 +1253,7 @@ export function buildThreads(): MockThread[] {
         agentId: "claude",
         nativeId: "old-archived",
         title: "Old spike: Electron shell",
-        preview: "Dropped in favour of Tauri",
+        preview: "Dropped in favour of CPUI",
         cwd: ARCO,
         updatedAt: now - 20 * DAY,
         source: "cli",
@@ -1263,7 +1263,7 @@ export function buildThreads(): MockThread[] {
         archived: true,
       },
       "Try an Electron shell.",
-      "Dropped in favour of Tauri: the Electron build was 180 MB.",
+      "Dropped in favour of CPUI: the Electron build was 180 MB.",
     ),
   ];
 }
@@ -1326,7 +1326,7 @@ export const fileTree: Record<string, string[]> = {
   "C:\\": ["Program Files", "Users", "Windows"],
   "C:\\Users": ["Alex", "Public"],
   [HOME]: ["Desktop", "Documents", "Downloads", "scratch", ".arco"],
-  [`${HOME}\\scratch`]: ["tauri-spike-old", "notes.txt"],
+  [`${HOME}\\scratch`]: ["desktop-spike-old", "notes.txt"],
   "D:\\": ["Dev", "Software", "Media"],
   "D:\\Dev": ["Projects", "Sandbox"],
   "D:\\Dev\\Projects": ["arco", "atlas-api", "field-notes", "ledger", "pixel-forge", "README.md"],

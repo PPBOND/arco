@@ -281,6 +281,14 @@ fn find_parent(
     prompt: Option<&str>,
     workspace_reads: bool,
 ) -> rusqlite::Result<Option<super::ThreadParent>> {
+    if let Some(parent) = summary.parent.as_ref().filter(|p| p.delegated) {
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM threads WHERE id=?1)",
+            [&parent.thread_id],
+            |row| row.get(0),
+        )?;
+        return Ok(exists.then(|| parent.clone()));
+    }
     let untyped = format!(":{}", summary.native_id.to_ascii_lowercase());
     let known_exact: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM call_sessions WHERE child IN (?1,?2))",

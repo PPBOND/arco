@@ -145,6 +145,7 @@ struct Timeline {
     native_children: HashMap<String, Vec<String>>,
     native_user_ids: HashMap<String, String>,
     confirmed_turn_ends: HashSet<String>,
+    workflow_waiter: Weak<tokio::sync::Notify>,
     index_source: u64,
     index_pending: live_index::Pending,
     /// `options` came from the agent's session rather than a cache.

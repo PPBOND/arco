@@ -152,6 +152,10 @@ impl Conversation {
             if stale {
                 ui.text(assets::t("review.stale")).text_sm().muted();
             }
+            // Turn comments already live in the conversation draft.
+            if self.workspace.turn.is_some() {
+                return;
+            }
             ui.spacer();
             let mut muted = xs;
             muted.foreground = muted.muted_foreground;
@@ -180,29 +184,19 @@ impl Conversation {
             return;
         }
         // Keep an offscreen selection editable without losing its draft.
-        if !self.note_pending() && ui.take_key(cpui::Key::Escape) {
+        if !self.note_pending() && ui.input().preedit.is_empty() && ui.take_key(cpui::Key::Escape) {
             self.dismiss_review_selection(ui);
             return;
         }
         // One key in both places keeps the comment input's focus and caret when scrolling moves
         // the form between the popover and the dock.
         const COMPOSER_KEY: &str = "workspace-review-composer";
-        let Some(anchor) = anchor else {
-            ui.scoped_key(COMPOSER_KEY, |ui| self.review_form(ui));
-            return;
-        };
-        let palette = assets::current_palette();
-        let surface = assets::color(&palette["popover"]);
-        let border = assets::color(&palette["border"]);
-        let radius = ui.theme().radius_lg;
-        let width = ui.window_size().0.min(336. + 16.) - 16.;
-        ui.overlay_for(&anchor, cpui::Place::Below(anchor.rect()))
-            .w(width)
-            .bg(surface)
-            .border(1, border)
-            .rounded(radius)
-            .shadow_md()
-            .children(|ui| ui.scoped_key(COMPOSER_KEY, |ui| self.review_form(ui)));
+        let form = |ui: &mut Ui<'_>| ui.scoped_key(COMPOSER_KEY, |ui| self.review_form(ui));
+        if let Some(anchor) = anchor {
+            crate::review::card(ui, anchor.rect(), Some(&anchor), form);
+        } else {
+            ui.column().w_fill().p(10).gap(10).children(form);
+        }
     }
 
     pub(super) fn dismiss_review_selection(&mut self, ui: &mut Ui<'_>) {
@@ -219,20 +213,24 @@ impl Conversation {
         else {
             return;
         };
-        ui.column().w_fill().p(12).gap(8).children(|ui| {
-            Self::review_title(ui, &side, start, end);
-            let pending = self.note_pending();
-            match Self::comment_editor(
-                ui,
-                &mut self.workspace.note,
-                crate::review::Destination::File { pending },
-                self.workspace.note_blocked,
-            ) {
-                Some(crate::review::Edit::Cancel) => self.dismiss_review_selection(ui),
-                Some(crate::review::Edit::Save) => self.save_note(),
-                None => {}
-            }
-        });
+        let file = self
+            .workspace
+            .path
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or_default();
+        Self::review_title(ui, file, &side, start, end);
+        let pending = self.note_pending();
+        match Self::comment_editor(
+            ui,
+            &mut self.workspace.note,
+            crate::review::Destination::File { pending },
+            self.workspace.note_blocked,
+        ) {
+            Some(crate::review::Edit::Cancel) => self.dismiss_review_selection(ui),
+            Some(crate::review::Edit::Save) => self.save_note(),
+            None => {}
+        }
     }
 
     pub(crate) fn comment_editor(
@@ -242,7 +240,7 @@ impl Conversation {
         blocked: bool,
     ) -> Option<crate::review::Edit> {
         use crate::review::Destination;
-        let card = !matches!(destination, Destination::File { .. });
+        let file = matches!(destination, Destination::File { .. });
         let reply = matches!(destination, Destination::Reply { .. });
         let (pending, focus, submit, hint) = match destination {
             Destination::File { pending } => (pending, false, "common.save", "review.add"),
@@ -275,65 +273,63 @@ impl Conversation {
                 },
             ),
         };
-        let enter = card
-            && ui.local("comment-focus", || focus)
-            && ui.input().preedit.is_empty()
+        // A multiline input consumes Enter during construction. Check the
+        // previous response against the current focus before building it.
+        let previous = ui.local("comment-input", || None::<cpui::Response>);
+        let focused = previous.is_some_and(|r| ui.is_focused(&r));
+        let composing = !ui.input().preedit.is_empty();
+        let enter = focused
+            && !pending
             && !ui.input().shift
             && !ui.input().command
-            && ui.take_key(cpui::Key::Enter);
-        let input = |ui: &mut Ui<'_>, text: &mut String| {
-            ui.text_input(text)
-                .multiline(2)
-                .max_length(if reply { 65536 } else { 4096 })
-                .w_fill()
-                .disabled(pending)
-                .when(card, |input| input.h(46).unframed())
-                .placeholder(assets::t(hint))
-                .aria_label(assets::t(if reply {
-                    "selection.replyText"
+            && ui.take_key(cpui::Key::Enter)
+            && !composing;
+        let theme = ui.theme();
+        let active = focused || focus || (file && previous.is_none());
+        let response = ui
+            .column()
+            .w_fill()
+            .px(10)
+            .py(8)
+            .rounded(8)
+            .border(
+                1,
+                if active {
+                    theme.accent.alpha(0.52)
                 } else {
-                    "review.add"
-                }))
-                .response()
-        };
-        let response = if card {
-            let theme = ui.theme();
-            let active = ui.local("comment-focus", || focus);
-            ui.column()
-                .w_fill()
-                .px(10)
-                .py(8)
-                .rounded(8)
-                .border(
-                    1,
-                    if active {
-                        theme.accent.alpha(0.68)
+                    theme.border
+                },
+            )
+            .bg(theme.background)
+            .children(|ui| {
+                ui.text_input(text)
+                    .multiline(2)
+                    .max_length(if reply { 65536 } else { 4096 })
+                    .w_fill()
+                    .disabled(pending)
+                    .unframed()
+                    .when(file, |input| input.autofocus().max_rows(6))
+                    .when(!file, |input| input.h(46))
+                    .placeholder(assets::t(hint))
+                    .aria_label(assets::t(if reply {
+                        "selection.replyText"
                     } else {
-                        theme.border
-                    },
-                )
-                .bg(theme.background)
-                .children(|ui| input(ui, text))
-        } else {
-            input(ui, text)
-        };
+                        "review.add"
+                    }))
+                    .response()
+            });
         if focus {
             ui.focus(&response);
         }
-        if card {
-            let focused = ui.is_focused(&response);
-            ui.local_mut("comment-focus", || focus, |previous| *previous = focused);
-        }
+        ui.local_mut("comment-input", || None, |last| *last = Some(response));
         let disabled =
             text.trim().is_empty() || (!reply && text.trim().len() > 4096) || pending || blocked;
         let mut action = None;
         let mut buttons = xs_theme(ui);
-        if card {
-            buttons.control_height_sm = 29.;
-            buttons.radius = 8.;
-            buttons.font_size_sm = 13.;
-            buttons.spacing = 8.;
-        }
+        buttons.control_height_sm = 29.;
+        buttons.radius = 8.;
+        buttons.font_size_sm = 13.;
+        buttons.spacing = 8.;
         ui.with_theme(buttons, |ui| {
             ui.row().w_fill().gap(6).justify_end().children(|ui| {
                 if ui
@@ -346,17 +342,13 @@ impl Conversation {
                     action = Some(crate::review::Edit::Cancel);
                 }
                 if ui
-                    .button(if card {
-                        format!("{}   ↵", assets::t(submit))
-                    } else {
-                        assets::t(submit).into()
-                    })
+                    .button(format!("{}   ↵", assets::t(submit)))
                     .aria_label(assets::t(submit))
                     .primary()
                     .small()
                     .disabled(disabled)
                     .clicked()
-                    || ((response.submitted() || enter) && !disabled)
+                    || ((response.submitted() || enter) && !composing && !disabled)
                 {
                     action = Some(crate::review::Edit::Save);
                 }
@@ -365,7 +357,7 @@ impl Conversation {
         action
     }
 
-    fn review_title(ui: &mut Ui<'_>, side: &str, start: u32, end: u32) {
+    fn review_title(ui: &mut Ui<'_>, file: &str, side: &str, start: u32, end: u32) {
         let icon = assets::icon_color_at(
             ui,
             "message-square-text",
@@ -373,23 +365,41 @@ impl Conversation {
             ui.theme().muted_foreground,
             14.,
         );
-        let side_label = match side {
-            "old" => assets::t("review.old"),
-            "new" => assets::t("review.new"),
-            _ => "",
+        let theme = ui.theme();
+        let (label, color) = match side {
+            "old" => (assets::t("review.old"), theme.danger),
+            "new" => (assets::t("review.new"), theme.success),
+            _ => ("", theme.muted_foreground),
+        };
+        let range = if start == end {
+            start.to_string()
+        } else {
+            format!("{}–{}", start.min(end), start.max(end))
         };
         ui.row().w_fill().gap(6).items_center().children(|ui| {
             ui.image(&icon).size(14, 14);
-            ui.text(format!(
-                "{} · {} {}–{}",
-                assets::t("review.add"),
-                side_label,
-                start.min(end),
-                start.max(end)
-            ))
-            .text_sm()
+            ui.text(if file.is_empty() {
+                assets::t("review.add")
+            } else {
+                file
+            })
+            .text_size(12.5)
             .font_medium()
-            .w_fill();
+            .w_fill()
+            .truncate();
+            ui.row()
+                .px(7)
+                .py(3)
+                .gap(5)
+                .rounded(6)
+                .bg(color.alpha(0.10))
+                .items_center()
+                .children(|ui| {
+                    if !label.is_empty() {
+                        ui.text(label).text_size(12).text_color(color);
+                    }
+                    ui.text(range).text_size(12).font_medium().text_color(color);
+                });
         });
     }
 

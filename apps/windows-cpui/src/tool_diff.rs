@@ -137,6 +137,13 @@ fn visit_unified<'a>(text: &'a str, mut emit: impl FnMut(Change, &'a str)) {
     let hunks = text.split('\n').any(|line| line.starts_with("@@"));
     let (mut old, mut new) = (0u64, 0u64);
     let mut file_header = false;
+    // A final newline terminates the last hunk row. An actual blank
+    // context line still contains the leading space.
+    let text = if hunks {
+        text.strip_suffix('\n').unwrap_or(text)
+    } else {
+        text
+    };
     let mut lines = text.split('\n').peekable();
     while let Some(line) = lines.next() {
         if !hunks {

@@ -187,6 +187,79 @@ async fn empty_policy_does_not_enroll_and_managed_steer_explains_queueing() {
 }
 
 #[tokio::test]
+async fn workflow_dispatch_and_completion_are_bound_to_the_first_turn() {
+    let root = tempfile::tempdir().unwrap();
+    let home = crate::home::Home::open(root.path().join(".arco"), root.path().into()).unwrap();
+    let agent: Arc<dyn arco_agent_api::Agent> = Arc::new(QueueAgent);
+    let core = Core::new(home, crate::registry::Registry::new([agent]).unwrap());
+    let mut state = Timeline::new(new_summary("queue-fixture", "live", "Test".into(), None));
+    state.session = Some(Arc::new(QuietSession));
+    state.summary.live = true;
+    let thread = Arc::new(Thread::new(&core, state));
+    let operation = thread.operations.lock().await;
+    let actor = thread.clone();
+    let competing = tokio::spawn(async move {
+        actor
+            .send_workflow("step".into(), &std::sync::atomic::AtomicBool::new(false))
+            .await
+    });
+    tokio::task::yield_now().await;
+    thread.state.lock().unwrap().status = ThreadStatus::Running;
+    drop(operation);
+    assert_eq!(competing.await.unwrap().unwrap_err().code, ErrorCode::Busy);
+    assert!(thread.snapshot(Some(1)).queue.is_empty());
+    let wake = Arc::new(tokio::sync::Notify::new());
+    let end = |id: &str| ItemDraft {
+        id: format!("{id}:end"),
+        turn_id: Some(id.into()),
+        ts: None,
+        kind: ItemKind::TurnEnd {
+            stop_reason: StopReason::EndTurn,
+            usage: None,
+            duration_ms: None,
+        },
+    };
+    {
+        let mut state = thread.state.lock().unwrap();
+        state.item(assistant("first", Some("step"), "step answer"));
+        state.item(assistant("stray", Some("other"), "unrelated"));
+        state.item(end("step"));
+        state.item(assistant("second", Some("manual"), "manual answer"));
+        state.item(end("manual"));
+        assert!(state.confirm_turn_end("manual:end".into()));
+    }
+    assert!(thread.workflow_progress(0, &wake).1.is_none());
+    assert!(
+        thread
+            .state
+            .lock()
+            .unwrap()
+            .confirm_turn_end("step:end".into())
+    );
+    assert_eq!(
+        thread.workflow_progress(0, &wake).1.as_deref(),
+        Some("step answer")
+    );
+    let first = {
+        let mut state = thread.state.lock().unwrap();
+        state.summary.agent_id = "claude".into();
+        let first = state.items.len();
+        state.item(assistant(
+            "claude-message",
+            Some("request-id"),
+            "Claude answer",
+        ));
+        state.item(end("assistant-uuid"));
+        assert!(state.confirm_turn_end("assistant-uuid:end".into()));
+        first
+    };
+    assert_eq!(
+        thread.workflow_progress(first, &wake).1.as_deref(),
+        Some("Claude answer")
+    );
+}
+
+#[tokio::test]
 async fn stopped_managed_queue_allows_desktop_control_and_resume() {
     let root = tempfile::tempdir().unwrap();
     let home = crate::home::Home::open(root.path().join(".arco"), root.path().into()).unwrap();

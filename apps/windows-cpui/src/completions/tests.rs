@@ -2,7 +2,7 @@ use super::*;
 use crate::application::SuggestionsRequest;
 #[cfg(windows)]
 #[test]
-fn budget_warning_hides_account_and_access_details_and_preserves_the_body() {
+fn exceptional_switch_requires_confirmation_and_preserves_the_body() {
     use cpui::{App, accesskit::Role};
     struct Page(Conversation);
     impl App for Page {
@@ -41,6 +41,16 @@ fn budget_warning_hides_account_and_access_details_and_preserves_the_body() {
             .any(|(_, n)| n.label() == Some("Approve and send"))
     );
     driver.click(Role::Button, assets::t("composer.send"));
+    assert!(
+        !driver
+            .app
+            .0
+            .product
+            .pending
+            .values()
+            .any(|p| matches!(p, crate::application::Pending::Sent { .. }))
+    );
+    driver.click(Role::Button, "Confirm and send");
     verify_submission(&driver.app.0, body, &handoff);
 }
 
@@ -92,6 +102,12 @@ fn antigravity_default_switch_sends_once_and_preserves_rejected_draft() {
         });
         app.receive_reply(request, preview.clone());
         app.receive_reply(request, preview);
+        if matches!(
+            case,
+            "changed" | "elevated" | "extra" | "warning" | "unknown" | "other"
+        ) {
+            app.send_draft();
+        }
         let sent: Vec<_> = app
             .product
             .pending

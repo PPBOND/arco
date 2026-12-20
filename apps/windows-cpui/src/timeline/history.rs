@@ -137,7 +137,7 @@ impl Timeline {
         self.set_inner(item, Some(prepared));
     }
 
-    fn set_inner(&mut self, item: Item, mut prepared: Option<Prepared>) {
+    fn set_inner(&mut self, mut item: Item, mut prepared: Option<Prepared>) {
         if prepared.is_none()
             && let ItemKind::AgentMessage {
                 text,
@@ -147,7 +147,6 @@ impl Timeline {
         {
             prepared = Some(prepare_history(&item));
         }
-        self.update_message_actions(&item, prepared.as_ref());
         let tool_summary = if let ItemKind::ToolCall(call) = &item.kind {
             Some(
                 prepared
@@ -169,6 +168,7 @@ impl Timeline {
         debug_assert!(previous.is_none_or(|old| old == ordinal));
         let (start, end) = self.row_range(ordinal);
         self.update_user_folds(&item, prepared.as_mut(), start, end);
+        self.update_message_actions(&mut item, prepared.as_ref());
         if end == 0
             && !self.rows.is_empty()
             && matches!(
@@ -232,14 +232,12 @@ impl Timeline {
         self.projection.set(ordinal, metadata, end - start);
     }
 
-    fn update_message_actions(&mut self, item: &Item, prepared: Option<&Prepared>) {
-        if !matches!(item.kind, ItemKind::UserMessage { .. }) {
-            self.actions.set_prepared(
-                item,
-                prepared.map(|p| p.blocks.as_slice()).unwrap_or_default(),
-            );
-        }
+    fn update_message_actions(&mut self, item: &mut Item, prepared: Option<&Prepared>) {
         self.rail.set(item);
+        if !matches!(item.kind, ItemKind::UserMessage { .. }) {
+            self.actions
+                .set_prepared(item, prepared.map(|p| p.blocks.as_slice()));
+        }
         if self
             .rows
             .back()
@@ -465,31 +463,60 @@ impl Timeline {
     fn insert_blocks(&mut self, item: Item, prepared: Option<Prepared>, prepend: bool) {
         let ordinal = item.ordinal;
         let answer = matches!(item.kind, ItemKind::AgentMessage { .. });
-        let mut parts: Vec<Block> = if let ItemKind::UserMessage { content } = &item.kind {
+        if let ItemKind::UserMessage { content } = &item.kind {
             let parts = prepared
                 .map(|p| p.blocks)
                 .unwrap_or_else(|| crate::document::prepare_history_user(content));
             let owner = std::sync::Arc::new(item);
             self.actions.set_user(owner.clone());
-            parts
+            let blocks = parts
                 .into_iter()
-                .map(|part| crate::document::localize_user(part, &owner))
-                .collect()
+                .map(|part| crate::document::localize_user(part, &owner));
+            self.insert_rows(ordinal, prepend, blocks);
+        } else if let Some(mut prepared) = prepared {
+            if answer && !self.code_open.is_empty() {
+                let parts = &mut prepared.blocks;
+                // Reopen only fences the reader had explicitly expanded. Walk
+                // backwards so inserting rows cannot invalidate pending offsets.
+                let mut fence = parts
+                    .iter()
+                    .filter(|b| matches!(b.content(), Block::CodeHeader(..)))
+                    .count();
+                for at in (0..parts.len()).rev() {
+                    match parts[at].content() {
+                        Block::CodeHeader(..) => fence -= 1,
+                        Block::CodeFold(_)
+                            if fence > 0 && self.code_open.contains(&(ordinal, fence - 1)) =>
+                        {
+                            crate::document::toggle_code(parts, at);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            self.insert_rows(
+                ordinal,
+                prepend,
+                prepared.blocks.into_iter().map(crate::document::localize),
+            );
         } else {
-            prepared
-                .map(|p| {
-                    p.blocks
-                        .into_iter()
-                        .map(crate::document::localize)
-                        .collect()
-                })
-                .unwrap_or_else(|| blocks(item.kind))
-        };
-        if answer {
-            let open = &self.code_open;
-            crate::document::fold_code(&mut parts, |index| open.contains(&(ordinal, index)));
+            let mut parts = blocks(item.kind);
+            if answer {
+                crate::document::fold_code(&mut parts, |index| {
+                    self.code_open.contains(&(ordinal, index))
+                });
+            }
+            self.insert_rows(ordinal, prepend, parts.into_iter());
         }
-        let rows = parts.into_iter().enumerate().map(|(part, block)| Row {
+    }
+
+    fn insert_rows(
+        &mut self,
+        ordinal: u64,
+        prepend: bool,
+        parts: impl DoubleEndedIterator<Item = Block> + ExactSizeIterator,
+    ) {
+        let rows = parts.enumerate().map(|(part, block)| Row {
             ordinal,
             part,
             block,

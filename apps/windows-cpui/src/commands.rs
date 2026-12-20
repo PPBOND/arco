@@ -43,6 +43,8 @@ impl Conversation {
         }
         if self.product.settings_page.is_some() {
             self.settings_ui(ui);
+        } else if self.workflows_open() {
+            self.workflow_ui(ui);
         } else if self.side_open() {
             let width = ui.available_width();
             if width >= side_questions::SPLIT_MIN {
@@ -98,7 +100,7 @@ impl Conversation {
             .resize_on_release()
             .min(minimum)
             .min_rest(340.)
-            .first(|ui| self.conversation(ui))
+            .first(|ui| self.conversation_beside_panel(ui))
             .second_with_response(|ui| self.child_ui(ui));
         if divider.double_clicked() {
             self.pref("drawerWidth", serde_json::json!(480));
@@ -142,7 +144,7 @@ impl Conversation {
             .resize_on_release()
             .min(320.)
             .min_rest(if git { workspace::GIT_MIN_WIDTH } else { 340. })
-            .first(|ui| self.conversation(ui))
+            .first(|ui| self.conversation_beside_panel(ui))
             .second_with_response(|ui| self.workspace_pane(ui));
         if markdown {
             if divider.double_clicked() {
@@ -168,7 +170,7 @@ impl Conversation {
         self.workspace_ui(ui);
     }
 
-    pub(super) fn desktop_panels(&mut self, ui: &mut Ui<'_>) {
+    fn desktop_panels(&mut self, ui: &mut Ui<'_>, width: f32) {
         #[cfg(windows)]
         if self.product.settings_page.is_none() && self.computer_pending() {
             self.ssh.focused = false;
@@ -192,6 +194,7 @@ impl Conversation {
                 && !self.workspace.open
                 && !self.child.visible()
                 && self.product.settings_page.is_none()
+                && !self.workflows_open()
                 && !self.selected.is_empty()
                 && ui.available_width() >= max + 96.
             {
@@ -200,21 +203,28 @@ impl Conversation {
                 ssh::Footer::Below
             };
         }
-        ui.column().fill().gap(0).children(|ui| {
-            ui.column().fill().gap(0).children(|ui| {
-                #[cfg(windows)]
-                if self.ssh.open {
-                    self.split_terminal(ui);
-                } else {
-                    self.ssh.focused = false;
+        // Keep the pane at the split width. A fill column can inherit
+        // the composer's minimum and push the header under the caption.
+        ui.column()
+            .w(width)
+            .h_fill()
+            .gap(0)
+            .overflow_hidden()
+            .children(|ui| {
+                ui.column().fill().gap(0).children(|ui| {
+                    #[cfg(windows)]
+                    if self.ssh.open {
+                        self.split_terminal(ui);
+                    } else {
+                        self.ssh.focused = false;
+                        ui.scoped_key("desktop-content", |ui| self.desktop_content(ui));
+                    }
+                    #[cfg(not(windows))]
                     ui.scoped_key("desktop-content", |ui| self.desktop_content(ui));
-                }
-                #[cfg(not(windows))]
-                ui.scoped_key("desktop-content", |ui| self.desktop_content(ui));
+                });
+                #[cfg(windows)]
+                self.ssh_footer(ui);
             });
-            #[cfg(windows)]
-            self.ssh_footer(ui);
-        });
     }
 
     #[cfg(windows)]
@@ -341,7 +351,11 @@ impl Conversation {
 
     pub(crate) fn sidebar_collapsed(&self, _ui: &Ui<'_>) -> bool {
         #[cfg(windows)]
-        if self.side_panel_needs_room(_ui.window_size().0) {
+        // At high zoom even the smallest expanded sidebar (200) can
+        // crowd out More and the panel toggle beside the caption buttons.
+        if _ui.window_size().0 < 200. + chrome::CAPTION_WIDTH + 80.
+            || self.side_panel_needs_room(_ui.window_size().0)
+        {
             return true;
         }
         self.product.prefs["sidebarCollapsed"] == true
@@ -367,7 +381,7 @@ impl Conversation {
         if self.product.settings_page.is_some() {
             self.panel_picker = false;
             self.close_side_chat();
-            self.desktop_panels(ui);
+            self.desktop_panels(ui, ui.window_size().0);
         } else {
             let before = if collapsed {
                 48.
@@ -376,6 +390,7 @@ impl Conversation {
             };
             // The stored sidebar width includes its one-pixel border.
             let mut sidebar = before - 1.;
+            let mut content_width = ui.window_size().0;
             let (_, divider) = ui
                 .resizable(&mut sidebar)
                 .divider_width(1.)
@@ -383,8 +398,11 @@ impl Conversation {
                 .min(if collapsed { 47. } else { 199. })
                 .max(if collapsed { 47. } else { 419. })
                 .min_rest(480.)
-                .first(|ui| self.sidebar(ui))
-                .second_with_response(|ui| self.desktop_panels(ui));
+                .first_with_size(|ui, shown| {
+                    content_width -= shown + 1.;
+                    self.sidebar(ui);
+                })
+                .second_with_response(|ui| self.desktop_panels(ui, content_width.max(0.)));
             if divider.double_clicked() {
                 self.pref("sidebarWidth", serde_json::json!(256));
             } else if !collapsed && (sidebar + 1. - before).abs() > 0.01 {

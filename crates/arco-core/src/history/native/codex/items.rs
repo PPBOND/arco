@@ -122,18 +122,23 @@ pub(super) fn projection_statement(
     paged: bool,
 ) -> Result<rusqlite::CachedStatement<'_>> {
     const SELECT: &str = "SELECT item_json, turn_id, coalesce(started_at_ms,created_at_ms),
-        completed_at_ms, rollout_ordinal FROM thread_items WHERE thread_id=?1";
+        completed_at_ms, rollout_ordinal";
+    const FROM: &str = " FROM thread_items WHERE thread_id=?1";
     const TYPES: &str = " AND (coalesce(item_type, '') IN ('userMessage', 'agentMessage',
         'reasoning', 'subAgentActivity', 'commandExecution', 'collabAgentToolCall',
         'fileChange', 'FileChange', 'imageView', 'ImageView', '')
         OR (item_type IN ('imageGeneration','ImageGeneration') AND typeof(item_json)='text'))";
-    let filter = if has_typed_items(conn)? { TYPES } else { "" };
+    let (hint, filter) = if has_typed_items(conn)? {
+        (", item_type", TYPES)
+    } else {
+        (", NULL", "")
+    };
     let order = if paged {
         " AND rollout_ordinal >= 0 AND rollout_ordinal < ?2 ORDER BY rollout_ordinal DESC"
     } else {
         " ORDER BY rollout_ordinal"
     };
-    conn.prepare_cached(&[SELECT, filter, order].concat())
+    conn.prepare_cached(&[SELECT, hint, FROM, filter, order].concat())
         .map_err(internal)
 }
 
@@ -153,33 +158,127 @@ pub(super) fn read_projection(conn: &Connection, id: &str) -> Result<Transcript>
     })
 }
 
-pub(super) fn command_summary(raw: &str) -> Option<Value> {
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CommandRow<'a> {
+    #[serde(rename = "type", borrow)]
+    kind: Cow<'a, str>,
+    id: String,
+    command: Option<String>,
+    tool: Option<String>,
+    status: Option<String>,
+    cwd: Option<String>,
+    exit_code: Option<i32>,
+    #[serde(default)]
+    prompt: Value,
+    #[serde(default)]
+    completed_at_ms: Value,
+    #[serde(borrow)]
+    aggregated_output: Option<&'a serde_json::value::RawValue>,
+}
+
+pub(super) fn can_skip_output(token: &str) -> bool {
     use crate::transcript::page::INLINE_OUTPUT_BYTES;
-    if raw.len() <= INLINE_OUTPUT_BYTES {
+    let Some(body) = token.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
+        return false;
+    };
+    // Count escapes conservatively. Ambiguous output must be decoded before deciding.
+    body.len() > INLINE_OUTPUT_BYTES
+        && !body.contains("\\u")
+        && body.len() - memchr::memchr_iter(b'\\', body.as_bytes()).count() > INLINE_OUTPUT_BYTES
+        && body
+            .trim_start()
+            .chars()
+            .next()
+            .is_some_and(|ch| ch != '\\')
+}
+
+fn command_item(raw: &str, defer: bool, completed: Option<i64>) -> Option<(String, ItemKind)> {
+    let c = serde_json::from_str::<CommandRow<'_>>(raw).ok()?;
+    if c.kind != "commandExecution" || c.id.trim().is_empty() {
         return None;
     }
-    let probe = serde_json::from_str::<OutputProbe<'_>>(raw).ok()?;
-    let fields = Value::Object(probe.fields);
-    if fields["type"] != "commandExecution"
-        || matches!(
-            fields["status"].as_str(),
-            Some("inProgress" | "in_progress")
-        )
+    let status = projected_status(c.status.as_deref());
+    let can_defer = defer && status != ToolStatus::InProgress;
+    let token = c.aggregated_output.map_or("\"\"", |v| v.get());
+    let mut omitted = can_defer && can_skip_output(token);
+    let mut output = if omitted {
+        String::new()
+    } else if let Some(body) = token.strip_prefix('"').and_then(|s| s.strip_suffix('"'))
+        && memchr::memchr(b'\\', body.as_bytes()).is_none()
     {
+        // RawValue already validated the token. An unescaped string only
+        // needs the one copy into the terminal block.
+        if body.trim().is_empty() {
+            String::new()
+        } else {
+            body.to_owned()
+        }
+    } else {
+        serde_json::from_str::<String>(token)
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_default()
+    };
+    if can_defer && output.len() > crate::transcript::page::INLINE_OUTPUT_BYTES {
+        omitted = true;
+        output = String::new();
+    }
+    let nonblank = |s: &String| !s.trim().is_empty();
+    let command = c.command.filter(nonblank);
+    let mut input = serde_json::Map::with_capacity(2);
+    input.insert("prompt".into(), c.prompt);
+    input.insert(
+        "completedAtMs".into(),
+        completed.map_or(c.completed_at_ms, Value::from),
+    );
+    let call = ToolCall {
+        call_id: c.id.clone(),
+        kind: ToolKind::Execute,
+        name: c.tool.filter(nonblank),
+        title: command.clone().unwrap_or_else(|| "Run command".into()),
+        status,
+        input: Some(Value::Object(input)),
+        output: None,
+        content: vec![ToolContent::Terminal {
+            command,
+            cwd: c.cwd.filter(nonblank),
+            output,
+            output_deferred: omitted.then_some(true),
+            exit_code: c.exit_code,
+        }],
+        locations: Vec::new(),
+        child_thread_ids: Vec::new(),
+    };
+    Some((c.id, ItemKind::ToolCall(call)))
+}
+
+#[derive(serde::Deserialize)]
+struct ReasoningRow<'a> {
+    #[serde(rename = "type", borrow)]
+    kind: Cow<'a, str>,
+    id: String,
+    summary: Option<Vec<String>>,
+}
+
+fn reasoning_item(raw: &str) -> Option<(String, ItemKind)> {
+    let row = serde_json::from_str::<ReasoningRow<'_>>(raw).ok()?;
+    if row.kind != "reasoning" || row.id.trim().is_empty() {
         return None;
     }
-    let token = probe.output.get();
-    let body = token.strip_prefix('"')?.strip_suffix('"')?;
-    // Each ordinary escape removes one byte. Counting even escaped backslashes
-    // is a lower bound, so a short decoded value can never be deferred here.
-    if body.len() <= INLINE_OUTPUT_BYTES
-        || body.contains("\\u")
-        || body.len() - memchr::memchr_iter(b'\\', body.as_bytes()).count() <= INLINE_OUTPUT_BYTES
-        || body.trim_start().chars().next().is_none_or(|ch| ch == '\\')
-    {
-        return None;
-    }
-    Some(fields)
+    let mut parts = row.summary.unwrap_or_default();
+    let text = if parts.len() <= 1 {
+        parts.pop().unwrap_or_default()
+    } else {
+        parts.join("\n")
+    };
+    Some((
+        row.id,
+        ItemKind::Reasoning {
+            text,
+            streaming: false,
+        },
+    ))
 }
 
 #[derive(serde::Deserialize)]
@@ -197,10 +296,33 @@ pub(super) fn projection_item(row: &Row<'_>, defer: bool) -> Result<Option<ItemD
         .get_ref(0)
         .and_then(|value| Ok(value.as_str()?))
         .map_err(internal)?;
-    // Most rows are plain answers. Avoid a dynamic map and its field-name
-    // allocations. The common decoder below still handles every other shape.
-    if raw.len() < crate::transcript::page::INLINE_OUTPUT_BYTES
-        && raw.contains("\"agentMessage\"")
+    // The type column is a hint only. Confirm the JSON discriminator and
+    // leave old, mixed and unknown shapes to the compatibility decoder.
+    let hint = row
+        .get_ref(5)
+        .ok()
+        .and_then(|v| v.as_str().ok())
+        .unwrap_or_default();
+    let fast = match hint {
+        "" if raw.len() > crate::transcript::page::INLINE_OUTPUT_BYTES
+            && raw.contains("\"commandExecution\"") =>
+        {
+            command_item(raw, defer, row.get(3).map_err(internal)?)
+        }
+        "reasoning" => reasoning_item(raw),
+        "commandExecution" => command_item(raw, defer, row.get(3).map_err(internal)?),
+        _ => None,
+    };
+    if let Some((id, kind)) = fast {
+        return Ok(Some(ItemDraft {
+            id,
+            ts: row.get(2).map_err(internal)?,
+            turn_id: row.get(1).map_err(internal)?,
+            kind,
+        }));
+    }
+    // Decode plain answers directly even for large Markdown and code blocks.
+    if (hint == "agentMessage" || (hint.is_empty() && raw.contains("\"agentMessage\"")))
         && let Ok(header) = serde_json::from_str::<SearchHeader<'_>>(raw)
         && header.kind == "agentMessage"
         && !header.id.trim().is_empty()
@@ -219,7 +341,7 @@ pub(super) fn projection_item(row: &Row<'_>, defer: bool) -> Result<Option<ItemD
     // Skip the potentially multi-megabyte result string when Codex persisted
     // a file. Never materialize a Value tree for that inline copy.
     if raw.len() > 4096
-        && raw.contains("\"imageGeneration\"")
+        && (hint == "imageGeneration" || (hint.is_empty() && raw.contains("\"imageGeneration\"")))
         && let Ok(header) = serde_json::from_str::<SavedImage>(raw)
         && header.kind == "imageGeneration"
         && !header.path.trim().is_empty()
@@ -238,11 +360,12 @@ pub(super) fn projection_item(row: &Row<'_>, defer: bool) -> Result<Option<ItemD
             kind: ItemKind::ToolCall(tool),
         }));
     }
-    let summary = defer.then(|| command_summary(raw)).flatten();
-    let omitted = summary.is_some();
-    let Some(mut raw) = summary.or_else(|| serde_json::from_str::<Value>(raw).ok()) else {
+    let Ok(mut raw) = serde_json::from_str::<Value>(raw) else {
         return Ok(None);
     };
+    if !raw.is_object() {
+        return Ok(None);
+    }
     if let Some(completed) = row.get::<_, Option<i64>>(3).map_err(internal)? {
         raw["completedAtMs"] = json!(completed);
     }
@@ -262,19 +385,19 @@ pub(super) fn projection_item(row: &Row<'_>, defer: bool) -> Result<Option<ItemD
             ToolStatus::Completed | ToolStatus::Failed | ToolStatus::Cancelled
         )
     {
-        defer_terminal(tool, omitted);
+        defer_terminal(tool);
     }
     Ok(draft)
 }
 
-fn defer_terminal(tool: &mut arco_proto::ToolCall, omitted: bool) {
+fn defer_terminal(tool: &mut arco_proto::ToolCall) {
     for block in &mut tool.content {
         if let ToolContent::Terminal {
             output,
             output_deferred,
             ..
         } = block
-            && (omitted || output.len() > crate::transcript::page::INLINE_OUTPUT_BYTES)
+            && output.len() > crate::transcript::page::INLINE_OUTPUT_BYTES
         {
             *output = String::new();
             *output_deferred = Some(true);
@@ -368,8 +491,8 @@ fn subagent_activity(id: &str, raw: &Value) -> Option<ItemKind> {
     }))
 }
 fn projected_tool(id: &str, mut raw: Value, collab: bool) -> ItemKind {
-    let command = string(&raw, "command");
-    let name = string(&raw, "tool");
+    let command = take_text(&mut raw, "command");
+    let name = take_text(&mut raw, "tool");
     let title = if collab {
         name.clone()
             .unwrap_or_else(|| "Collaborate with agent".into())
@@ -385,11 +508,7 @@ fn projected_tool(id: &str, mut raw: Value, collab: bool) -> ItemKind {
         },
         name,
         title,
-        status: match raw["status"].as_str() {
-            Some("inProgress" | "in_progress") => ToolStatus::InProgress,
-            Some("failed" | "declined" | "interrupted") => ToolStatus::Failed,
-            _ => ToolStatus::Completed,
-        },
+        status: projected_status(raw["status"].as_str()),
         input: Some(json!({ "prompt": raw["prompt"], "completedAtMs": raw["completedAtMs"] })),
         output: collab.then(|| json!({ "receiverThreadIds": raw["receiverThreadIds"] })),
         content: if collab {
@@ -397,7 +516,7 @@ fn projected_tool(id: &str, mut raw: Value, collab: bool) -> ItemKind {
         } else {
             vec![ToolContent::Terminal {
                 command,
-                cwd: string(&raw, "cwd"),
+                cwd: take_text(&mut raw, "cwd"),
                 output: take_text(&mut raw, "aggregatedOutput").unwrap_or_default(),
                 output_deferred: None,
                 exit_code: raw["exitCode"]
@@ -408,4 +527,12 @@ fn projected_tool(id: &str, mut raw: Value, collab: bool) -> ItemKind {
         locations: Vec::new(),
         child_thread_ids: Vec::new(),
     })
+}
+
+fn projected_status(status: Option<&str>) -> ToolStatus {
+    match status {
+        Some("inProgress" | "in_progress") => ToolStatus::InProgress,
+        Some("failed" | "declined" | "interrupted") => ToolStatus::Failed,
+        _ => ToolStatus::Completed,
+    }
 }

@@ -221,6 +221,7 @@ pub(crate) struct Selection {
     initial_refreshed: bool,
     pub send_generation: Option<u64>,
     pub send_error: Option<String>,
+    pub(crate) confirmed: bool,
     details: bool,
     pub history_pages: u8,
     pub undo: bool,
@@ -241,6 +242,7 @@ impl Selection {
             preview: None,
             notice_shown: false,
             initial_refreshed: false,
+            confirmed: false,
             send_generation: None,
             send_error: None,
             details: false,
@@ -255,7 +257,83 @@ impl Selection {
 }
 
 impl Selection {
+    pub(crate) fn can_send_without_review(
+        &self,
+        preview: &arco_proto::conversation::Preview,
+    ) -> bool {
+        !preview.warning && Self::can_transfer_preview(preview) && self.compatible_access(preview)
+    }
+
+    pub(crate) fn can_confirm_review(&self, preview: &arco_proto::conversation::Preview) -> bool {
+        Self::can_transfer_preview(preview)
+            && (self.compatible_access(preview)
+                || self.target.account.as_ref().is_some_and(|account| {
+                    preview.destination == format!("{} · {account}", self.target.agent_id)
+                        && preview.access.iter().any(|label| {
+                            label.starts_with("Target · ")
+                                || label.starts_with("Target default · ")
+                                || label.starts_with("Target updated · ")
+                        })
+                        && !preview
+                            .access
+                            .iter()
+                            .any(|label| label == "Target permissions unknown")
+                }))
+    }
+
+    fn can_transfer_preview(preview: &arco_proto::conversation::Preview) -> bool {
+        preview.tokens <= preview.available
+            && (preview.text.is_empty()
+                || !preview
+                    .access
+                    .iter()
+                    .any(|label| label.starts_with("Earlier source · ")))
+    }
+
+    fn compatible_access(&self, preview: &arco_proto::conversation::Preview) -> bool {
+        let target = &self.target;
+        if preview.requires_access {
+            let account = target.account.as_deref();
+            if preview.destination != format!("{} · {}", target.agent_id, account.unwrap_or("?")) {
+                return false;
+            }
+            let mut access = preview
+                .access
+                .iter()
+                .map(String::as_str)
+                .filter(|label| {
+                    !label.starts_with("Source · ") && !label.starts_with("Earlier source · ")
+                })
+                .peekable();
+            if access.peek().is_none() {
+                return false;
+            }
+            let inherited = access
+                .clone()
+                .all(|label| label.starts_with("Target inherited · "));
+            if account.is_none() {
+                // AGY does not identify the current sign-in.
+                let default_mode = matches!(
+                    access.next(),
+                    Some("Target default · mode=default" | "Target · mode=default")
+                ) && access.next().is_none();
+                if target.agent_id != "antigravity" || !(inherited || default_mode) {
+                    return false;
+                }
+            } else if !inherited
+                && access.any(|label| {
+                    !(label.starts_with("Target · ") || label.starts_with("Target default · "))
+                        || label.contains("(elevated)")
+                })
+            {
+                return false;
+            }
+        }
+        true
+    }
+
     pub(crate) fn dismiss_review(&mut self) {
+        self.confirmed = false;
         self.preview = None;
         self.details = false;
         self.send_generation = None;

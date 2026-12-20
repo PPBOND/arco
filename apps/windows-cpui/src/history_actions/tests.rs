@@ -537,3 +537,38 @@ impl cpui::App for TestFooter {
         }
     }
 }
+
+#[test]
+fn prepared_markdown_transfers_the_source_but_live_answers_keep_it() {
+    for streaming in [false, true] {
+        let mut index = Index::default();
+        let source = "正文 **bold**\n\n".repeat(200);
+        let mut message = item(
+            1,
+            "turn",
+            ItemKind::AgentMessage {
+                text: source.clone(),
+                streaming,
+            },
+        );
+        let ItemKind::AgentMessage { text, .. } = &message.kind else {
+            unreachable!()
+        };
+        let ptr = text.as_ptr();
+        let blocks = crate::document::history_markdown(text);
+        index.set_prepared(&mut message, Some(&blocks));
+        let saved = index.answers[&1].text.as_str();
+        assert_eq!(saved, source);
+        let ItemKind::AgentMessage { text, .. } = &message.kind else {
+            unreachable!()
+        };
+        if streaming {
+            assert_eq!(text, &source);
+            index.delta("item-1", "tail");
+            assert!(index.streaming_text(1, "item-1").unwrap().ends_with("tail"));
+        } else {
+            assert!(text.is_empty());
+            assert_eq!(saved.as_ptr(), ptr);
+        }
+    }
+}

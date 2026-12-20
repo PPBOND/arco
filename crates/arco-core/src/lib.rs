@@ -24,6 +24,7 @@ pub mod storage;
 mod transcript;
 pub mod updater;
 mod voice;
+mod workflows;
 pub mod workspace;
 
 #[cfg(feature = "codex")]

@@ -11,6 +11,7 @@ mod width;
 
 #[derive(Default)]
 struct FrameActions {
+    review: Option<crate::workspace::turn::Review>,
     clicked_link: Option<String>,
     editor_path: Option<String>,
     message_action: Option<history_actions::Action>,
@@ -33,18 +34,28 @@ struct Viewport {
 
 impl Conversation {
     pub(super) fn conversation(&mut self, ui: &mut Ui<'_>) {
+        self.conversation_pane(ui, chrome::CAPTION_WIDTH);
+    }
+
+    // A horizontal split puts the window buttons over the other pane.
+    // Follow the actual layout branch, including while a splitter moves.
+    pub(crate) fn conversation_beside_panel(&mut self, ui: &mut Ui<'_>) {
+        self.conversation_pane(ui, 8.);
+    }
+
+    fn conversation_pane(&mut self, ui: &mut Ui<'_>, right: f32) {
         // The pane owns its width. A new thread resets focus and scroll state
         // but must not fall back to the whole window for its first layout.
         let width = ui.available_width();
         ui.scoped_key(("primary-conversation", self.generation), |ui| {
-            self.conversation_inner(ui, width);
+            self.conversation_inner(ui, width, right);
             if !self.selected.is_empty() || self.product.new_thread_open {
                 self.column_grips(ui, width);
             }
         });
     }
 
-    pub(super) fn conversation_inner(&mut self, ui: &mut Ui<'_>, width: f32) {
+    fn conversation_inner(&mut self, ui: &mut Ui<'_>, width: f32, right: f32) {
         if self.selected.is_empty() && !self.product.new_thread_open {
             ui.row()
                 .absolute()
@@ -54,17 +65,11 @@ impl Conversation {
                 .h(48)
                 .drag_window()
                 .justify_end()
+                .pr(right)
                 .items_center()
-                .children(|ui| {
+                .children(|_ui| {
                     #[cfg(windows)]
-                    {
-                        self.side_panel_button(ui);
-                        if !self.panel_picker && !self.browser_open() {
-                            ui.row().w(crate::chrome::CAPTION_WIDTH).children(|_| {});
-                        }
-                    }
-                    #[cfg(not(windows))]
-                    let _ = ui;
+                    self.side_panel_button(_ui);
                 });
             if self.awaiting_last_thread() {
                 self.launch_progress(ui, true);
@@ -73,7 +78,7 @@ impl Conversation {
             }
             return;
         }
-        self.conversation_header(ui, width);
+        self.conversation_header(ui, width, right);
         self.status_toast(ui);
         // Keep the timeline's initial row measurements independent of composer
         // geometry. Its scroll anchors include the estimated offscreen prefix.
@@ -106,7 +111,73 @@ impl Conversation {
         if let Some(range) = ui.take_selection_copy(("conversation", &self.selected)) {
             ui.copy_text(self.timeline.selection_text(range));
         }
+        if !self.product.catalogue.latest_child.is_empty() {
+            self.child_report(ui, inset);
+        }
         self.composer(ui, inset);
+    }
+
+    fn child_report(&mut self, ui: &mut Ui<'_>, inset: f32) {
+        let cat = &self.product.catalogue;
+        let Some(id) = cat.latest_child.get(&self.selected) else {
+            return;
+        };
+        let Some(child) = cat.ids.get(id).and_then(|at| self.catalog.get(*at)) else {
+            return;
+        };
+        if child.archived
+            || !child
+                .parent
+                .as_ref()
+                .is_some_and(|p| p.delegated && p.thread_id == self.selected)
+        {
+            return;
+        }
+        let key = match child.status {
+            arco_proto::ThreadStatus::Running => "workflow.status.running",
+            arco_proto::ThreadStatus::AwaitingInput => "workflow.status.awaiting_input",
+            arco_proto::ThreadStatus::Error => "workflow.status.needs_attention",
+            _ if child.preview.is_some() => "workflow.status.done",
+            _ => "drawer.child",
+        };
+        let label = child
+            .preview
+            .as_deref()
+            .filter(|_| child.status == arco_proto::ThreadStatus::Idle)
+            .unwrap_or(&child.title);
+        let theme = ui.theme();
+        let mut clicked = false;
+        ui.column().w_fill().px(inset).pb(6).children(|ui| {
+            clicked = ui
+                .action_row(&child.title, None, |ui, row| {
+                    ui.row()
+                        .w_fill()
+                        .items_center()
+                        .rounded(10)
+                        .px(12)
+                        .py(8)
+                        .gap(8)
+                        .bg(if row.hovered() {
+                            theme.muted
+                        } else {
+                            theme.accent.alpha(0.065)
+                        })
+                        .children(|ui| {
+                            let icon =
+                                assets::icon_color_at(ui, "layers", false, theme.accent, 15.);
+                            ui.image(&icon).size(15, 15);
+                            ui.text(assets::t(key))
+                                .text_color(theme.accent)
+                                .text_size(12.);
+                            ui.text(label).w_fill().truncate().text_size(13.);
+                            ui.text("›").muted();
+                        });
+                })
+                .clicked();
+        });
+        if clicked {
+            self.open(id.clone());
+        }
     }
 
     fn update_find_reveal(&mut self) {
@@ -168,6 +239,10 @@ impl Conversation {
     }
 
     fn run_frame_actions(&mut self, ui: &mut Ui<'_>, actions: FrameActions) {
+        if let Some(review) = actions.review {
+            self.open_turn_review(review);
+            ui.request_repaint();
+        }
         let FrameActions {
             message_action,
             group_toggle,

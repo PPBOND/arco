@@ -51,10 +51,7 @@ fn fixture() -> Fixture {
                 },
                 ContentBlock::Image {
                     mime_type: "image/png".into(),
-                    data: Some(
-                        STANDARD
-                            .encode(include_bytes!("../../desktop/src-tauri/icons/128x128.png")),
-                    ),
+                    data: Some(STANDARD.encode(include_bytes!("../../desktop/icons/128x128.png"))),
                     uri: None,
                 },
             ],
@@ -112,6 +109,8 @@ mod navigation;
 mod preferences;
 #[path = "render_tests/usage.rs"]
 mod usage;
+#[path = "render_tests/workflows.rs"]
+mod workflows;
 #[path = "render_tests/workspace.rs"]
 mod workspace;
 

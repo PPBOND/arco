@@ -14,7 +14,6 @@ import { Button } from "../ui/button";
 import { ContextMenu, Menu, MenuCheckboxItem, MenuItem, MenuPopup, MenuTrigger, Tip } from "../ui/overlay";
 import { Spinner } from "../ui/primitives";
 import { ZoomableImage } from "../ui/ZoomableImage";
-import { useHeaderChromeClass, useWindowDragProps } from "../WindowChrome";
 import { type Blame, BlameCell, BlameHover, blameRootProps, useBlame } from "./GitBlame";
 import { type CommitFile, CommitFileDiff } from "./CommitFileDiff";
 import { CommitDetail, FileHistory, repoRelativePath } from "./GitHistory";
@@ -262,10 +261,7 @@ function WorkspaceText({ result, cwd, path, line, language, mode, toSource, blam
 /** Read-only preview of one workspace file: source with line numbers, rendered Markdown or an image. */
 export function PreviewPanel({ cwd, path, line, onBack }: { cwd: string; path: string; line?: number; onBack?: () => void }) {
   const t = useT();
-  const drag = useWindowDragProps();
   // Opened from the file list, the list sits at the window edge and keeps clear of the caption buttons instead.
-  const edgeChrome = useHeaderChromeClass("drawer");
-  const chromeClass = onBack ? "" : edgeChrome;
   const local = useIsLocalDesktop();
   const [state, setState] = useState<LoadState>({ loading: true });
   const [attempt, setAttempt] = useState(0);
@@ -351,7 +347,7 @@ export function PreviewPanel({ cwd, path, line, onBack }: { cwd: string; path: s
 
   return (
     <>
-      <div {...drag} className={cn("@container flex h-(--workspace-topbar-height) min-w-0 shrink-0 items-center gap-2 border-b ps-4 pe-2", chromeClass)}>
+      <div className="@container flex h-(--workspace-topbar-height) min-w-0 shrink-0 items-center gap-2 border-b ps-4 pe-2">
         {onBack ? (
           <Tip label={t("files.back")}>
             <Button size="icon-sm" variant="ghost" aria-label={t("files.back")} onClick={onBack}><ArrowLeftIcon /></Button>

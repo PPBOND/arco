@@ -16,7 +16,6 @@ import { MobileSidebarButton, useSidebarCollapsed } from "../Shell";
 import { isQuickChatFolder, isScratchOrTempPath } from "../sidebar/Sidebar";
 import { Menu, MenuGroupLabel, MenuItem, MenuPopup, MenuRadioGroup, MenuRadioItem, MenuSeparator, MenuTrigger } from "../ui/overlay";
 import { Spinner } from "../ui/primitives";
-import { useHeaderChromeClass, useIntegratedTitleBar, useWindowDragProps } from "../WindowChrome";
 import { Composer } from "./Composer";
 import { ProjectPicker, projectActivityAt } from "./ProjectPicker";
 import { composerControlClass } from "./OptionPicker";
@@ -26,8 +25,9 @@ function usable(agent: AgentInfo) {
   return agent.installed && !agent.error;
 }
 
-export function NewThread({ projectPath, agentId: routeAgent }: { projectPath: string | null; agentId: string | null }) {
+export function NewThread({ projectPath, agentId: routeAgent, parentId }: { projectPath: string | null; agentId: string | null; parentId?: string }) {
   const t = useT();
+  const parentTitle = useStore((s) => parentId && s.threads[parentId]?.title);
   const agents = useStore((s) => s.agents);
   const agentsLoading = useStore((s) => s.agentsLoading);
   const settings = useStore((s) => s.settings);
@@ -90,7 +90,7 @@ export function NewThread({ projectPath, agentId: routeAgent }: { projectPath: s
   const optionContext = JSON.stringify([agent?.id, agent?.version, effectiveCwd]);
   const realProjectCwd = effectiveCwd && !isScratchOrTempPath(effectiveCwd) && !isQuickChatFolder(effectiveCwd, projects, app) ? effectiveCwd : null;
   const permissionCwd = effectiveCwd ?? (app?.dataDir ? `${app.dataDir}/scratch` : null);
-  const worktreeCwd = effectiveCwd && !missingFolder && !isQuickChatFolder(effectiveCwd, projects, app) ? effectiveCwd : null;
+  const worktreeCwd = !parentId && effectiveCwd && !missingFolder && !isQuickChatFolder(effectiveCwd, projects, app) ? effectiveCwd : null;
   const worktrees = useStore((s) => {
     if (!worktreeCwd) return undefined;
     const direct = s.worktrees[worktreeCwd];
@@ -344,21 +344,26 @@ export function NewThread({ projectPath, agentId: routeAgent }: { projectPath: s
           : missingModel ? t("composer.modelUnavailable") : null;
   const agentName = agent?.name ?? "";
   const sidebarCollapsed = useSidebarCollapsed();
-  const integratedTitleBar = useIntegratedTitleBar();
-  const drag = useWindowDragProps();
-  const chromeClass = useHeaderChromeClass("main-full");
 
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col">
       <header
-        {...drag}
-        className={cn("flex h-(--workspace-topbar-height) shrink-0 items-center gap-2 px-(--workspace-gutter)", !sidebarCollapsed && !integratedTitleBar && "md:hidden", chromeClass)}
+        className={cn("flex h-(--workspace-topbar-height) shrink-0 items-center gap-2 px-(--workspace-gutter)", !sidebarCollapsed && "md:hidden")}
       >
         <MobileSidebarButton />
       </header>
       <div className="flex min-h-0 flex-1 flex-col justify-center overflow-y-auto px-(--workspace-gutter) pb-[calc(1rem+env(safe-area-inset-bottom))] max-sm:justify-end">
         <div className="mx-auto mb-6 w-full max-w-(--chat-content-max-width) text-center max-sm:mb-4 max-sm:text-left">
-          {effectiveCwd && selectedName ? (
+          {parentId ? (
+            <>
+              <h1 className="text-2xl font-semibold tracking-tight">{t("thread.newChild")}</h1>
+              <button type="button" className="mt-2 max-w-full cursor-pointer truncate text-sm text-primary hover:underline"
+                onClick={() => actions.navigate({ view: "thread", threadId: parentId }, true)}>
+                ← {parentTitle || t("thread.openParent")}
+              </button>
+              <p className="mt-1 text-xs text-muted-foreground">{t("thread.childHint")}</p>
+            </>
+          ) : effectiveCwd && selectedName ? (
             <>
               <h1
                 title={tildePath(effectiveCwd, home)}
@@ -381,7 +386,7 @@ export function NewThread({ projectPath, agentId: routeAgent }: { projectPath: s
         </div>
         {needsSignIn && agent ? <SignInCard key={agent.id} agent={agent} /> : null}
         <Composer
-          draftKey="new"
+          draftKey={parentId ? `child:${parentId}` : "new"}
           agentName={agentName}
           cwd={effectiveCwd}
           options={options}
@@ -397,7 +402,7 @@ export function NewThread({ projectPath, agentId: routeAgent }: { projectPath: s
             }
             const cwd = newWorktree && worktreeSource ? await worktreeFor(worktreeSource) : (effectiveCwd ?? "");
             savePrefs({ lastAgent: agent.id, ...(realProjectCwd ? { lastProject: realProjectCwd } : {}) });
-            await actions.start(agent.id, cwd, content, changed);
+            await actions.start(agent.id, cwd, content, changed, parentId);
             createdWorktree.current = null;
           }}
           imageInput={agent?.capabilities.imageInput ?? false}
@@ -437,7 +442,7 @@ export function NewThread({ projectPath, agentId: routeAgent }: { projectPath: s
               ) : null}
             </>
           }
-          below={
+          below={parentId ? <span className="truncate text-xs text-muted-foreground">{effectiveCwd}</span> : (
             <div className="flex min-w-0 flex-wrap items-center gap-1">
               <ProjectPicker
                 projects={visibleProjects}
@@ -461,7 +466,7 @@ export function NewThread({ projectPath, agentId: routeAgent }: { projectPath: s
                 />
               ) : null}
             </div>
-          }
+          )}
         />
       </div>
       <FolderBrowser open={browsing} onOpenChange={setBrowsing} onChoose={(path) => void chooseProject(path)} />

@@ -32,7 +32,7 @@ impl Conversation {
             .min(320_f32.min(max))
             .min_rest(right_min)
             .resize_on_release()
-            .first(|ui| self.conversation(ui))
+            .first(|ui| self.conversation_beside_panel(ui))
             .second_with_response(|ui| {
                 if self.panel_picker {
                     self.panel_launcher(ui);
@@ -338,6 +338,74 @@ mod tests {
         d.frame();
         d
     }
+    #[test]
+    fn header_actions_stay_outside_the_caption_when_resizing() {
+        let mut d = fixture(1260., false);
+        let t = d.app.0.product.thread.as_mut().unwrap();
+        t.title = "long title ".repeat(50);
+        t.cwd = Some("D:/this-is-a-very-long-folder-name".into());
+        for (width, zoom, dpi, maximized) in [
+            (1260., 1., 1., false),
+            (1280., 1.1, 1.5, true),
+            (740., 1.1, 1.5, false),
+            (530., 1.1, 1.5, false),
+            (512., 1.1, 1.5, false),
+            (900., 1.5, 1.25, true),
+            (640., 1.5, 1.25, false),
+            (480., 1.5, 1.25, false),
+            (1260., 1., 1., false),
+        ] {
+            d.app.0.product.prefs["uiZoom"] = json!(zoom);
+            d.r = cpui::Offscreen::with_fonts(
+                width,
+                460.,
+                dpi,
+                &assets::fonts(&d.app.0.product.prefs),
+            )
+            .unwrap();
+            d.ctx.set_window_maximized(maximized);
+            for _ in 0..3 {
+                d.frame();
+            }
+            let button = |key| d.node(Role::Button, assets::t(key));
+            let panel = button("panel.show").bounds().unwrap();
+            let more = button("thread.more").bounds().unwrap();
+            let minimize = button("window.minimize").bounds().unwrap();
+            let maximize = button(if maximized {
+                "window.restore"
+            } else {
+                "window.maximize"
+            });
+            crate::render_tests::save(&d.r, &format!("hdr-{width}-{zoom}"));
+            assert!(
+                more.x1 <= panel.x0 + 0.5 && panel.x1 + 10. <= minimize.x0,
+                "{width} at {zoom}: {more:?}, {panel:?}, {minimize:?}"
+            );
+            let usage = d.node(Role::Button, "用量").bounds().unwrap();
+            assert!(
+                usage.x1 <= f64::from(width / zoom) - 20.,
+                "{width}: {usage:?}"
+            );
+            let output = d.click_at(crate::test_driver::center(&maximize));
+            assert_eq!(output.window_maximized, Some(!maximized));
+            assert!(!d.app.0.panel_picker);
+        }
+    }
+
+    #[test]
+    fn compact_header_keeps_panel_and_moves_shortcuts_to_more() {
+        let mut d = fixture(530., false);
+        d.click(Role::Button, assets::t("thread.more"));
+        d.frame();
+        for key in ["changes.title", "files.title", "find.placeholder"] {
+            d.node(Role::MenuItem, assets::t(key));
+        }
+        d.click(Role::MenuItem, assets::t("find.placeholder"));
+        assert!(d.app.0.product.finder.open);
+        d.frame();
+        open(&mut d);
+    }
+
     fn open(d: &mut Driver<Fixture>) {
         d.click(Role::Button, assets::t("panel.show"));
         assert!(d.frame().open_windows.is_empty());

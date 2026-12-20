@@ -365,9 +365,17 @@ impl Core {
             needs_session: false,
         };
         normalize_agent_options(agent.id(), &mut result.options);
-        self.home
-            .change_state(|state| cache_options(&mut state.options, key, result.clone()))?;
-        Ok(result)
+        self.home.change_state(|state| {
+            // A cold read can finish after a prepared refresh of the same catalogue.
+            if params.prepare != Some(true)
+                && let Some(ready) = state.options.get(&key)
+                && (!agent.prepare_options_on_cache_miss() || !ready.options.is_empty())
+            {
+                return ready.clone();
+            }
+            cache_options(&mut state.options, key, result.clone());
+            result
+        })
     }
 
     fn options_directory(&self, cwd: Option<&str>) -> Result<PathBuf> {

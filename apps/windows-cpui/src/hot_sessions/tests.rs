@@ -3,6 +3,14 @@ use crate::document::{Block, Picture};
 use arco_proto::{ContentBlock, Item, ItemKind};
 use std::{cell::RefCell, rc::Rc};
 
+impl Cache {
+    pub(crate) fn set_benchmark_limits(&mut self, mib: usize, seconds: u64) {
+        assert!(self.entries.is_empty());
+        self.limits.bytes = mib * 1024 * 1024;
+        self.limits.ttl = Some(Duration::from_secs(seconds));
+    }
+}
+
 fn state(items: usize) -> State {
     let mut state = State {
         seq: 37,
@@ -72,6 +80,7 @@ fn inactive_lru_and_exact_ttl_expire_without_background_event_renewal() {
     let now = Instant::now();
     let mut cache = Cache::default();
     cache.limits.count = 3;
+    cache.limits.ttl = Some(Duration::from_secs(30));
     for (index, id) in ["A", "B", "C"].into_iter().enumerate() {
         assert!(
             cache
@@ -109,9 +118,25 @@ fn inactive_lru_and_exact_ttl_expire_without_background_event_renewal() {
 }
 
 #[test]
-fn five_paged_sessions_fit_without_raising_the_budget_or_losing_subscriptions() {
+fn normal_rotation_retains_full_pages_after_a_minute_and_expires_at_ten() {
     let now = Instant::now();
     let mut cache = Cache::default();
+    for id in ["a", "b", "c", "d", "e"] {
+        let mut snapshot = state(250);
+        snapshot.seq = snapshot.snapshot_seq;
+        assert!(cache.put(id.into(), snapshot, now).is_empty());
+    }
+    assert!(cache.expire(now + Duration::from_secs(599)).is_empty());
+    assert_eq!(cache.entries.len(), 5);
+    assert!(cache.entries.iter().all(|e| e.items == 250));
+    assert_eq!(cache.expire(now + Duration::from_secs(600)).len(), 5);
+}
+
+#[test]
+fn item_pressure_trims_older_pages_without_losing_subscriptions() {
+    let now = Instant::now();
+    let mut cache = Cache::default();
+    cache.limits.items = 600;
     for id in ["a", "b", "c", "d", "e"] {
         let mut snapshot = state(250);
         snapshot.seq = snapshot.snapshot_seq;

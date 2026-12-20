@@ -11,7 +11,12 @@ impl Thread {
         // Local Stop can cancel an in-progress takeover before it releases operations.
         let held = self.stop_takeover();
         let _operation = self.operations.lock().await;
-        self.interrupt_locked(Some(held), None).await
+        self.interrupt_locked(Some(held), None, None).await
+    }
+
+    pub(crate) async fn interrupt_workflow(&self, first: usize) -> Result<()> {
+        let _operation = self.operations.lock().await;
+        self.interrupt_locked(Some(false), None, Some(first)).await
     }
 
     pub(crate) async fn interrupt_relay(
@@ -19,7 +24,7 @@ impl Thread {
         params: arco_proto::rpc::RelayInterruptParams,
     ) -> Result<()> {
         let _operation = self.operations.lock().await;
-        self.interrupt_locked(None, Some(params)).await
+        self.interrupt_locked(None, Some(params), None).await
     }
 
     fn stop_takeover(&self) -> bool {
@@ -38,10 +43,20 @@ impl Thread {
         &self,
         held: Option<bool>,
         guard: Option<arco_proto::rpc::RelayInterruptParams>,
+        workflow_start: Option<usize>,
     ) -> Result<()> {
         let core = self.core();
         let session = {
             let mut state = self.state.lock().unwrap();
+            if let Some(first) = workflow_start
+                && state.items.get(first..).is_none_or(|items| {
+                    items
+                        .iter()
+                        .any(|item| matches!(item.kind, arco_proto::ItemKind::TurnEnd { .. }))
+                })
+            {
+                return Ok(());
+            }
             if let Some(params) = guard {
                 if !state.active() || state.session.is_none() {
                     return Err(bad_request("Turn ended"));
@@ -57,7 +72,7 @@ impl Thread {
                 );
                 state.emit(&core, notice);
             }
-            if state.managed || held {
+            if state.managed || held || workflow_start.is_some() {
                 if !state.queue.is_empty() && !state.queue_held {
                     state.queue_stopped = true;
                     state.queue_held = true;
@@ -123,33 +138,73 @@ impl Thread {
             core.admit_model_change(snapshot, &params).await?;
         }
         let mut before = None;
-        let updated = self
+        let applied = self
             .apply_option_locked(
                 params.clone(),
                 !changing_model,
                 changing_model.then_some(&mut before),
             )
-            .await?;
-        let saved = async {
+            .await;
+        let prior = before
+            .as_deref_mut()
+            .and_then(|options| Self::model_rollback_options(options, &params.option_id));
+        let result = async {
+            let mut updated = applied?;
             if changing_model {
-                Self::save_option(&core, &params.thread_id, &params.option_id, &params.value)?;
+                // A model selection never authorizes a side effect on access controls.
+                let access = prior
+                    .as_ref()
+                    .map(|(_, access)| access.as_slice())
+                    .unwrap_or_default();
+                if prior.is_none() {
+                    return Err(AgentError::new(ErrorCode::Busy, MODEL_RESTORE_FAILED));
+                }
+                let reset = reviewed_access(&updated.options) != reviewed_access(access);
+                // Reattaching can repeat the same model reset. Save both choices atomically.
+                core.home.change_state(|state| {
+                    let saved = &mut state
+                        .threads
+                        .entry(params.thread_id.clone())
+                        .or_default()
+                        .options;
+                    saved.insert(params.option_id.clone(), params.value.clone());
+                    if reset {
+                        for option in access {
+                            remove_incompatible_option(&params.thread_id, saved, &option.id);
+                            saved.insert(option.id.clone(), option.current_value.clone());
+                        }
+                    }
+                })?;
+                if reset {
+                    self.restore_live_options_locked(&params.thread_id, &[], access)
+                        .await?;
+                    updated.options = self.confirmed_options();
+                }
+                if !updated
+                    .options
+                    .iter()
+                    .any(|o| is_model(o) && o.current_value == params.value)
+                {
+                    return Err(bad_request(
+                        "The provider did not confirm the selected model.",
+                    ));
+                }
             }
             if member {
                 let agent = self.state.lock().unwrap().summary.agent_id.clone();
                 core.remember_explicit_settings(params.thread_id.clone(), agent, &updated.options)
                     .await?;
             }
-            Ok(())
+            Ok(updated)
         }
         .await;
-        if let Err(error) = saved {
-            if let Some(saved) = saved_options {
+        if result.is_err() {
+            if let Some(saved) = saved_options
+                && before.is_some()
+            {
                 let persisted = core
                     .home
                     .restore_saved_thread_options(&params.thread_id, &saved);
-                let prior = before
-                    .as_deref_mut()
-                    .and_then(|options| Self::model_rollback_options(options, &params.option_id));
                 let restored = if let Some((model, access)) = prior {
                     self.restore_live_options_locked(&params.thread_id, &[model], &access)
                         .await
@@ -163,9 +218,8 @@ impl Thread {
                     return Err(AgentError::new(ErrorCode::Busy, MODEL_RESTORE_FAILED));
                 }
             }
-            return Err(error);
         }
-        Ok(updated)
+        result
     }
 
     pub(crate) async fn apply_option(
@@ -177,12 +231,8 @@ impl Thread {
         self.apply_option_locked(params, true, before).await
     }
 
-    pub(crate) fn reported_options(&self) -> Option<Vec<ConfigOption>> {
-        self.session().and_then(|session| session.current_options())
-    }
-
     pub(crate) fn confirmed_options(&self) -> Vec<ConfigOption> {
-        self.reported_options()
+        self.live_options()
             .unwrap_or_else(|| self.state.lock().unwrap().options.clone())
     }
 
@@ -272,10 +322,14 @@ impl Thread {
         let registry = core.registry();
         let agent = registry.get(&agent_id)?;
         if !agent.resume_option_requires_detach(&params.option_id)
-            && (live || !agent.resume_option_at_launch(&params.option_id))
+            && (live || before.is_some() || !agent.resume_option_at_launch(&params.option_id))
         {
             let session = self
-                .attach_for(None, Some(&params.option_id), persist)
+                .attach_for(
+                    None,
+                    super::attachment::RestoreMode::Replace(&params.option_id),
+                    persist,
+                )
                 .await?;
             if let Some(before) = before.take() {
                 // A dormant thread's catalogue can show defaults from another session.
@@ -305,10 +359,14 @@ impl Thread {
             }
         }
         if let Some(before) = before {
-            *before = self.reported_options();
+            *before = self.live_options();
         }
-        self.attach_for(Some((&params.option_id, &params.value)), None, persist)
-            .await?;
+        self.attach_for(
+            Some((&params.option_id, &params.value)),
+            super::attachment::RestoreMode::All,
+            persist,
+        )
+        .await?;
         let options = self.state.lock().unwrap().options.clone();
         Ok(OptionsResult { options })
     }

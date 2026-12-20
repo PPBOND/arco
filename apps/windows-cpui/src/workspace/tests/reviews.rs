@@ -276,3 +276,63 @@ fn btw_pauses_workspace_reads_and_refreshes_once_after_the_watch_is_rearmed() {
     );
     assert_eq!(app.drafts[&app.selected], "Main draft");
 }
+
+#[test]
+fn review_enter_saves_once_and_respects_composition_and_line_breaks() {
+    struct Page(Conversation);
+    impl cpui::App for Page {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            assets::set_current(&self.0.product.prefs, ui.theme().is_dark());
+            self.0.workspace.note_anchor = Some(ui.button("25").ghost().small().response());
+            self.0.review_composer(ui);
+        }
+    }
+    let mut app = Conversation::default();
+    app.read_diff("file.rs".into(), None, None);
+    app.receive_reply(
+        app.product.next,
+        json!({"snapshot":"diff","notes":[],"gaps":[],"rows":[
+            {"kind":"add","newLine":25,"text":"bool not_applied = false;"}
+        ]}),
+    );
+    app.workspace.selection = Some(("new".into(), 25, 25));
+    let mut d = crate::test_driver::Driver::with_size(Page(app), 440., 300.);
+    d.ctx.set_window_focused(true);
+    d.frame();
+    d.key(cpui::Key::Enter);
+    assert!(d.app.0.workspace.note_attempt.is_none());
+    d.type_text("这里是否有必要？");
+    assert_eq!(d.app.0.workspace.note, "这里是否有必要？");
+    d.ctx.input.preedit = "pin".to_owned();
+    d.key(cpui::Key::Enter);
+    assert!(d.app.0.workspace.note_attempt.is_none());
+    d.ctx.input.preedit.clear();
+    d.frame();
+    d.ctx.input.shift = true;
+    d.key(cpui::Key::Enter);
+    d.ctx.input.shift = false;
+    assert!(d.app.0.workspace.note_attempt.is_none());
+    d.type_text("io_result 承担了太多责任。");
+    d.frame();
+    let body = "这里是否有必要？\nio_result 承担了太多责任。";
+    assert_eq!(d.app.0.workspace.note, body);
+    crate::render_tests::save(&d.r, "diff-comment");
+    d.ctx.set_theme(cpui::Theme {
+        motion: 0.,
+        ..cpui::Theme::dark()
+    });
+    d.frame();
+    crate::render_tests::save(&d.r, "diff-comment-dark");
+    d.app.0.workspace.note_blocked = true;
+    d.key(cpui::Key::Enter);
+    assert!(d.app.0.workspace.note_attempt.is_none());
+    d.app.0.workspace.note_blocked = false;
+    d.key(cpui::Key::Enter);
+    let params = &d.app.0.workspace.note_attempt.as_ref().unwrap().0;
+    assert_eq!(params["text"], body);
+    assert_eq!(params["startLine"], 25);
+    assert_eq!(params["side"], "new");
+    let sent = d.app.0.product.next;
+    d.key(cpui::Key::Enter);
+    assert_eq!(d.app.0.product.next, sent);
+}

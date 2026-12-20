@@ -275,6 +275,7 @@ async fn live_status_survives_stale_index_rows_and_history_publication() {
     let core = Core::new(home, Registry::new([agent as Arc<dyn Agent>]).unwrap());
     let (live, _actor) = core
         .start(ThreadStartParams {
+            parent_id: None,
             agent_id: "kiro".into(),
             cwd: root.path().to_string_lossy().into_owned(),
             options: BTreeMap::new(),

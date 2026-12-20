@@ -82,23 +82,7 @@ jobs:
               exit
             }
           ' Cargo.toml)
-          if [ "$RUNNER_OS" = Windows ]; then
-            test "$cargo_version" = "$tag_version"
-            exit
-          fi
-          tauri_version=$(awk '
-            { gsub(/\r/, "") }
-            /"version"[[:space:]]*:[[:space:]]*"/ {
-              sub(/^.*"version"[[:space:]]*:[[:space:]]*"/, "")
-              sub(/".*$/, "")
-              print
-              exit
-            }
-          ' apps/desktop/src-tauri/tauri.conf.json)
-          if [ "$cargo_version" != "$tag_version" ] || [ "$tauri_version" != "$tag_version" ]; then
-            printf 'Version mismatch: tag=%s Cargo.toml=%s tauri.conf.json=%s\n' "$tag_version" "$cargo_version" "$tauri_version" >&2
-            exit 1
-          fi
+          test "$cargo_version" = "$tag_version"
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -111,17 +95,12 @@ jobs:
         with:
           workspaces: |
             . -> target
-            . -> apps/desktop/src-tauri/target/desktop
 
-      - name: Install Tauri system dependencies (Ubuntu)
+      - name: Install CPUI build and packaging tools
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y \
-            build-essential curl wget file libssl-dev \
-            libwebkit2gtk-4.1-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev \
-            libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev \
-            patchelf xvfb xauth x11-utils libglib2.0-bin libx11-dev
+          sudo apt-get install -y build-essential pkg-config libssl-dev libfontconfig1-dev libxkbcommon-dev libxkbcommon-x11-0 libx11-dev libxcursor1 libxi6 libxrandr2 libasound2-dev xvfb xauth x11-utils libglib2.0-bin squashfs-tools
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
@@ -147,41 +126,14 @@ jobs:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
           WINDOWS_CODESIGN_PFX: ${{ secrets.WINDOWS_CODESIGN_PFX }}
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          ARCO_SIGNING_PRIVATE_KEY: ${{ secrets.ARCO_SIGNING_PRIVATE_KEY || secrets.TAURI_SIGNING_PRIVATE_KEY }}
           ARCO_UPDATER_PUBKEY: ${{ secrets.ARCO_UPDATER_PUBKEY }}
         run: |
           {
             echo "apple=$(if [ -n "$APPLE_CERTIFICATE" ] && [ -n "$APPLE_SIGNING_IDENTITY" ]; then echo true; else echo false; fi)"
             echo "windows=$(if [ -n "$WINDOWS_CODESIGN_PFX" ]; then echo true; else echo false; fi)"
-            echo "updater=$(if [ -n "$TAURI_SIGNING_PRIVATE_KEY" ] && [ -n "$ARCO_UPDATER_PUBKEY" ]; then echo true; else echo false; fi)"
+            echo "updater=$(if [ -n "$ARCO_SIGNING_PRIVATE_KEY" ] && [ -n "$ARCO_UPDATER_PUBKEY" ]; then echo true; else echo false; fi)"
           } >> "$GITHUB_OUTPUT"
-
-      - name: Enable macOS signing and notarization (optional)
-        # Tauri signs Arco.app and the DMG. With notarization credentials it staples the ticket to Arco.app.
-        #   APPLE_CERTIFICATE            base64-encoded .p12 Developer ID cert
-        #   APPLE_CERTIFICATE_PASSWORD   .p12 password
-        #   APPLE_SIGNING_IDENTITY       e.g. "Developer ID Application: Name (TEAMID)"
-        #   APPLE_ID / APPLE_PASSWORD / APPLE_TEAM_ID   notarization credentials
-        if: runner.os == 'macOS' && steps.signing.outputs.apple == 'true'
-        env:
-          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-        run: |
-          {
-            echo "APPLE_CERTIFICATE=$APPLE_CERTIFICATE"
-            echo "APPLE_CERTIFICATE_PASSWORD=$APPLE_CERTIFICATE_PASSWORD"
-            echo "APPLE_SIGNING_IDENTITY=$APPLE_SIGNING_IDENTITY"
-            echo "APPLE_ID=$APPLE_ID"
-            echo "APPLE_PASSWORD=$APPLE_PASSWORD"
-            echo "APPLE_TEAM_ID=$APPLE_TEAM_ID"
-          } >> "$GITHUB_ENV"
-          if [ -n "$APPLE_ID" ] && [ -n "$APPLE_PASSWORD" ] && [ -n "$APPLE_TEAM_ID" ]; then
-            echo "ARCO_VERIFY_NOTARIZATION=true" >> "$GITHUB_ENV"
-          fi
 
       - name: Configure Windows signing (optional)
         if: runner.os == 'Windows' && steps.signing.outputs.windows == 'true'
@@ -204,19 +156,6 @@ jobs:
           }
           $thumbprint = $certificates[0].Thumbprint
           "ARCO_WINDOWS_SIGNING_THUMBPRINT=$thumbprint" >> $env:GITHUB_ENV
-
-      - name: Configure updater signing (optional)
-        if: runner.os != 'Windows' && steps.signing.outputs.updater == 'true'
-        shell: pwsh
-        env:
-          ARCO_UPDATER_PUBKEY: ${{ secrets.ARCO_UPDATER_PUBKEY }}
-        run: |
-          $config = Join-Path $env:RUNNER_TEMP "arco-updater.json"
-          @{
-            bundle = @{ createUpdaterArtifacts = $true }
-            plugins = @{ updater = @{ pubkey = $env:ARCO_UPDATER_PUBKEY.Trim() } }
-          } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $config
-          "ARCO_UPDATER_CONFIG=$config" >> $env:GITHUB_ENV
 
       - name: Download Linux SSH helper
         if: runner.os == 'Windows'
@@ -259,27 +198,54 @@ jobs:
         if: runner.os == 'Windows' && steps.signing.outputs.updater == 'true'
         shell: pwsh
         env:
-          ARCO_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          ARCO_SIGNING_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          ARCO_SIGNING_PRIVATE_KEY: ${{ secrets.ARCO_SIGNING_PRIVATE_KEY || secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          ARCO_SIGNING_PASSWORD: ${{ secrets.ARCO_SIGNING_PASSWORD || secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           ARCO_UPDATER_PUBKEY: ${{ secrets.ARCO_UPDATER_PUBKEY }}
         run: |
           $file = Get-Item target/windows-bundle/*-setup.exe
           ./apps/windows-cpui/installer/sign.ps1 -Installer $file.FullName -FromEnvironment -Minisign "$env:RUNNER_TEMP/minisign-win64/x86_64/minisign.exe"
 
-      - name: Build macOS or Linux desktop app
+      - name: Build CPUI on macOS and Linux
         if: runner.os != 'Windows'
-        working-directory: apps/desktop
-        shell: pwsh
+        run: cargo build --locked --release -p arco-desktop
+
+      - name: Bundle Linux packages
+        if: runner.os == 'Linux'
+        run: bash apps/desktop/package-linux.sh
+
+      - name: Bundle macOS application and disk image
+        if: runner.os == 'macOS'
         env:
-          CARGO_TARGET_DIR: ${{ github.workspace }}/apps/desktop/src-tauri/target/desktop
-          APPIMAGE_EXTRACT_AND_RUN: ${{ runner.os == 'Linux' && '1' || '' }}
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          if [ -n "$APPLE_CERTIFICATE" ] && [ -n "$APPLE_SIGNING_IDENTITY" ] && [ -n "$APPLE_ID" ] && [ -n "$APPLE_PASSWORD" ] && [ -n "$APPLE_TEAM_ID" ]; then
+            export ARCO_VERIFY_NOTARIZATION=true
+            echo "ARCO_VERIFY_NOTARIZATION=true" >> "$GITHUB_ENV"
+          fi
+          bash apps/desktop/package-macos.sh
+
+      - name: Prepare Minisign for Unix updates
+        if: runner.os != 'Windows' && steps.signing.outputs.updater == 'true'
+        run: |
+          if [ "$RUNNER_OS" = macOS ]; then brew install minisign; else sudo apt-get install -y minisign; fi
+
+      - name: Sign Unix update payload
+        if: runner.os != 'Windows' && steps.signing.outputs.updater == 'true'
+        env:
+          ARCO_SIGNING_PRIVATE_KEY: ${{ secrets.ARCO_SIGNING_PRIVATE_KEY || secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          ARCO_SIGNING_PASSWORD: ${{ secrets.ARCO_SIGNING_PASSWORD || secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           ARCO_UPDATER_PUBKEY: ${{ secrets.ARCO_UPDATER_PUBKEY }}
         run: |
-          $tauriArgs = @("build")
-          if ($env:ARCO_UPDATER_CONFIG) { $tauriArgs += @("--config", $env:ARCO_UPDATER_CONFIG) }
-          pnpm dlx @tauri-apps/cli@2.12.6 @tauriArgs
+          if [ "$RUNNER_OS" = macOS ]; then
+            bash apps/desktop/sign-update.sh target/desktop-bundle/macos/Arco.app.tar.gz
+          else
+            bash apps/desktop/sign-update.sh target/desktop-bundle/appimage/Arco.AppImage
+          fi
 
       - name: Test Linux AppImage
         if: runner.os == 'Linux'
@@ -287,14 +253,14 @@ jobs:
         timeout-minutes: 2
         env:
           APPIMAGE_EXTRACT_AND_RUN: "1"
-        run: xvfb-run -a node .github/scripts/smoke-appimage.mjs apps/desktop/src-tauri/target/desktop/release/bundle/appimage/*.AppImage
+        run: xvfb-run -a node .github/scripts/smoke-appimage.mjs target/desktop-bundle/appimage/*.AppImage
 
       - name: Verify macOS bundle signature and microphone configuration
         if: runner.os == 'macOS'
         env:
           DISTRIBUTION_SIGNED: ${{ steps.signing.outputs.apple }}
         run: |
-          bundles=apps/desktop/src-tauri/target/desktop/release/bundle
+          bundles=target/desktop-bundle
           app="$bundles/macos/Arco.app"
           codesign --verify --strict "$app"
           test -n "$(plutil -extract NSMicrophoneUsageDescription raw -expect string -o - "$app/Contents/Info.plist")"
@@ -366,7 +332,7 @@ jobs:
           set -eu
           mkdir -p dist-release
           VERSION="${RELEASE_TAG#v}"
-          B="apps/desktop/src-tauri/target/desktop/release/bundle"
+          B="target/desktop-bundle"
           copy_as() {
             dest="$1"
             shift

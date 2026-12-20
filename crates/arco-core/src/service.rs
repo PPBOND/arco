@@ -56,6 +56,7 @@ pub struct Core {
     notify_tx: broadcast::Sender<NotifyParams>,
     pub(crate) store: Arc<Index>,
     pub(crate) sessions: Sessions,
+    pub(crate) workflows: crate::workflows::Workflows,
     pub(crate) ledger_store: crate::conversation::Ledger,
     mention_cache: std::sync::Mutex<MentionCache>,
     pub(crate) history_edits: tokio::sync::RwLock<()>,
@@ -168,6 +169,7 @@ impl Core {
             notify_tx: broadcast::channel(64).0,
             store: Arc::new(store),
             sessions: Sessions::default(),
+            workflows: Default::default(),
             history_edits: tokio::sync::RwLock::default(),
             history_edit_generation: AtomicU64::new(0),
             #[cfg(feature = "codex")]
@@ -517,6 +519,10 @@ impl Core {
                 }
             }
             ServerEvent::ThreadCompleted { thread } if self.thread_deleted(&thread.id) => return,
+            ServerEvent::ProjectsUpdated { projects } => {
+                self.workflow_projects_changed(Some(projects))
+            }
+            ServerEvent::ThreadsRemoved { .. } => self.workflow_projects_changed(None),
             _ => {}
         }
         self.broadcast(Arc::new(event));

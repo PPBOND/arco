@@ -38,12 +38,9 @@ pub(super) async fn run(
         ))
         .await;
     let url = handle.url;
-    #[cfg(windows)]
     let desktop_connector = handle
         .desktop_connector
         .filter(|_| std::env::var("CPUI_DIAGNOSTIC_TRANSPORT").as_deref() != Ok("websocket"));
-    #[cfg(not(windows))]
-    let desktop_connector: Option<arco_core::server::DesktopConnector> = None;
     let mut shutdown = handle.shutdown;
     let mut badge = handle.badge_rx;
     let mut language = handle.language_rx;

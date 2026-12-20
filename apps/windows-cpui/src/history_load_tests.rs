@@ -37,12 +37,17 @@ fn ready(app: &mut Conversation, lane: Lane) {
     let batch = app.history.lanes[lane.index()].as_mut().unwrap();
     if let Some(job) = batch.waiting.take() {
         batch.ready = Some(
-            job.items
-                .into_iter()
-                .map(|item| {
-                    let prepared = timeline::prepare_history(&item);
-                    PreparedItem { item, prepared }
+            (!job.items.is_empty())
+                .then(|| {
+                    job.items
+                        .into_iter()
+                        .map(|item| {
+                            let prepared = timeline::prepare_history(&item);
+                            PreparedItem { item, prepared }
+                        })
+                        .collect()
                 })
+                .into_iter()
                 .collect(),
         );
     }
@@ -188,10 +193,10 @@ fn obsolete_preparation_cannot_install_into_a_new_main_generation() {
     let old = item(1, "Obsolete A", false);
     assert!(
         old_result
-            .send(Ok(VecDeque::from([PreparedItem {
+            .send(Ok(VecDeque::from([Chunk::from([PreparedItem {
                 prepared: timeline::prepare_history(&old),
                 item: old,
-            }])))
+            }])])))
             .is_err()
     );
     app.begin_history_open(
@@ -227,8 +232,18 @@ fn events_wait_for_the_snapshot_then_replay_once_in_sequence() {
     );
     assert!(app.opening);
     assert!(app.timeline.rows.is_empty());
+    let expected: usize = app
+        .pending
+        .iter()
+        .map(|(_, event, bytes)| {
+            assert_eq!(Some(*bytes), event_bytes(event));
+            *bytes
+        })
+        .sum();
+    assert_eq!(app.history.main_pending_bytes, expected);
     ready(&mut app, Lane::Main);
     finish(&mut app);
+    assert_eq!(app.history.main_pending_bytes, 0);
     assert_eq!(app.seq, 2);
     assert!(app.pending.is_empty());
     assert!(!app.opening);
@@ -336,6 +351,22 @@ fn earlier_preparation_cannot_overwrite_a_newer_live_replacement() {
     assert!(!rows.iter().any(|row| row.2.contains("Snapshot old")));
     assert_eq!(app.seq, 5);
     assert!(!app.loading);
+}
+
+#[test]
+fn last_item_completes_the_open_without_an_extra_frame_delay() {
+    let mut app = fixture();
+    app.begin_history_open(1, open(&app, vec![item(1, "Last item", false)]));
+    ready(&mut app, Lane::Main);
+    let start = Instant::now();
+    let mut calls = 0;
+    let delay = app.poll_history_with_clock(Waker::new(|| {}), || {
+        calls += 1;
+        start + Duration::from_millis(if calls > 1 { 5 } else { 0 })
+    });
+    assert_eq!(delay, None);
+    assert!(app.snapshot_ready && !app.opening);
+    assert_eq!(app.timeline.item_count(), 1);
 }
 
 #[test]

@@ -593,7 +593,9 @@ function QuestionsForm({ item, questions, threadId }: { item: ItemOf<"request">;
   const t = useT();
   const [answers, setAnswers] = useState<Record<string, string[]>>({});
   const [free, setFree] = useState<Record<string, string>>({});
-  const complete = questions.every((q) => (answers[q.id]?.length ?? 0) > 0 || (free[q.id] ?? "").trim());
+  const writing = (q: Question) =>
+    q.allowFreeText && (q.multiSelect || !q.choices.length || (free[q.id] !== undefined && !answers[q.id]?.length));
+  const complete = questions.every((q) => answers[q.id]?.length || (writing(q) && free[q.id]?.trim()));
   const toggle = (question: Question, label: string) => {
     const current = answers[question.id] ?? [];
     const next = question.multiSelect ? (current.includes(label) ? current.filter((l) => l !== label) : [...current, label]) : [label];
@@ -606,7 +608,7 @@ function QuestionsForm({ item, questions, threadId }: { item: ItemOf<"request">;
         event.preventDefault();
         const result: Record<string, string[]> = {};
         for (const question of questions) {
-          const text = (free[question.id] ?? "").trim();
+          const text = writing(question) ? (free[question.id] ?? "").trim() : "";
           result[question.id] = [...(answers[question.id] ?? []), ...(text ? [text] : [])];
         }
         void actions.respond(threadId, item.requestId, { type: "answered", answers: result });
@@ -644,9 +646,23 @@ function QuestionsForm({ item, questions, threadId }: { item: ItemOf<"request">;
                 </button>
               );
             })}
+            {question.allowFreeText && !question.multiSelect && question.choices.length > 0 && (
+              <button
+                type="button"
+                aria-pressed={writing(question)}
+                onClick={() => {
+                  setAnswers({ ...answers, [question.id]: [] });
+                  setFree({ ...free, [question.id]: free[question.id] ?? "" });
+                }}
+                className="rounded-lg border border-input px-2.5 py-1.5 text-sm aria-pressed:border-primary/60 aria-pressed:bg-primary/8"
+              >
+                {t("request.otherPlaceholder")}
+              </button>
+            )}
           </div>
-          {question.allowFreeText ? (
+          {writing(question) ? (
             <input
+              aria-label={t("request.otherPlaceholder")}
               value={free[question.id] ?? ""}
               onChange={(event) => setFree({ ...free, [question.id]: event.target.value })}
               placeholder={t("request.otherPlaceholder")}

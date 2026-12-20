@@ -449,6 +449,15 @@ impl Conversation {
         draft: crate::drafts::Saved,
     ) -> Vec<crate::drafts::QueuedEdit> {
         if !self.product.composer.drafts.touched.contains(key) {
+            if key.starts_with(":child:")
+                && let Some(model) = draft.child_model
+            {
+                self.product
+                    .composer
+                    .drafts
+                    .child_models
+                    .insert(key.to_owned(), model);
+            }
             self.product
                 .composer
                 .drafts
@@ -501,7 +510,12 @@ impl Conversation {
 
     fn valid_attempt(attempt: &crate::drafts::Attempt, key: &str) -> bool {
         (match attempt.method.as_str() {
-            "threads.start" => key.is_empty(),
+            "threads.start" => match key.strip_prefix(":child:") {
+                Some(parent) => {
+                    !parent.is_empty() && attempt.params["parentId"].as_str() == Some(parent)
+                }
+                None => key.is_empty(),
+            },
             "threads.send" | "conversations.submit" => {
                 attempt.params["threadId"].as_str() == Some(key)
             }

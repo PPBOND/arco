@@ -119,6 +119,7 @@ impl Core {
             options.insert(intent.target.option_id, intent.target.model);
             self.start_with_delivery(
                 ThreadStartParams {
+                    parent_id: None,
                     agent_id: intent.target.agent_id,
                     cwd: launch_cwd.unwrap_or_default(),
                     content: intent.content,

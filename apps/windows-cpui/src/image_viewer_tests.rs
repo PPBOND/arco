@@ -129,7 +129,7 @@ fn still(width: u32, height: u32) -> Rc<RefCell<Picture>> {
 
 /// The 128 × 128 icon as a conversation carries it, decoded by the image worker.
 fn encoded() -> Rc<RefCell<Picture>> {
-    let png = include_bytes!("../../desktop/src-tauri/icons/128x128.png");
+    let png = include_bytes!("../../desktop/icons/128x128.png");
     Rc::new(RefCell::new(Picture::Encoded {
         mime: "image/png".into(),
         data: STANDARD.encode(png),

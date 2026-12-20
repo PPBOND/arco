@@ -232,8 +232,7 @@ impl Conversation {
         true
     }
 
-    #[cfg(windows)]
-    pub(crate) fn pause_side_for_browser(&mut self) {
+    pub(crate) fn pause_side_for_preview(&mut self) {
         if let Some(panel) = &mut self.product.side_questions.panel {
             panel.previewing = true;
         }

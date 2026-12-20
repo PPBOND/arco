@@ -47,10 +47,11 @@ pub(crate) enum Preview {
     Placeholder,
     Picture(Rc<RefCell<Picture>>),
 }
+const ENTRY_LIMIT: usize = 64;
 const BUDGET: usize = 12 * 1024 * 1024;
-const CAPACITY: usize = 64;
 struct Entry {
     picture: Option<Rc<RefCell<Picture>>>,
+    reason: Option<String>,
     bytes: usize,
     expires: Instant,
     used: u64,
@@ -66,7 +67,7 @@ pub(crate) struct Images {
     visible: HashSet<Key>,
     tool_paths: HashSet<Key>,
     previous: HashSet<Key>,
-    deferred: HashSet<Key>,
+    preferred: Option<Key>,
     online: bool,
     clock: u64,
     bytes: usize,
@@ -77,7 +78,6 @@ impl Images {
         self.wanted.clear();
         self.seen.clear();
         self.tool_paths.clear();
-        self.deferred.retain(|key| self.visible.contains(key));
         std::mem::swap(&mut self.previous, &mut self.visible);
         self.visible.clear();
         self.online = online;
@@ -87,11 +87,11 @@ impl Images {
             return Preview::Link;
         };
         let key = (cwd.to_owned(), path);
-        match self.get_local(&key) {
-            Some(picture) => Preview::Picture(picture),
-            None if self.deferred.contains(&key) => Preview::Link,
-            None => Preview::Placeholder,
+        if !self.admit(&key) {
+            return Preview::Link;
         }
+        self.get_local(key)
+            .map_or(Preview::Placeholder, Preview::Picture)
     }
 
     pub(crate) fn method(&self, key: &Key) -> &'static str {
@@ -169,7 +169,22 @@ impl Images {
         }
         let key = (cwd.to_owned(), path.to_owned());
         self.tool_paths.insert(key.clone());
-        let picture = self.get_local(&key);
+        if !self.admit(&key) {
+            if ui
+                .button(assets::t("files.open"))
+                .small()
+                .ghost()
+                .w(WIDTH)
+                .truncate()
+                .tooltip(path)
+                .clicked()
+            {
+                self.preferred = Some(key);
+                ui.request_repaint_after(Duration::ZERO);
+            }
+            return None;
+        }
+        let picture = self.get_local(key.clone());
         let failed = self
             .cache
             .get(&key)
@@ -183,33 +198,30 @@ impl Images {
             };
             self.observe((ordinal, 0), kind, pic);
             return clicked.then(|| pic.clone());
-        } else if failed || !self.online || self.deferred.contains(&key) {
-            if failed || !self.online {
-                self.observed.push(Observation {
-                    row: (ordinal, 0),
-                    kind: Kind::View,
-                    signature: None,
-                });
-            }
-            let message = assets::t(if !self.online {
-                "native.reconnecting"
-            } else if failed {
+        } else if failed || !self.online {
+            let reason = self.cache.get(&key).and_then(|entry| entry.reason.clone());
+            self.observed.push(Observation {
+                row: (ordinal, 0),
+                kind: Kind::View,
+                signature: None,
+            });
+            let message = assets::t(if self.online {
                 "native.imageUnavailable"
             } else {
-                "native.previewImage"
+                "native.reconnecting"
             });
-            if ui.row().w(WIDTH).h(HEIGHT).items_center().children(|ui| {
-                ui.button(assets::t("common.retry"))
-                    .small()
-                    .ghost()
-                    .w(WIDTH)
-                    .truncate()
-                    .tooltip(format!("{message}\n{path}"))
-                    .disabled(!self.online)
-                    .clicked()
-            }) {
+            let message = reason.as_deref().filter(|_| self.online).unwrap_or(message);
+            if ui
+                .button(assets::t("common.retry"))
+                .small()
+                .ghost()
+                .w(WIDTH)
+                .truncate()
+                .tooltip(format!("{message}\n{path}"))
+                .disabled(!self.online)
+                .clicked()
+            {
                 self.cache.remove(&key);
-                self.deferred.remove(&key);
                 ui.request_repaint_after(Duration::ZERO);
             }
         } else {
@@ -226,41 +238,59 @@ impl Images {
         }
     }
 
-    fn get_local(&mut self, key: &Key) -> Option<Rc<RefCell<Picture>>> {
-        if !self.previous.contains(key) {
-            self.deferred.remove(key);
+    fn admit(&mut self, key: &Key) -> bool {
+        if self.visible.contains(key) {
+            return true;
+        }
+        // Reserve a slot for a thumbnail explicitly opened beyond the automatic window.
+        let reserve = self
+            .preferred
+            .as_ref()
+            .is_some_and(|p| p != key && !self.visible.contains(p));
+        if self.visible.len() >= ENTRY_LIMIT - usize::from(reserve) {
+            return false;
         }
         self.visible.insert(key.clone());
+        true
+    }
+
+    fn get_local(&mut self, key: Key) -> Option<Rc<RefCell<Picture>>> {
         self.clock += 1;
         let now = Instant::now();
         let retry = self
             .cache
-            .get(key)
+            .get(&key)
             .filter(|entry| entry.expires <= now)
             .and_then(|entry| entry.retry);
         let attempt = retry.unwrap_or(0);
         if retry.is_none() {
-            if self.cache.get(key).is_some_and(|entry| {
-                entry.expires <= now && (entry.picture.is_none() || !self.previous.contains(key))
+            if self.cache.get(&key).is_some_and(|entry| {
+                entry.expires <= now && (entry.picture.is_none() || !self.previous.contains(&key))
             }) {
-                self.bytes -= self.cache.remove(key).unwrap().bytes;
+                self.bytes -= self.cache.remove(&key).unwrap().bytes;
             }
-            if let Some(entry) = self.cache.get_mut(key) {
+            if let Some(entry) = self.cache.get_mut(&key) {
                 entry.used = self.clock;
                 return entry.picture.clone();
             }
         }
         if self.online
-            && !self.active.contains_key(key)
-            && !self.deferred.contains(key)
-            && self.wanted.len() < CAPACITY
+            && !self.active.contains_key(&key)
+            && self.wanted.len() < ENTRY_LIMIT
             && self.seen.insert(key.clone())
         {
-            self.wanted.push((key.clone(), attempt));
+            self.wanted.push((key, attempt));
         }
         None
     }
     pub(crate) fn requests(&mut self) -> Vec<Key> {
+        if self
+            .preferred
+            .as_ref()
+            .is_some_and(|p| !self.tool_paths.contains(p))
+        {
+            self.preferred = None;
+        }
         self.prune();
         let mut requests = Vec::new();
         for (key, attempt) in self
@@ -280,6 +310,7 @@ impl Images {
         if self.active.remove(&key).is_none() {
             return;
         }
+        let mut reason = None;
         let (picture, bytes) = match result {
             Some(FilePreviewContent::Image { mime_type, base64 })
                 if base64.len() <= 6 * 1024 * 1024 =>
@@ -293,6 +324,10 @@ impl Images {
                     bytes,
                 )
             }
+            Some(FilePreviewContent::Unsupported { reason: why }) => {
+                reason = Some(why);
+                (None, 0)
+            }
             _ => (None, 0),
         };
         if let Some(old) = self.cache.remove(&key) {
@@ -303,6 +338,7 @@ impl Images {
             key,
             Entry {
                 picture,
+                reason,
                 bytes,
                 expires: Instant::now() + Duration::from_secs(30),
                 used: self.clock,
@@ -311,7 +347,11 @@ impl Images {
         );
         self.prune();
     }
+    #[cfg(test)]
     pub(crate) fn failed(&mut self, key: Key, transient: bool) {
+        self.read_error(key, transient, String::new());
+    }
+    pub(crate) fn read_error(&mut self, key: Key, transient: bool, message: String) {
         let Some(attempt) = self.active.remove(&key) else {
             return;
         };
@@ -320,6 +360,7 @@ impl Images {
             key,
             Entry {
                 picture: None,
+                reason: (!message.is_empty()).then_some(message),
                 bytes: 0,
                 expires: Instant::now()
                     + if retry.is_some() {
@@ -369,7 +410,7 @@ impl Images {
         }
         // Decoding can change a picture's size between passes, but the
         // normal in-budget case needs neither cloned paths nor an LRU sort.
-        if self.cache.len() <= CAPACITY && self.bytes <= BUDGET {
+        if self.cache.len() <= ENTRY_LIMIT && self.bytes <= BUDGET {
             return;
         }
         // A visible original can exceed the budget by itself. Do not allocate
@@ -377,25 +418,20 @@ impl Images {
         let mut oldest: Vec<_> = self
             .cache
             .iter()
-            .filter(|(key, _)| self.cache.len() > CAPACITY || !self.visible.contains(*key))
+            .filter(|(key, _)| self.cache.len() > ENTRY_LIMIT || !self.visible.contains(*key))
             .map(|(key, entry)| (self.visible.contains(key), entry.used, key.clone()))
             .collect();
         oldest.sort_unstable_by_key(|(visible, used, _)| (*visible, *used));
         for (visible, _, key) in oldest {
-            if self.cache.len() <= CAPACITY && (self.bytes <= BUDGET || visible) {
+            if self.cache.len() <= ENTRY_LIMIT && (self.bytes <= BUDGET || visible) {
                 break;
             }
             self.bytes -= self.cache.remove(&key).unwrap().bytes;
-            if visible {
-                // A visible eviction can be retried explicitly or after leaving the viewport.
-                self.deferred.insert(key);
-            }
         }
     }
     pub(crate) fn hidden(&mut self) {
         self.visible.clear();
         self.previous.clear();
-        self.deferred.clear();
         self.prune();
     }
 }
@@ -425,28 +461,40 @@ pub(crate) fn local_path(cwd: &str, href: &str) -> Option<String> {
         .strip_prefix("//?/")
         .unwrap_or(&root)
         .trim_end_matches('/');
-    if root.starts_with("//")
-        || !(root.starts_with('/')
-            || root.as_bytes().get(1) == Some(&b':') && root.as_bytes().get(2) == Some(&b'/'))
-    {
-        return None;
-    }
     let raw = href.split(['#', '?']).next()?.trim();
     let raw = if raw.to_ascii_lowercase().starts_with("file:") {
         let url = reqwest::Url::parse(raw).ok()?;
         if url.host_str().is_some_and(|host| !host.is_empty()) {
             return None;
         }
-        url.to_file_path().ok()?.to_string_lossy().into_owned()
+        decode(url.path())?
     } else {
         decode(raw)?
     };
     let raw = raw.replace('\\', "/");
     let raw = raw.strip_prefix("//?/").unwrap_or(&raw);
-    if raw.starts_with("//") || raw.contains('\0') {
+    if raw.starts_with("//") || raw.chars().any(char::is_control) {
         return None;
     }
-    let windows = root.as_bytes().get(1) == Some(&b':');
+    let drive = |s: &str| {
+        s.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+            && s.as_bytes().get(1..3) == Some(b":/")
+    };
+    let windows = drive(root);
+    let raw = raw.strip_prefix('/').filter(|s| drive(s)).unwrap_or(raw);
+    if raw.contains(':') && (!drive(raw) || raw[2..].contains(':')) {
+        return None;
+    }
+    if !candidate(href) {
+        return None;
+    }
+    if !drive(raw)
+        && !raw.starts_with('/')
+        && !raw.starts_with("~/")
+        && (!windows && !root.starts_with('/') || root.starts_with("//"))
+    {
+        return None;
+    }
     let prefix = format!("{root}/");
     let inside = if windows {
         raw.get(..prefix.len())
@@ -454,14 +502,13 @@ pub(crate) fn local_path(cwd: &str, href: &str) -> Option<String> {
     } else {
         raw.starts_with(&prefix)
     };
-    let raw = if inside { &raw[prefix.len()..] } else { raw };
-    if raw.starts_with('/') || raw.contains(':') {
-        return None;
+    if (!inside || root.is_empty()) && (drive(raw) || raw.starts_with('/')) {
+        return Some(raw.to_owned());
     }
+    let raw = if inside { &raw[prefix.len()..] } else { raw };
     let mut parts = Vec::new();
     for part in raw.split('/') {
         match part {
-            ".." => return None,
             "" | "." => {}
             other => parts.push(other),
         }
@@ -471,8 +518,8 @@ pub(crate) fn local_path(cwd: &str, href: &str) -> Option<String> {
     matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp").then_some(path)
 }
 
-/// Only image items produced by the adapter qualify for the host's file
-/// preview route. Markdown keeps its more restrictive project-local policy.
+/// Only adapter tools use the general file preview route. Markdown uses
+/// the desktop-only raster reader.
 pub(crate) fn is_image_tool(call: &arco_proto::ToolCall) -> bool {
     matches!(call.name.as_deref(), Some("imageGeneration" | "imageView"))
         || call.kind == arco_proto::ToolKind::Read

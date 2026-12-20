@@ -191,7 +191,15 @@ impl<F: FnMut(Value)> Server<F> {
                 let mut model = fake_model("alternative", false, "high");
                 model["serviceTiers"] =
                     json!([{"id": "priority", "name": "Fast", "description": "2x speed"}]);
-                json!({"data": [model]})
+                let mut items = vec![model];
+                if self.started >= 2 {
+                    (self.send)(event(
+                        "thread/settings/updated",
+                        json!({"threadId":"thread-1","threadSettings":{"approvalPolicy":"never"}}),
+                    ));
+                    items.push(fake_model("new-model", false, "low"));
+                }
+                json!({"data": items})
             }
             "model/list" => {
                 self.model_lists += 1;
@@ -380,6 +388,21 @@ impl<F: FnMut(Value)> Server<F> {
                         }
                     }),
                 ));
+                json!({})
+            }
+            _ if params["model"] == "fixture" => {
+                (self.send)(event(
+                    "thread/settings/updated",
+                    json!({"threadId":"thread-1","threadSettings":{"model":"new-model"}}),
+                ));
+                json!({})
+            }
+            _ if params["model"] == "new-model" => {
+                (self.send)(event(
+                    "thread/settings/updated",
+                    json!({"threadId":"thread-1","threadSettings":{"approvalPolicy":"untrusted"}}),
+                ));
+                assert_eq!(params["threadId"], "thread-1");
                 json!({})
             }
             _ if params.get("serviceTier").is_some() => {

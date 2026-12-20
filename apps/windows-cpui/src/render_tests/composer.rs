@@ -25,7 +25,7 @@ fn image_paste_preview_copy_and_remove_preserve_text() {
         d.frame();
     }
     d.click(Role::MultilineTextInput, assets::t("native.messageLabel"));
-    let png = include_bytes!("../../../desktop/src-tauri/icons/128x128.png");
+    let png = include_bytes!("../../../desktop/icons/128x128.png");
     d.app.1 = ClipboardImage::from_png(png.as_slice());
     d.ctx.input.shortcuts.push(Shortcut::command('v'));
     d.ctx.input.text = "https://example.invalid/image.png".to_owned();
@@ -131,10 +131,8 @@ fn composer_reads_windows_fixture() {
             panic!("Expected PNG")
         };
         let bitmap = cpui::Bitmap::from_png(&STANDARD.decode(encoded).unwrap()).unwrap();
-        let original = cpui::Bitmap::from_png(include_bytes!(
-            "../../../desktop/src-tauri/icons/128x128.png"
-        ))
-        .unwrap();
+        let original =
+            cpui::Bitmap::from_png(include_bytes!("../../../desktop/icons/128x128.png")).unwrap();
         assert_eq!(bitmap.size(), original.size());
         assert!(bitmap.rgba() == original.rgba());
     }

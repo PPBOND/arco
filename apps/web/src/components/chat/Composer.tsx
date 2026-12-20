@@ -5,7 +5,7 @@ import { RpcFailure } from "~/api/protocol";
 import type { AgentInfo, ConfigOption, ContentBlock, MentionKind, MentionTarget, QueuedMessage, SlashCommand, ThreadSendMode, ThreadUsage } from "~/api/types";
 import { htmlLangTag, useLang, useT } from "~/i18n";
 import { basename, formatTokens } from "~/lib/format";
-import { getDesktopChrome, listenFileDrops, pageVisible, pickSystemFiles } from "~/lib/desktopChrome";
+import { pageVisible } from "~/lib/pageVisible";
 import { outputRate, outputSpeedHint } from "~/lib/outputSpeed";
 import { quoteBlock } from "~/lib/quote";
 import { cn } from "~/lib/utils";
@@ -370,62 +370,7 @@ export function Composer(props: ComposerProps) {
     else openTrigger(`/${draft}`, 1);
   };
 
-  const mentionPaths = (paths: string[]) => {
-    if (paths.length === 0) return;
-    actions.updateDraft(props.draftKey, (current) => {
-      const separator = current.text === "" || /\s$/.test(current.text) ? "" : " ";
-      return {
-        ...current,
-        text: `${current.text}${separator}${paths.map((path) => `@${path}`).join(" ")} `,
-        mentioned: [...new Set([...current.mentioned, ...paths])],
-      };
-    });
-    requestAnimationFrame(() => textareaRef.current?.focus());
-  };
-
-  const addPaths = async (paths: string[]) => {
-    const images = props.imageInput ? paths.filter((path) => IMAGE_NAME.test(path)) : [];
-    const read = await Promise.all(
-      images.map((path) =>
-        client()
-          .request("workspace.readFile", { cwd: "", path })
-          .then((result) => (result.content.kind === "image" ? { path, content: result.content } : null))
-          .catch(() => null),
-      ),
-    );
-    const inline = read.flatMap((entry) => (entry ? [entry] : []));
-    appendAttachments(inline.map(({ content }) => ({
-      mimeType: content.mimeType,
-      data: content.base64,
-      url: `data:${content.mimeType};base64,${content.base64}`,
-    })));
-    const inlined = new Set(inline.map((entry) => entry.path));
-    mentionPaths(paths.filter((path) => !inlined.has(path)));
-  };
-
-  const attach = () => {
-    if (getDesktopChrome().chrome === "web") {
-      fileInputRef.current?.click();
-      return;
-    }
-    void pickSystemFiles().then((paths) => addPaths(paths));
-  };
-
-  const addPathsRef = useRef(addPaths);
-  addPathsRef.current = addPaths;
-  useEffect(() => {
-    if (props.readOnly) return;
-    return (
-      listenFileDrops((event) => {
-        if (event.kind === "drop") {
-          setDragging(false);
-          void addPathsRef.current(event.paths);
-        } else {
-          setDragging(event.kind === "over");
-        }
-      }) ?? undefined
-    );
-  }, [props.readOnly]);
+  const attach = () => fileInputRef.current?.click();
 
   const addFiles = async (list: FileList | File[]) => {
     const all = [...list];

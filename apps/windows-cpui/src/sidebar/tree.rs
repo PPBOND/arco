@@ -97,6 +97,9 @@ impl Conversation {
                 ui.spacer();
             } else {
                 self.sidebar_search(ui, hover);
+                if !self.product.workflows.runs.is_empty() {
+                    self.workflow_sidebar(ui, hover);
+                }
                 #[cfg(windows)]
                 self.computer_actions(ui);
                 self.sidebar_entries(ui, colors);
@@ -244,6 +247,18 @@ impl Conversation {
                     #[cfg(windows)]
                     self.return_local();
                     ui.open_dialog("search");
+                }
+                let show_entry = self.product.workflows.runs.is_empty();
+                #[cfg(test)]
+                let show_entry = show_entry && !self.product.workflows.hide_entry;
+                if show_entry
+                    && ui
+                        .button(assets::t("workflow.sidebar"))
+                        .small()
+                        .ghost()
+                        .clicked()
+                {
+                    self.open_workflows(crate::workflows::Page::List);
                 }
                 if assets::button(ui, "square-pen", crate::assets::t("sidebar.newThread")) {
                     #[cfg(windows)]

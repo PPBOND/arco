@@ -258,6 +258,7 @@ impl Conversation {
                 #[cfg(windows)]
                 self.return_local();
                 self.product.settings_page = None;
+                self.product.workflows.page = None;
             }
             if chose {
                 let target = self.product.continuity.logical.active(&thread.id);

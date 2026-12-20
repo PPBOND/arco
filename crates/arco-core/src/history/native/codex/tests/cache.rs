@@ -49,7 +49,7 @@ fn projected_output_respects_decoded_bytes_status_and_expansion() {
             crate::transcript::page::page_item(&full.items[0])
         );
         if expected {
-            assert!(command_summary(&raw).is_some());
+            assert!(can_skip_output(&serde_json::to_string(&text).unwrap()));
         }
     }
 }

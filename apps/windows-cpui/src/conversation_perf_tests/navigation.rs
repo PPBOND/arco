@@ -532,6 +532,60 @@ fn perf_open_and_switch() {
     emit("open_and_switch", json!(results));
 }
 
+/// Simulate a minute away from a conversation without sleeping. Include page
+/// preparation and the first visible tail, but no network or disk latency.
+#[test]
+#[ignore = "offscreen comparison after an idle interval"]
+fn perf_revisit_after_minute() {
+    emit("revisit_after_minute", measure_revisit(None));
+}
+
+#[test]
+#[ignore = "compare idle expiry and byte budget on the same workload"]
+fn perf_cache_factors() {
+    let cases = [(8, 30), (32, 600), (32, 30), (8, 600)];
+    for (mib, seconds) in cases.into_iter().chain(cases.into_iter().rev()) {
+        let mut result = measure_revisit(Some((mib, seconds)));
+        result["mib"] = json!(mib);
+        result["ttl_seconds"] = json!(seconds);
+        emit("cache_factors", result);
+    }
+}
+
+fn measure_revisit(limits: Option<(usize, u64)>) -> serde_json::Value {
+    let mut conversation = base();
+    if let Some((mib, seconds)) = limits {
+        conversation.recent.set_benchmark_limits(mib, seconds);
+    }
+    conversation.selected.clear();
+    conversation.product.thread = None;
+    let threads = ["codex:perf-a", "codex:perf-b"].map(|id| {
+        conversation.upsert(vec![summary(id, "Revisit")]);
+        let marker = format!("last-visible-{id}");
+        (id, conversation_items(250, &marker), marker)
+    });
+    let mut bench = Bench::new(conversation, true);
+    bench.clock = None;
+    bench.settle(10, None);
+    let mut samples = Samples::default();
+    let mut times = Vec::new();
+    let mut hits = 0;
+    for i in 0..(RUNS + 1) * 2 {
+        let (id, items, marker) = &threads[i % 2];
+        bench
+            .conversation()
+            .recent
+            .expire(Instant::now() + Duration::from_secs(60));
+        let (cached, total, _) = measure_navigation(&mut bench, &mut samples, id, items, marker);
+        if i >= 2 {
+            hits += usize::from(cached);
+            times.push(total);
+        }
+        bench.settle(10, None);
+    }
+    json!({"hits":hits, "switch_ms":stats(&times), "samples":times})
+}
+
 /// Rotate through five threads after a reader has gone back one page in each.
 /// Prepare pages outside the timer. Time navigation through the first drawn tail.
 #[test]
@@ -895,4 +949,56 @@ fn perf_streaming() {
         results.push(json!({"messages": size, "stream": report(&samples)}));
     }
     emit("streaming", json!(results));
+}
+
+/// Compare the same binary, SDK, conversation and stream with only the launcher
+/// changed. Alternate which frame draws first to balance cache and clock effects.
+#[test]
+#[ignore = "paired workflow sidebar measurement"]
+fn perf_workflow_launcher() {
+    let chunks = stream_chunks();
+    let mut results = Vec::new();
+    for size in sizes() {
+        let items = conversation_items(size, "tail-marker-stream");
+        let mut samples = [Samples::default(), Samples::default()];
+        for round in 0..RUNS {
+            let mut pair = [true, false].map(|hidden| {
+                let mut app = loaded(&items);
+                app.product.workflows.hide_entry = hidden;
+                let mut bench = Bench::new(app, true);
+                bench.settle(30, None);
+                bench.conversation().timeline.set(item(
+                    items.len() as u64,
+                    usize::MAX / 2,
+                    ItemKind::AgentMessage {
+                        text: String::new(),
+                        streaming: true,
+                    },
+                ));
+                bench.settle(5, None);
+                bench
+            });
+            let id = format!("perf-{}", items.len());
+            for (i, chunk) in chunks.iter().take(200).enumerate() {
+                let first = (round + i) % 2;
+                for at in [first, 1 - first] {
+                    let bench = &mut pair[at];
+                    bench.conversation().timeline.delta(&id, chunk);
+                    let (elapsed, phases, _) = bench.frame();
+                    samples[at].push(elapsed, phases);
+                }
+            }
+        }
+        let differences: Vec<_> = samples[1]
+            .frames
+            .iter()
+            .zip(&samples[0].frames)
+            .map(|(a, b)| a - b)
+            .collect();
+        results.push(
+            json!({"messages":size,"without":report(&samples[0]),"with":report(&samples[1]),
+            "paired_median_ms":quantile(&differences,0.5)}),
+        );
+    }
+    emit("workflow_launcher", json!(results));
 }

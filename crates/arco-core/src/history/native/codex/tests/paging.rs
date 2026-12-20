@@ -1,5 +1,113 @@
 use super::*;
 
+/// Opt-in, using the same no-write VFS as the desktop. Print timings only.
+#[test]
+#[ignore = "requires an explicit local history directory"]
+fn local_page_timings() {
+    use std::time::Instant;
+    let root = PathBuf::from(std::env::var_os("ARCO_BENCH_CODEX_HOME").expect("history root"));
+    let paths = databases(&root).unwrap();
+    let state = open_readonly(&paths.state.unwrap()).unwrap();
+    let conn = open_readonly(&paths.history.unwrap()).unwrap();
+    let ids = state
+        .prepare("SELECT id FROM threads WHERE archived=0 ORDER BY updated_at_ms DESC LIMIT 80")
+        .unwrap()
+        .query_map([], |r| r.get::<_, String>(0))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    let cache = ProjectionCache::default();
+    let mut n = 0;
+    for id in ids {
+        let start = Instant::now();
+        let Some(page) = cache.page(&root, &id, u64::MAX, 50, true).unwrap() else {
+            continue;
+        };
+        let first = start.elapsed().as_micros();
+        if page.items.is_empty() {
+            continue;
+        }
+        let start = Instant::now();
+        let hit = cache.page(&root, &id, u64::MAX, 50, true).unwrap().unwrap();
+        let hot = start.elapsed().as_micros();
+        let start = Instant::now();
+        let check = read_projection_page(&conn, &id, u64::MAX, 50, true).unwrap();
+        let decode = start.elapsed().as_micros();
+        let start = Instant::now();
+        std::hint::black_box(page.clone());
+        let copy = start.elapsed().as_micros();
+        let bytes = serde_json::to_vec(&page).unwrap();
+        if bytes != serde_json::to_vec(&check).unwrap()
+            || bytes != serde_json::to_vec(&hit).unwrap()
+        {
+            continue;
+        } // Live writer changed this page.
+        let older = if page.has_more {
+            let before = page.items[0].ordinal;
+            let start = Instant::now();
+            let _ = read_projection_page(&conn, &id, before, 200, true).unwrap();
+            start.elapsed().as_micros()
+        } else {
+            0
+        };
+        println!(
+            "PAGE {} {first} {hot} {decode} {copy} {older}",
+            page.items.len()
+        );
+        n += 1;
+        if n == 40 {
+            break;
+        }
+    }
+    assert!(n > 0);
+}
+
+#[test]
+fn typed_rows_match_the_compatibility_decoder_and_preserve_deferred_output() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(
+        "CREATE TABLE thread_items(thread_id TEXT, rollout_ordinal INTEGER, item_type TEXT,
+          item_json TEXT, turn_id TEXT, started_at_ms INTEGER, created_at_ms INTEGER,
+          completed_at_ms INTEGER, PRIMARY KEY(thread_id,rollout_ordinal))",
+    )
+    .unwrap();
+    let rows = [
+        json!({"id":"a","type":"agentMessage","text":"代码".repeat(5024)}),
+        json!({"id":"b","type":"reasoning","summary":["first","second"]}),
+        json!({"id":"c","type":"reasoning","summary":["text",false,null]}),
+        json!({"id":"d","type":"commandExecution","status":"completed","command":"test",
+            "tool":"tool","cwd":"C:/my folder","prompt":{"k":"q"},"aggregatedOutput":"a\n\nb","exitCode":0}),
+        json!({"id":"e","type":"commandExecution","status":"inProgress","aggregatedOutput":"x".repeat(12000)}),
+        json!({"id":"f","type":"commandExecution","status":"failed","aggregatedOutput":"x".repeat(12000)}),
+        json!({"id":"g","type":"commandExecution","aggregatedOutput":"x\n".repeat(7000)}),
+        json!({"id":"h","type":"commandExecution","aggregatedOutput":"  ","exitCode":0}),
+        json!({"id":"i","type":"commandExecution","aggregatedOutput":null,"exitCode":2147483648i64}),
+        json!({"id":"j","type":"agentMessage","text":"wrong hint"}),
+    ];
+    for (n, raw) in rows.into_iter().enumerate() {
+        let hint = if n == 9 {
+            "reasoning"
+        } else {
+            raw["type"].as_str().unwrap()
+        };
+        conn.execute(
+            "INSERT INTO thread_items VALUES('t',?1,?2,?3,'turn',NULL,3,5)",
+            (n, hint, raw.to_string()),
+        )
+        .unwrap();
+        let mut reference = raw;
+        reference["completedAtMs"] = json!(5);
+        let expected = projected_item(reference, Some(3), Some("turn".into()), true).unwrap();
+        let full = read_projection_page(&conn, "t", u64::MAX, 1, false).unwrap();
+        assert_eq!(full.items[0].kind, expected.kind);
+        let short = read_projection_page(&conn, "t", u64::MAX, 1, true).unwrap();
+        assert_eq!(
+            short.items[0],
+            crate::transcript::page::page_item(&full.items[0])
+        );
+    }
+}
+
 #[test]
 fn typed_page_preserves_sparse_untyped_rows_and_lookahead() {
     let conn = Connection::open_in_memory().unwrap();

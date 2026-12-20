@@ -5,7 +5,7 @@ impl Conversation {
     pub(super) fn voice_target(&self) -> Target {
         Target {
             generation: self.generation,
-            thread: self.selected.clone(),
+            thread: self.draft_owner().to_owned(),
             agent: self
                 .product
                 .thread

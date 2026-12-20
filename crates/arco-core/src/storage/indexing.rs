@@ -33,7 +33,14 @@ impl Index {
         self.batch(|tx| {
             let mut relinks = Relinks::default();
             for mark in marks {
-                let native = Some((mark.hint.as_deref(), mark.mark.as_str()));
+                let hint = mark
+                    .thread
+                    .parent
+                    .as_ref()
+                    .filter(|p| p.delegated)
+                    .map(|p| p.thread_id.as_str())
+                    .or(mark.hint.as_deref());
+                let native = Some((hint, mark.mark.as_str()));
                 self.write(tx, &mark.thread, native, None, &mark.title, &mut relinks)?;
             }
             relinks.finish(tx, self.1)
@@ -117,8 +124,8 @@ impl Index {
         Ok(stored_history_usage(&conn, id)?.unwrap_or(usage))
     }
 
-    pub fn attached(&self, thread: &ThreadSummary, title: &str) -> Result<()> {
-        self.change(thread, None, None, title).map(drop)
+    pub fn attached(&self, thread: &ThreadSummary, title: &str) -> Result<Changes> {
+        self.change(thread, None, None, title)
     }
 
     pub(super) fn change(
@@ -166,6 +173,20 @@ impl Index {
         };
         let deepseek = Self::choose_archive(old.as_ref(), thread, chosen);
         let chosen = deepseek.as_ref().unwrap_or(chosen);
+        // A native history refresh does not know about user-created links or reports.
+        let mut delegated;
+        let chosen = if let Some(old) = old
+            .as_ref()
+            .filter(|s| s.parent.as_ref().is_some_and(|p| p.delegated))
+            && (native.is_some() || chosen.parent.is_none())
+        {
+            delegated = chosen.clone();
+            delegated.parent.clone_from(&old.parent);
+            delegated.preview.clone_from(&old.preview);
+            &delegated
+        } else {
+            chosen
+        };
         let new_calls = projection
             .filter(|(mark, _, _)| mark.is_none() || !chosen.live)
             .map(|(_, projection, _)| call_rows(&projection.calls))

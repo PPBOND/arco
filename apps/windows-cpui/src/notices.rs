@@ -395,6 +395,7 @@ mod tests {
         archived.archived = true;
         let mut child = thread("child", "awaiting_input");
         child.parent = Some(arco_proto::ThreadParent {
+            delegated: false,
             thread_id: "pending".into(),
             call_id: None,
             confidence: arco_proto::LinkConfidence::Exact,
@@ -505,6 +506,7 @@ mod tests {
         archived.archived = true;
         let mut child = thread("child", "idle");
         child.parent = Some(arco_proto::ThreadParent {
+            delegated: false,
             thread_id: "root".into(),
             call_id: None,
             confidence: arco_proto::LinkConfidence::Exact,

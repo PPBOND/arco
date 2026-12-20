@@ -1,5 +1,8 @@
 use super::*;
 
+// Two side insets, the folder or branch icon, two gaps and the chevron.
+pub(super) const PLACE_CHROME: f32 = 8. + 14. + 6. + 6. + 12. + 8.;
+
 /// A 28-pixel tray trigger: what `draw` puts in, of `text` wide with a 14-pixel icon, then a
 /// chevron, as the new conversation's.
 pub(super) fn place_trigger(
@@ -9,8 +12,7 @@ pub(super) fn place_trigger(
     text: f32,
     draw: impl FnOnce(&mut Ui<'_>),
 ) -> Response {
-    // px-2, the icon, gap-1.5 between the parts, and the 12-pixel chevron.
-    let width = 8. + 14. + 6. + text + 6. + 12. + 8.;
+    let width = PLACE_CHROME + text;
     let mut trigger = None;
     ui.row().w(width).children(|ui| {
         trigger = Some(ui.action_row(label, None, |ui, response| {

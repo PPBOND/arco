@@ -10,7 +10,6 @@ import { DiffBlock, diffStats } from "../chat/ToolDetails";
 import { OpenFileButton } from "../OpenFileButton";
 import { Button } from "../ui/button";
 import { Tip } from "../ui/overlay";
-import { useHeaderChromeClass, useWindowDragProps } from "../WindowChrome";
 import { ChangedFilesTree, Counts } from "./ChangedFilesTree";
 
 type DiffContent = Extract<ToolContent, { type: "diff" }>;
@@ -156,8 +155,6 @@ function Expanded({ children }: { children: React.ReactNode }) {
  * edits when the folder is not a repository. */
 export function ChangesPanel({ threadId, turnId, path }: { threadId: string; turnId?: string; path?: string }) {
   const t = useT();
-  const drag = useWindowDragProps();
-  const chromeClass = useHeaderChromeClass("drawer");
   const cwd = useStore((s) => (s.threads[threadId] ?? s.open[threadId]?.summary)?.cwd ?? null);
   const git = useStore((s) => cwd ? s.gitStatus[cwd] : undefined);
   const gitPaths = useMemo(() => new Map((git?.files ?? []).map((file) =>
@@ -179,7 +176,7 @@ export function ChangesPanel({ threadId, turnId, path }: { threadId: string; tur
 
   return (
     <>
-      <div {...drag} className={cn("flex h-(--workspace-topbar-height) shrink-0 items-center gap-2 border-b ps-4 pe-2", chromeClass)}>
+      <div className="flex h-(--workspace-topbar-height) shrink-0 items-center gap-2 border-b ps-4 pe-2">
         <FileDiffIcon className="size-4 shrink-0 text-muted-foreground" />
         <span className="text-sm font-medium">{t(turnId ? "changes.turn" : "changes.title")}</span>
         <span className="flex-1" />

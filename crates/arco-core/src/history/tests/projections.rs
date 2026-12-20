@@ -201,6 +201,7 @@ async fn prunes_only_after_complete_inventory_and_keeps_sessions_in_memory() {
         let in_memory = format!("{id}:in-memory");
         let (live, _actor) = core
             .start(ThreadStartParams {
+                parent_id: None,
                 agent_id: id.into(),
                 cwd: root.path().to_string_lossy().into_owned(),
                 options: BTreeMap::new(),

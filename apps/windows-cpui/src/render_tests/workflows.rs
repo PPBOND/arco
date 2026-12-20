@@ -1,0 +1,637 @@
+use super::*;
+use crate::workflows::{Editor, Page};
+use arco_proto::rpc::{WorkflowRun, WorkflowTemplate};
+
+fn template() -> WorkflowTemplate {
+    let step = |id: &str, title: &str, next: &[&str], back: &[&str], kind: &str| {
+        json!({
+            "id": id, "title": title, "kind": kind, "prompt": format!("Do {title}"),
+            "agentId": if kind == "agent" { json!("codex") } else { json!(null) },
+            "options": {"model": "gpt-6.3-astra", "reasoning_effort": "high"},
+            "next": next, "sendBack": back, "sendBackLimit": 3, "carryFeedback": true, "x": 0, "y": 0
+        })
+    };
+    serde_json::from_value(json!({
+        "id": "flow", "name": "Flow", "start": [], "updatedAt": 1,
+        "steps": [
+            step("design", "Design", &["code", "proto"], &[], "agent"),
+            step("code", "Code", &["review"], &[], "agent"),
+            step("proto", "Proto", &["review"], &[], "agent"),
+            step("review", "Review", &["accept"], &["code", "proto"], "agent"),
+            step("accept", "Accept", &[], &[], "human"),
+        ]
+    }))
+    .unwrap()
+}
+
+/// A run paused at the review's limit, with the human step not reached yet.
+fn paused_run() -> WorkflowRun {
+    let state = |id: &str, status: &str, used: u32| {
+        json!({"stepId": id, "status": status, "threadId": null, "cwd": null, "rounds": 1,
+               "sentBack": 0, "sendBackUsed": used, "feedback": [], "result": null})
+    };
+    serde_json::from_value(json!({
+        "id": "run-1", "template": template(), "cwd": "C:\\repo", "task": "Add retries",
+        "status": "needs_attention",
+        "steps": [state("design", "done", 0), state("code", "done", 0), state("proto", "done", 0),
+                  state("review", "needs_attention", 3), state("accept", "pending", 0)],
+        "sendBacks": {"review>code": 3, "review>proto": 1},
+        "attention": [{"stepId": "review", "reason": "Sent back 3/3 times and still not passed", "remedy": "raise_limit"}],
+        "archived": false, "createdAt": 1, "updatedAt": 2
+    }))
+    .unwrap()
+}
+
+fn labels(state: &Context, role: cpui::accesskit::Role) -> Vec<String> {
+    state
+        .accessibility()
+        .nodes
+        .iter()
+        .filter(|(_, node)| node.role() == role)
+        .filter_map(|(_, node)| node.label().map(str::to_owned))
+        .collect()
+}
+
+fn popup_fixture() -> Fixture {
+    let mut app = fixture();
+    let mut run = paused_run();
+    run.template.name = "草稿保存修复".into();
+    run.template.steps[1].title = "协议与类型核验".into();
+    run.template.steps[1].agent_id = Some("claude".into());
+    run.template.steps[1]
+        .options
+        .insert("model".into(), "claude-opus-4.6".into());
+    run.steps[1].thread_id = Some("claude:step".into());
+    app.0.workflow_updated(run);
+    app.0.open_workflows(Page::Run("run-1".into()));
+    app.0.product.connected = true;
+    app.0
+        .drafts
+        .insert(app.0.selected.clone(), "主会话的草稿".into());
+    app
+}
+
+fn popup_history(status: &str) -> serde_json::Value {
+    json!({
+        "thread":{"id":"claude:step","agentId":"claude","nativeId":"step","title":"协议与类型核验","cwd":"C:/repo","source":"cli","status":status,"updatedAt":0,"live":true,"resumable":true,"childCount":0,"archived":false},
+        "items":[
+            {"id":"task","ordinal":1,"turnId":"one","type":"user_message","content":[{"type":"text","text":"【工作流「草稿保存修复」· 步骤「协议与类型核验」】\n同步 Rust 与前端的草稿状态定义。"}]},
+            {"id":"reply","ordinal":2,"turnId":"one","type":"agent_message","text":"类型核验通过。Rust 枚举和前端的 DraftState 均已包含 failed 状态，增量检查通过。","streaming":false}
+        ],
+        "seq":2,"hasMore":false,"options":[],"commands":[],"queue":[],"usage":arco_proto::ThreadUsage::default()
+    })
+}
+
+#[test]
+fn popup_expands_in_place_and_a_completed_step_accepts_followups() {
+    use crate::{
+        backend::{Backend, Command},
+        test_driver::Driver,
+    };
+    use cpui::accesskit::Role;
+    let mut app = popup_fixture();
+    let main = app.0.selected.clone();
+    let (backend, mut commands) = Backend::recording();
+    app.0.backend = Some(backend);
+    let mut d = Driver::with_size(app, 1440., 930.);
+    for _ in 0..4 {
+        d.frame();
+    }
+    d.click(Role::Button, "协议与类型核验");
+    let id = d.app.0.product.next;
+    d.app.0.receive_reply(id, popup_history("idle"));
+    d.app.0.finish_history_for_test();
+    for _ in 0..4 {
+        d.frame();
+    }
+    let epoch = d.app.0.child.epoch;
+    let editor = assets::t("composer.send");
+    d.click(Role::MultilineTextInput, editor);
+    d.type_text("还覆盖了哪些失败场景？");
+    d.frame();
+    save(&d.r, "workflow-session-popup");
+    assert_eq!(d.app.0.drafts["claude:step"], "还覆盖了哪些失败场景？");
+    let small = d.first(Role::Dialog).bounds().unwrap().width();
+    d.click(Role::Button, assets::t("workflow.openFull"));
+    for _ in 0..4 {
+        d.frame();
+    }
+    save(&d.r, "workflow-session-full");
+    assert!(d.first(Role::Dialog).bounds().unwrap().width() > small + 100.);
+    assert_eq!(
+        d.node(Role::MultilineTextInput, editor).value(),
+        Some("还覆盖了哪些失败场景？")
+    );
+    d.click(Role::Button, assets::t("workflow.restorePopup"));
+    for _ in 0..3 {
+        d.frame();
+    }
+    assert_eq!(d.app.0.child.epoch, epoch);
+    d.click(Role::Button, editor);
+    let mut sent = vec![];
+    let mut opens = 0;
+    while let Ok(cmd) = commands.try_recv() {
+        match cmd {
+            Command::Rpc(_, "threads.open", _) => opens += 1,
+            Command::Rpc(id, "threads.send", params) => sent.push((id, params)),
+            Command::Rpc(_, "threads.interrupt", _) => {
+                panic!("an idle follow-up must not interrupt")
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(opens, 1);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].1["threadId"], "claude:step");
+    assert_eq!(sent[0].1["mode"], "queue");
+    assert_eq!(sent[0].1["content"][0]["text"], "还覆盖了哪些失败场景？");
+    assert!(sent[0].1["clientMessageId"].is_string());
+    d.app.0.receive_reply(sent[0].0, json!({}));
+    d.frame();
+    d.click(Role::MultilineTextInput, editor);
+    d.type_text("下一条草稿");
+    d.key(cpui::Key::Escape);
+    for _ in 0..3 {
+        d.frame();
+    }
+    assert!(!d.app.0.child.visible());
+    assert_eq!(d.app.0.selected, main);
+    assert_eq!(d.app.0.drafts[&main], "主会话的草稿");
+    assert_eq!(d.app.0.drafts["claude:step"], "下一条草稿");
+    assert!(d.app.0.workflows_open());
+    d.click(Role::Button, "协议与类型核验");
+    let id = d.app.0.product.next;
+    d.app.0.receive_reply(id, popup_history("idle"));
+    d.app.0.finish_history_for_test();
+    for _ in 0..3 {
+        d.frame();
+    }
+    assert_eq!(
+        d.node(Role::MultilineTextInput, editor).value(),
+        Some("下一条草稿")
+    );
+}
+
+#[test]
+fn narrow_popup_steers_the_active_thread_and_returns_to_its_run() {
+    use crate::{
+        backend::{Backend, Command},
+        test_driver::Driver,
+    };
+    use cpui::accesskit::Role;
+    let mut app = popup_fixture();
+    app.0.product.agents.push(serde_json::from_value(json!({
+        "id":"claude","name":"Claude Code","kind":"claude","installed":true,"auth":{"state":"ok","methods":[]},
+        "capabilities":{"imageInput":true,"midTurnInput":true,"resume":true,"listSessions":true}
+    })).unwrap());
+    let mut run = (*app.0.product.workflows.runs["run-1"]).clone();
+    run.steps[1].status = arco_proto::rpc::WorkflowStepStatus::Running;
+    run.updated_at += 1;
+    app.0.workflow_updated(run);
+    let (backend, mut commands) = Backend::recording();
+    app.0.backend = Some(backend);
+    let mut d = Driver::with_size(app, 720., 820.);
+    for _ in 0..4 {
+        d.frame();
+    }
+    // The sidebar entry opens the same modal as a click on the canvas.
+    d.click(Role::Button, assets::t("sidebar.showChildren"));
+    d.frame();
+    save(&d.r, "workflow-tree");
+    d.click(Role::Button, "协议与类型核验");
+    let request = d.app.0.product.next;
+    d.app.0.receive_reply(request, popup_history("running"));
+    d.app.0.finish_history_for_test();
+    for _ in 0..4 {
+        d.frame();
+    }
+    assert_eq!(
+        d.nodes()
+            .iter()
+            .filter(|(_, n)| n.role() == Role::Dialog)
+            .count(),
+        1
+    );
+    d.click(
+        Role::MultilineTextInput,
+        assets::t("workflow.steerPlaceholder"),
+    );
+    d.type_text("先看错误处理");
+    d.frame();
+    save(&d.r, "workflow-session-steer");
+    d.key(cpui::Key::Enter);
+    let mut sent = None;
+    while let Ok(cmd) = commands.try_recv() {
+        if let Command::Rpc(id, "threads.send", params) = cmd {
+            sent = Some((id, params));
+        }
+    }
+    let (id, params) = sent.unwrap();
+    assert_eq!(params["mode"], "steer");
+    d.app.0.reject_reply(id, "busy".into(), "Busy".into());
+    assert_eq!(d.app.0.drafts["claude:step"], "先看错误处理");
+    d.click(Role::Button, assets::t("workflow.openFull"));
+    for _ in 0..3 {
+        d.frame();
+    }
+    d.click(Role::Button, assets::t("workflow.backToCanvas"));
+    d.frame();
+    assert!(d.app.0.workflows_open());
+    assert!(!d.app.0.child.visible());
+}
+
+#[test]
+fn popup_interrupt_requires_success_before_sending() {
+    use crate::{
+        backend::{Backend, Command},
+        test_driver::Driver,
+    };
+    use cpui::accesskit::Role;
+    let mut app = popup_fixture();
+    let (backend, mut commands) = Backend::recording();
+    app.0.backend = Some(backend);
+    let mut d = Driver::with_size(app, 1160., 860.);
+    for _ in 0..4 {
+        d.frame();
+    }
+    d.click(Role::Button, "协议与类型核验");
+    let request = d.app.0.product.next;
+    let mut history = popup_history("running");
+    history["queue"] = json!([{"id":"q1","content":[{"type":"text","text":"下一条"}]}]);
+    d.app.0.receive_reply(request, history);
+    d.app.0.finish_history_for_test();
+    for _ in 0..4 {
+        d.frame();
+    }
+    let input = d.first(Role::MultilineTextInput);
+    d.click_node(&input);
+    d.type_text("先看异常分支");
+    d.frame();
+    // Interrupt clears the agent's queue. Protect it on both keyboard and pointer paths.
+    let interrupt = d.node(Role::Button, assets::t("workflow.interruptSend"));
+    assert!(interrupt.is_disabled());
+    d.ctx.input.command = true;
+    d.key(cpui::Key::Enter);
+    d.ctx.input.command = false;
+    assert_eq!(d.app.0.drafts["claude:step"], "先看异常分支");
+    assert!(!d.app.0.product.pending_sends.contains("claude:step"));
+    d.app
+        .0
+        .child_event(3, arco_proto::ThreadEvent::Queue { messages: vec![] });
+    d.frame();
+    assert!(
+        !d.node(Role::Button, assets::t("workflow.interruptSend"))
+            .is_disabled()
+    );
+    for ok in [false, true] {
+        d.click(Role::Button, assets::t("workflow.interruptSend"));
+        let id = d.app.0.product.next;
+        assert!(
+            matches!(d.app.0.product.pending.get(&id),Some(crate::application::Pending::Workflow(crate::workflows::Request::Interrupted{thread,..})) if thread=="claude:step")
+        );
+        if ok {
+            d.app.0.receive_reply(id, json!({}));
+        } else {
+            d.app
+                .0
+                .reject_reply(id, "busy".into(), "Stop rejected".into());
+            assert_eq!(d.app.0.drafts["claude:step"], "先看异常分支");
+        }
+        d.frame();
+    }
+    let mut sent = vec![];
+    while let Ok(cmd) = commands.try_recv() {
+        if let Command::Rpc(_, method @ ("threads.interrupt" | "threads.send"), params) = cmd {
+            assert_eq!(params["threadId"], "claude:step");
+            sent.push(method);
+        }
+    }
+    assert_eq!(
+        sent,
+        ["threads.interrupt", "threads.interrupt", "threads.send"]
+    );
+}
+
+#[test]
+fn a_run_paused_on_its_limit_shows_where_and_how_to_continue() {
+    let mut app = fixture();
+    let run = paused_run();
+    app.0.workflow_updated(run);
+    app.0.product.workflows.page = Some(Page::Run("run-1".into()));
+    let (state, target) = render(&mut app, 1440., 900.);
+    save(&target, "workflow-run-paused");
+    let buttons = labels(&state, cpui::accesskit::Role::Button);
+    // Each card, the per-edge badges and the remedy are reachable.
+    for title in ["Design", "Code", "Proto", "Review", "Accept"] {
+        assert!(
+            buttons.iter().any(|b| b == title),
+            "missing card {title}: {buttons:?}"
+        );
+    }
+    assert!(buttons.iter().any(|b| b == "3/3"), "{buttons:?}");
+    assert!(buttons.iter().any(|b| b == "1/3"), "{buttons:?}");
+    assert!(
+        buttons.iter().any(|b| b == assets::t("workflow.oneMore")),
+        "{buttons:?}"
+    );
+    assert!(
+        buttons.iter().any(|b| b == assets::t("workflow.stopRun")),
+        "{buttons:?}"
+    );
+    // The sidebar lists the run once, under what it needs.
+    assert_eq!(
+        buttons.iter().filter(|b| *b == "Flow").count(),
+        1,
+        "{buttons:?}"
+    );
+}
+
+#[test]
+fn the_editor_offers_only_upstream_steps_as_send_back_targets() {
+    let mut app = fixture();
+    app.0.product.workflows.templates = vec![template()];
+    let mut editor = Editor::new(Some(template()));
+    editor.select("review");
+    app.0.product.workflows.editor = Some(editor);
+    app.0.product.workflows.page = Some(Page::Template(Some("flow".into())));
+    let (state, target) = render(&mut app, 1440., 900.);
+    save(&target, "workflow-editor");
+    let buttons = labels(&state, cpui::accesskit::Role::Button);
+    for label in [
+        assets::t("workflow.addAgentStep"),
+        assets::t("workflow.addHumanStep"),
+        assets::t("workflow.deleteStep"),
+    ] {
+        assert!(
+            buttons.iter().any(|b| b == label),
+            "missing {label}: {buttons:?}"
+        );
+    }
+    assert!(labels(&state, cpui::accesskit::Role::CheckBox).is_empty());
+    use cpui::accesskit::Role;
+    let mut d = crate::test_driver::Driver::with_size(app, 1440., 1000.);
+    for _ in 0..4 {
+        d.frame();
+    }
+    for key in ["workflow.onComplete", "workflow.sendBackTargets"] {
+        d.click(Role::Button, assets::t(key));
+        d.frame();
+    }
+    let mut checkboxes = labels(&d.ctx, Role::CheckBox);
+    checkboxes.sort();
+    // Review leads on to Accept and can send work back to anything before it, never to itself.
+    assert_eq!(checkboxes, ["Accept", "Code", "Design", "Proto"]);
+    save(&d.r, "workflow-panel-routes");
+}
+
+#[test]
+fn parallel_editor_keeps_model_settings_and_branches_visible() {
+    let mut app = fixture();
+    let mut flow = template();
+    flow.name = "完整研发流 · 设计、并行实现与交叉评审".into();
+    for (step, (name, task)) in flow.steps.iter_mut().zip([
+        (
+            "架构设计与契约核查",
+            "扫描仓库依赖边界，输出最小可改动方案。",
+        ),
+        (
+            "核心代码与增量单测",
+            "在独立工作区完成 Rust 实现并跑增量测试。",
+        ),
+        (
+            "双端协议与类型校验",
+            "同步前端类型定义并通过编译与契约检查。",
+        ),
+        ("独立交叉评审", "按设计核查两个并行分支的改动和测试。"),
+        ("最终合并确认", "确认所有检查通过后再合并。"),
+    ]) {
+        step.title = name.into();
+        step.prompt = task.into();
+    }
+    for index in [0, 2] {
+        flow.steps[index].agent_id = Some("claude".into());
+        flow.steps[index]
+            .options
+            .insert("model".into(), "claude-opus-4.6".into());
+    }
+    app.0.product.workflows.templates = vec![flow];
+    app.0.open_workflows(Page::Template(Some("flow".into())));
+    app.0
+        .product
+        .workflows
+        .editor
+        .as_mut()
+        .unwrap()
+        .select("code");
+    app.0.workflow_reply(crate::workflows::Request::Options("codex".into()),json!({"options":[
+        {"id":"model","name":"模型","category":"model","currentValue":"gpt-6.3-astra","choices":[
+            {"name":"GPT-6.3 Astra","value":"gpt-6.3-astra","danger":false},
+            {"name":"GPT-6.2 Sol","value":"gpt-6.2-sol","danger":false}
+        ]},
+        {"id":"reasoning_effort","name":"推理强度","category":"thought_level","currentValue":"high","choices":[
+            {"name":"High","value":"high","danger":false},{"name":"Medium","value":"medium","danger":false}
+        ]}
+    ]}));
+    for (width, height, dark, name) in [
+        (1536., 990., false, "workflow-parallel"),
+        (1280., 860., true, "workflow-dark"),
+    ] {
+        app.0.product.prefs["theme"] = json!(if dark { "dark" } else { "light" });
+        let (state, target) = render(&mut app, width, height);
+        save(&target, name);
+        let buttons = labels(&state, cpui::accesskit::Role::Button);
+        for label in [
+            "核心代码与增量单测",
+            "双端协议与类型校验",
+            assets::t("workflow.expandPrompt"),
+        ] {
+            assert!(buttons.iter().any(|name| name == label), "{buttons:?}");
+        }
+        assert!(!buttons.iter().any(|name| name == "GPT-6.2 Sol"));
+        assert!(
+            state
+                .accessibility()
+                .nodes
+                .iter()
+                .any(|(_, n)| n.value() == Some("GPT-6.3 Astra")
+                    || n.label() == Some("GPT-6.3 Astra"))
+        );
+    }
+}
+
+#[test]
+fn long_human_prompt_does_not_show_agent_controls() {
+    let mut app = fixture();
+    let mut flow = template();
+    let step = flow.steps.last_mut().unwrap();
+    step.title = "最终合并确认".into();
+    step.send_back = vec!["review".into()];
+    step.prompt="请确认核心代码和协议两条分支的改动范围、增量测试结果与评审结论。\n\n如果仍有问题，请退回独立交叉评审，说明需要复核的模块和边界情况。\n\n所有问题都解决后，再进入合并流程。".into();
+    app.0.product.workflows.templates = vec![flow];
+    app.0.open_workflows(Page::Template(Some("flow".into())));
+    app.0
+        .product
+        .workflows
+        .editor
+        .as_mut()
+        .unwrap()
+        .select("accept");
+    let (ctx, target) = render(&mut app, 1320., 930.);
+    save(&target, "workflow-panel-human");
+    use cpui::accesskit::Role;
+    let nodes = ctx.accessibility().nodes;
+    assert!(
+        nodes
+            .iter()
+            .any(|(_, n)| n.role() == Role::MultilineTextInput
+                && n.label() == Some(assets::t("workflow.question"))
+                && n.value().is_some_and(|v| v.ends_with("合并流程。")))
+    );
+    assert!(!nodes.iter().any(|(_, n)| {
+        n.label()
+            .is_some_and(|s| s.starts_with(assets::t("workflow.agent")))
+            || n.label() == Some(assets::t("workflow.carryFeedback"))
+    }));
+}
+
+#[test]
+fn compact_agent_menu_preserves_the_step_and_switches_its_provider() {
+    use cpui::accesskit::Role;
+    let mut app = fixture();
+    for (id, name) in [("codex", "Codex"), ("claude", "Claude Code")] {
+        app.0.product.agents.push(serde_json::from_value(json!({
+            "id":id,"name":name,"kind":id,"installed":true,"auth":{"state":"ok","methods":[]},
+            "capabilities":{"imageInput":true,"midTurnInput":true,"resume":true,"listSessions":true}
+        })).unwrap());
+    }
+    app.0.product.workflows.templates = vec![template()];
+    app.0.open_workflows(Page::Template(Some("flow".into())));
+    let mut d = crate::test_driver::Driver::with_size(app, 1440., 920.);
+    for _ in 0..4 {
+        d.frame();
+    }
+    let label = assets::t("workflow.agent");
+    d.click(Role::Button, &format!("{label} · Codex"));
+    d.frame();
+    d.click(Role::MenuItem, "Claude Code");
+    for _ in 0..3 {
+        d.frame();
+    }
+    assert_eq!(
+        d.node(Role::TextInput, assets::t("workflow.stepTitle"))
+            .value(),
+        Some("Design")
+    );
+    d.node(Role::Button, &format!("{label} · Claude Code"));
+    assert!(
+        !d.nodes()
+            .iter()
+            .any(|(_, n)| n.value() == Some("gpt-6.3-astra"))
+    );
+}
+
+#[test]
+fn expanded_description_only_applies_on_confirmation() {
+    use cpui::accesskit::Role;
+    let mut app = fixture();
+    app.0.product.workflows.templates = vec![template()];
+    app.0.open_workflows(Page::Template(Some("flow".into())));
+    let mut d = crate::test_driver::Driver::with_size(app, 1440., 980.);
+    for _ in 0..4 {
+        d.frame();
+    }
+    for (action, apply) in [("common.cancel", false), ("workflow.applyPrompt", true)] {
+        d.click(Role::Button, assets::t("workflow.expandPrompt"));
+        for _ in 0..3 {
+            d.frame();
+        }
+        d.type_text("Draft update");
+        d.frame();
+        if apply {
+            save(&d.r, "workflow-panel-dialog");
+        }
+        d.click(Role::Button, assets::t(action));
+        for _ in 0..3 {
+            d.frame();
+        }
+        let text = d.node(Role::MultilineTextInput, assets::t("workflow.task"));
+        assert_eq!(text.value().unwrap_or("").contains("Draft update"), apply);
+    }
+}
+
+#[test]
+fn leaving_a_workflow_opens_the_selected_session_even_when_already_loaded() {
+    let mut app = fixture();
+    app.0.selected = "active".into();
+    app.0.snapshot_ready = true;
+    app.0.open_workflows(Page::List);
+    app.0.open("active".into());
+    assert!(!app.0.workflows_open());
+    app.0.open_workflows(Page::Run("test".into()));
+    app.0.open("step".into());
+    assert!(!app.0.workflows_open());
+}
+
+#[test]
+fn delayed_workflow_replies_do_not_replace_new_state_or_start_another_editor() {
+    use crate::workflows::Request;
+    let mut app = fixture();
+    let mut second = template();
+    second.id = "second".into();
+    app.0.product.workflows.templates = vec![template(), second.clone()];
+    app.0
+        .open_workflows(Page::Template(Some(second.id.clone())));
+    let count = app.0.product.pending.len();
+    app.0.workflow_reply(
+        Request::Saved {
+            revision: 0,
+            draft: Box::new(template()),
+            start: Some(json!({"cwd":"other"})),
+        },
+        json!({"template":template()}),
+    );
+    assert_eq!(app.0.product.pending.len(), count);
+    app.0
+        .workflow_reply(Request::Deleted("flow".into()), json!({}));
+    assert_eq!(app.0.product.workflows.templates, vec![second]);
+    let old = paused_run();
+    let mut recent = old.clone();
+    recent.updated_at += 1;
+    recent.archived = true;
+    app.0.workflow_updated(recent);
+    app.0.workflow_reply(Request::Runs, json!({"runs":[old]}));
+    assert!(app.0.product.workflows.runs["run-1"].archived);
+}
+
+#[test]
+fn connecting_without_opening_workflows_issues_no_requests() {
+    let mut app = fixture();
+    app.0.product.connected = true;
+    let count = app.0.product.pending.len();
+    app.0.workflows_connected();
+    assert_eq!(app.0.product.pending.len(), count);
+}
+
+#[test]
+fn completed_run_counts_review_rounds_once_across_multiple_targets() {
+    let mut app = fixture();
+    let mut run = paused_run();
+    run.attention.clear();
+    run.status = arco_proto::rpc::WorkflowRunStatus::Done;
+    for step in &mut run.steps {
+        step.status = arco_proto::rpc::WorkflowStepStatus::Done;
+    }
+    app.0.workflow_updated(run);
+    app.0.product.workflows.page = Some(Page::Run("run-1".into()));
+    let (state, target) = render(&mut app, 1440., 900.);
+    save(&target, "workflow-run-done");
+    let label = assets::t("workflow.runDone").replace("{n}", "3");
+    assert!(
+        state
+            .accessibility()
+            .nodes
+            .iter()
+            .any(|(_, node)| node.label() == Some(label.as_str())
+                || node.value() == Some(label.as_str()))
+    );
+}

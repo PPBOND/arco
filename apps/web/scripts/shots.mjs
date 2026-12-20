@@ -26,11 +26,6 @@ const READONLY = id("antigravity:conv-3f9e-landing");
 
 const desktop = { width: 1440, height: 900, scale: 1, mobile: false };
 const phone = { width: 390, height: 844, scale: 2, mobile: true };
-/** The desktop app's window, with its embedded core and a stand-in for the Tauri commands. */
-const app = { ...desktop, app: true };
-const APP_SHIM = `window.__ARCO_DESKTOP__ = { platform: "windows", chrome: "custom", embeddedCore: true };
-window.__TAURI_INTERNALS__ = { invoke: async (command) => (command === "launch_at_login" ? true : command === "list_font_families" ? [] : null) };`;
-
 const send = (text, waitMs) => [
   { type: "focus", selector: "textarea" },
   { type: "text", text },
@@ -63,7 +58,7 @@ const shots = [
   ["remote-client-new-thread", `/new?theme=dark&remote=1&agent=antigravity`, desktop],
   ["settings-remote", `/settings/remote?theme=light&pairing=1`, desktop],
   ["settings-remote-setup-zh", `/settings/remote?theme=dark&setup=1&lang=zh`, desktop],
-  ["settings-general-app-zh", `/settings/general?theme=light&lang=zh`, app],
+  ["settings-general-zh", `/settings/general?theme=light&lang=zh`, desktop],
   ["settings-remote-lan-zh", `/settings/remote?theme=light&setup=1&lang=zh`, desktop, [{ type: "click", text: "启动" }, { type: "wait", ms: 400 }]],
   ["settings-about-zh", `/settings/about?theme=dark&lang=zh`, desktop],
   ["settings-voice-zh", `/settings/voice?theme=light&lang=zh`, { ...desktop, height: 1500 }],
@@ -210,7 +205,6 @@ async function capture(name, path, view, actions = []) {
     await cdp("Emulation.setDeviceMetricsOverride", { width: view.width, height: view.height, deviceScaleFactor: view.scale, mobile: view.mobile }, sessionId);
     if (view.mobile) await cdp("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 5 }, sessionId);
     const loaded = once("Page.loadEventFired", sessionId);
-    if (view.app) await cdp("Page.addScriptToEvaluateOnNewDocument", { source: APP_SHIM }, sessionId);
     await cdp("Page.navigate", { url }, sessionId);
     await loaded;
     await sleep(1200);

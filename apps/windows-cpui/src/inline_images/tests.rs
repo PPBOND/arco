@@ -1,42 +1,6 @@
 use super::*;
 
 #[test]
-fn large_stationary_thumbnail_view_stops_reading_evicted_images() {
-    for count in [CAPACITY, CAPACITY + 2] {
-        let mut images = Images::default();
-        let mut read = HashSet::new();
-        let paths: Vec<_> = (0..count).map(|i| format!("{i}.png")).collect();
-        for _ in 0..count {
-            images.begin(true);
-            for path in &paths {
-                images.get("C:/work", path);
-            }
-            for key in images.requests() {
-                assert!(read.insert(key.clone()), "repeated read for {key:?}");
-                images.finish(
-                    key,
-                    Some(FilePreviewContent::Image {
-                        mime_type: "image/png".into(),
-                        base64: "encoded".into(),
-                    }),
-                );
-            }
-        }
-        assert_eq!(read.len(), count);
-        assert_eq!(images.cache.len(), CAPACITY);
-        assert!(images.requests().is_empty());
-        if let Some(key) = images.deferred.iter().next().cloned() {
-            images.begin(true);
-            images.requests();
-            images.begin(true);
-            images.get("C:/work", &key.1);
-            assert_eq!(images.requests(), vec![key]);
-        }
-    }
-}
-
-#[cfg(windows)]
-#[test]
 fn asynchronously_loaded_images_keep_fit_and_actual_size_in_real_frames() {
     use base64::{Engine, engine::general_purpose::STANDARD};
     use cpui::accesskit::Role;
@@ -58,9 +22,7 @@ fn asynchronously_loaded_images_keep_fit_and_actual_size_in_real_frames() {
         Page {
             picture: RefCell::new(Picture::Encoded {
                 mime: "image/png".into(),
-                data: STANDARD.encode(include_bytes!(
-                    "../../../desktop/src-tauri/icons/128x128.png"
-                )),
+                data: STANDARD.encode(include_bytes!("../../../desktop/icons/128x128.png")),
             }),
             actual: false,
         },
@@ -319,21 +281,42 @@ fn image_labels_stay_in_paragraphs_and_table_cells_before_their_previews() {
     assert!(matches!(&blocks[2],Block::InlineImage {path,..} if path=="a.png"));
 }
 #[test]
-fn local_candidates_reject_network_parent_and_outside_paths_after_decoding() {
+fn local_candidates_include_agent_output_but_reject_network_paths() {
     assert_eq!(
         local_path("C:/work", "./images/a%20b.PNG"),
         Some("images/a b.PNG".into())
     );
     assert_eq!(local_path("C:/work", "c:/WORK/a.gif"), Some("a.gif".into()));
+    assert_eq!(
+        local_path(
+            "C:/work",
+            "file:///C:/Users/demo/.gemini/antigravity-cli/brain/id/test%20file.jpg"
+        )
+        .as_deref(),
+        Some("C:/Users/demo/.gemini/antigravity-cli/brain/id/test file.jpg")
+    );
+    assert_eq!(
+        local_path("/work", "file:///Users/demo/out.jpg").as_deref(),
+        Some("/Users/demo/out.jpg")
+    );
+    assert_eq!(
+        local_path("C:/work", "../a.png").as_deref(),
+        Some("../a.png")
+    );
+    assert_eq!(
+        local_path("", "D:/other/a.png").as_deref(),
+        Some("D:/other/a.png")
+    );
+    assert_eq!(
+        local_path("C:/work", "C:/work2/a.png").as_deref(),
+        Some("C:/work2/a.png")
+    );
     for href in [
         "https://example.org/a.png",
         "//host/a.png",
         "file://host/a.png",
-        "../a.png",
-        "%2e%2e/a.png",
-        "/outside/a.png",
-        "C:/work2/a.png",
-        "C:/other/a.png",
+        "%2f%2fhost/share/a.png",
+        "C:/work/file:stream.png",
         "data:image/png;base64,x",
         "a.svg",
         "a%00.png",
@@ -341,6 +324,42 @@ fn local_candidates_reject_network_parent_and_outside_paths_after_decoding() {
         assert!(local_path("C:/work", href).is_none(), "{href}");
     }
 }
+#[test]
+fn expanded_thumbnail_viewport_stops_reading_when_full() {
+    let mut images = Images::default();
+    let mut loads = 0;
+    for _ in 0..85 {
+        images.begin(true);
+        for i in 0..66 {
+            images.get("C:/work", &format!("{i}.png"));
+        }
+        for key in images.requests() {
+            loads += 1;
+            images.finish(
+                key,
+                Some(FilePreviewContent::Image {
+                    mime_type: "image/png".into(),
+                    base64: "encoded".into(),
+                }),
+            );
+        }
+    }
+    assert_eq!(loads, ENTRY_LIMIT);
+    let extra = ("C:/work".to_owned(), "65.png".to_owned());
+    images.tool_paths.insert(extra.clone());
+    images.preferred = Some(extra.clone());
+    images.requests();
+    images.begin(true);
+    for i in 0..66 {
+        images.get("C:/work", &format!("{i}.png"));
+    }
+    assert_eq!(images.requests(), vec![extra.clone()]);
+    images.finish(extra, None);
+    images.begin(true);
+    images.get("C:/work", "64.png");
+    assert_eq!(images.requests().len(), 1);
+}
+
 #[test]
 fn only_visible_candidates_are_requested_with_two_active_reads_and_bounded_cache() {
     let mut images = Images::default();

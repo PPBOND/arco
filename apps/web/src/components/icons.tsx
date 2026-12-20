@@ -14,6 +14,8 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import archive from "@phosphor-icons/core/regular/archive.svg?raw";
+import play from "@phosphor-icons/core/regular/play.svg?raw";
+import treeStructure from "@phosphor-icons/core/regular/tree-structure.svg?raw";
 import arrowBendUpLeft from "@phosphor-icons/core/regular/arrow-bend-up-left.svg?raw";
 import arrowCircleUp from "@phosphor-icons/core/regular/arrow-circle-up.svg?raw";
 import arrowClockwise from "@phosphor-icons/core/regular/arrow-clockwise.svg?raw";
@@ -247,6 +249,7 @@ export const PanelRightOpenIcon = phosphor(sidebarSimple, "mirrored");
 export const PaperclipIcon = phosphor(paperclip);
 export const PencilIcon = phosphor(pencilSimple);
 export const PencilOffIcon = phosphor(pencilSimpleSlash);
+export const PlayIcon = phosphor(play);
 export const PinIcon = phosphor(pushPin);
 export const PinOffIcon = phosphor(pushPinSlash);
 export const PlugIcon = phosphor(plug);
@@ -271,6 +274,7 @@ export const SquareTerminalIcon = phosphor(terminalWindow);
 export const SunIcon = phosphor(sun);
 export const TerminalIcon = phosphor(terminal);
 export const Trash2Icon = phosphor(trash);
+export const TreeStructureIcon = phosphor(treeStructure);
 export const TriangleAlertIcon = phosphor(warning);
 export const Undo2Icon = phosphor(arrowUUpLeft);
 export const UnplugIcon = phosphor(plugs);
