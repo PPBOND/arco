@@ -31,6 +31,7 @@ pub mod workspace;
 pub use arco_agent_codex::supports_side_chat as codex_supports_side_chat;
 pub use service::{Core, WindowTheme};
 pub use sessions::ExitWork;
+pub use sessions::side_chat::SIDE_CHAT_LIMIT;
 
 /// Lowercase SHA-256 used by persisted file names and content fingerprints.
 pub fn sha256_hex(bytes: &[u8]) -> String {

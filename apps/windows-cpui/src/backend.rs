@@ -13,6 +13,8 @@ use arco_core::{
     Core,
     server::{DesktopFrame, DesktopReply},
 };
+#[cfg(windows)]
+use arco_mobile::packet;
 use arco_proto::{
     ThreadSummary,
     rpc::{ServerEvent, ThreadItemsResult, ThreadOpenResult, ThreadsListResult},
@@ -43,8 +45,7 @@ fn trace_lifecycle(enabled: bool, phase: &str, started: Option<Instant>) {
 enum Socket {
     #[cfg(windows)]
     Ssh(Box<crate::remote_project::link::Link>),
-    /// An authenticated relay circuit to a paired computer. It carries the same JSON text as the
-    /// web transport.
+    /// An authenticated binary RPC circuit to a paired computer.
     #[cfg(windows)]
     Relay(Box<arco_mobile::Connection>),
     Web(Box<WebSocket>),
@@ -57,6 +58,8 @@ enum Socket {
 }
 
 enum Incoming {
+    #[cfg(windows)]
+    Packet(packet::Kind, u64, Vec<u8>),
     Message(Message),
     Desktop(DesktopFrame),
 }
@@ -124,6 +127,10 @@ impl WireReply {
 }
 
 enum Reply {
+    #[cfg(windows)]
+    Binary(u64, Vec<u8>),
+    #[cfg(windows)]
+    Asset(u64, packet::Asset),
     Json(WireReply),
     /// The result is either the JSON text the core produced or, for history, the value itself.
     Desktop(DesktopReply),
@@ -132,6 +139,8 @@ enum Reply {
 impl Reply {
     fn id(&self) -> Option<u64> {
         match self {
+            #[cfg(windows)]
+            Self::Binary(id, _) | Self::Asset(id, _) => Some(*id),
             Self::Json(packet) => packet.id,
             Self::Desktop(reply) => Some(reply.id()),
         }
@@ -139,6 +148,8 @@ impl Reply {
 
     fn error(&self) -> Option<RpcError> {
         match self {
+            #[cfg(windows)]
+            Self::Binary(..) | Self::Asset(..) => None,
             Self::Json(packet) => packet.error.as_ref().map(|error| RpcError {
                 code: error["code"].as_str().unwrap_or("internal").into(),
                 message: error["message"].as_str().unwrap_or("Request failed").into(),
@@ -156,6 +167,10 @@ impl Reply {
 
     fn result<T: serde::de::DeserializeOwned>(self) -> Result<T> {
         Ok(match self {
+            #[cfg(windows)]
+            Self::Binary(_, body) => packet::decode(&body)?,
+            #[cfg(windows)]
+            Self::Asset(..) => bail!("Unexpected file reply"),
             Self::Json(packet) => serde_json::from_str(packet.raw())?,
             Self::Desktop(DesktopReply::Json(reply)) => {
                 serde_json::from_str(reply.result().unwrap_or("null"))?
@@ -186,6 +201,10 @@ impl Reply {
 
     /// The guard values a relay host adds to an open reply.
     fn relay_actions(&self) -> Option<arco_proto::rpc::RelayActions> {
+        #[cfg(windows)]
+        if let Self::Binary(_, body) = self {
+            return packet::decode(body).ok();
+        }
         let Self::Json(packet) = self else {
             return None;
         };
@@ -202,6 +221,10 @@ impl Reply {
             id: String,
         }
         match self {
+            #[cfg(windows)]
+            Self::Binary(_, body) => packet::decode::<Opened>(body).ok().map(|v| v.thread.id),
+            #[cfg(windows)]
+            Self::Asset(..) => None,
             Self::Json(packet) => serde_json::from_str::<Opened>(packet.raw())
                 .ok()
                 .map(|v| v.thread.id),
@@ -228,9 +251,9 @@ impl Socket {
             #[cfg(windows)]
             Self::Relay(connection) => Some(
                 connection
-                    .recv()
+                    .recv_packet()
                     .await
-                    .map(|text| Incoming::Message(Message::Text(text.into()))),
+                    .map(|(kind, id, body)| Incoming::Packet(kind, id, body)),
             ),
             Self::Web(socket) => socket
                 .next()
@@ -257,7 +280,7 @@ impl Socket {
             },
             #[cfg(windows)]
             Self::Relay(connection) => match message {
-                Message::Text(text) => connection.send(&text).await,
+                Message::Binary(bytes) => connection.send_bytes(&bytes).await,
                 _ => bail!("Unsupported relay frame"),
             },
             Self::Web(socket) => socket.send(message).await.map_err(Into::into),
@@ -342,6 +365,8 @@ pub enum Update {
     Failed(String),
     Stopped(String),
     Reply(u64, Value),
+    #[cfg(windows)]
+    Asset(u64, packet::Asset),
     Rejected(u64, String, String),
     SideChatRejected(u64, String, String),
     SideChatOpenDeferred(u64),

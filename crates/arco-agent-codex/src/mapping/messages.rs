@@ -128,12 +128,24 @@ pub(crate) fn record(thread: &Value) -> Option<SessionRecord> {
             .or_else(|| string(source, "custom"))
             .or_else(|| source.as_object().map(|_| source.to_string()))
     });
-    let preview = string(thread, "preview").filter(|value| !value.is_empty());
+    let preview = string(thread, "preview").filter(|value| !value.trim().is_empty());
+    let parent_native_id = string(thread, "parentThreadId")
+        .or_else(|| string(&source["subagent"]["thread_spawn"], "parent_thread_id"))
+        .or_else(|| string(&source["subAgent"]["threadSpawn"], "parentThreadId"));
     let record = SessionRecord {
         native_id: string(thread, "id")?,
         title: string(thread, "name")
-            .filter(|value| !value.is_empty())
+            .filter(|value| !value.trim().is_empty())
             .or_else(|| preview.clone())
+            .or_else(|| {
+                parent_native_id.as_ref()?;
+                arco_agent_api::codex_child_label(
+                    source,
+                    thread["agentPath"].as_str(),
+                    thread["agentRole"].as_str(),
+                    thread["agentNickname"].as_str(),
+                )
+            })
             .unwrap_or_else(|| "Codex thread".into()),
         preview,
         cwd: thread["cwd"].as_str().map(display_path).map(PathBuf::from),
@@ -143,8 +155,7 @@ pub(crate) fn record(thread: &Value) -> Option<SessionRecord> {
         origin,
         model: string(thread, "model"),
         resumable: thread["ephemeral"] != true,
-        parent_native_id: string(thread, "parentThreadId")
-            .or_else(|| string(&source["subagent"]["thread_spawn"], "parent_thread_id")),
+        parent_native_id,
         internal: codex_internal_source(source),
     };
     Some(record.classify("codex"))

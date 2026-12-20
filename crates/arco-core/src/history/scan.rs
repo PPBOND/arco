@@ -322,6 +322,20 @@ impl Scan<'_> {
                 record.internal && record.origin.as_deref() != Some("history projection")
             });
             entry.mark = combined_mark(&entry.mark, &file.mark);
+            #[cfg(feature = "codex")]
+            if is_codex(id) && entry.hint.is_some() && entry.thread.title == "Codex thread" {
+                if let Some(record) = file.record.filter(|r| r.title != "Codex thread") {
+                    entry.thread.title = record.title;
+                } else if let Some(path) = file.paths.into_iter().next()
+                    && let Some(task) =
+                        blocking(job("task-label", id, Some(&thread_id)), move || {
+                            Ok(native::rollout_task(&path, &native_id))
+                        })
+                        .await?
+                {
+                    entry.thread.title = task;
+                }
+            }
         } else if let Some(record) = file.record {
             insert(&mut self.entries, id, record, file.archived, file.mark);
         } else if self.known.get(&thread_id).is_some_and(|(mark, _)| {

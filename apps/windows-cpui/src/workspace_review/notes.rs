@@ -332,6 +332,9 @@ impl Conversation {
         buttons.spacing = 8.;
         ui.with_theme(buttons, |ui| {
             ui.row().w_fill().gap(6).justify_end().children(|ui| {
+                if pending {
+                    ui.spinner().size(14.).aria_label(assets::t("item.pending"));
+                }
                 if ui
                     .button(assets::t("common.cancel"))
                     .ghost()
@@ -342,7 +345,11 @@ impl Conversation {
                     action = Some(crate::review::Edit::Cancel);
                 }
                 if ui
-                    .button(format!("{}   ↵", assets::t(submit)))
+                    .button(if pending {
+                        format!("{}…", assets::t(submit))
+                    } else {
+                        format!("{}   ↵", assets::t(submit))
+                    })
                     .aria_label(assets::t(submit))
                     .primary()
                     .small()

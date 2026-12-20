@@ -6,6 +6,7 @@
 //! relay. Nothing typed into the address bar reaches these origins.
 use super::{Browser, Conversation, Tab, Ui, Url, assets};
 use crate::application::Pending;
+use arco_mobile::packet::Asset;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use std::{
@@ -297,6 +298,7 @@ fn file(status: StatusCode, mime: &str, body: Vec<u8>) -> Response<Body> {
 fn failure(code: &str, message: &str) -> Response<Body> {
     match code {
         "unauthorized" => text(StatusCode::FORBIDDEN, message),
+        "invalid_response" => text(StatusCode::SERVICE_UNAVAILABLE, message),
         "delivery_unknown" | "not_sent" | "busy" => text(StatusCode::SERVICE_UNAVAILABLE, ""),
         _ => text(StatusCode::NOT_FOUND, message),
     }
@@ -400,13 +402,10 @@ impl Job {
         json!({"root": self.folder, "path": self.path, "offset": self.offset})
     }
 
-    fn take(&mut self, value: Value) -> Step {
-        let Ok(chunk) = serde_json::from_value::<Chunk>(value) else {
-            return Step::Answer(text(StatusCode::SERVICE_UNAVAILABLE, "Invalid response"));
-        };
+    fn take(&mut self, chunk: Asset) -> Step {
         let size = chunk.size_bytes;
         if let Some((first, last)) = self.range {
-            return Step::Answer(partial(&chunk, first, last));
+            return Step::Answer(partial(chunk, first, last));
         }
         if self.head {
             let mut response = file(StatusCode::OK, &chunk.mime_type, Vec::new());
@@ -419,41 +418,34 @@ impl Job {
                 "File too large to preview",
             ));
         }
-        if self.body.is_empty() {
-            self.body.reserve_exact(size as usize);
-        }
-        let before = self.body.len();
-        if STANDARD
-            .decode_vec(chunk.base64.as_bytes(), &mut self.body)
-            .is_err()
-        {
-            return Step::Answer(text(StatusCode::SERVICE_UNAVAILABLE, "Invalid response"));
-        }
-        let read = (self.body.len() - before) as u64;
-        self.offset += read;
-        if read == 0 || self.offset >= size {
-            let body = std::mem::take(&mut self.body);
-            return Step::Answer(file(StatusCode::OK, &chunk.mime_type, body));
-        }
-        // The file grew while it was read.
-        if self.offset > MAX_FILE {
+        let read = chunk.data.len() as u64;
+        if self.offset.saturating_add(read) > MAX_FILE {
             return Step::Answer(text(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "File too large to preview",
             ));
+        }
+        if self.body.is_empty() {
+            self.body = chunk.data;
+            self.body
+                .reserve_exact((size as usize).saturating_sub(self.body.len()));
+        } else {
+            self.body.extend_from_slice(&chunk.data);
+        }
+        self.offset += read;
+        if read == 0 || self.offset >= size {
+            let body = std::mem::take(&mut self.body);
+            return Step::Answer(file(StatusCode::OK, &chunk.mime_type, body));
         }
         Step::More
     }
 }
 
 /// A range answer: what one read returned from `first`, up to `last`.
-fn partial(chunk: &Chunk, first: u64, last: Option<u64>) -> Response<Body> {
+fn partial(chunk: Asset, first: u64, last: Option<u64>) -> Response<Body> {
     let size = chunk.size_bytes;
-    let mut data = Vec::new();
-    let decoded = STANDARD
-        .decode_vec(chunk.base64.as_bytes(), &mut data)
-        .is_ok();
-    if !decoded || data.is_empty() || first >= size {
+    let mut data = chunk.data;
+    if data.is_empty() || first >= size {
         let mut response = text(StatusCode::RANGE_NOT_SATISFIABLE, "");
         if let Ok(value) = HeaderValue::from_str(&format!("bytes */{size}")) {
             response.headers_mut().insert(header::CONTENT_RANGE, value);
@@ -605,7 +597,7 @@ impl Previews {
 
     /// Takes the result of `id`'s read. The next read of the same request, or None once it is
     /// answered and its slot is free.
-    fn receive(&mut self, id: u64, result: Result<Value, (String, String)>) -> Option<Value> {
+    fn receive(&mut self, id: u64, result: Result<Asset, (String, String)>) -> Option<Value> {
         let mut job = self.reading.remove(&id)?;
         let step = match result {
             Ok(value) => job.take(value),
@@ -676,7 +668,7 @@ impl Conversation {
     /// the link to the files panel: another kind of file, one with no folder to resolve it, or a
     /// `~` path that only the host can expand.
     pub(crate) fn open_page(&mut self, cwd: &str, path: &str, fragment: Option<&str>) -> bool {
-        if !is_page(path) || path.starts_with('~') {
+        if !is_page(path) || path.starts_with('~') || !self.browser_available() {
             return false;
         }
         let Some(file) = HostFile::resolve(cwd, path) else {
@@ -690,7 +682,7 @@ impl Conversation {
 
     /// The files panel's button that shows the HTML file at `path` rendered. None for other files.
     pub(crate) fn page_button(&mut self, ui: &mut Ui<'_>, path: &str) {
-        if !is_page(path) {
+        if !is_page(path) || self.link_ui.available == Some(false) {
             return;
         }
         let label = if assets::language(&self.product.prefs).starts_with("zh") {
@@ -698,8 +690,12 @@ impl Conversation {
         } else {
             "Preview page"
         };
-        if assets::button(ui, "globe", label) && self.open_page("", path, None) {
-            ui.request_repaint();
+        if assets::button(ui, "globe", label) {
+            if self.open_page("", path, None) {
+                ui.request_repaint();
+            } else if self.link_ui.available == Some(false) {
+                self.show_browser(ui, None);
+            }
         }
     }
 
@@ -742,7 +738,36 @@ impl Conversation {
     }
 
     /// A read's reply or failure. A closed browser answered its requests when it went away.
-    pub(crate) fn asset_reply(&mut self, job: u64, result: Result<Value, (String, String)>) {
+    pub(crate) fn asset_json_reply(&mut self, job: u64, value: Value) {
+        let Some(read) = self
+            .browser
+            .as_deref()
+            .and_then(|browser| browser.previews.reading.get(&job))
+        else {
+            return;
+        };
+        let result = serde_json::from_value::<Chunk>(value)
+            .ok()
+            .and_then(|chunk| {
+                let data = if read.head {
+                    Vec::new()
+                } else if read.range.is_some() {
+                    // An undecodable range is unsatisfiable, like an empty range.
+                    STANDARD.decode(chunk.base64).unwrap_or_default()
+                } else {
+                    STANDARD.decode(chunk.base64).ok()?
+                };
+                Some(Asset {
+                    data,
+                    mime_type: chunk.mime_type,
+                    size_bytes: chunk.size_bytes,
+                })
+            })
+            .ok_or_else(|| ("invalid_response".into(), "Invalid response".into()));
+        self.asset_reply(job, result);
+    }
+
+    pub(crate) fn asset_reply(&mut self, job: u64, result: Result<Asset, (String, String)>) {
         let Some(browser) = self.browser.as_deref_mut() else {
             return;
         };

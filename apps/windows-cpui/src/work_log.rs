@@ -158,6 +158,7 @@ impl Tools<'_> {
             tool,
             running,
             children::Links {
+                projection,
                 catalog: self.catalog,
                 catalog_ids: self.catalog_ids,
                 agents: self.agents,

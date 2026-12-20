@@ -14,6 +14,11 @@ impl App for Fixture {
 }
 fn fixture() -> Fixture {
     let mut app = Conversation::default();
+    // Offscreen layout fixtures do not require a system browser runtime.
+    #[cfg(windows)]
+    {
+        app.link_ui.available = Some(true);
+    }
     app.product.prefs =
         json!({"language":"zh","theme":"light","themeId":"default","chatFontSize":14.0});
     app.product.settings = serde_json::to_value(Settings::default()).unwrap();

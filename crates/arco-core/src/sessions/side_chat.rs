@@ -20,6 +20,7 @@ use super::{SideQuestion, Thread, Timeline};
 use crate::{Core, bad_request, history::is_codex, registry::Registry};
 
 const DEADLINE: Duration = Duration::from_secs(180);
+pub const SIDE_CHAT_LIMIT: usize = 12;
 const QUESTION_BYTES: usize = 8 * 1024;
 const ANSWER_BYTES: usize = 32 * 1024;
 const REFERENCE_BYTES: usize = 12 * 1024;
@@ -32,7 +33,7 @@ const REFERENCE_HEADER: &str = concat!(
 
 #[derive(Default)]
 pub(crate) struct Slot {
-    active: Option<Box<Active>>,
+    active: Vec<Active>,
     latest: u64,
 }
 
@@ -199,25 +200,30 @@ impl Slot {
         if params.question.trim().is_empty() || params.question.len() > QUESTION_BYTES {
             return Err(bad_request("Enter a side question of at most 8 KiB"));
         }
-        if !self
-            .active
-            .as_ref()
-            .is_some_and(|active| same(&active.id, &params.id))
-        {
+        let active = if let Some(active) = self.active.iter().find(|a| same(&a.id, &params.id)) {
+            active
+        } else {
             if params.require_existing {
                 return Err(side_ended());
             }
             if params.id.chat_id <= self.latest || params.id.thread_id.is_empty() {
                 return Err(bad_request("The side chat has already closed"));
             }
+            self.close_thread(&params.id.thread_id);
+            if self.active.len() >= SIDE_CHAT_LIMIT {
+                return Err(AgentError::new(
+                    ErrorCode::Busy,
+                    "Close another side chat first",
+                ));
+            }
             self.latest = params.id.chat_id;
-            self.active = Some(Box::new(Active {
+            self.active.push(Active {
                 id: params.id.clone(),
                 close: watch::channel(()).0,
                 chat: Arc::default(),
-            }));
-        }
-        let active = self.active.as_ref().unwrap();
+            });
+            self.active.last().unwrap()
+        };
         let chat = active.chat.clone().try_lock_owned().map_err(|_| {
             AgentError::new(
                 ErrorCode::Busy,
@@ -232,23 +238,11 @@ impl Slot {
     }
 
     pub(crate) fn close(&mut self, id: &SideChatId) {
-        if self
-            .active
-            .as_ref()
-            .is_some_and(|active| same(&active.id, id))
-        {
-            self.active = None;
-        }
+        self.active.retain(|active| !same(&active.id, id));
     }
 
     pub(crate) fn close_thread(&mut self, id: &str) {
-        if self
-            .active
-            .as_ref()
-            .is_some_and(|active| active.id.thread_id == id)
-        {
-            self.active = None;
-        }
+        self.active.retain(|active| active.id.thread_id != id);
     }
 }
 

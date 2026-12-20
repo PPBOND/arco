@@ -5,7 +5,8 @@ import type { ReviewNote, ReviewSide } from "~/api/types";
 import { useT } from "~/i18n";
 import { cn, randomId } from "~/lib/utils";
 import { actions, useStore } from "~/state/store";
-import { errorMessage } from "~/state/toast";
+import { errorMessage, toast } from "~/state/toast";
+import { Spinner } from "../ui/primitives";
 import { Button } from "../ui/button";
 import { Popover, PopoverPopup } from "../ui/overlay";
 
@@ -33,10 +34,22 @@ export function useReview({ cwd, path, oldPath, snapshot, commit, notes, blocked
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const area = useRef<HTMLDivElement>(null);
+  const afterSave = useRef<Draft | null>(null);
+  useEffect(() => { afterSave.current = null; }, [snapshot, blocked, path, cwd, commit]);
+  const t = useT();
   const drag = useRef<{ from: Point; range: ReviewRange | null; anchor: HTMLElement } | null>(null);
 
   function edit(range: ReviewRange, anchor: HTMLElement, textRange?: Range) {
-    if (pending || blocked) return;
+    if (blocked) {
+      toast.info(blocked);
+      return;
+    }
+    if (pending) {
+      if (draft && range.side === draft.side && range.startLine === draft.startLine && range.endLine === draft.endLine) return;
+      afterSave.current = { ...range, anchor, textRange, id: randomId(), text: "" };
+      toast.info(t("common.save") + "…");
+      return;
+    }
     setError(null);
     setDraft((previous) => ({ ...range, anchor, textRange, id: randomId(), text: previous?.text ?? "" }));
   }
@@ -78,7 +91,8 @@ export function useReview({ cwd, path, oldPath, snapshot, commit, notes, blocked
       const { anchor: _anchor, textRange: _textRange, ...fields } = draft;
       const note = await client().request("workspace.saveReview", { cwd, path, oldPath, snapshot, commit, ...fields });
       setAdded((current) => current.some((entry) => entry.id === note.id) ? current : [...current, note]);
-      setDraft(null);
+      const next = afterSave.current;
+      setDraft(next?.anchor.isConnected ? next : null);
       setNotesOpen(false);
       if (route.view === "thread") {
         actions.stageReview(route.threadId, { ...note, agentPath: workspacePath(repoRoot ?? cwd, resolvedPath ?? note.path), commit });
@@ -86,6 +100,7 @@ export function useReview({ cwd, path, oldPath, snapshot, commit, notes, blocked
     } catch (err) {
       setError(errorMessage(err));
     } finally {
+      afterSave.current = null;
       setPending(false);
     }
   }
@@ -104,7 +119,7 @@ export function useReview({ cwd, path, oldPath, snapshot, commit, notes, blocked
     },
     gutter: {
       onPointerDown: (event: PointerEvent<HTMLButtonElement>, point: Point) => {
-        if (event.button !== 0 || pending || blocked) return;
+        if (event.button !== 0) return;
         event.preventDefault();
         event.currentTarget.setPointerCapture(event.pointerId);
         const range = { side: point.side, startLine: point.line, endLine: point.line, contextLine: point.contextLine };
@@ -215,7 +230,9 @@ export function ReviewControls({ review, onJump, visible = true }: { review: Rev
               {review.blocked || review.error ? <p role="alert" className="break-words text-xs text-destructive-foreground">{review.blocked ?? review.error}</p> : null}
               <div className="flex justify-end gap-2">
                 <Button type="button" variant="ghost" size="xs" disabled={review.pending} onClick={review.cancel}>{t("common.cancel")}</Button>
-                <Button type="submit" size="xs" disabled={review.pending || !!review.blocked || !draft.text.trim()}>{t("common.save")}</Button>
+                <Button type="submit" size="xs" aria-busy={review.pending} disabled={review.pending || !!review.blocked || !draft.text.trim()}>
+                  {review.pending && <Spinner className="size-3" />}{t("common.save")}
+                </Button>
               </div>
             </form>
           </PopoverPopup>

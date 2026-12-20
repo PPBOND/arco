@@ -22,7 +22,7 @@ impl Conversation {
             return;
         }
         self.panel_picker = false;
-        self.close_side_chat();
+        self.park_side_chat();
         self.close_child();
         self.recent
             .mark_dirty(&id, crate::hot_sessions::DirtyReason::Resync);
@@ -43,7 +43,7 @@ impl Conversation {
     pub(crate) fn reload_child(&mut self) {
         self.history.cancel(crate::history_load::Lane::Child);
         if let Some(parent) = self.child.list.clone() {
-            self.open_children(parent);
+            self.refresh_child_directory(parent);
             return;
         }
         if self.child.id.is_empty() {
@@ -77,10 +77,16 @@ impl Conversation {
 
     pub(crate) fn open_children(&mut self, parent: String) {
         self.panel_picker = false;
-        self.close_side_chat();
-        self.close_child();
+        self.park_side_chat();
         self.workspace.open = false;
-        self.child.list = Some(parent.clone());
+        self.refresh_child_directory(parent);
+    }
+
+    fn refresh_child_directory(&mut self, parent: String) {
+        let shown = self.child.sheet_opened;
+        self.close_child();
+        self.child.sheet_opened = shown;
+        self.child.list = Some(parent);
         self.child.directory_started = self.product.catalogue.clock;
         self.child_directory_page();
     }

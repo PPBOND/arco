@@ -115,7 +115,8 @@ impl Conversation {
 
     fn leave_thread(&mut self, id: String) -> Restore {
         let source = if id != self.selected {
-            self.close_side_chat();
+            self.park_side_chat();
+            self.resume_side_chat(&id);
             self.reset_child();
             self.workspace.open = false;
             let (cached, _) = self.recent.take(&id, Instant::now());
@@ -158,7 +159,11 @@ impl Conversation {
     pub(crate) fn sync_subscriptions(&self) {
         let mut ids = Vec::with_capacity(self.recent.ids().size_hint().0 + 2);
         ids.extend(self.recent.ids().map(str::to_owned));
-        for id in [&self.selected, &self.child.id] {
+        // Unsubscribing also closes the server-side chat for that thread.
+        for id in [&self.selected, &self.child.id]
+            .into_iter()
+            .chain(self.product.side_questions.background_threads())
+        {
             if !id.is_empty() && !ids.contains(id) {
                 ids.push(id.clone());
             }

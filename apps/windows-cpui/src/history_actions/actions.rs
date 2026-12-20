@@ -55,7 +55,7 @@ impl Conversation {
         }
     }
 
-    fn incomplete_reason(&self) -> Option<Incomplete> {
+    pub(super) fn incomplete_reason(&self) -> Option<Incomplete> {
         let thread = self.product.thread.as_ref()?;
         if self.opening
             || !self.snapshot_ready
@@ -68,7 +68,15 @@ impl Conversation {
         }
         let timeline = &self.timeline;
         let work = timeline.projection.last_work();
-        timeline.actions.incomplete(work, thread.live)
+        // Native children can keep working in the parent's runtime without a local attachment.
+        let native_child = thread.parent.as_ref().is_some_and(|parent| {
+            !parent.delegated
+                && parent.confidence == arco_proto::LinkConfidence::Exact
+                && !parent.thread_id.starts_with("workflow:")
+        });
+        timeline
+            .actions
+            .incomplete(work, thread.live || native_child)
     }
 
     fn resume_banner(

@@ -162,7 +162,9 @@ use preview::*;
 pub(crate) use preview::{Private, inside, names_location, read_shared};
 #[path = "workspace/asset.rs"]
 mod asset;
-pub(crate) use asset::read_asset;
+pub(crate) use asset::{read_asset, read_asset_bytes};
+mod download;
+pub(crate) use download::download_file;
 #[path = "workspace/diff.rs"]
 mod diff;
 pub(crate) use diff::text_snapshot;

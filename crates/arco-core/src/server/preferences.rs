@@ -21,10 +21,11 @@ impl Lane {
         client: &auth::Client,
         request: RpcRequest,
         size: usize,
+        trace: Option<relay_trace::Trace>,
     ) -> bool {
         let worker = self
             .0
-            .get_or_insert_with(|| Worker::start(state.clone(), client.clone()));
+            .get_or_insert_with(|| Worker::start(state.clone(), client.clone(), trace));
         let Ok(permit) = worker.bytes.clone().try_acquire_many_owned(size as u32) else {
             return false;
         };
@@ -40,7 +41,11 @@ impl Lane {
 }
 
 impl Worker {
-    fn start(state: Arc<HttpState>, client: auth::Client) -> Self {
+    fn start(
+        state: Arc<HttpState>,
+        client: auth::Client,
+        trace: Option<relay_trace::Trace>,
+    ) -> Self {
         let (jobs, mut incoming) = mpsc::channel::<(RpcRequest, OwnedSemaphorePermit)>(PENDING);
         let (outgoing, replies) = mpsc::channel(1);
         tokio::spawn(async move {
@@ -51,6 +56,9 @@ impl Worker {
             while let Some((request, _budget)) = incoming.recv().await {
                 if !client.valid(&state) {
                     break;
+                }
+                if let Some(trace) = trace {
+                    trace.request("dispatch", &request);
                 }
                 let reply = rpc::dispatch(&state, &client, &mut connection, request).await;
                 let _ = outgoing.send(DesktopFrame::reply(reply)).await;

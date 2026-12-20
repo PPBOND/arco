@@ -380,7 +380,6 @@ impl Conversation {
         // sidebar's width, collapsed state and active conversation intact.
         if self.product.settings_page.is_some() {
             self.panel_picker = false;
-            self.close_side_chat();
             self.desktop_panels(ui, ui.window_size().0);
         } else {
             let before = if collapsed {
@@ -400,7 +399,7 @@ impl Conversation {
                 .min_rest(480.)
                 .first_with_size(|ui, shown| {
                     content_width -= shown + 1.;
-                    self.sidebar(ui);
+                    self.sidebar(ui, collapsed);
                 })
                 .second_with_response(|ui| self.desktop_panels(ui, content_width.max(0.)));
             if divider.double_clicked() {
@@ -424,6 +423,9 @@ impl Conversation {
         self.workspace_sheet(ui);
         self.raw_dialog(ui);
         self.image_dialog(ui);
+        // File actions can originate inside either inspector sheet.
+        self.file_link_menu(ui);
+        self.download_ui(ui);
         let requests = self.inline_images.requests();
         if self.product.connected {
             for key in requests {

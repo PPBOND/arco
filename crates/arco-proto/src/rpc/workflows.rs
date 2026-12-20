@@ -1,5 +1,7 @@
 use super::*;
 
+pub const MAX_SEND_BACK_LIMIT: u32 = 100;
+
 // --- workflows ---------------------------------------------------------------------------------
 
 /// A step either runs an agent session or waits for the user's decision.

@@ -228,12 +228,9 @@ export function GitReview({ cwd, repoRoot, file, revision, visible }: {
   const key = JSON.stringify([cwd, file.path, file.oldPath]);
   const [result, setResult] = useState(() => recentReviews.get(key));
   const [error, setError] = useState<string>();
-  const t = useT();
-  const [loading, setLoading] = useState(false);
   useEffect(() => {
     if (!visible) return;
     let active = true;
-    setLoading(true);
     const cached = recentReviews.get(key);
     client().request("workspace.gitReview", {
       cwd, path: file.path, oldPath: file.oldPath ?? undefined, knownSnapshot: cached?.snapshot,
@@ -247,11 +244,11 @@ export function GitReview({ cwd, repoRoot, file, revision, visible }: {
         setResult(next);
         setError(undefined);
       })
-      .catch((err: unknown) => { if (active) setError(errorMessage(err)); })
-      .finally(() => { if (active) setLoading(false); });
+      .catch((err: unknown) => { if (active) setError(errorMessage(err)); });
     return () => { active = false; };
   }, [cwd, key, file.path, file.oldPath, revision, visible]);
-  if (result) return <GitReviewContent cwd={cwd} repoRoot={repoRoot} latest={result} failure={loading ? t("common.loading") : error} visible={visible} />;
+  // The displayed snapshot remains editable during revalidation. Saving verifies it on the host.
+  if (result) return <GitReviewContent cwd={cwd} repoRoot={repoRoot} latest={result} failure={error} visible={visible} />;
   if (error) return <p className="break-words px-3 py-2 text-xs text-destructive-foreground">{error}</p>;
   return <Spinner className="mx-auto my-3 size-3.5 text-muted-foreground" />;
 }

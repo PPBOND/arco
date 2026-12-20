@@ -5,6 +5,7 @@ const MAX_REQUESTS: usize = 32;
 
 #[path = "preferences.rs"]
 mod preferences;
+mod relay_trace;
 
 pub(super) fn supersede_open(
     pending: &mut HashMap<String, PendingOpen>,
@@ -48,7 +49,7 @@ pub(super) async fn dispatch_reply(
     }
     if request.method == "threads.open" && matches!(client, auth::Client::Relay(_)) {
         let budget = state.auth.relay.memory.device(client.device_key());
-        return relay::encoding::scoped(budget, async {
+        return relay::encoding::scoped(budget, id, false, async {
             let result = rpc::relay_open(&state.core, connection, request.params).await;
             DesktopReply::Json(JsonReply(rpc::Response::new(id, result)))
         })
@@ -112,6 +113,9 @@ pub(super) async fn authenticated(
             Some(result) = session.requests.join_next_with_id(), if !session.requests.is_empty() => {
                 session.complete(result);
             },
+            Some(result) = session.controls.join_next_with_id(), if !session.controls.is_empty() => {
+                session.complete(result);
+            },
             reply = session.preferences.next() => {
                 let Some(frame) = reply else { break };
                 session.outgoing.push_back(frame);
@@ -142,11 +146,13 @@ struct SocketSession<'a> {
     client: &'a auth::Client,
     connection: rpc::Connection,
     requests: tokio::task::JoinSet<CompletedRequest>,
+    controls: tokio::task::JoinSet<CompletedRequest>,
     active_requests: HashSet<tokio::task::Id>,
     cancelled_reads: HashSet<tokio::task::Id>,
     pending_opens: HashMap<String, PendingOpen>,
     interactive_search: InteractiveSearch,
     preferences: preferences::Lane,
+    trace: Option<relay_trace::Trace>,
     outgoing: VecDeque<DesktopFrame>,
     revoked: bool,
 }
@@ -165,12 +171,19 @@ async fn send_frame(
     };
     let send = async {
         if let Socket::Relay(relay) = socket {
-            let (text, _lease) = relay::encoding::frame(&frame, relay.budget.as_ref())?;
-            drop(frame);
-            relay
-                .send_servicing(&text, |message| session.serve_control(message))
+            let label = session.trace.map(|_| relay_trace::label(&frame));
+            let packet = relay::encoding::frame(frame, relay.budget.as_ref())?;
+            if let (Some(trace), Some(label)) = (session.trace, label) {
+                trace.writing(label, packet.data.len());
+            }
+            let result = relay
+                .send_servicing(&packet.data, session)
                 .await
-                .map_err(|_| "Relay closed".to_string())
+                .map_err(|_| "Relay closed".to_string());
+            if let Some(trace) = session.trace {
+                trace.wrote(result.is_ok());
+            }
+            result
         } else {
             socket.send(frame).await
         }
@@ -200,13 +213,20 @@ impl<'a> SocketSession<'a> {
         client: &'a auth::Client,
         connection: rpc::Connection,
     ) -> Self {
+        let trace = if matches!(client, auth::Client::Relay(_)) {
+            connection.presence.and_then(relay_trace::Trace::new)
+        } else {
+            None
+        };
         Self {
             state,
             client,
             connection,
+            trace,
             active_requests: HashSet::new(),
             cancelled_reads: HashSet::new(),
             requests: tokio::task::JoinSet::new(),
+            controls: tokio::task::JoinSet::new(),
             pending_opens: HashMap::new(),
             interactive_search: InteractiveSearch::default(),
             preferences: preferences::Lane::default(),
@@ -231,18 +251,32 @@ impl<'a> SocketSession<'a> {
             None => return false,
         };
         match message {
-            Message::Text(text) => {
-                let Ok(request) = serde_json::from_str::<RpcRequest>(&text) else {
+            Message::Text(_) | Message::Binary(_) => {
+                let (request, size) = match (&self.client, &message) {
+                    (auth::Client::Relay(_), Message::Binary(data)) => (
+                        arco_relay_client::packet::parse_request(data).ok(),
+                        data.len(),
+                    ),
+                    (auth::Client::Relay(_), _) => return false,
+                    (_, Message::Text(text)) => {
+                        (serde_json::from_str::<RpcRequest>(text).ok(), text.len())
+                    }
+                    _ => return true,
+                };
+                let Some(request) = request else {
                     return false;
                 };
                 if !self.client.valid(self.state) {
                     return false;
                 }
+                if let Some(trace) = self.trace {
+                    trace.request("receive", &request);
+                }
                 if matches!(request.method.as_str(), "prefs.get" | "prefs.set") {
                     let id = request.id;
                     if !self
                         .preferences
-                        .submit(self.state, self.client, request, text.len())
+                        .submit(self.state, self.client, request, size, self.trace)
                     {
                         self.outgoing
                             .push_back(DesktopFrame::busy(id, "Preference queue is full"));
@@ -273,27 +307,68 @@ impl<'a> SocketSession<'a> {
             id,
         ));
     }
-
+}
+impl arco_relay_client::ControlHandler for SocketSession<'_> {
+    fn ready_reply(&mut self) -> Option<(Vec<u8>, Option<arco_relay_client::memory::Lease>)> {
+        // Only these independent tasks can pass an active transfer. A large
+        // approval list keeps its original lease until the ordinary write.
+        let mut result = self.controls.try_join_next_with_id()?;
+        if let Ok((task, (_, DesktopFrame::Reply(DesktopReply::Json(reply)), _, _))) = &mut result
+            && self.client.valid(self.state)
+            && let Some(packet) = relay::encoding::take_priority(&mut reply.0)
+        {
+            self.active_requests.remove(task);
+            return Some((packet.data, packet.lease));
+        }
+        self.complete(result);
+        None
+    }
     // During a large send, admit only small independent controls. A rejected
     // peek is retained by the transport for normal ordered dispatch.
-    fn serve_control(&mut self, message: &str) -> bool {
+    async fn handle(
+        &mut self,
+        message: &[u8],
+        can_reply: bool,
+    ) -> anyhow::Result<arco_relay_client::Service> {
+        use arco_relay_client::Service;
         if message.len() > 64 * 1024 || self.active_requests.len() > MAX_REQUESTS {
-            return false;
+            return Ok(Service::Defer);
         }
-        let Ok(request) = serde_json::from_str::<RpcRequest>(message) else {
-            return false;
-        };
-        if !matches!(
-            request.method.as_str(),
-            "threads.respond" | "threads.interrupt"
-        ) || !self.client.valid(self.state)
-        {
-            return false;
+        let request = arco_relay_client::packet::parse_request(message)?;
+        if let Some(trace) = self.trace {
+            trace.request("during_write", &request);
         }
-        self.spawn(request, None);
-        true
+        if !self.client.valid(self.state) {
+            anyhow::bail!("revoked");
+        }
+        match request.method.as_str() {
+            "threads.respond" | "threads.interrupt" => {
+                self.spawn(request, None);
+                Ok(Service::Consumed)
+            }
+            "threads.relayActions" if self.active_requests.len() < MAX_REQUESTS => {
+                self.spawn(request, None);
+                Ok(Service::Consumed)
+            }
+            "app.presence" | "app.ping" if can_reply && message.len() <= 10 => {
+                if let Some(trace) = self.trace {
+                    trace.request("dispatch", &request);
+                }
+                let response =
+                    rpc::dispatch(self.state, self.client, &mut self.connection, request).await;
+                let frame = DesktopFrame::reply(response);
+                let label = self.trace.map(|_| relay_trace::label(&frame));
+                let packet = relay::encoding::frame(frame, None).map_err(anyhow::Error::msg)?;
+                if let (Some(trace), Some(label)) = (self.trace, label) {
+                    trace.writing(label, packet.data.len());
+                }
+                Ok(Service::Reply(packet.data, packet.lease))
+            }
+            _ => Ok(Service::Defer),
+        }
     }
-
+}
+impl SocketSession<'_> {
     async fn request(&mut self, request: RpcRequest) {
         let method = request.method.as_str();
         let self_revoke = method == "remote.revokeDevice"
@@ -310,6 +385,9 @@ impl<'a> SocketSession<'a> {
                 "threads.close" | "threads.closeSideChat" | "app.presence"
             )
         {
+            if let Some(trace) = self.trace {
+                trace.request("dispatch", &request);
+            }
             let response =
                 rpc::dispatch(self.state, self.client, &mut self.connection, request).await;
             self.revoked = self_revoke && response.error.is_none();
@@ -362,7 +440,17 @@ impl<'a> SocketSession<'a> {
                 std::mem::take(&mut request.params),
             )
         });
-        let task = self.requests.spawn(async move {
+        let trace = self.trace;
+        let tasks = if matches!(client, auth::Client::Relay(_))
+            && matches!(
+                request.method.as_str(),
+                "threads.respond" | "threads.interrupt" | "threads.relayActions"
+            ) {
+            &mut self.controls
+        } else {
+            &mut self.requests
+        };
+        let task = tasks.spawn(async move {
             let _permit = permit;
             if !client.valid(&state) {
                 return (
@@ -375,10 +463,23 @@ impl<'a> SocketSession<'a> {
             let mut request_connection = rpc::Connection::default();
             request_connection.hello = true;
             request_connection.search_cancel = search_cancel;
+            if let Some(trace) = trace {
+                trace.request("dispatch", &request);
+            }
             let reply = if let Some(question) = side_chat {
-                DesktopReply::Json(JsonReply(
-                    rpc::answer_side_chat(&state.core, request.id, question).await,
-                ))
+                let answer = rpc::answer_side_chat(&state.core, request.id, question);
+                let response = if let auth::Client::Relay(principal) = &client {
+                    relay::encoding::scoped(
+                        state.auth.relay.memory.device(&principal.id),
+                        request.id,
+                        false,
+                        answer,
+                    )
+                    .await
+                } else {
+                    answer.await
+                };
+                DesktopReply::Json(JsonReply(response))
             } else {
                 dispatch_reply(&state, &client, &mut request_connection, request).await
             };

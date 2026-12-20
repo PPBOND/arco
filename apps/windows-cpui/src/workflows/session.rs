@@ -268,7 +268,11 @@ impl Conversation {
                             .truncate();
                         use arco_proto::rpc::WorkflowRemedy as R;
                         if let Some(label) = match a.remedy {
-                            R::RaiseLimit if step.send_back_used < 20 => Some("workflow.oneMore"),
+                            R::RaiseLimit
+                                if step.send_back_used < arco_proto::rpc::MAX_SEND_BACK_LIMIT =>
+                            {
+                                Some("workflow.oneMore")
+                            }
                             R::Continue => Some("workflow.continue"),
                             _ => None,
                         } {

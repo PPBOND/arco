@@ -457,13 +457,13 @@ export const ToolCallRow = memo(function ToolCallRow({ item, threadId }: { item:
         ) : null}
       </WorkLogRow>
       {item.childThreadIds.map((childId) => (
-        <ChildSessionCapsule key={childId} threadId={childId} call={item} callRunning={running} />
+        <ChildSessionCapsule key={childId} parentId={threadId} threadId={childId} call={item} callRunning={running} />
       ))}
     </div>
   );
 });
 
-function ChildSessionCapsule({ threadId, call, callRunning }: { threadId: string; call: ItemOf<"tool_call">; callRunning: boolean }) {
+function ChildSessionCapsule({ parentId, threadId, call, callRunning }: { parentId: string; threadId: string; call: ItemOf<"tool_call">; callRunning: boolean }) {
   const t = useT();
   const summary = useStore((s) => s.threads[threadId] ?? s.open[threadId]?.summary);
   const agentId = summary?.agentId ?? threadId.split(":")[0]!;
@@ -483,7 +483,7 @@ function ChildSessionCapsule({ threadId, call, callRunning }: { threadId: string
       <AgentIcon agentId={agentId} className="size-4 shrink-0" />
       <span className="shrink-0 font-medium">{t("item.delegatedTo", { agent: agent?.name ?? agentId })}</span>
       <span className="min-w-0 flex-1 truncate text-muted-foreground">{summary?.title}</span>
-      <ChildOutcome child={summary} call={call} callRunning={callRunning} />
+      <ChildOutcome parentId={parentId} childId={threadId} child={summary} call={call} callRunning={callRunning} />
       <span className="shrink-0 text-xs text-muted-foreground group-hover/capsule:text-foreground">{t("item.inspect")}</span>
     </button>
   );

@@ -1,6 +1,6 @@
 use super::*;
 impl RpcCall<'_> {
-    pub(super) async fn application(self) -> Result<Box<RawValue>> {
+    pub(super) async fn application(self) -> Result<Output> {
         let Self { state, client, .. } = self;
         let core = &state.core;
         match self.method {
@@ -18,7 +18,7 @@ impl RpcCall<'_> {
             _ => unknown(self.method),
         }
     }
-    fn application_hello(self) -> Result<Box<RawValue>> {
+    fn application_hello(self) -> Result<Output> {
         let Self {
             state,
             client,
@@ -46,7 +46,7 @@ impl RpcCall<'_> {
         output(info)
     }
 
-    fn application_notify(self) -> Result<Box<RawValue>> {
+    fn application_notify(self) -> Result<Output> {
         let Self {
             state,
             client,
@@ -60,7 +60,7 @@ impl RpcCall<'_> {
         empty()
     }
 
-    fn application_set_badge(self) -> Result<Box<RawValue>> {
+    fn application_set_badge(self) -> Result<Output> {
         let Self {
             state,
             client,
@@ -75,7 +75,7 @@ impl RpcCall<'_> {
         empty()
     }
 
-    async fn application_install_update(self) -> Result<Box<RawValue>> {
+    async fn application_install_update(self) -> Result<Output> {
         let Self {
             state,
             client,
@@ -88,7 +88,7 @@ impl RpcCall<'_> {
         output(core.install_update(parse(params)?).await?)
     }
 
-    fn settings_get(self) -> Result<Box<RawValue>> {
+    fn settings_get(self) -> Result<Output> {
         let Self { state, client, .. } = self;
         let core = &state.core;
 
@@ -111,7 +111,7 @@ impl RpcCall<'_> {
         output(settings)
     }
 
-    fn preferences_get(self) -> Result<Box<RawValue>> {
+    fn preferences_get(self) -> Result<Output> {
         let Self { state, client, .. } = self;
         let core = &state.core;
         output(Prefs {
@@ -119,7 +119,7 @@ impl RpcCall<'_> {
         })
     }
 
-    async fn preferences_set(self) -> Result<Box<RawValue>> {
+    async fn preferences_set(self) -> Result<Output> {
         let Self {
             state,
             client,
@@ -134,7 +134,7 @@ impl RpcCall<'_> {
         empty()
     }
 
-    fn application_presence(self) -> Result<Box<RawValue>> {
+    fn application_presence(self) -> Result<Output> {
         let Self {
             state,
             connection,
@@ -150,7 +150,7 @@ impl RpcCall<'_> {
         empty()
     }
 
-    async fn settings_update(self) -> Result<Box<RawValue>> {
+    async fn settings_update(self) -> Result<Output> {
         let Self {
             state,
             client,

@@ -215,7 +215,9 @@ impl Conversation {
         if last == Some((side, line)) {
             self.workspace.note_anchor = Some(response);
         }
-        if self.workspace.note_blocked || self.note_pending() {
+        if (response.clicked() || response.pressed() && ui.input().pressed)
+            && self.defer_review_click(ui, side, line, line)
+        {
             return response;
         }
         if response.pressed() && ui.input().pressed {
@@ -231,6 +233,38 @@ impl Conversation {
             self.select_review(ui, side, line);
         }
         response
+    }
+
+    pub(super) fn defer_review_click(
+        &mut self,
+        ui: &mut Ui<'_>,
+        side: &str,
+        start: u32,
+        end: u32,
+    ) -> bool {
+        if self.workspace.note_blocked {
+            ui.toast(assets::t("review.staleDraft")).warning();
+            return true;
+        }
+        if !self.note_pending() {
+            return false;
+        }
+        if self
+            .workspace
+            .selection
+            .as_ref()
+            .is_some_and(|(s, a, b)| s == side && *a == start && *b == end)
+        {
+            return true;
+        }
+        self.workspace.after_save = Some((side.to_owned(), start, end));
+        let label = if assets::language(&self.product.prefs) == "zh" {
+            "正在保存上一条批注，保存成功后将打开新批注。"
+        } else {
+            assets::t("item.pending")
+        };
+        ui.toast(label).key("review-wait");
+        true
     }
 
     fn gutter_cell(

@@ -102,16 +102,19 @@ pub async fn run(
                 _=tokio::time::sleep(Duration::from_millis(50)),if s.socket.is_some()&&(s.dirty||s.resync)=>{
                     break s.sync().await
                 }
-                result=async{s.socket.as_mut().unwrap().recv().await},if s.socket.is_some()=>result,
+                result=async{s.socket.as_mut().unwrap().recv_packet().await},if s.socket.is_some()=>result,
                 _=async{tokio::time::sleep_until(retry.unwrap()).await},if retry.is_some()=>{
                     retry=None;
                     break s.resume().await
                 }
             };
-            let Ok(raw) = event else {
+            let Ok((kind, seq, body)) = event else {
                 break Err(Failure::TransportClosed);
             };
-            if let Err(e) = s.event(&raw).await {
+            if let Err(e) = s
+                .event(packet::event(kind, seq, &body).map_err(|_| Failure::TransportClosed))
+                .await
+            {
                 break Err(e);
             }
             if s.dirty || s.resync {
@@ -357,42 +360,39 @@ impl Session {
     async fn rpc<T: DeserializeOwned>(&mut self, method: &str, params: Value) -> Result<T> {
         self.next_id += 1;
         let id = self.next_id;
-        let wire = serde_json::to_string(&RpcRequest {
-            id,
-            method: method.into(),
-            params,
-        })
-        .map_err(|_| Failure::TooLarge)?;
+        let wire = packet::request(id, method, &params).map_err(|_| Failure::TooLarge)?;
         let connection = self.socket.as_mut().ok_or(Failure::TransportClosed)?;
         connection
-            .send(&wire)
+            .send_bytes(&wire)
             .await
             .map_err(|_| Failure::TransportClosed)?;
         timeout(Duration::from_secs(125), async {
             loop {
-                let raw = connection
-                    .recv()
+                let (kind, number, body) = connection
+                    .recv_packet()
                     .await
                     .map_err(|_| Failure::TransportClosed)?;
-                let mut value: Value =
-                    serde_json::from_str(&raw).map_err(|_| Failure::TransportClosed)?;
-                if value.get("event").is_some() {
-                    if value["event"] == "app.resync" {
-                        self.resync = true;
-                    } else if value["event"] == "thread.event"
-                        && value["data"]["threadId"] == self.view.thread
+                if matches!(kind, packet::Kind::Event | packet::Kind::Delta) {
+                    match packet::event(kind, number, &body)
+                        .map_err(|_| Failure::TransportClosed)?
                     {
-                        self.observed = self
-                            .observed
-                            .max(value["data"]["seq"].as_u64().unwrap_or_default());
-                        self.dirty = true;
+                        ServerEvent::AppResync {} => self.resync = true,
+                        ServerEvent::Thread { thread_id, seq, .. }
+                            if thread_id == self.view.thread =>
+                        {
+                            self.observed = self.observed.max(seq);
+                            self.dirty = true;
+                        }
+                        _ => {}
                     }
                     continue;
                 }
-                if value["id"] != id {
+                if number != id {
                     return Err(Failure::TransportClosed);
                 }
-                if let Some(error) = value.get("error") {
+                if kind == packet::Kind::Error {
+                    let error: Value =
+                        packet::decode(&body).map_err(|_| Failure::TransportClosed)?;
                     return Err(match error["code"].as_str() {
                         // Older hosts may report Busy or internal after accepting a send.
                         Some("bad_request" | "unauthorized") => Failure::PermissionDenied,
@@ -406,13 +406,12 @@ impl Session {
                         _ => Failure::PermissionDenied,
                     });
                 }
-                return serde_json::from_value(
-                    value
-                        .get_mut("result")
-                        .map(Value::take)
-                        .ok_or(Failure::TransportClosed)?,
-                )
-                .map_err(|_| Failure::UnsupportedVersion);
+                if kind != packet::Kind::Reply
+                    && !(kind == packet::Kind::Catalog && method == "threads.list")
+                {
+                    return Err(Failure::TransportClosed);
+                }
+                return packet::decode(&body).map_err(|_| Failure::UnsupportedVersion);
             }
         })
         .await

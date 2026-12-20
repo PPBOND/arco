@@ -47,13 +47,29 @@ async fn fixture() -> (Session, Connection, mpsc::Receiver<Batch>) {
 }
 
 async fn read(peer: &mut Connection) -> RpcRequest {
-    serde_json::from_str(
-        &timeout(Duration::from_secs(2), peer.recv())
+    packet::parse_request(
+        &timeout(Duration::from_secs(2), peer.recv_bytes())
             .await
             .unwrap()
             .unwrap(),
     )
     .unwrap()
+}
+
+async fn send(peer: &mut Connection, value: Value) {
+    let mut data = Vec::new();
+    if let Some(id) = value["id"].as_u64() {
+        let (kind, body) = if let Some(error) = value.get("error") {
+            (packet::Kind::Error, error)
+        } else {
+            (packet::Kind::Reply, &value["result"])
+        };
+        packet::write(&mut data, body).unwrap();
+        packet::finish(&mut data, kind, id).unwrap();
+    } else {
+        packet::write_event(&mut data, &serde_json::from_value(value).unwrap()).unwrap();
+    }
+    peer.send_bytes(&data).await.unwrap();
 }
 
 #[tokio::test]
@@ -66,13 +82,13 @@ async fn app_resync_during_read_invalidates_preview_and_refreshes_membership() {
             let r = read(&mut peer).await;
             assert_eq!(r.method, method);
             if method == "app.ping" {
-                peer.send(r#"{"event":"app.resync","data":{}}"#)
-                    .await
-                    .unwrap();
+                send(&mut peer, json!({"event":"app.resync","data":{}})).await;
             }
-            peer.send(&json!({"id":r.id,"result":{"projects":[],"agents":[]}}).to_string())
-                .await
-                .unwrap();
+            send(
+                &mut peer,
+                json!({"id":r.id,"result":{"projects":[],"agents":[]}}),
+            )
+            .await;
         }
     };
     let controller = async {
@@ -108,9 +124,11 @@ async fn ack_loss_preserves_receipt_and_recovery_never_replays_mutation() {
             original.params["clientMessageId"]
         );
         assert_eq!(r.params["recoverOnly"], true);
-        peer.send(&json!({"id":r.id,"error":{"code":"delivery_unknown"}}).to_string())
-            .await
-            .unwrap();
+        send(
+            &mut peer,
+            json!({"id":r.id,"error":{"code":"delivery_unknown"}}),
+        )
+        .await;
     };
     let (result, _) = tokio::join!(second.execute(Operation::Recover { id }), host);
     assert_eq!(result, Err(Failure::DeliveryUnknown));
@@ -128,7 +146,16 @@ async fn deltas_require_same_thread_and_contiguous_sequence() {
         ("thread", 2),
         ("thread", 4),
     ] {
-        s.event(&json!({"event":"thread.event","data":{"threadId":id,"seq":seq,"event":{"type":"text_delta","itemId":"item","delta":"x"}}}).to_string()).await.unwrap();
+        s.event(Ok(ServerEvent::Thread {
+            thread_id: id.into(),
+            seq,
+            event: ThreadEvent::TextDelta {
+                item_id: "item".into(),
+                delta: "x".into(),
+            },
+        }))
+        .await
+        .unwrap();
     }
     s.flush().await.unwrap();
     let batch = rx.recv().await.unwrap();
@@ -147,18 +174,14 @@ async fn uncertain_errors_keep_the_original_id_and_recovery_only_confirms() {
         s.view.project = "repo".into();
         let host = async {
             let first = read(&mut peer).await;
-            peer.send(&json!({"id":first.id,"error":{"code":code}}).to_string())
-                .await
-                .unwrap();
+            send(&mut peer, json!({"id":first.id,"error":{"code":code}})).await;
             let retry = read(&mut peer).await;
             assert_eq!(
                 first.params["clientMessageId"],
                 retry.params["clientMessageId"]
             );
             assert_eq!(retry.params["recoverOnly"], true);
-            peer.send(&json!({"id":retry.id,"result":{}}).to_string())
-                .await
-                .unwrap();
+            send(&mut peer, json!({"id":retry.id,"result":{}})).await;
         };
         let client = async {
             assert_eq!(
@@ -189,7 +212,16 @@ async fn tool_deltas_advance_without_reopening_and_resume_discards_old_watermark
     let (mut s, _peer, mut rx) = fixture().await;
     s.view.items.push(Entry::new("tool", "Tool", "summary"));
     for seq in 1..=1000 {
-        s.event(&json!({"event":"thread.event","data":{"threadId":"thread","seq":seq,"event":{"type":"text_delta","itemId":"tool","delta":"text"}}}).to_string()).await.unwrap();
+        s.event(Ok(ServerEvent::Thread {
+            thread_id: "thread".into(),
+            seq,
+            event: ThreadEvent::TextDelta {
+                item_id: "tool".into(),
+                delta: "text".into(),
+            },
+        }))
+        .await
+        .unwrap();
     }
     s.flush().await.unwrap();
     let batch = rx.recv().await.unwrap();

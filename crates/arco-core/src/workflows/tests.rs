@@ -470,7 +470,20 @@ async fn exhausted_limit_pauses_and_raising_it_resumes() {
         ("Proto", &[Some("p1")]),
         ("Review", &[Some(&fail), Some(&fail), Some(&pass)]),
     ]);
-    let run = f.start(parallel_review(1)).await;
+    let gate = Arc::new(tokio::sync::Notify::new());
+    f.script.lock().unwrap().start_gate = Some(gate.clone());
+    let run = f.start(parallel_review(3)).await;
+    let changed = f
+        .core
+        .set_workflow_limit(WorkflowSetLimitParams {
+            run_id: run.id.clone(),
+            step_id: "review".into(),
+            limit: 1,
+        })
+        .unwrap();
+    assert_eq!(changed.status, WorkflowRunStatus::Running);
+    assert_eq!(engine::step_of(&changed, "review").send_back_limit, 1);
+    gate.notify_one();
     let paused = f.wait(&run.id, is(WorkflowRunStatus::NeedsAttention)).await;
     assert_eq!(paused.attention[0].step_id, "review");
     assert_eq!(paused.attention[0].remedy, WorkflowRemedy::RaiseLimit);
@@ -493,6 +506,51 @@ async fn exhausted_limit_pauses_and_raising_it_resumes() {
     let done = f.wait(&run.id, is(WorkflowRunStatus::Done)).await;
     assert_eq!(state(&done, "review").send_back_used, 2);
     assert_eq!(engine::step_of(&done, "review").send_back_limit, 2);
+    let templates = f.core.workflow_templates().unwrap();
+    assert_eq!(templates.templates[0].steps[3].send_back_limit, 3);
+    assert!(
+        f.core
+            .set_workflow_limit(WorkflowSetLimitParams {
+                run_id: run.id,
+                step_id: "review".into(),
+                limit: 4,
+            })
+            .is_err()
+    );
+}
+
+#[test]
+fn running_review_uses_the_limit_at_verdict_time() {
+    let mut run = new_run(parallel_review(3), "/repo".into(), None).unwrap();
+    let mut m = Machine::new(&mut run, Lang::En);
+    m.begin();
+    for id in ["design", "code", "proto"] {
+        m.started(id, format!("script:{id}"));
+        m.completed(id, "ok");
+    }
+    m.started("review", "script:review".into());
+    m.effects.clear();
+    m.set_limit("review", 0).unwrap();
+    assert_eq!(state(m.run, "review").status, WorkflowStepStatus::Running);
+    m.completed("review", &verdict(false, &[("code", "A"), ("proto", "B")]));
+    assert!(m.effects.is_empty());
+    assert_eq!(state(m.run, "review").send_back_used, 0);
+    assert_eq!(m.run.attention[0].remedy, WorkflowRemedy::RaiseLimit);
+    m.set_limit("review", 100).unwrap();
+    assert_eq!(engine::step_of(m.run, "review").send_back_limit, 100);
+    assert!(m.run.attention.is_empty());
+    assert_eq!(m.effects.len(), 2);
+    assert_eq!(state(m.run, "review").send_back_used, 1);
+    assert_eq!(m.run.send_backs["review>code"], 1);
+    assert_eq!(m.run.send_backs["review>proto"], 1);
+    m.set_limit("review", 1).unwrap();
+    assert_eq!(m.effects.len(), 2, "changing the limit must not resend");
+    assert!(m.set_limit("review", 0).is_err());
+    assert!(m.set_limit("review", 101).is_err());
+    for limit in [0, 21, 99, 100] {
+        assert!(check_shape(&parallel_review(limit)).is_ok());
+    }
+    assert!(check_shape(&parallel_review(101)).is_err());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

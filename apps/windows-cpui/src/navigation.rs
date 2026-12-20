@@ -2,21 +2,24 @@ use super::*;
 
 impl Conversation {
     pub(super) fn refresh(&mut self) {
-        if !self.product.ready || self.drafts_loading() {
+        self.sync_project_filter();
+        if !self.product.ready || self.drafts_loading() || self.catalog_pending {
             self.product.catalogue.again = true;
             return;
         }
-        if self.catalog_pending {
-            self.product.catalogue.again = true;
-            return;
+        let query = serde_json::json!(catalogue::root_params(&self.product.prefs, None));
+        let state = &mut self.product.catalogue;
+        if state.root_filter.as_ref() != Some(&query) {
+            state.root_filter = Some(query.clone());
+            state.depth = 0;
+            self.product.sidebar.dirty |= state.cursor.take().is_some();
         }
         self.catalog_pending = true;
-        self.product.catalogue.again = false;
-        self.product.catalogue.started = self.product.catalogue.clock;
-        self.request(Command::Catalog(serde_json::json!(catalogue::root_params(
-            &self.product.prefs,
-            None
-        ))))
+        state.refresh = Some(Default::default());
+        state.again = false;
+        state.started = state.clock;
+        self.request(Command::Catalog(query));
+        self.refresh_project_pages();
     }
 
     pub(crate) fn more_catalogue(&mut self) {

@@ -30,6 +30,59 @@ fn answer(n: u64, turn: &str) -> Item {
     )
 }
 #[test]
+fn native_child_work_without_an_end_does_not_offer_to_continue() {
+    let mut app = crate::render_tests::conversation_fixture();
+    app.snapshot_ready = true;
+    app.opening = false;
+    let thread = app.product.thread.as_mut().unwrap();
+    thread.live = false;
+    thread.status = arco_proto::ThreadStatus::Idle;
+    thread.parent = None;
+    app.selected = thread.id.clone();
+    app.timeline = Default::default();
+    app.timeline.set(answer(1, "turn"));
+    let tool = serde_json::from_value(json!({"callId":"cmd","kind":"execute","title":"fixture",
+        "status":"completed","content":[],"locations":[],"childThreadIds":[]}))
+    .unwrap();
+    app.timeline.set(item(2, "turn", ItemKind::ToolCall(tool)));
+    assert_eq!(app.incomplete_reason(), Some(Incomplete::Unknown));
+    app.product.thread.as_mut().unwrap().parent = Some(arco_proto::ThreadParent {
+        thread_id: "parent".into(),
+        call_id: None,
+        confidence: arco_proto::LinkConfidence::Exact,
+        delegated: false,
+    });
+    assert_eq!(app.incomplete_reason(), None);
+    app.product
+        .thread
+        .as_mut()
+        .unwrap()
+        .parent
+        .as_mut()
+        .unwrap()
+        .thread_id = "workflow:step".into();
+    assert_eq!(app.incomplete_reason(), Some(Incomplete::Unknown));
+    app.product
+        .thread
+        .as_mut()
+        .unwrap()
+        .parent
+        .as_mut()
+        .unwrap()
+        .thread_id = "parent".into();
+    app.timeline.set(item(
+        3,
+        "turn",
+        ItemKind::TurnEnd {
+            stop_reason: arco_proto::StopReason::Error,
+            duration_ms: None,
+            usage: None,
+        },
+    ));
+    assert_eq!(app.incomplete_reason(), Some(Incomplete::Failed));
+}
+
+#[test]
 fn only_the_latest_turn_without_a_final_answer_can_be_continued() {
     use arco_proto::StopReason;
     let mut index = Index::default();

@@ -280,6 +280,7 @@ impl Conversation {
         }
         if let Some(link) = clicked_link
             && !self.web_link(ui, &link)
+            && !self.file_link_action(ui, &link, None)
         {
             self.open_link(&link);
         }

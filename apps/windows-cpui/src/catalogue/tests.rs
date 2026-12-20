@@ -187,6 +187,48 @@ fn initial_catalogue_waits_for_persisted_filters_without_index_events() {
 }
 
 #[test]
+fn resync_replaces_loaded_pages_together_and_failed_paging_drains_a_filter_change() {
+    use crate::backend::{Backend, Command, Update};
+    let mut app = Conversation::default();
+    let (backend, mut commands) = Backend::recording();
+    app.backend = Some(backend);
+    app.product.ready = true;
+    app.product.connected = true;
+    let page = |id: &str, cursor: &str, reset| {
+        Update::More(
+            vec![summary(id, ThreadStatus::Idle)],
+            Some(cursor.into()),
+            reset,
+        )
+    };
+    app.refresh();
+    assert!(matches!(commands.try_recv(), Ok(Command::Catalog(_))));
+    app.update_model(page("first", "a", true));
+    app.more_catalogue();
+    assert!(matches!(commands.try_recv(), Ok(Command::More(_))));
+    app.update_model(page("second", "b", false));
+    app.refresh();
+    assert!(matches!(commands.try_recv(), Ok(Command::Catalog(_))));
+    app.update_model(page("new", "c", true));
+    assert!(matches!(commands.try_recv(), Ok(Command::Catalog(q)) if q["cursor"] == "c"));
+    assert!(app.product.catalogue.ids.contains_key("second"));
+    app.update_model(page("second", "d", true));
+    assert!(!app.product.catalogue.ids.contains_key("first"));
+    assert_eq!(app.product.catalogue.cursor.as_deref(), Some("d"));
+    app.more_catalogue();
+    assert!(matches!(commands.try_recv(), Ok(Command::More(q)) if q["cursor"] == "d"));
+    app.product.prefs = json!({"filters":{"agentIds":["other"]}});
+    app.refresh();
+    app.update_model(Update::Failed("busy".into()));
+    assert!(
+        matches!(commands.try_recv(), Ok(Command::Catalog(q)) if q["agentIds"][0] == "other" && q["cursor"].is_null())
+    );
+    assert!(app.product.catalogue.cursor.is_none());
+    app.update_model(page("filtered", "e", true));
+    assert!(!app.catalog_pending && commands.try_recv().is_err());
+}
+
+#[test]
 fn full_project_window_queues_the_click_once_and_drains_after_failure() {
     let mut app = Conversation::default();
     app.product.connected = true;
@@ -229,6 +271,65 @@ fn refresh_preserves_inflight_and_queued_reads_but_filter_changes_discard_both()
     assert!(app.product.catalogue.pages.is_empty());
     assert!(app.product.catalogue.project_queue.is_empty());
     assert!(app.catalog.is_empty());
+}
+
+#[test]
+fn global_refresh_keeps_project_depth_until_a_filter_change() {
+    let mut app = Conversation::default();
+    app.product.ready = true;
+    app.product.connected = true;
+    app.load_project_group("a");
+    let mut older = summary("older", ThreadStatus::Idle);
+    older.cwd = Some("a".into());
+    app.receive_reply(
+        app.product.next,
+        json!({"threads":[older],"nextCursor":"next"}),
+    );
+    app.reset_catalogue(vec![], app.product.catalogue.clock);
+    assert!(app.product.catalogue.ids.contains_key("older"));
+    app.load_project_group("a");
+    let stale = app.product.next;
+    app.product.prefs = json!({"filters":{"agentIds":["other"]}});
+    app.refresh();
+    app.receive_reply(
+        stale,
+        json!({"threads":[summary("stale",ThreadStatus::Idle)],"nextCursor":null}),
+    );
+    assert!(!app.product.catalogue.ids.contains_key("stale"));
+    assert!(app.product.catalogue.pages.is_empty());
+}
+
+#[test]
+fn resync_rechecks_exhausted_projects_and_preserves_queued_depth() {
+    let mut app = Conversation::default();
+    app.product.ready = true;
+    app.product.connected = true;
+    let scope = Scope::Project("a".into());
+    app.load_project_group("a");
+    let mut old = summary("gone", ThreadStatus::Idle);
+    old.cwd = Some("a".into());
+    app.receive_reply(app.product.next, json!({"threads":[old],"nextCursor":null}));
+    assert!(app.product.catalogue.pages[&scope].exhausted());
+    app.refresh_project_pages();
+    assert!(app.product.catalogue.ids.contains_key("gone"));
+    let mut first = summary("first", ThreadStatus::Idle);
+    first.cwd = Some("a".into());
+    app.receive_reply(
+        app.product.next,
+        json!({"threads":[first],"nextCursor":"next"}),
+    );
+    assert!(!app.product.catalogue.ids.contains_key("gone"));
+    app.product.catalogue.pages.get_mut(&scope).unwrap().status = PageStatus::Queued;
+    app.refresh_project_pages();
+    let read = app.product.next;
+    app.receive_reply(read, json!({"threads":[first],"nextCursor":"new"}));
+    assert_eq!(app.product.next, read + 1);
+    app.receive_reply(
+        read + 1,
+        json!({"threads":[summary("second",ThreadStatus::Idle)],"nextCursor":null}),
+    );
+    assert_eq!(app.product.catalogue.pages[&scope].depth, 2);
+    assert!(app.product.catalogue.ids.contains_key("second"));
 }
 
 #[test]

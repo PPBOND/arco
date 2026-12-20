@@ -148,8 +148,8 @@ pub(in crate::history) fn read_tail(
     let archived = path.starts_with(root.join("archived_sessions"));
     let mut raw = format!("{archived}:{}{mark}{mark}:source", path.display());
     let mut state_record = None;
-    if let Some(path) = db.state {
-        let conn = open_readonly(&path).map_err(internal)?;
+    if let Some(state_path) = db.state {
+        let conn = open_readonly(&state_path).map_err(internal)?;
         let mut query = conn
             .prepare("SELECT * FROM threads WHERE id=?1")
             .map_err(internal)?;
@@ -160,13 +160,7 @@ pub(in crate::history) fn read_tail(
             if codex_web_source(&src) {
                 return Ok(None);
             }
-            let rec = summary_record(
-                row,
-                src,
-                &thread.native_id,
-                column(row, "name").or_else(|| column(row, "title")),
-                column(row, "preview").or_else(|| column(row, "first_user_message")),
-            );
+            let rec = summary_record(row, src, &thread.native_id, Some(path));
             let archived = row.get::<_, bool>("archived").unwrap_or_default();
             raw = format!("{archived}{}{raw}{mark}", record_mark(&rec));
             state_record = Some((rec, archived));
@@ -175,7 +169,13 @@ pub(in crate::history) fn read_tail(
     let db_state_missing = state_record.is_none();
     let (mut summary, hint) = match state_record {
         Some((record, archived)) => make_summary(thread, record, archived),
-        None if start > 0 && c.header.is_some() => c.header.clone().unwrap(),
+        None if start > 0
+            && c.header
+                .as_ref()
+                .is_some_and(|(s, hint)| hint.is_none() || s.title != "Codex thread") =>
+        {
+            c.header.clone().unwrap()
+        }
         None => {
             let Some(mut record) = rollout_header(path, thread.native_id.clone())? else {
                 return Ok(None);
@@ -192,6 +192,7 @@ pub(in crate::history) fn read_tail(
         }
     };
     if db_state_missing {
+        raw.push_str(":task-name");
         summary.updated_at = c
             .latest
             .or(summary.created_at)

@@ -40,7 +40,109 @@ fn tool(status: ToolStatus) -> ToolCall {
 }
 
 #[test]
+fn cold_parent_links_load_missing_child_titles_once_and_follow_the_cursor() {
+    let mut app = app();
+    app.product.connected = true;
+    let link = item_for_child_link();
+    app.set_item(link.clone());
+    let read = app.product.next;
+    app.set_item(link);
+    assert_eq!(app.product.next, read);
+    app.receive_reply(read, json!({"threads":[], "nextCursor":"more"}));
+    assert_eq!(app.product.next, read + 1);
+    let mut child = summary("child", Some("parent"));
+    child.title = "desktop_relay".into();
+    app.receive_reply(read + 1, json!({"threads":[child],"nextCursor":null}));
+    assert_eq!(
+        app.catalog[app.product.catalogue.ids["child"]].title,
+        "desktop_relay"
+    );
+    app.set_item(item_for_child_link());
+    assert_eq!(app.product.next, read + 1);
+}
+
+fn item_for_child_link() -> Item {
+    Item {
+        kind: ItemKind::ToolCall(tool(ToolStatus::Completed)),
+        ..answer("launch", 1, "")
+    }
+}
+
+#[test]
+fn child_outcomes_follow_replacements_and_resume_results() {
+    let mut events = crate::work_projection::Projection::default();
+    let mut call = tool(ToolStatus::Completed);
+    call.output = Some(json!({"agentThreadId":"child"}));
+    call.title = "started".into();
+    events.observe_child_activity(3, &call);
+    call.status = ToolStatus::Failed;
+    call.output = None;
+    assert_eq!(
+        resolved_outcome(
+            Some(ThreadStatus::Idle),
+            Some(&call),
+            false,
+            events.latest_child_outcome("child")
+        ),
+        Some(Outcome::Failed)
+    );
+    events.observe_child_activity(3, &call);
+    assert_eq!(
+        events.latest_child_outcome("child"),
+        Some(Outcome::ChildError)
+    );
+    assert_eq!(
+        resolved_outcome(
+            Some(ThreadStatus::Running),
+            None,
+            false,
+            Some(Outcome::ChildError)
+        ),
+        Some(Outcome::Running)
+    );
+    call.status = ToolStatus::Completed;
+    call.name = Some("resumeAgent".into());
+    call.output = Some(json!({"child":{"status":"running"}}));
+    events.observe_child_activity(4, &call);
+    assert_eq!(events.latest_child_outcome("child"), Some(Outcome::Running));
+}
+
+#[test]
 fn outcome_precedence_never_infers_completion_from_idle() {
+    let mut spawn = tool(ToolStatus::Completed);
+    spawn.name = Some("spawnAgent".into());
+    assert_eq!(
+        outcome(Some(ThreadStatus::Idle), Some(&spawn), false),
+        Some(Outcome::Running)
+    );
+    let mut events = crate::work_projection::Projection::default();
+    spawn.name = None;
+    spawn.output = Some(json!({"agentThreadId":"child"}));
+    for activity in ["started", "interacted"] {
+        spawn.title = activity.into();
+        assert_eq!(
+            outcome(Some(ThreadStatus::Idle), Some(&spawn), false),
+            Some(Outcome::Running)
+        );
+        events.observe_child_activity(3, &spawn);
+        assert_eq!(
+            events.latest_child_outcome("codex:child"),
+            Some(Outcome::Running)
+        );
+    }
+    spawn.title = "completed".into();
+    events.observe_child_activity(10, &spawn);
+    spawn.title = "started".into();
+    events.observe_child_activity(1, &spawn);
+    assert_eq!(
+        events.latest_child_outcome("codex:child"),
+        Some(Outcome::Completed)
+    );
+    spawn.title = "completed".into();
+    assert_eq!(
+        outcome(Some(ThreadStatus::Idle), Some(&spawn), false),
+        Some(Outcome::Completed)
+    );
     assert_eq!(outcome(Some(ThreadStatus::Idle), None, false), None);
     assert_eq!(
         outcome(

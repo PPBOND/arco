@@ -50,6 +50,7 @@ pub enum Request {
     Templates,
     Runs,
     Run,
+    Limit(String, String),
     Started(u64),
     Interrupted {
         thread: String,
@@ -71,6 +72,7 @@ enum Act {
     More,
     OpenStep(String),
     Expand(Option<String>),
+    SetLimit(String, String, u32),
 }
 
 impl Conversation {
@@ -219,7 +221,7 @@ impl Conversation {
                     }
                 }
             }
-            Request::Run | Request::Started(_) => {
+            Request::Run | Request::Started(_) | Request::Limit(..) => {
                 if let Ok(reply) =
                     serde_json::from_value::<arco_proto::rpc::WorkflowRunResult>(value)
                 {
@@ -604,10 +606,16 @@ impl Conversation {
         let board = canvas::board(&ui.theme());
         ui.column().fill().bg(board).gap(0).children(|ui| {
             run_header(ui, &run, &mut acts);
-            ui.column()
-                .w_fill()
-                .h_fill()
-                .children(|ui| run_canvas(ui, &run, selected.as_deref(), &mut acts, &mut notes));
+            ui.column().w_fill().h_fill().children(|ui| {
+                run_canvas(
+                    ui,
+                    &run,
+                    selected.as_deref(),
+                    &mut acts,
+                    &mut notes,
+                    self.product.connected,
+                )
+            });
             run_bar(ui, &run, &mut acts);
         });
         self.product.workflows.notes = notes;
@@ -624,6 +632,18 @@ impl Conversation {
                         Request::Run
                     };
                     self.rpc(method, params, Pending::Workflow(request));
+                }
+                Act::SetLimit(run, step, limit) => {
+                    let pending = self.product.pending.values().any(|p| {
+                        matches!(p, Pending::Workflow(Request::Limit(r,s)) if *r == run && *s == step)
+                    });
+                    if self.product.connected && !pending {
+                        self.rpc(
+                            "workflows.setLimit",
+                            json!({"runId":run,"stepId":step,"limit":limit}),
+                            Pending::Workflow(Request::Limit(run, step)),
+                        );
+                    }
                 }
                 Act::More => self.fetch_runs(self.product.workflows.before.clone()),
                 Act::Open(page) => self.open_workflows(page),
@@ -846,6 +866,7 @@ fn run_canvas(
     selected: Option<&str>,
     acts: &mut Vec<Act>,
     notes: &mut BTreeMap<String, String>,
+    connected: bool,
 ) {
     let mut hits = Vec::new();
     let canvas = Canvas {
@@ -853,40 +874,19 @@ fn run_canvas(
         run: Some(run),
         selected,
         editing: false,
+        connected,
     };
     ui.scroll().both_axes().fill().children(|ui| {
-        canvas.show(ui, &mut hits, |ui, step| {
+        canvas.show(ui, &mut hits, None, |ui, step| {
             step_actions(ui, run, step, acts, notes)
         });
     });
     for hit in hits {
         match hit {
             Hit::Card(step) => acts.push(Act::OpenStep(step)),
-            Hit::Badge(step) => limit_step(run, &step, acts),
-            Hit::Beside(_) => {}
+            Hit::Limit(step, limit) => acts.push(Act::SetLimit(run.id.clone(), step, limit)),
+            Hit::Edit(_) => {}
         }
-    }
-}
-
-/// A badge click raises the step's limit by one; a run paused on the limit then continues.
-fn limit_step(run: &WorkflowRun, step: &str, acts: &mut Vec<Act>) {
-    if matches!(
-        run.status,
-        WorkflowRunStatus::Stopped | WorkflowRunStatus::Done
-    ) {
-        return;
-    }
-    let limit = run
-        .template
-        .steps
-        .iter()
-        .find(|s| s.id == step)
-        .map_or(3, |s| s.send_back_limit);
-    if limit < 20 {
-        acts.push(Act::Rpc(
-            "workflows.setLimit",
-            json!({"runId": run.id, "stepId": step, "limit": limit + 1}),
-        ));
     }
 }
 
@@ -966,7 +966,8 @@ fn step_actions(
                     } else {
                         assets::t("workflow.continue")
                     };
-                    let exhausted=attention.is_some_and(|a|a.remedy==WorkflowRemedy::RaiseLimit) && run.steps.iter().any(|s|s.step_id==step && s.send_back_used>=20);
+                    let exhausted = attention.is_some_and(|a| a.remedy == WorkflowRemedy::RaiseLimit)
+                        && run.steps.iter().any(|s| s.step_id == step && s.send_back_used >= arco_proto::rpc::MAX_SEND_BACK_LIMIT);
                     if !exhausted && ui.button(label).primary().small().clicked() {
                         acts.push(Act::Rpc("workflows.resume", params));
                     }

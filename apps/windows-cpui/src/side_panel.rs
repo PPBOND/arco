@@ -102,6 +102,7 @@ impl Conversation {
 
     fn panel_launcher(&mut self, ui: &mut Ui<'_>) {
         let theme = browser::chrome_theme(ui.theme());
+        let web = self.link_ui.available != Some(false);
         let mut chosen = None;
         let mut dismiss = false;
         ui.with_theme(theme, |ui| {
@@ -131,13 +132,23 @@ impl Conversation {
                     let short = self.conversation_height(ui) < 495.;
                     if short {
                         ui.scroll().fill().items_center().children(|ui| {
-                            chosen =
-                                choices(ui, width, self.side_supported(), self.browser.is_some());
+                            chosen = choices(
+                                ui,
+                                width,
+                                self.side_supported(),
+                                self.browser.is_some(),
+                                web,
+                            );
                         });
                     } else {
                         ui.column().fill().center().pb(36).children(|ui| {
-                            chosen =
-                                choices(ui, width, self.side_supported(), self.browser.is_some());
+                            chosen = choices(
+                                ui,
+                                width,
+                                self.side_supported(),
+                                self.browser.is_some(),
+                                web,
+                            );
                         });
                     }
                 });
@@ -154,7 +165,7 @@ impl Conversation {
     }
 }
 
-fn choices(ui: &mut Ui<'_>, width: f32, ask: bool, resume: bool) -> Option<Tool> {
+fn choices(ui: &mut Ui<'_>, width: f32, ask: bool, resume: bool, web: bool) -> Option<Tool> {
     let theme = ui.theme();
     let mut chosen = None;
     ui.column()
@@ -190,7 +201,7 @@ fn choices(ui: &mut Ui<'_>, width: f32, ask: bool, resume: bool) -> Option<Tool>
                 .shadow_sm()
                 .children(|ui| {
                     for tool in [Tool::Web, Tool::Files, Tool::Git, Tool::Ask] {
-                        if matches!(tool, Tool::Ask) && !ask {
+                        if matches!(tool, Tool::Ask) && !ask || matches!(tool, Tool::Web) && !web {
                             continue;
                         }
                         if tool.row(ui, resume) {

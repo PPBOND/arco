@@ -289,8 +289,8 @@ fn native_context_menu_captures_selection_and_cached_picture() {
         let inbox = Inbox::default();
         let wake = Waker::new(|| {});
         install(&view, inbox.clone(), wake.clone()).unwrap();
-        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
-        std::fs::create_dir(&dir).unwrap();
+        let fixture = tempfile::tempdir().unwrap();
+        let dir = fixture.path();
         std::fs::write(dir.join("image.png"), assets::APP_MARK).unwrap();
         std::fs::write(dir.join("index.html"),r#"<style>body{margin:0}p{margin:0;height:60px;font-size:24px}</style><p>Selected text<br>Last line</p><img src="image.png" width=100 height=100><script>onload=()=>{getSelection().selectAllChildren(document.querySelector('p'));document.title='ready'}</script>"#).unwrap();
         let web = view.webview();
@@ -328,14 +328,26 @@ fn native_context_menu_captures_selection_and_cached_picture() {
             take_pwstr(title) == "ready"
         });
         for y in [12, 90] {
-            for event in ["mousePressed", "mouseReleased"] {
+            // Finish hit testing in the new document before pressing and releasing the button.
+            for event in ["mouseMoved", "mousePressed", "mouseReleased"] {
+                let (sent, ack) = std::sync::mpsc::channel();
                 image::call(
                     &web,
                     w!("Input.dispatchMouseEvent"),
-                    json!({"type":event,"x":20,"y":y,"button":"right","clickCount":1}),
-                    |_| {},
+                    json!({"type":event,"x":20,"y":y,"button": if event=="mouseMoved" {"none"} else {"right"},
+                        "buttons": if event=="mousePressed" {2} else {0}, "clickCount": if event=="mouseMoved" {0} else {1}}),
+                    move |value| { let _ = sent.send(value); },
                 )
                 .unwrap();
+                let mut result = None;
+                pump(|| {
+                    result = ack.try_recv().ok();
+                    result.is_some()
+                });
+                assert!(
+                    result.unwrap().is_object(),
+                    "WebView2 rejected {event} at y={y}"
+                );
             }
             let mut pick = None;
             pump(|| {

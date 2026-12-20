@@ -169,9 +169,12 @@ impl Conversation {
         }
         self.workspace.note_marks.rebuild(target);
         self.workspace.note_attempt = None;
+        let next = self.workspace.after_save.take();
         if self.workspace.note == text && self.workspace.selection.as_ref() == Some(&selection) {
             self.workspace.note.clear();
-            self.workspace.selection = None;
+            // A newer snapshot cannot safely reuse an old line number.
+            self.workspace.selection = next.filter(|_| !self.workspace.note_blocked);
+            self.workspace.note_anchor = None;
         }
     }
     pub(super) fn note_pending(&self) -> bool {

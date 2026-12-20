@@ -179,7 +179,7 @@ impl Directory {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Outcome {
+pub(crate) enum Outcome {
     Failed,
     ChildError,
     Cancelled,
@@ -204,10 +204,99 @@ fn outcome(
         )
     {
         Some(Outcome::Running)
+    } else if let Some(c) = call.filter(|c| {
+        c.kind == arco_proto::ToolKind::Agent
+            && (matches!(c.name.as_deref(), Some("spawnAgent" | "spawn_agent"))
+                || matches!(
+                    c.title.as_str(),
+                    "spawnAgent" | "spawn_agent" | "started" | "interacted"
+                )
+                || c.output
+                    .as_ref()
+                    .is_some_and(|out| out["agentThreadId"].is_string()))
+    }) {
+        activity(&c.title).or_else(|| c.name.as_deref().and_then(activity))
     } else if call.is_some_and(|c| c.status == ToolStatus::Completed) {
         Some(Outcome::Completed)
     } else {
         None
+    }
+}
+fn activity(kind: &str) -> Option<Outcome> {
+    match kind {
+        "started" | "interacted" | "running" | "spawnAgent" | "spawn_agent" => {
+            Some(Outcome::Running)
+        }
+        "completed" => Some(Outcome::Completed),
+        "failed" | "errored" => Some(Outcome::ChildError),
+        "cancelled" | "interrupted" => Some(Outcome::Cancelled),
+        _ => None,
+    }
+}
+
+impl crate::work_projection::Projection {
+    pub(crate) fn observe_child_activity(&mut self, ordinal: u64, call: &ToolCall) {
+        if call.kind != arco_proto::ToolKind::Agent {
+            return;
+        }
+        let mut record = |native: &str, kind: &str| {
+            if let Some(value) = activity(kind)
+                && self
+                    .child_activity
+                    .get(native)
+                    .is_none_or(|(old, _)| ordinal >= *old)
+            {
+                self.child_activity
+                    .insert(native.to_owned(), (ordinal, value));
+            }
+        };
+        if matches!(call.status, ToolStatus::Failed | ToolStatus::Cancelled) {
+            for child in &call.child_thread_ids {
+                let native = child
+                    .split_once(':')
+                    .map_or(child.as_str(), |(_, native)| native);
+                record(
+                    native,
+                    if call.status == ToolStatus::Failed {
+                        "failed"
+                    } else {
+                        "cancelled"
+                    },
+                );
+            }
+            return;
+        }
+        let Some(output) = &call.output else { return };
+        if let Some(native) = output["agentThreadId"].as_str() {
+            record(native, &call.title);
+        } else if let Some(states) = output.as_object() {
+            for (native, state) in states {
+                if let Some(kind) = state["status"].as_str() {
+                    record(native, kind);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn latest_child_outcome(&self, id: &str) -> Option<Outcome> {
+        let native = id.split_once(':').map_or(id, |(_, native)| native);
+        self.child_activity.get(native).map(|(_, value)| *value)
+    }
+}
+fn resolved_outcome(
+    status: Option<ThreadStatus>,
+    call: Option<&ToolCall>,
+    running: bool,
+    activity: Option<Outcome>,
+) -> Option<Outcome> {
+    let current = outcome(status, call, running);
+    if !matches!(status, None | Some(ThreadStatus::Idle))
+        || running
+        || matches!(current, Some(Outcome::Failed | Outcome::Cancelled))
+    {
+        current
+    } else {
+        activity.or(current)
     }
 }
 pub(crate) fn outcome_icon(
@@ -215,17 +304,18 @@ pub(crate) fn outcome_icon(
     status: Option<ThreadStatus>,
     call: Option<&ToolCall>,
     running: bool,
-) {
-    let Some(outcome) = outcome(status, call, running) else {
-        return;
-    };
+    activity: Option<Outcome>,
+) -> Option<&'static str> {
+    let outcome = resolved_outcome(status, call, running, activity)?;
     if outcome == Outcome::Running {
         let mut theme = ui.theme();
         theme.muted_foreground = crate::work_header::token("infoForeground");
         ui.with_theme(theme, |ui| {
-            ui.spinner().size(14.);
+            ui.spinner()
+                .size(14.)
+                .aria_label(assets::t("status.running"));
         });
-        return;
+        return Some(assets::t("status.running"));
     }
     let (icon, token, label) = match outcome {
         Outcome::Failed => ("circle-alert", "error", assets::t("item.launchFailed")),
@@ -234,6 +324,7 @@ pub(crate) fn outcome_icon(
         Outcome::Completed => ("circle-check", "success", assets::t("notify.finished")),
         Outcome::Running => unreachable!(),
     };
+    let description = label;
     let mut label = label.to_owned();
     if outcome == Outcome::Failed
         && let Some(code) = call.and_then(|c| {
@@ -248,6 +339,7 @@ pub(crate) fn outcome_icon(
     }
     let image = assets::icon_color_at(ui, icon, false, crate::work_header::token(token), 14.);
     ui.image(&image).size(14., 14.).aria_label(label);
+    Some(description)
 }
 
 pub(crate) fn drawer_width(window: f32, available: f32, saved: Option<f32>) -> f32 {

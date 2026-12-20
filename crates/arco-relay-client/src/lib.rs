@@ -2,6 +2,7 @@
 
 pub use arco_relay_channel::{Invitation, Target, generate_key};
 pub mod memory;
+pub use arco_relay_channel::packet;
 #[cfg(test)]
 mod tests;
 use anyhow::{Context, Result, bail, ensure};
@@ -254,10 +255,27 @@ pub async fn connect(
     Ok(Connection::new(link, channel, id))
 }
 
+pub enum Service {
+    Defer,
+    Consumed,
+    Reply(Vec<u8>, Option<memory::Lease>),
+}
+
+pub trait ControlHandler {
+    fn handle(
+        &mut self,
+        message: &[u8],
+        can_reply: bool,
+    ) -> impl Future<Output = Result<Service>> + Send;
+    fn ready_reply(&mut self) -> Option<(Vec<u8>, Option<memory::Lease>)> {
+        None
+    }
+}
+
 pub struct Connection {
     pub budget: Option<memory::Budget>,
     input: Assembly,
-    deferred: Option<(String, Option<memory::Lease>)>,
+    deferred: Option<(Vec<u8>, Option<memory::Lease>)>,
     link: Link,
     channel: Channel,
     device_id: String,
@@ -279,7 +297,19 @@ impl Connection {
     pub fn device_id(&self) -> &str {
         &self.device_id
     }
+    /// Wait for the loopback fixture's peer to write without draining its receive buffer.
+    #[cfg(feature = "test-support")]
+    pub async fn test_wait_readable(&self) -> Result<()> {
+        let MaybeTlsStream::Plain(tcp) = self.link.0.get_ref() else {
+            bail!("expected plain test socket");
+        };
+        ensure!(tcp.peek(&mut [0]).await? != 0, "test peer closed");
+        Ok(())
+    }
     pub async fn send(&mut self, text: &str) -> Result<()> {
+        self.send_bytes(&packet::from_json(text)?).await
+    }
+    pub async fn send_bytes(&mut self, text: &[u8]) -> Result<()> {
         ensure!(
             !text.is_empty() && text.len() <= LIMIT,
             "invalid message size"
@@ -288,9 +318,7 @@ impl Connection {
             self.expires.min(Instant::now() + Duration::from_secs(120)),
             async {
                 for offset in (0..text.len()).step_by(FRAGMENT) {
-                    self.link
-                        .write(self.channel.encode(text.as_bytes(), offset)?)
-                        .await?;
+                    self.link.write(self.channel.encode(text, offset)?).await?;
                 }
                 Ok(())
             },
@@ -299,14 +327,14 @@ impl Connection {
     }
     /// A large response must not prevent the host from receiving Stop. There
     /// is still exactly one writer and one Noise state. Never cancel a fragment
-    /// write to service the other direction, or interleave two outgoing messages.
+    /// write. Only short, independent replies may pass between full fragments.
     pub async fn send_servicing(
         &mut self,
-        text: &str,
-        mut accept: impl FnMut(&str) -> bool,
+        text: &[u8],
+        accept: &mut impl ControlHandler,
     ) -> Result<()> {
         if text.len() <= FRAGMENT || self.deferred.is_some() {
-            return self.send(text).await;
+            return self.send_bytes(text).await;
         }
         ensure!(text.len() <= LIMIT, "invalid message size");
         let deadline = self.expires.min(Instant::now() + Duration::from_secs(120));
@@ -317,44 +345,72 @@ impl Connection {
             if offset != 0 && offset % (4 * FRAGMENT) == 0 {
                 tokio::task::yield_now().await;
             }
-            let cipher = self.channel.encode(text.as_bytes(), offset)?;
-            let write = timeout_at(
-                deadline.min(Instant::now() + STALL),
-                writer.send(Message::Binary(cipher.into())),
-            );
-            tokio::pin!(write);
-            loop {
-                tokio::select! {
-                    biased;
-                    incoming = timeout_at(self.input.deadline(self.expires).min(self.link.1+Duration::from_secs(65)), reader.next()), if reads>0 => {
-                        reads -= 1;
-                        let msg = incoming?.context("relay closed")??;
-                        self.link.1=Instant::now();
-                        match msg {
-                            Message::Ping(_) | Message::Pong(_) => continue,
-                            Message::Binary(data) => {
-                                if let Some(message) = self.input.accept(&mut self.channel, self.budget.as_ref(), &data)?
-                                    && !accept(&message)
-                                {
-                                    // Keep arrival order. A normal command is handed to
-                                    // recv before consuming any later control request.
-                                    let mut lease = self.budget.as_ref().map(memory::Budget::lease);
-                                    if let Some(held) = &mut lease { held.reserve(message.capacity())?; }
-                                    self.deferred=Some((message,lease));
-                                    reads=0;
+            let cipher = self.channel.encode(text, offset)?;
+            let mut reply = if self.channel.can_reply() {
+                accept.ready_reply()
+            } else {
+                None
+            };
+            {
+                let write = timeout_at(
+                    deadline.min(Instant::now() + STALL),
+                    writer.send(Message::Binary(cipher.into())),
+                );
+                tokio::pin!(write);
+                loop {
+                    tokio::select! {
+                        biased;
+                        incoming = timeout_at(self.input.deadline(self.expires).min(self.link.1+Duration::from_secs(65)), reader.next()), if reads>0 && reply.is_none() => {
+                            reads -= 1;
+                            let msg = incoming?.context("relay closed")??;
+                            self.link.1=Instant::now();
+                            match msg {
+                                Message::Ping(_) | Message::Pong(_) => continue,
+                                Message::Binary(data) => {
+                                    if let Some(message) = self.input.accept(&mut self.channel, self.budget.as_ref(), &data, false)? {
+                                        match accept.handle(&message, self.channel.can_reply()).await? {
+                                            Service::Consumed => continue,
+                                            Service::Reply(data,lease) => {
+                                                reply = Some((data,lease));
+                                                continue;
+                                            }
+                                            Service::Defer => {}
+                                        }
+                                        // Keep arrival order. A normal command is handed to
+                                        // recv before consuming any later control request.
+                                        let mut lease = self.budget.as_ref().map(memory::Budget::lease);
+                                        if let Some(held) = &mut lease { held.reserve(message.capacity())?; }
+                                        self.deferred=Some((message,lease));
+                                        reads=0;
+                                    }
                                 }
+                                _ => bail!("expected encrypted data"),
                             }
-                            _ => bail!("expected encrypted data"),
                         }
+                        sent=&mut write => { sent??; break; }
                     }
-                    sent=&mut write => { sent??; break; }
                 }
+            }
+            if let Some((data, _lease)) = reply {
+                let cipher = self.channel.encode_reply(&data)?;
+                timeout_at(
+                    deadline.min(Instant::now() + STALL),
+                    writer.send(Message::Binary(cipher.into())),
+                )
+                .await??;
             }
         }
         Ok(())
     }
 
     pub async fn recv(&mut self) -> Result<String> {
+        let (kind, id, body) = self.recv_packet().await?;
+        Ok(serde_json::to_string(&packet::value(kind, id, body)?)?)
+    }
+    pub async fn recv_bytes(&mut self) -> Result<Vec<u8>> {
+        self.receive(false).await
+    }
+    async fn receive(&mut self, responses: bool) -> Result<Vec<u8>> {
         if let Some((message, _lease)) = self.deferred.take() {
             return Ok(message);
         }
@@ -363,11 +419,15 @@ impl Connection {
                 timeout_at(self.input.deadline(self.expires), self.link.binary()).await??;
             if let Some(message) =
                 self.input
-                    .accept(&mut self.channel, self.budget.as_ref(), &cipher)?
+                    .accept(&mut self.channel, self.budget.as_ref(), &cipher, responses)?
             {
                 return Ok(message);
             }
         }
+    }
+
+    pub async fn recv_packet(&mut self) -> Result<(packet::Kind, u64, Vec<u8>)> {
+        packet::split(self.receive(true).await?)
     }
 }
 
@@ -390,16 +450,24 @@ impl Assembly {
         channel: &mut Channel,
         budget: Option<&memory::Budget>,
         cipher: &[u8],
-    ) -> Result<Option<String>> {
-        if let Some(message) = channel.decode(cipher)? {
-            *self = Self::default();
+        responses: bool,
+    ) -> Result<Option<Vec<u8>>> {
+        let result = if responses {
+            channel.decode_response(cipher)?
+        } else {
+            channel.decode_bytes(cipher)?
+        };
+        if let Some(message) = result {
+            if !channel.assembling() {
+                *self = Self::default();
+            }
             return Ok(Some(message));
         }
         if self.times.is_none()
             && let Some(budget) = budget
         {
             let mut lease = budget.lease();
-            lease.reserve(channel.total())?;
+            lease.reserve(channel.assembly_capacity())?;
             self.lease = Some(lease);
         }
         let now = Instant::now();

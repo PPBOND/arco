@@ -392,6 +392,7 @@ impl Timeline {
     ) {
         use std::collections::hash_map::Entry;
         self.tool_revision += 1;
+        self.projection.observe_child_activity(ordinal, &call);
         let block = if crate::inline_images::is_image_tool(&call)
             && let [arco_proto::ToolContent::Image { mime_type, data }] =
                 call.content.as_mut_slice()

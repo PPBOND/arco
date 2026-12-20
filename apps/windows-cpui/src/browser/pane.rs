@@ -4,6 +4,9 @@ use super::*;
 
 impl Conversation {
     pub(crate) fn browser_button(&mut self, ui: &mut Ui<'_>) {
+        if self.link_ui.available == Some(false) {
+            return;
+        }
         let label = if assets::language(&self.product.prefs).starts_with("zh") {
             "浏览器 · Ctrl+Shift+L"
         } else {
@@ -31,12 +34,25 @@ impl Conversation {
             .tooltip(label)
             .clicked()
         {
-            self.return_local();
+            if self.browser_available() {
+                self.return_local();
+            }
             self.show_browser(ui, None);
         }
     }
 
     pub(crate) fn show_browser(&mut self, ui: &mut Ui<'_>, url: Option<String>) {
+        if !self.browser_available() {
+            self.report(
+                if assets::language(&self.product.prefs).starts_with("zh") {
+                    "当前电脑不支持内置浏览器。"
+                } else {
+                    "The built-in browser is unavailable on this computer."
+                }
+                .into(),
+            );
+            return;
+        }
         let already_visible = self.browser_open();
         self.panel_picker = false;
         if url.is_none() && already_visible {
@@ -197,6 +213,24 @@ mod tests {
             self.0.render(ui);
         }
     }
+    #[test]
+    fn missing_browser_keeps_the_workspace_and_opens_html_as_source() {
+        let mut app = crate::render_tests::conversation_fixture();
+        app.link_ui.available = Some(false);
+        app.product.connected = true;
+        app.open_link("docs/example.html");
+        assert!(app.workspace.open && app.browser.is_none());
+        assert_eq!(app.workspace.path, "docs/example.html");
+        let mut d = Driver::with_size(Fixture(app), 1200., 720.);
+        d.frame();
+        assert!(
+            !d.nodes()
+                .iter()
+                .any(|(_, n)| n.label() == Some("浏览器 · Ctrl+Shift+L"))
+        );
+        assert!(d.app.0.workspace.open && !d.app.0.browser_open());
+    }
+
     #[test]
     #[ignore = "requires Windows WebView2"]
     fn composer_focus_and_menus_keep_the_page_visible() {

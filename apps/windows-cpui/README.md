@@ -19,6 +19,19 @@ dimensions regardless of zoom. For animations, copy exports one frame as PNG.
 Remove a draft image with its adjacent ×. Thumbnails use the shared background
 decoder and cache up to 32 previews, each at most 144 pixels on its longest side.
 
+## Build outputs in messages
+
+Click a local build output such as a ZIP, APK or shared library to select it in
+the system file manager. Right-click a file link to show the file or copy its
+path. Source links with line numbers still open at the requested line.
+
+When viewing a paired computer, click a build output or choose **Download to
+this computer** from a file link or the file preview. Both computers must
+support `workspace.downloadFile`. Choose a new filename on the receiving
+computer. The source must be a regular file under an authorized project on the
+host. Arco checks each chunk against the same file snapshot, discards partial
+downloads on cancellation or failure, and leaves existing files untouched.
+
 ## Mermaid diagrams
 
 A closed ```` ```mermaid ```` fence in a finished reply shows as a diagram under
@@ -155,7 +168,7 @@ cargo build --locked --release --target x86_64-pc-windows-msvc -p arco-desktop
 
 The default product output is `target/x86_64-pc-windows-msvc/release/arco-desktop.exe`. Use this executable for startup, window, tray, SSH and installer checks. See [desktop packaging](../../docs/desktop.md#build).
 
-The x64 MSVC app loads the pinned Microsoft `WebView2Loader.dll` beside the executable only when opening a browser page. Both the loader and the Edge WebView2 Runtime can be absent at startup. When testing the browser, place the x64 DLL from `webview2-com-sys` under `out/x64` beside the native test executable. Windows GNU still imports the loader at startup.
+Windows x64 builds (MSVC and GNU) load the pinned Microsoft `WebView2Loader.dll` beside the executable on demand. Both the loader and the Edge WebView2 Runtime are optional. Without them HTML files open as source and web links can still use the system browser. For real browser tests, place the x64 DLL from `webview2-com-sys` under `out/x64` beside the native test executable.
 
 The x64 MSVC build resolves memory and exception helpers from the system Universal CRT on Windows 10 and 11. Packaging checks for Visual C++ runtime imports. The installer and portable ZIP include the verified loader from the Cargo build output. For cross-builds, copy it beside the EXE or pass its path with `-WebView2Loader`.
 
@@ -254,10 +267,14 @@ Use **Side question** in the conversation menu, **Ctrl+Shift+B**, or type
 `/btw` followed by a question in the main composer. An empty `/btw` opens the
 panel. The side composer can send while the main task is running. Quote adds a
 completed answer to the main draft for review. Clear deletes the local side
-transcript. Close or switching conversations releases the native side chat and
-retains up to 12 exchanges for each of eight recent conversations until Arco
-exits. A reopened panel labels the earlier transcript for reference. The next
-side chat starts with fresh native context.
+transcript. Switching conversations keeps the side chat running. Returning to
+the conversation restores the question, answer and unsent draft. Arco keeps up
+to 12 side chats per connection, including the visible one. A new question at
+capacity releases the oldest idle background chat or waits for the user to
+retry if all 12 are busy. Closing a panel releases its native chat. A reopened
+panel shows up to 12 previous exchanges for reference. Arco keeps the 12 most
+recent closed panels in memory and retains unsent drafts separately by
+conversation until exit. The next side chat starts with fresh native context.
 
 The divider starts at approximately 60/40 on wide windows. On narrow windows,
 the side chat sits below the main chat. It shows only side questions and their

@@ -239,6 +239,7 @@ impl Conversation {
         } else if let Some(link) = actions.link
             && current
             && !self.web_link(ui, &link)
+            && !self.file_link_action(ui, &link, None)
         {
             if crate::document::file_link(&link).is_some() {
                 // The file and browser panes share this slot. Keep the live fork while reading.

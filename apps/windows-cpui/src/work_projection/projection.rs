@@ -5,6 +5,10 @@ impl Projection {
         let mut budget = crate::hot_sessions::Budget::new(limit);
         budget.add(std::mem::size_of::<Self>())?;
         budget.add(self.pictures.bytes())?;
+        budget.add(self.child_activity.capacity().checked_mul(64)?)?;
+        for id in self.child_activity.keys() {
+            budget.string(id)?;
+        }
         self.records.try_for_each(|record| {
             budget.add(2048)?;
             if let Some(turn) = &record.turn {

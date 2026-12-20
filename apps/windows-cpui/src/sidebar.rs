@@ -382,11 +382,12 @@ impl Conversation {
             .children(|ui| {
                 line(ui);
                 let width = (ui.available_width() - 44.).clamp(98., 152.);
-                let clicked = ui.column().w(width).children(|ui| {
+                let refreshing = self.product.catalogue.refresh.is_some();
+                let clicked = ui.column().w(width).disabled(refreshing).children(|ui| {
                     PageAction::History.control(
                         ui,
                         lang,
-                        self.catalog_pending,
+                        self.catalog_pending && !refreshing,
                         self.product.connected,
                     )
                 });

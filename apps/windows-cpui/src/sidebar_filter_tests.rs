@@ -22,7 +22,7 @@ struct Paging(Conversation, bool);
 impl App for Paging {
     fn ui(&mut self, ui: &mut Ui<'_>) {
         assets::set_current(&self.0.product.prefs, self.1);
-        self.0.sidebar(ui);
+        self.0.sidebar(ui, false);
     }
 }
 
@@ -103,6 +103,68 @@ fn sidebar_paging_groups_the_project_and_keeps_global_history_separate() {
         assert!(d.app.0.product.sidebar.expanded.contains(path));
         assert!(d.app.0.product.catalogue.pages.is_empty());
     }
+}
+
+#[test]
+fn index_completion_leaves_global_history_at_the_current_page() {
+    use crate::backend::Update;
+    let mut app = sidebar_fixture("zh", false);
+    app.product.ready = true;
+    app.product.catalogue.loaded = false;
+    let (backend, mut commands) = crate::backend::Backend::recording();
+    app.backend = Some(backend);
+    let indexed = || crate::ServerEvent::IndexProgress {
+        agent_id: "codex".into(),
+        scanned: 1,
+        total: 1,
+        done: true,
+    };
+    app.server_event(indexed());
+    assert!(matches!(commands.try_recv(), Ok(Command::Catalog(_))));
+    app.server_event(indexed());
+    app.update_model(Update::More(
+        app.catalog.clone(),
+        Some("earlier".into()),
+        true,
+    ));
+    let mut d = Driver {
+        r: Offscreen::with_fonts(320., 600., 1.25, &assets::fonts(&app.product.prefs)).unwrap(),
+        ctx: Context::new(Theme::light()),
+        app: Paging(app, false),
+    };
+    for _ in 0..4 {
+        d.frame();
+    }
+    d.app.0.server_event(indexed());
+    d.frame();
+    crate::render_tests::save(&d.r, "sidebar-index-complete");
+    assert!(commands.try_recv().is_err());
+    d.app.0.refresh();
+    d.frame();
+    assert!(matches!(commands.try_recv(), Ok(Command::Catalog(_))));
+    assert!(d.node(Role::Button, t("sidebar.loadOlder")).is_disabled());
+    crate::render_tests::save(&d.r, "sidebar-background-refresh");
+    let recent = d.app.0.catalog.clone();
+    d.app
+        .0
+        .update_model(Update::More(recent, Some("earlier".into()), true));
+    d.frame();
+    d.click(Role::Button, t("sidebar.loadOlder"));
+    d.frame();
+    assert!(
+        matches!(commands.try_recv(), Ok(Command::More(query)) if query["cursor"] == "earlier")
+    );
+    assert!(d.node(Role::Button, t("common.loading")).is_disabled());
+    crate::render_tests::save(&d.r, "sidebar-history-loading");
+    d.app.0.server_event(indexed());
+    d.app.0.update_model(Update::More(vec![], None, false));
+    d.app.0.server_event(indexed());
+    d.frame();
+    crate::render_tests::save(&d.r, "sidebar-history-end");
+    assert!(commands.try_recv().is_err());
+    assert!(!d.nodes().iter().any(|(_, n)| {
+        n.label() == Some(t("sidebar.loadOlder")) || n.label() == Some(t("common.loading"))
+    }));
 }
 
 #[test]

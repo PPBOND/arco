@@ -1,6 +1,228 @@
 use super::*;
 
 #[test]
+fn build_output_links_reveal_without_launching_and_have_a_file_menu() {
+    use crate::{
+        backend::{Backend, Command},
+        test_driver::{Driver, center},
+    };
+    use cpui::accesskit::Role;
+    for dark in [false, true] {
+        let mut app = fixture();
+        app.0.product.prefs["theme"] = json!(if dark { "dark" } else { "light" });
+        app.0.product.prefs["chatFontSize"] = json!(16.);
+        app.0.product.connected = true;
+        app.0.product.host.app_info = Some(arco_proto::rpc::AppInfo {
+            version: String::new(),
+            protocol_version: 0,
+            platform: "windows".into(),
+            hostname: String::new(),
+            home_dir: "C:/fixture".into(),
+            data_dir: "C:/fixture/.arco".into(),
+            remote_client: false,
+            relay_actions_v1: false,
+        });
+        let (backend, mut requests) = Backend::recording();
+        app.0.backend = Some(backend);
+        app.0.timeline = Default::default();
+        app.0.timeline.set(Item { id:"output".into(), ordinal:1, turn_id:None, ts:None,
+            kind: ItemKind::AgentMessage { streaming:false,text: "### 二、新版编译产物\n\n| 平台 | 下载 |\n|---|---|\n| Windows x64 | [便携版 ZIP](target/Arco%20x64.zip) |\n| Android ARM64 | [测试签名 APK](dist/android/test.APK) |\n| Linux 中继 | [arco-relay](target/release/arco-relay) |\n| Web | [Web 客户端](dist/web.zip) |\n| Android 原生共享库 | [ARM64 SO](dist/android/libarco.so) |".into() }
+        });
+        let mut d = Driver {
+            r: Offscreen::with_fonts(980., 740., 1.25, &assets::fonts(&app.0.product.prefs))
+                .unwrap(),
+            ctx: Context::new(assets::theme(&app.0.product.prefs, dark)),
+            app,
+        };
+        for _ in 0..7 {
+            d.frame();
+        }
+        let mode = if dark { "dark" } else { "light" };
+        save(&d.r, &format!("outputs-{mode}"));
+        for label in [
+            "便携版 ZIP",
+            "测试签名 APK",
+            "arco-relay",
+            "Web 客户端",
+            "ARM64 SO",
+        ] {
+            let bounds = d.node(Role::Link, label).bounds().unwrap();
+            assert!(bounds.height() < 32., "{label} wrapped: {bounds:?}");
+        }
+        let mut external = || {
+            while let Ok(command) = requests.try_recv() {
+                if let Command::Rpc(_, "workspace.openExternal", params) = command {
+                    return Some(params);
+                }
+            }
+            None
+        };
+        d.click(Role::Link, "便携版 ZIP");
+        assert_eq!(
+            external().unwrap(),
+            json!({"cwd":"C:/fixture/workspace","target":"folder","path":"target/Arco x64.zip"})
+        );
+        assert!(!d.app.0.workspace.open);
+        d.app.0.timeline.set(Item {
+            id: "home".into(),
+            ordinal: 2,
+            turn_id: None,
+            ts: None,
+            kind: ItemKind::AgentMessage {
+                streaming: false,
+                text: "[主目录产物](~/out/Arco.zip)".into(),
+            },
+        });
+        for _ in 0..4 {
+            d.frame();
+        }
+        d.click(Role::Link, "主目录产物");
+        let home = external().unwrap();
+        assert_eq!(
+            home["path"].as_str().unwrap().replace('\\', "/"),
+            "C:/fixture/out/Arco.zip"
+        );
+        if cfg!(windows) {
+            assert_eq!(home["cwd"], "");
+        }
+        d.ctx.input.pointer = Some(center(&d.node(Role::Link, "测试签名 APK")));
+        d.ctx.input.secondary = true;
+        for _ in 0..12 {
+            d.frame();
+        }
+        save(&d.r, &format!("outputs-menu-{mode}"));
+        assert!(external().is_none());
+        let reveal = if cfg!(windows) {
+            "在资源管理器中显示"
+        } else {
+            assets::t("open.reveal")
+        };
+        d.node(Role::MenuItem, reveal);
+        d.node(Role::MenuItem, assets::t("open.copyFilePath"));
+        assert!(
+            !d.nodes()
+                .iter()
+                .any(|(_, n)| n.label() == Some(assets::t("open.folder")))
+        );
+        d.click(Role::MenuItem, reveal);
+        assert_eq!(
+            external().unwrap(),
+            json!({"cwd":"C:/fixture/workspace","target":"folder","path":"dist/android/test.APK"})
+        );
+        d.frame();
+        d.app
+            .0
+            .product
+            .host
+            .app_info
+            .as_mut()
+            .unwrap()
+            .remote_client = true;
+        let click = center(&d.node(Role::Link, "ARM64 SO"));
+        d.ctx.input.pointer = Some(click);
+        d.ctx.input.secondary = true;
+        for _ in 0..12 {
+            d.frame();
+        }
+        crate::render_tests::save(&d.r, &format!("remote-outputs-{mode}"));
+        let download_button = center(&d.node(Role::MenuItem, "下载到本机"));
+        let (dialog, save) = d
+            .click_at(download_button)
+            .file_dialog
+            .expect("save on this computer");
+        assert_eq!(save.file_name.as_deref(), Some("libarco.so"));
+        assert!(external().is_none());
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("saved.so");
+        d.ctx.input.file_dialog = Some((dialog, vec![dest.clone()]));
+        d.frame();
+        let mut served = 0;
+        for _ in 0..40 {
+            while let Ok(cmd) = requests.try_recv() {
+                if let Command::Rpc(id, "workspace.downloadFile", params) = cmd {
+                    assert_eq!(params["path"], "dist/android/libarco.so");
+                    assert_eq!(params["offset"], served * 3);
+                    assert!(!params.to_string().contains("saved.so"));
+                    if served > 0 {
+                        assert_eq!(params["snapshot"], "fixture");
+                    }
+                    d.app.0.receive_reply(
+                        id,
+                        json!({"snapshot":"fixture","offset":served * 3,"sizeBytes":6,
+                        "base64":if served == 0 {"YWJj"} else {"ZGVm"}}),
+                    );
+                    served += 1;
+                }
+            }
+            d.frame();
+            if d.app.0.download.is_none() {
+                break;
+            }
+        }
+        assert_eq!(served, 2);
+        assert_eq!(std::fs::read(dest).unwrap(), b"abcdef");
+    }
+}
+
+#[test]
+fn narrow_markdown_sheet_keeps_the_download_menu_and_cancel_button_interactive() {
+    use crate::test_driver::{Driver, center};
+    use cpui::accesskit::Role;
+    let mut app = fixture();
+    app.0.product.connected = true;
+    app.0.product.host.app_info = Some(arco_proto::rpc::AppInfo {
+        version: String::new(),
+        protocol_version: 0,
+        platform: "linux".into(),
+        hostname: "remote".into(),
+        home_dir: "/home/demo".into(),
+        data_dir: "/home/demo/.arco".into(),
+        remote_client: true,
+        relay_actions_v1: false,
+    });
+    app.0.workspace.tab = "files".into();
+    app.0.workspace.cwd = "/home/demo".into();
+    app.0.workspace.open = true;
+    app.0.read_file("README.md".into());
+    let id = app.0.product.next;
+    app.0.receive_reply(
+        id,
+        json!(arco_proto::rpc::WorkspaceFileResult {
+            path: "README.md".into(),
+            resolved_path: "/home/demo/README.md".into(),
+            size_bytes: 30,
+            review: None,
+            content: arco_proto::rpc::FilePreviewContent::Text {
+                text: "[Download ZIP](~/out/App.zip)".into(),
+                language: Some("markdown".into()),
+                truncated: false,
+            },
+        }),
+    );
+    let mut d = Driver::with_size(app, 680., 720.);
+    for _ in 0..10 {
+        d.frame();
+    }
+    d.ctx.input.pointer = Some(center(&d.node(Role::Link, "Download ZIP")));
+    d.ctx.input.secondary = true;
+    for _ in 0..10 {
+        d.frame();
+    }
+    let menu = center(&d.node(Role::MenuItem, "下载到本机"));
+    let (dialog, _) = d.click_at(menu).file_dialog.expect("menu above sheet");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("App.zip");
+    d.ctx.input.file_dialog = Some((dialog, vec![path.clone()]));
+    for _ in 0..10 {
+        d.frame();
+    }
+    save(&d.r, "narrow-download");
+    d.click(Role::Button, assets::t("common.cancel"));
+    assert!(d.app.0.download.is_none());
+    assert!(!path.exists());
+}
+
+#[test]
 fn file_links_show_their_type_icon_name_and_lines() {
     use cpui::accesskit::Role;
     let mut app = fixture();
@@ -34,7 +256,7 @@ fn file_links_show_their_type_icon_name_and_lines() {
     link("the manifest");
     // The Rust icon's orange sits in the 22 pixels before the name.
     let frame = target.snapshot();
-    let scale = 1.25;
+    let scale = 1.25 * f64::from(context.zoom());
     let orange = (((name.x0 - 22.) * scale) as usize..(name.x0 * scale) as usize)
         .flat_map(|x| ((name.y0 * scale) as usize..(name.y1 * scale) as usize).map(move |y| (x, y)))
         .filter(|&(x, y)| {

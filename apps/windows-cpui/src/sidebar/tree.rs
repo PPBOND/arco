@@ -44,7 +44,7 @@ impl Conversation {
         self.product.sidebar.dirty = false;
     }
 
-    pub(crate) fn sidebar(&mut self, ui: &mut Ui<'_>) {
+    pub(crate) fn sidebar(&mut self, ui: &mut Ui<'_>, collapsed: bool) {
         // The system's folder dialog runs beside the window, which keeps drawing; the folder
         // arrives in a later frame.
         if let Some([path]) = ui.file_dialog_result(ADD_PROJECT) {
@@ -78,7 +78,6 @@ impl Conversation {
         }
         let (base, colors) = self.row_colors(ui);
         let hover = colors.hover;
-        let collapsed = self.sidebar_collapsed(ui);
         ui.column().fill().bg(base).gap(0).children(|ui| {
             self.sidebar_header(ui, collapsed);
             if collapsed {

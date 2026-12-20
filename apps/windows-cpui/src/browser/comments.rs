@@ -218,9 +218,12 @@ impl Editor {
                 .items_center()
                 .children(|ui| self.image_option(ui, supported));
         }
-        let blocked = self.loading.is_some()
-            || app.drafts_send_blocked(&self.thread)
+        let waiting = app.drafts_send_blocked(&self.thread)
             || app.product.pending_sends.contains(&self.thread);
+        if waiting {
+            ui.text(assets::t("item.pending")).text_sm().muted();
+        }
+        let blocked = self.loading.is_some() || waiting;
         Conversation::comment_editor(
             ui,
             &mut self.text,

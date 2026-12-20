@@ -33,7 +33,7 @@ export class Client {
         this.device = value.device;
         void this.hello(epoch);
       } else if (type === "rpc") {
-        const frame = JSON.parse(value);
+        const frame = value;
         if (frame.event) return this.notify("event", frame);
         const outstanding = this.requests.get(frame.id);
         if (!outstanding) return;
@@ -102,7 +102,7 @@ export class Client {
         reject(Error("Response timed out"));
       }, method === "app.hello" ? 6000 : 120000);
       this.requests.set(id, { resolve: resolve as Waiting["resolve"], reject, timer });
-      this.worker.postMessage({ type: "rpc", epoch: this.epoch, text: JSON.stringify({ id, method, params }) });
+      this.worker.postMessage({ type: "rpc", epoch: this.epoch, request: { id, method, params } });
     });
   }
 

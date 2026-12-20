@@ -243,6 +243,16 @@ impl Conversation {
             if ui.menu_item(assets::t("open.copyFilePath")).clicked() {
                 ui.copy_text(&full);
             }
+            if !self.local_file_manager() && self.product.host.app_info.is_some() {
+                if ui
+                    .menu_item(self.download_label())
+                    .disabled(self.workspace.path.is_empty())
+                    .clicked()
+                {
+                    self.download_file(ui, &cwd, &full);
+                }
+                return;
+            }
             if ui
                 .menu_item(assets::t("open.editor"))
                 .disabled(!editable)
@@ -390,10 +400,15 @@ impl Conversation {
     }
 
     fn preview_shortcuts(&mut self, ui: &mut Ui<'_>, cwd: &str, full: &str, editable: bool) {
-        if assets::button(ui, "folder-open", assets::t("open.reveal")) {
+        let remote = !self.local_file_manager() && self.product.host.app_info.is_some();
+        if remote {
+            if assets::button(ui, "download", self.download_label()) {
+                self.download_file(ui, cwd, full);
+            }
+        } else if assets::button(ui, "folder-open", assets::t("open.reveal")) {
             self.open_external(cwd, full, "folder");
         }
-        if editable && assets::button(ui, "code", assets::t("open.editor")) {
+        if !remote && editable && assets::button(ui, "code", assets::t("open.editor")) {
             self.open_external(cwd, full, "editor");
         }
         if assets::button(ui, "copy", assets::t("open.copyFilePath")) {
@@ -466,7 +481,8 @@ impl Conversation {
     ) {
         let history_icon = assets::icon(ui, "history", false);
         let blame_icon = assets::icon(ui, "git-commit-horizontal", false);
-        let folder_icon = assets::icon(ui, "folder-open", false);
+        let remote = !self.local_file_manager() && self.product.host.app_info.is_some();
+        let folder_icon = assets::icon(ui, if remote { "download" } else { "folder-open" }, false);
         let editor_icon = assets::icon(ui, "code", false);
         let copy_icon = assets::icon(ui, "copy", false);
         if repo
@@ -486,13 +502,22 @@ impl Conversation {
             self.toggle_blame();
         }
         if ui
-            .menu_item(assets::t("open.reveal"))
+            .menu_item(if remote {
+                self.download_label()
+            } else {
+                assets::t("open.reveal")
+            })
             .icon(&folder_icon)
             .clicked()
         {
-            self.open_external(cwd, full, "folder");
+            if remote {
+                self.download_file(ui, cwd, full);
+            } else {
+                self.open_external(cwd, full, "folder");
+            }
         }
-        if editable
+        if !remote
+            && editable
             && ui
                 .menu_item(assets::t("open.editor"))
                 .icon(&editor_icon)

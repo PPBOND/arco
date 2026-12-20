@@ -102,6 +102,7 @@ use inventory_read::*;
 mod rollouts;
 pub(in crate::history) use rollouts::fallback;
 pub(super) use rollouts::rollout_record;
+pub(in crate::history) use rollouts::rollout_task;
 pub(in crate::history) use rollouts::usage;
 use rollouts::*;
 #[path = "codex/projection.rs"]

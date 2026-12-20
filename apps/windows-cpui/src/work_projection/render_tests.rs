@@ -64,6 +64,53 @@ fn tool(n: u64) -> Item {
 }
 
 #[test]
+fn started_child_rows_spin_until_their_own_completion() {
+    let mut f = fixture();
+    let activity = |n, name: &str, kind: &str| {
+        item(n, ItemKind::ToolCall(serde_json::from_value(json!({
+            "callId":n.to_string(),"kind":"agent","title":kind,"status":"completed",
+            "output":{"agentThreadId":name},"content":[],"locations":[],
+            "childThreadIds": if kind == "started" {vec![format!("codex:{name}")]} else {vec![]}
+        })).unwrap()))
+    };
+    for (i, name) in ["desktop_relay", "drive_relay", "mobile"]
+        .into_iter()
+        .enumerate()
+    {
+        let mut child = f.0.product.thread.clone().unwrap();
+        child.id = format!("codex:{name}");
+        child.title = name.into();
+        child.parent = Some(arco_proto::ThreadParent {
+            thread_id: "fixture".into(),
+            call_id: None,
+            confidence: arco_proto::LinkConfidence::Exact,
+            delegated: false,
+        });
+        f.0.upsert(vec![child]);
+        f.0.timeline.set(activity(i as u64 + 1, name, "started"));
+    }
+    let mut d = crate::test_driver::Driver::with_size(f, 1152., 720.);
+    let count = |d: &crate::test_driver::Driver<Fixture>, key| {
+        d.nodes()
+            .iter()
+            .filter(|(_, n)| n.description() == Some(crate::assets::t(key)))
+            .count()
+    };
+    for _ in 0..4 {
+        d.frame();
+    }
+    crate::render_tests::save(&d.r, "running-children");
+    assert_eq!(count(&d, "status.running"), 3);
+    d.app.0.timeline.set(activity(4, "mobile", "completed"));
+    for _ in 0..3 {
+        d.frame();
+    }
+    crate::render_tests::save(&d.r, "completed-child");
+    assert_eq!(count(&d, "status.running"), 2);
+    assert_eq!(count(&d, "notify.finished"), 1);
+}
+
+#[test]
 fn an_open_turn_review_gains_earlier_files_without_retargeting_comments() {
     let change = |n, path: &str| {
         let mut row = tool(n);

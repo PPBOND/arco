@@ -42,7 +42,7 @@ pub(crate) fn parent_id(run: &str) -> String {
 }
 
 const MAX_STEPS: usize = 50;
-const MAX_LIMIT: u32 = 20;
+use arco_proto::rpc::MAX_SEND_BACK_LIMIT as MAX_LIMIT;
 /// How long a session may sit idle without a completed turn before its step needs attention.
 const IDLE_CHECK: Duration = Duration::from_secs(3);
 const POLICY_AGENT: &str = "antigravity";
@@ -546,7 +546,9 @@ fn check_shape(template: &WorkflowTemplate) -> Result<()> {
             return Err(bad_request(format!("Step id {} is used twice", step.id)));
         }
         if step.send_back_limit > MAX_LIMIT {
-            return Err(bad_request("A step may send back at most 20 times"));
+            return Err(bad_request(format!(
+                "A step may send back at most {MAX_LIMIT} times"
+            )));
         }
         if step.kind == WorkflowStepKind::Agent
             && step.agent_id.as_deref().is_none_or(str::is_empty)

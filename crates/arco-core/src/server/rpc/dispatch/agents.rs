@@ -1,6 +1,6 @@
 use super::*;
 impl RpcCall<'_> {
-    pub(super) async fn agents(self) -> Result<Box<RawValue>> {
+    pub(super) async fn agents(self) -> Result<Output> {
         match self.method {
             "agents.list" => self.agents_list().await,
             "agents.refresh" => self.agents_refresh().await,
@@ -16,7 +16,7 @@ impl RpcCall<'_> {
             _ => unknown(self.method),
         }
     }
-    async fn agents_list(self) -> Result<Box<RawValue>> {
+    async fn agents_list(self) -> Result<Output> {
         let Self { state, .. } = self;
         let core = &state.core;
         output(AgentsResult {
@@ -24,7 +24,7 @@ impl RpcCall<'_> {
         })
     }
 
-    async fn agents_refresh(self) -> Result<Box<RawValue>> {
+    async fn agents_refresh(self) -> Result<Output> {
         let Self { state, .. } = self;
         let core = &state.core;
 
@@ -34,7 +34,7 @@ impl RpcCall<'_> {
         output(AgentsResult { agents })
     }
 
-    async fn agents_authenticate(self) -> Result<Box<RawValue>> {
+    async fn agents_authenticate(self) -> Result<Output> {
         let Self {
             state,
             client,
@@ -47,7 +47,7 @@ impl RpcCall<'_> {
         output(core.authenticate(parse(params)?).await?)
     }
 
-    async fn agents_warm_codex(self) -> Result<Box<RawValue>> {
+    async fn agents_warm_codex(self) -> Result<Output> {
         let Self {
             state,
             client,
@@ -62,7 +62,7 @@ impl RpcCall<'_> {
         empty()
     }
 
-    async fn agents_options(self) -> Result<Box<RawValue>> {
+    async fn agents_options(self) -> Result<Output> {
         let Self {
             state,
             client,
@@ -86,7 +86,7 @@ impl RpcCall<'_> {
         output(core.agent_options(params).await?)
     }
 
-    async fn agents_mentions(self) -> Result<Box<RawValue>> {
+    async fn agents_mentions(self) -> Result<Output> {
         let Self {
             state,
             client,
@@ -102,7 +102,7 @@ impl RpcCall<'_> {
         output(core.agent_mentions(params).await?)
     }
 
-    async fn projects_list(self) -> Result<Box<RawValue>> {
+    async fn projects_list(self) -> Result<Output> {
         let Self { state, .. } = self;
         let core = &state.core;
         output(ProjectsResult {
@@ -110,7 +110,7 @@ impl RpcCall<'_> {
         })
     }
 
-    async fn projects_add(self) -> Result<Box<RawValue>> {
+    async fn projects_add(self) -> Result<Output> {
         let Self {
             state,
             client,
@@ -124,7 +124,7 @@ impl RpcCall<'_> {
         output(off_runtime(core, move |core| core.add_project(params)).await?)
     }
 
-    async fn projects_remove(self) -> Result<Box<RawValue>> {
+    async fn projects_remove(self) -> Result<Output> {
         let Self {
             state,
             client,
@@ -139,7 +139,7 @@ impl RpcCall<'_> {
         empty()
     }
 
-    async fn projects_update(self) -> Result<Box<RawValue>> {
+    async fn projects_update(self) -> Result<Output> {
         let Self { state, params, .. } = self;
         let core = &state.core;
 
@@ -147,7 +147,7 @@ impl RpcCall<'_> {
         output(off_runtime(core, move |core| core.update_project(params)).await?)
     }
 
-    async fn projects_archive_threads(self) -> Result<Box<RawValue>> {
+    async fn projects_archive_threads(self) -> Result<Output> {
         let Self {
             state,
             client,

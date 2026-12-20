@@ -19,6 +19,7 @@ pub enum PreviewStep {
 }
 
 pub enum Pending {
+    Download,
     Workspace(WorkspaceRequest),
     Workflow(crate::workflows::Request),
     Settings(SettingsRequest),
@@ -156,6 +157,11 @@ pub enum SuggestionsRequest {
 }
 
 pub enum CatalogueRequest {
+    LinkedChildren {
+        generation: u64,
+        started: u64,
+        cursor: Option<String>,
+    },
     Unread {
         requested: HashSet<String>,
         remaining: Vec<String>,

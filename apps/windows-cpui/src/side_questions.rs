@@ -1,5 +1,6 @@
 use std::collections::{HashSet, VecDeque};
 
+use arco_core::SIDE_CHAT_LIMIT;
 use arco_proto::{
     AgentKind,
     rpc::{SideChatOptions, ThreadSideQuestionResult},
@@ -12,7 +13,6 @@ use crate::{Conversation, application::Pending, assets, document::Block};
 mod recent;
 use recent::SavedChat;
 
-const THREADS_TO_KEEP: usize = 8;
 const ENTRIES_TO_KEEP: usize = 12;
 const QUESTION_BYTES: usize = 8 * 1024;
 const ANSWER_BYTES: usize = 32 * 1024;
@@ -22,7 +22,9 @@ pub(crate) const STACK_CHAT_SHARE: f32 = 0.55;
 #[derive(Default)]
 pub(crate) struct State {
     panel: Option<Box<Panel>>,
+    background: VecDeque<Box<Panel>>,
     recent: VecDeque<SavedChat>,
+    drafts: std::collections::HashMap<String, String>,
     next: u64,
     share: Option<f32>,
 }
@@ -145,6 +147,26 @@ impl Panel {
 }
 
 impl State {
+    pub(crate) fn background_threads(&self) -> impl Iterator<Item = &String> {
+        self.background.iter().map(|panel| &panel.thread)
+    }
+
+    fn by_chat(&mut self, chat: u64) -> Option<&mut Panel> {
+        self.panel
+            .iter_mut()
+            .chain(&mut self.background)
+            .find(|panel| panel.chat == chat)
+            .map(Box::as_mut)
+    }
+
+    fn resume(&mut self, thread: &str) {
+        if self.panel.is_none()
+            && let Some(at) = self.background.iter().position(|p| p.thread == thread)
+        {
+            self.panel = self.background.remove(at);
+        }
+    }
+
     fn next_chat(&mut self) -> u64 {
         self.next += 1;
         self.next
@@ -244,6 +266,7 @@ impl Conversation {
             return;
         }
         let side = &mut self.product.side_questions;
+        side.resume(&self.selected);
         if let Some(panel) = &mut side.panel {
             panel.focus = true;
             panel.previewing = false;
@@ -260,8 +283,43 @@ impl Conversation {
         }
     }
 
+    pub(crate) fn park_side_chat(&mut self) {
+        let side = &mut self.product.side_questions;
+        if side.panel.as_ref().is_some_and(|p| p.requested && !p.ended) {
+            let mut panel = side.panel.take().unwrap();
+            panel.input_focused = false;
+            panel.focus = false;
+            panel.previewing = false;
+            panel.images = Default::default();
+            panel.math = Default::default();
+            side.background.push_back(panel);
+        } else {
+            self.close_side_chat();
+        }
+    }
+
+    pub(crate) fn resume_side_chat(&mut self, thread: &str) {
+        self.product.side_questions.resume(thread);
+    }
+
+    pub(crate) fn close_background_chats(&mut self, removed: Option<&HashSet<String>>) {
+        let side = &mut self.product.side_questions;
+        for panel in std::mem::take(&mut side.background) {
+            if removed.is_none_or(|ids| ids.contains(&panel.thread)) {
+                self.release_side_chat(&panel);
+            } else {
+                self.product.side_questions.background.push_back(panel);
+            }
+        }
+    }
+
     fn take_side_panel(&mut self) -> Option<Box<Panel>> {
         let panel = self.product.side_questions.panel.take()?;
+        self.release_side_chat(&panel);
+        Some(panel)
+    }
+
+    fn release_side_chat(&mut self, panel: &Panel) {
         self.forget_side_request(panel.chat);
         if panel.requested && self.product.connected {
             self.product.next += 1;
@@ -271,7 +329,6 @@ impl Conversation {
                 json!({"threadId": panel.thread, "chatId": panel.chat}),
             ));
         }
-        Some(panel)
     }
 
     fn forget_side_request(&mut self, chat: u64) {
@@ -284,13 +341,7 @@ impl Conversation {
         let Some(Pending::SideQuestion { chat, entry }) = self.product.pending.remove(&id) else {
             return;
         };
-        let Some(panel) = self
-            .product
-            .side_questions
-            .panel
-            .as_mut()
-            .filter(|p| p.chat == chat)
-        else {
+        let Some(panel) = self.product.side_questions.by_chat(chat) else {
             return;
         };
         // Only local admission can prove that no handle was opened. A remote
@@ -304,16 +355,27 @@ impl Conversation {
     }
 
     pub(crate) fn side_link_lost(&mut self) {
-        let Some(mut panel) = self.product.side_questions.panel.take() else {
-            return;
-        };
-        self.forget_side_request(panel.chat);
+        self.product
+            .pending
+            .retain(|_, p| !matches!(p, Pending::SideQuestion { .. }));
+        let side = &mut self.product.side_questions;
+        for mut panel in std::mem::take(&mut side.background) {
+            Self::end_disconnected_panel(&mut panel, words(&self.product.prefs).offline);
+            side.retain_text(*panel);
+        }
+        if let Some(panel) = &mut side.panel {
+            Self::end_disconnected_panel(panel, words(&self.product.prefs).offline);
+            panel.layout();
+        }
+    }
+
+    fn end_disconnected_panel(panel: &mut Panel, offline: &str) {
         let lost = panel
             .entries
             .last_mut()
             .filter(|entry| matches!(entry.state, Answer::Waiting))
             .map(|entry| {
-                entry.state = Answer::Error(words(&self.product.prefs).offline.into());
+                entry.state = Answer::Error(offline.into());
                 entry.question.clone()
             });
         panel.ended |= panel.requested;
@@ -321,8 +383,6 @@ impl Conversation {
         if panel.ended {
             panel.end(lost);
         }
-        panel.layout();
-        self.product.side_questions.panel = Some(panel);
     }
 
     fn clear_side_chat(&mut self) {
@@ -443,8 +503,33 @@ impl Conversation {
     }
 
     fn dispatch_side_question(&mut self, retry: Option<u64>, question: &str, follow: bool) -> bool {
-        let panel = self.product.side_questions.panel.as_mut().unwrap();
+        let background = &mut self.product.side_questions.background;
+        if background.len() >= SIDE_CHAT_LIMIT {
+            let Some(at) = background
+                .iter()
+                .position(|p| !p.requested || p.ended)
+                .or_else(|| background.iter().position(|p| !p.busy()))
+            else {
+                self.report(
+                    words(&self.product.prefs)
+                        .capacity
+                        .replace("{n}", &SIDE_CHAT_LIMIT.to_string()),
+                );
+                return false;
+            };
+            let panel = background.remove(at).unwrap();
+            self.release_side_chat(&panel);
+            self.product.side_questions.retain_text(*panel);
+            self.sync_subscriptions();
+        }
+        let side = &mut self.product.side_questions;
+        let panel = side.panel.as_mut().unwrap();
         let require_existing = panel.requested;
+        // A deferred first request can be retried after another thread opened a newer handle.
+        if !require_existing && panel.chat < side.next {
+            side.next += 1;
+            panel.chat = side.next;
+        }
         panel.requested = true;
         if let Some(id) = retry {
             // A retry is a new operation. Move its entry to the end and reuse the original text.
@@ -484,13 +569,8 @@ impl Conversation {
         id: u64,
         result: Result<Value, (String, String)>,
     ) {
-        let Some(panel) = self
-            .product
-            .side_questions
-            .panel
-            .as_mut()
-            .filter(|panel| panel.chat == chat && panel.thread == self.selected)
-        else {
+        let side = &mut self.product.side_questions;
+        let Some(panel) = side.by_chat(chat) else {
             return;
         };
         let Some(entry) = panel
@@ -530,6 +610,11 @@ impl Conversation {
             panel.end(Some(question));
         }
         panel.layout();
+        // A background answer has just become idle, after the other idle chats.
+        if let Some(at) = side.background.iter().position(|p| p.chat == chat) {
+            let panel = side.background.remove(at).unwrap();
+            side.background.push_back(panel);
+        }
     }
 }
 
@@ -565,6 +650,7 @@ labels! {
     next: ["Follow up…","追问…","追問…","追加で質問…","추가 질문…","Otra pregunta…","Nachfragen…","Continuer…"],
     keys: ["Enter to ask · Esc to return","Enter 提问 · Esc 回到主会话","Enter 提問 · Esc 回到主對話","Enter で質問 · Esc で戻る","Enter 질문 · Esc 돌아가기","Enter preguntar · Esc volver","Enter fragen · Esc zurück","Entrée pour demander · Échap pour revenir"],
     waiting: ["Waiting for an answer…","正在等待侧聊回答…","正在等待側聊回答…","回答を待っています…","답변 대기 중…","Esperando la respuesta…","Antwort wird erwartet…","En attente d’une réponse…"],
+    capacity: ["All {n} side chats are busy. Retry when one finishes.","{n} 个侧聊都在回答中，请等其中一个完成后重试。","{n} 個側聊都在回答中，請等其中一個完成後重試。","{n} 件のサイドチャットが応答中です。いずれかが完了したら再試行してください。","사이드 채팅 {n}개가 모두 응답 중입니다. 하나가 완료되면 다시 시도하세요.","Los {n} chats laterales están ocupados. Inténtalo cuando termine uno.","Alle {n} Seitenchats sind beschäftigt. Versuche es erneut, wenn einer fertig ist.","Les {n} discussions sont en cours. Réessayez dès que l’une se termine."],
     cancelled: ["Side question cancelled","侧问已取消","側問已取消","質問をキャンセルしました","사이드 질문이 취소됨","Pregunta cancelada","Nebenfrage abgebrochen","Question annulée"],
     offline: ["Disconnected. Reconnect to retry the question.","连接已断开，重连后可重试。","連線已中斷，重新連線後可重試。","接続が切れました。再接続してやり直してください。","연결이 끊겼습니다. 다시 연결한 뒤 재시도하세요.","Sin conexión. Vuelve a conectarte para reintentar.","Verbindung getrennt. Nach dem Verbinden erneut versuchen.","Connexion interrompue. Reconnectez-vous pour réessayer."],
     unsupported: ["This conversation does not support side chat.","当前会话不支持侧聊。","目前的對話不支援側聊。","この会話はサイドチャットに対応していません。","이 대화는 사이드 채팅을 지원하지 않습니다.","Esta conversación no admite el chat lateral.","Diese Unterhaltung unterstützt keinen Seitenchat.","Cette conversation ne prend pas en charge le chat latéral."],

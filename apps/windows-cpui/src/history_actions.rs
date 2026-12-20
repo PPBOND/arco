@@ -407,7 +407,7 @@ enum Incomplete {
 impl Index {
     // Inspect the indexed tail only. A progress update before the last command
     // is not a final answer, and older pages cannot displace the newest turn.
-    fn incomplete(&self, last_work: Option<u64>, live: bool) -> Option<Incomplete> {
+    fn incomplete(&self, last_work: Option<u64>, may_be_running: bool) -> Option<Incomplete> {
         let answer = self.settled.last().copied();
         let user = self.users.last_key_value().map(|(n, _)| *n);
         let end = self.ends.last_key_value();
@@ -417,7 +417,8 @@ impl Index {
             return Some(Incomplete::Disconnected);
         }
         if activity > boundary {
-            return (!live && last_work > answer.max(user)).then_some(Incomplete::Unknown);
+            return (!may_be_running && last_work > answer.max(user))
+                .then_some(Incomplete::Unknown);
         }
         let ItemKind::TurnEnd { stop_reason, .. } = &end?.1.kind else {
             return None;

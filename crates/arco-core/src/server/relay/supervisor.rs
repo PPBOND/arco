@@ -277,10 +277,10 @@ pub(super) async fn hello(
     state: &Arc<HttpState>,
     client: &auth::Client,
 ) -> Result<rpc::Connection> {
-    let Some(Ok(Message::Text(text))) = socket.recv().await else {
+    let Some(Ok(Message::Binary(bytes))) = socket.recv().await else {
         bail!("hello required")
     };
-    let request: arco_proto::rpc::RpcRequest = serde_json::from_str(&text)?;
+    let request = arco_relay_client::packet::parse_request(&bytes)?;
     ensure!(
         client.valid(state)
             && request.method == "app.hello"

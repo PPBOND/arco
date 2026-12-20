@@ -100,6 +100,8 @@ import type { VoiceStatus } from "./bindings/VoiceStatus";
 import type { VoiceTranscribeParams } from "./bindings/VoiceTranscribeParams";
 import type { VoiceTranscribeResult } from "./bindings/VoiceTranscribeResult";
 import type { WorkspaceAssetParams } from "./bindings/WorkspaceAssetParams";
+import type { WorkspaceDownloadParams } from "./bindings/WorkspaceDownloadParams";
+import type { WorkspaceDownloadResult } from "./bindings/WorkspaceDownloadResult";
 import type { WorkspaceAssetResult } from "./bindings/WorkspaceAssetResult";
 import type { WorkspaceFileParams } from "./bindings/WorkspaceFileParams";
 import type { WorkspaceFileResult } from "./bindings/WorkspaceFileResult";
@@ -110,6 +112,7 @@ import type { CreateWorktreeParams } from "./bindings/CreateWorktreeParams";
 import type { CreateWorktreeResult } from "./bindings/CreateWorktreeResult";
 
 export const PROTOCOL_VERSION = 1;
+export const MAX_SEND_BACK_LIMIT = 100;
 
 export interface Methods {
   "app.hello": [HelloParams, AppInfo];
@@ -163,6 +166,7 @@ export interface Methods {
   "workspace.saveReview": [ReviewSaveParams, ReviewNote];
   "workspace.readFile": [WorkspaceFileParams, WorkspaceFileResult];
   "workspace.readAsset": [WorkspaceAssetParams, WorkspaceAssetResult];
+  "workspace.downloadFile": [WorkspaceDownloadParams, WorkspaceDownloadResult];
   "workspace.inlineImage": [WorkspaceFileParams, FilePreviewContent];
   "workspace.worktrees": [WorkspacePathParams, WorktreesResult];
   "workspace.gitBranches": [WorkspacePathParams, GitBranchesResult];

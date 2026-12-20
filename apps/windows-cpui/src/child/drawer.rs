@@ -227,38 +227,41 @@ impl Conversation {
                 work_log::cutoff(self.product.thread.as_ref(), self.timeline.last_end),
             )
         });
-        if ui
-            .action_row(&child.title, None, |ui, response| {
-                let theme = ui.theme();
-                ui.row()
-                    .w_fill()
-                    .h(40)
-                    .px(8)
-                    .gap(10)
-                    .items_center()
-                    .rounded(6)
-                    .bg(if response.hovered() {
-                        assets::color(&assets::current_palette()["accent"]).alpha(0.6)
-                    } else {
-                        theme.background
-                    })
-                    .children(|ui| {
-                        Self::child_label(ui, child);
-                        outcome_icon(
-                            ui,
-                            Some(child.status),
-                            call.map(|(_, tool)| &tool.call),
-                            running,
-                        );
-                        ui.text(relative_time(child.updated_at, now, &self.product.prefs))
-                            .w(32.)
-                            .text_size(12.)
-                            .tabular_nums(true)
-                            .muted();
-                    });
-            })
-            .clicked()
-        {
+        let mut state = None;
+        let row = ui.action_row(&child.title, None, |ui, response| {
+            let theme = ui.theme();
+            ui.row()
+                .w_fill()
+                .h(40)
+                .px(8)
+                .gap(10)
+                .items_center()
+                .rounded(6)
+                .bg(if response.hovered() {
+                    assets::color(&assets::current_palette()["accent"]).alpha(0.6)
+                } else {
+                    theme.background
+                })
+                .children(|ui| {
+                    Self::child_label(ui, child);
+                    state = outcome_icon(
+                        ui,
+                        Some(child.status),
+                        call.map(|(_, tool)| &tool.call),
+                        running,
+                        self.timeline.projection.latest_child_outcome(&child.id),
+                    );
+                    ui.text(relative_time(child.updated_at, now, &self.product.prefs))
+                        .w(32.)
+                        .text_size(12.)
+                        .tabular_nums(true)
+                        .muted();
+                });
+        });
+        if let Some(label) = state {
+            ui.aria_description(&row, label);
+        }
+        if row.clicked() {
             action.navigate = Some(child.id.clone());
         }
     }
@@ -378,6 +381,7 @@ impl Conversation {
             .unwrap_or_default();
         if let Some(link) = link
             && !self.web_link(ui, &link)
+            && !self.file_link_action(ui, &link, Some(&cwd))
         {
             self.open_link_at(&link, cwd.clone());
         }

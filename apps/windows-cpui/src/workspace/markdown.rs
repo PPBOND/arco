@@ -6,7 +6,7 @@ pub(super) fn is_absolute(path: &str) -> bool {
 /// here as the core reads no path with `..` in it, and relative to `cwd` when inside it.
 pub(super) fn markdown_target(cwd: &str, base: &str, href: &str) -> String {
     let href = href.replace('\\', "/");
-    if is_absolute(&href) {
+    if is_absolute(&href) || href.starts_with("~/") {
         return href;
     }
     let base = base.replace('\\', "/");

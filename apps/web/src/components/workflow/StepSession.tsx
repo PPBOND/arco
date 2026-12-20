@@ -4,6 +4,7 @@ import type { WorkflowRun } from "~/api/bindings/WorkflowRun";
 import type { WorkflowStep } from "~/api/bindings/WorkflowStep";
 import type { WorkflowStepState } from "~/api/bindings/WorkflowStepState";
 import { client } from "~/api/client";
+import { MAX_SEND_BACK_LIMIT } from "~/api/protocol";
 import { Timeline } from "~/components/chat/Timeline";
 import { ArrowLeftIcon, ArrowUpIcon, ExternalLinkIcon, InfoIcon, MinusIcon, SquareFillIcon, XIcon } from "~/components/icons";
 import { Button } from "~/components/ui/button";
@@ -109,7 +110,7 @@ function SessionBody({ run, state, threadId }: Pick<Props, "run" | "state"> & { 
   const readOnly = !!summary && !summary.resumable && !summary.live;
   const ready = connected && !!thread && !readOnly && !sending && !!draft.trim();
   const attention = run.attention.find((a) => a.stepId === state.stepId);
-  const canResume = attention?.remedy === "continue" || (attention?.remedy === "raise_limit" && state.sendBackUsed < 20);
+  const canResume = attention?.remedy === "continue" || (attention?.remedy === "raise_limit" && state.sendBackUsed < MAX_SEND_BACK_LIMIT);
 
   useEffect(() => {
     let live = true;

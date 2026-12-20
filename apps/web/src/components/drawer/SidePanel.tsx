@@ -1,5 +1,5 @@
 import { ArrowUpIcon, CircleAlertIcon, Trash2Icon, XIcon } from "~/components/icons";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef } from "react";
 import { useT } from "~/i18n";
 import { actions, type SideQuestion, useStore } from "~/state/store";
 import { Markdown } from "../chat/Markdown";
@@ -18,7 +18,7 @@ export function SidePanel({ threadId }: { threadId: string }) {
     const summary = s.threads[threadId] ?? s.open[threadId]?.summary;
     return !!summary?.resumable && !!s.agents.find((agent) => agent.id === summary.agentId)?.capabilities.sideQuestion;
   });
-  const [text, setText] = useState("");
+  const text = useStore((s) => s.sideDrafts[threadId] ?? "");
   const listRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const pending = entries.some((entry) => entry.answer === null && entry.error === null);
@@ -36,7 +36,7 @@ export function SidePanel({ threadId }: { threadId: string }) {
   const ask = () => {
     if (!canAsk) return;
     actions.askSide(threadId, text);
-    setText("");
+    actions.setSideDraft(threadId, "");
   };
 
   return (
@@ -89,7 +89,7 @@ export function SidePanel({ threadId }: { threadId: string }) {
             disabled={!supported}
             aria-label={t("side.placeholder")}
             placeholder={t("side.placeholder")}
-            onChange={(event) => setText(event.target.value)}
+            onChange={(event) => actions.setSideDraft(threadId, event.target.value)}
             onKeyDown={(event) => {
               if (event.nativeEvent.isComposing || event.keyCode === 229) return;
               if (event.key === "Enter" && !event.shiftKey && !matchMedia("(pointer: coarse)").matches) {

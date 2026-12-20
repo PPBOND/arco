@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { client } from "~/api/client";
+import { MAX_SEND_BACK_LIMIT } from "~/api/protocol";
 import type { ConfigOption } from "~/api/bindings/ConfigOption";
 import type { WorkflowStep } from "~/api/bindings/WorkflowStep";
 import type { WorkflowTemplate } from "~/api/bindings/WorkflowTemplate";
@@ -16,12 +17,13 @@ import { Segmented } from "~/components/ui/segmented";
 import { useT } from "~/i18n";
 import { cn } from "~/lib/utils";
 import { actions, useStore } from "~/state/store";
+import { toast } from "~/state/toast";
 import { workflowActions } from "~/state/workflows";
 import { optionLabels, WorkflowCanvas, WorkflowMark } from "./WorkflowCanvas";
 
 /** Google does not allow orchestrators to dispatch tasks to Antigravity under consumer sign-in. */
 const POLICY_AGENT = "antigravity";
-const LIMITS = [0, 1, 2, 3, 5, 10, 20];
+type Panel = "settings" | "model" | "prompt";
 
 function newId(prefix: string) {
   return `${prefix}-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 5)}`;
@@ -68,9 +70,20 @@ export function TemplateEditor({ initial }: { initial: WorkflowTemplate }) {
   const t = useT();
   const agents = useStore((s) => s.agents).filter((a) => a.installed && a.id !== POLICY_AGENT);
   const [template, setTemplate] = useState(initial);
-  const [selected, setSelected] = useState<string | null>(() =>
-    window.matchMedia("(min-width: 1080px)").matches ? initial.steps[0]?.id ?? null : null,
-  );
+  const [removed, setRemoved] = useState<{ id: string; template: WorkflowTemplate } | null>(null);
+  const [selected, setSelected] = useState<string | null>(initial.steps[0]?.id ?? null);
+  const [panel, setPanel] = useState<Panel | null>(null);
+  const trigger = useRef<HTMLElement | null>(null);
+  const openQuick = (id: string, mode: Exclude<Panel, "settings">) => {
+    trigger.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    trigger.current?.blur();
+    setSelected(id);
+    setPanel(mode);
+  };
+  const closePanel = () => {
+    setPanel(null);
+    if (panel !== "settings") requestAnimationFrame(() => trigger.current?.focus({ preventScroll: true }));
+  };
   const [starting, setStarting] = useState(false);
   const steps = template.steps;
   const step = steps.find((s) => s.id === selected) ?? null;
@@ -78,9 +91,33 @@ export function TemplateEditor({ initial }: { initial: WorkflowTemplate }) {
 
   const update = (change: (steps: WorkflowStep[]) => WorkflowStep[]) => setTemplate((tpl) => ({ ...tpl, steps: change(tpl.steps) }));
   const patch = (id: string, fields: Partial<WorkflowStep>) => update((all) => all.map((s) => (s.id === id ? { ...s, ...fields } : s)));
+  const connect = (from: string, to: string, back: boolean) => {
+    const source = steps.find((s) => s.id === from);
+    if (!source || !steps.some((s) => s.id === to)) return;
+    const field = back ? "sendBack" : "next";
+    const list = source[field];
+    const unlink = list.includes(to);
+    if (from === to || (!unlink && ancestors(steps, from).has(to) !== back)) {
+      toast.error(t("workflow.invalidLink"));
+      return;
+    }
+    const next = steps.map((s) => s !== source ? s : { ...s, [field]: unlink ? list.filter((id) => id !== to) : [...list, to] });
+    if (!back && unlink && next.some((s) => {
+      if (!s.sendBack.length) return false;
+      const earlier = ancestors(next, s.id);
+      return s.sendBack.some((id) => !earlier.has(id));
+    })) {
+      toast.error(t("workflow.invalidLink"));
+      return;
+    }
+    setRemoved(null);
+    setTemplate({ ...template, steps: next, start: back ? template.start : [] });
+    setSelected(from);
+  };
 
   const applyStarter = (parallel: boolean) => {
     if (steps.length) return;
+    setRemoved(null);
     const first = newStep("agent", defaultAgent, t(parallel ? "workflow.codeReview" : "workflow.diagnose"));
     const second = newStep("agent", defaultAgent, t(parallel ? "workflow.testReview" : "workflow.fix"));
     const approval = newStep("human", null, t("workflow.approval"));
@@ -98,10 +135,12 @@ export function TemplateEditor({ initial }: { initial: WorkflowTemplate }) {
   };
 
   /** A new step after the selected one: it takes over the selected step's next steps. */
-  const addAfter = (kind: WorkflowStep["kind"]) => {
-    const created = newStep(kind, defaultAgent, kind === "human" ? t("workflow.humanStep") : t("workflow.newStep"));
+  const addAfter = (kind: WorkflowStep["kind"], id = selected) => {
+    setRemoved(null);
+    const provider = steps.find((s) => s.id === id)?.agentId ?? defaultAgent;
+    const created = newStep(kind, provider, kind === "human" ? t("workflow.humanStep") : t("workflow.newStep"));
     update((all) => {
-      const anchor = all.find((s) => s.id === selected);
+      const anchor = all.find((s) => s.id === id);
       if (!anchor) return [...all, created];
       created.next = anchor.next;
       return [...all.map((s) => (s.id === anchor.id ? { ...s, next: [created.id] } : s)), created];
@@ -110,11 +149,14 @@ export function TemplateEditor({ initial }: { initial: WorkflowTemplate }) {
   };
 
   /** A new step beside `id`: same steps before and after, so both run at once. */
-  const addBeside = (id: string) => {
+  const addBeside = (id: string, left = false) => {
     const anchor = steps.find((s) => s.id === id);
     if (!anchor) return;
     const created = { ...newStep("agent", anchor.agentId ?? defaultAgent, t("workflow.parallelStep")), next: [...anchor.next], options: { ...anchor.options } };
-    update((all) => [...all.map((s) => (s.next.includes(id) ? { ...s, next: [...s.next, created.id] } : s)), created]);
+    const next = steps.map((s) => (s.next.includes(id) ? { ...s, next: [...s.next, created.id] } : s));
+    next.splice(steps.indexOf(anchor) + Number(!left), 0, created);
+    setRemoved(null);
+    setTemplate({ ...template, steps: next, start: [] });
     setSelected(created.id);
   };
 
@@ -122,18 +164,32 @@ export function TemplateEditor({ initial }: { initial: WorkflowTemplate }) {
   const remove = (id: string) => {
     const gone = steps.find((s) => s.id === id);
     if (!gone) return;
-    update((all) =>
-      all
+    setRemoved({ id, template });
+    const remaining = steps
         .filter((s) => s.id !== id)
         .map((s) => {
           const at = s.next.indexOf(id);
           const next = at < 0 ? s.next : s.next.length === 1 ? gone.next : s.next.filter((n) => n !== id);
           return { ...s, next, sendBack: s.sendBack.filter((b) => b !== id) };
-        }),
-    );
+        });
+    for (const s of remaining) {
+      if (!s.sendBack.length) continue;
+      const earlier = ancestors(remaining, s.id);
+      s.sendBack = s.sendBack.filter((target) => earlier.has(target));
+    }
+    setTemplate({ ...template, start: [], steps: remaining });
+    setPanel(null);
     setSelected(null);
   };
 
+  const undoRemove = () => {
+    if (!removed) return;
+    const current = new Map(steps.map((s) => [s.id, s]));
+    const restored = removed.template.steps.map((s) => ({ ...(current.get(s.id) ?? s), next: s.next, sendBack: s.sendBack }));
+    setTemplate({ ...template, steps: restored, start: removed.template.start });
+    setSelected(removed.id);
+    setRemoved(null);
+  };
   const current = useRef(template);
   useEffect(() => { current.current = template; }, [template]);
   const save = async (navigate = true) => {
@@ -155,6 +211,7 @@ export function TemplateEditor({ initial }: { initial: WorkflowTemplate }) {
           <Button variant="ghost-muted" size="icon-xs" aria-label={t("workflow.templates")} onClick={() => actions.navigate({ view: "workflow", templateId: null, runId: null })}><ArrowLeftIcon /></Button>
           <ArcoMark className="size-6" />
           <input value={template.name} onChange={(e) => setTemplate({ ...template, name: e.target.value })} className="h-7 min-w-16 flex-1 truncate px-1 font-semibold" aria-label={t("workflow.name")} />
+          {removed && <Button size="icon-xs" variant="ghost" title={t("common.undo")} aria-label={t("common.undo")} onClick={undoRemove}><Undo2Icon /></Button>}
           {steps.length > 0 && <>
             <i />
             <Button size="xs" variant="ghost" onClick={() => addAfter("agent")}>
@@ -165,7 +222,9 @@ export function TemplateEditor({ initial }: { initial: WorkflowTemplate }) {
               <PlusIcon />
               {t("workflow.addHumanStep")}
             </Button>
-            {step && <Button size="xs" variant="ghost" onClick={() => addBeside(step.id)}><GitBranchIcon />{t("workflow.parallelStep")}</Button>}
+            {step && <Button size="icon-xs" variant="ghost" aria-label={t("workflow.properties")} title={t("workflow.properties")}
+              aria-pressed={panel === "settings"} onClick={() => setPanel(panel ? null : "settings")}><SlidersHorizontalIcon /></Button>}
+            <Button size="xs" variant="ghost" onClick={() => update((all) => all.map((s) => ({ ...s, x: 0, y: 0 })))}>{t("workflow.arrange")}</Button>
             <i />
             <Button size="xs" className="wf-save" variant="ghost" onClick={() => void save()}>{t("common.save")}</Button>
             <Button size="xs" className="wf-play" onClick={() => setStarting(true)}>
@@ -178,7 +237,10 @@ export function TemplateEditor({ initial }: { initial: WorkflowTemplate }) {
         {starting ? <StartPanel template={template} save={save} onClose={() => setStarting(false)} /> : null}
         <div className="relative min-h-0 min-w-0 flex-1 overflow-auto">
           {steps.length ? (
-            <WorkflowCanvas steps={steps} selectedId={selected} onSelect={setSelected} onAddBeside={addBeside} />
+            <WorkflowCanvas steps={steps} selectedId={selected} onSelect={setSelected}
+              onLimit={(id, sendBackLimit) => patch(id, { sendBackLimit })}
+              edit={{ addBeside, addAfter: (id) => addAfter("agent", id), remove, connect, move: (id, x, y) => patch(id, { x, y }),
+                open: openQuick }} />
           ) : (
             <div className="mx-auto mt-10 flex w-full max-w-md flex-col gap-3 px-4 pb-6">
               <h2 className="text-base font-semibold">{t("workflow.emptyTemplate")}</h2>
@@ -204,13 +266,15 @@ export function TemplateEditor({ initial }: { initial: WorkflowTemplate }) {
             </div>
           )}
         </div>
-        {step ? <StepInspector key={step.id} step={step} steps={steps} agents={agents} close={() => setSelected(null)} patch={(f) => patch(step.id, f)} remove={() => remove(step.id)} /> : null}
+        {step && panel ? <StepInspector key={step.id + panel} panel={panel} step={step} steps={steps} agents={agents}
+          close={closePanel} patch={(f) => patch(step.id, f)} connect={(id, back) => connect(step.id, id, back)} remove={() => remove(step.id)} /> : null}
       </div>
     </div>
   );
 }
 
 function StepInspector({
+  panel, connect,
   close,
   step,
   steps,
@@ -218,6 +282,8 @@ function StepInspector({
   patch,
   remove,
 }: {
+  panel: Panel;
+  connect: (id: string, back: boolean) => void;
   close: () => void;
   step: WorkflowStep;
   steps: WorkflowStep[];
@@ -229,7 +295,7 @@ function StepInspector({
   const [options, setOptions] = useState<ConfigOption[]>([]);
   useEffect(() => {
     setOptions([]);
-    if (step.kind !== "agent" || !step.agentId) return;
+    if (panel === "prompt" || step.kind !== "agent" || !step.agentId) return;
     let live = true;
     void client()
       .request("agents.options", { agentId: step.agentId })
@@ -238,15 +304,14 @@ function StepInspector({
     return () => {
       live = false;
     };
-  }, [step.agentId, step.kind]);
+  }, [step.agentId, step.kind, panel]);
   const others = steps.filter((s) => s.id !== step.id);
   const earlier = useMemo(() => ancestors(steps, step.id), [steps, step.id]);
   // Antigravity is excluded from the list; explain why only to people who have it installed.
   const policyAgent = useStore((s) => s.agents.some((a) => a.installed && a.id === POLICY_AGENT));
-  const toggle = (list: string[], id: string) => (list.includes(id) ? list.filter((x) => x !== id) : [...list, id]);
-
-const titleRef = useRef<HTMLInputElement>(null);
-  const [draft, setDraft] = useState<string | null>(null);
+  const titleRef = useRef<HTMLInputElement>(null);
+  const [draft, setDraft] = useState<string | null>(panel === "prompt" ? step.prompt : null);
+  const dismissPrompt = () => { setDraft(null); if (panel === "prompt") close(); };
   const hint = t(step.kind === "human" ? "workflow.questionHint" : "workflow.promptHint");
   const example = t(step.kind === "human" ? "workflow.questionExample" : "workflow.promptExample");
   const task = t(step.kind === "human" ? "workflow.question" : "workflow.task");
@@ -267,14 +332,32 @@ const titleRef = useRef<HTMLInputElement>(null);
     );
   }
 
-  return (
-    <aside className="wf-inspector" aria-label={t("workflow.properties")}>
+  const promptDialog = (
+    <Dialog open={draft !== null} onOpenChange={(open) => { if (!open) dismissPrompt(); }}>
+      <DialogPopup className="max-w-xl">
+        <div className="flex flex-col gap-4 p-5">
+          <DialogTitle className="truncate pe-8">{task} · {step.title}</DialogTitle>
+          <p className="text-xs text-muted-foreground">{hint}</p>
+          <Textarea autoFocus placeholder={example} aria-label={task} className="h-[45dvh] resize-none font-sans text-sm leading-relaxed sm:text-sm" value={draft ?? ""} onChange={(e) => setDraft(e.target.value)} />
+          <div className="flex justify-end gap-2">
+            <Button variant="ghost" onClick={dismissPrompt}>{t("common.cancel")}</Button>
+            <Button onClick={() => { if (draft !== null) patch({ prompt: draft }); dismissPrompt(); }}>{t("workflow.applyPrompt")}</Button>
+          </div>
+        </div>
+      </DialogPopup>
+    </Dialog>
+  );
+  if (panel === "prompt") return promptDialog;
+  const body = (
+    <aside className={cn("wf-inspector", panel !== "settings" && "wf-quick")} aria-label={t("workflow.properties")}>
+      {panel === "settings" && (
       <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
         <SlidersHorizontalIcon className="size-4" />
         <span className="min-w-0 flex-1 truncate font-medium">{t("workflow.properties")}</span>
         {siblings.length > 1 && <span className="tabular-nums">{t("workflow.branch")} {siblings.indexOf(step) + 1} / {siblings.length}</span>}
         <Button size="icon-xs" variant="ghost-muted" aria-label={t("common.close")} onClick={close}><XIcon /></Button>
       </div>
+      )}
       <div className="wf-title">
         <input ref={titleRef} aria-label={t("workflow.stepTitle")} placeholder={t("workflow.stepTitle")}
           value={step.title} onChange={(e) => patch({ title: e.target.value })} />
@@ -293,7 +376,7 @@ const titleRef = useRef<HTMLInputElement>(null);
           if (kind !== step.kind) patch({ kind, agentId: kind === "agent" ? (agents[0]?.id ?? null) : null, options: {} });
         }}
       />
-      <section>
+      {panel === "settings" && <section>
         <div className="wf-caption">
           <label htmlFor="workflow-task">{task}</label>
           <button className="inline-flex cursor-pointer items-center gap-1 text-[11.5px] font-medium text-primary hover:underline"
@@ -303,20 +386,8 @@ const titleRef = useRef<HTMLInputElement>(null);
         </div>
         <p id="workflow-task-hint" className="mb-2 text-xs leading-relaxed text-muted-foreground">{hint}</p>
         <textarea aria-describedby="workflow-task-hint" placeholder={example} className="wf-prompt" id="workflow-task" rows={3} value={step.prompt} onChange={(e) => patch({ prompt: e.target.value })} />
-        <Dialog open={draft !== null} onOpenChange={(open) => { if (!open) setDraft(null); }}>
-          <DialogPopup className="max-w-xl">
-            <div className="flex flex-col gap-4 p-5">
-              <DialogTitle className="truncate pe-8">{task} · {step.title}</DialogTitle>
-              <p className="text-xs text-muted-foreground">{hint}</p>
-              <Textarea autoFocus placeholder={example} aria-label={task} className="h-[45dvh] resize-none font-sans text-sm leading-relaxed sm:text-sm" value={draft ?? ""} onChange={(e) => setDraft(e.target.value)} />
-              <div className="flex justify-end gap-2">
-                <Button variant="ghost" onClick={() => setDraft(null)}>{t("common.cancel")}</Button>
-                <Button onClick={() => { if (draft !== null) patch({ prompt: draft }); setDraft(null); }}>{t("workflow.applyPrompt")}</Button>
-              </div>
-            </div>
-          </DialogPopup>
-        </Dialog>
-      </section>
+      </section>}
+      {panel === "settings" && promptDialog}
       {step.kind === "agent" && (
         <section>
           <h3 className="wf-caption">{t("workflow.execution")}</h3>
@@ -342,18 +413,26 @@ const titleRef = useRef<HTMLInputElement>(null);
           {policyAgent && <p className="mt-2 text-[11px] leading-relaxed text-muted-foreground">{t("workflow.antigravityNote")}</p>}
         </section>
       )}
-      <section>
-        <h3 className="wf-caption">{t("workflow.routing")}</h3>
+      {panel !== "model" && <section>
+        {panel === "settings" && <h3 className="wf-caption">{t("workflow.routing")}</h3>}
         <div className="wf-group">
-          <CheckList steps={others.filter((s) => !earlier.has(s.id))} chosen={step.next} onToggle={(id) => patch({ next: toggle(step.next, id) })} />
-          <CheckList back steps={others.filter((s) => earlier.has(s.id) || step.sendBack.includes(s.id))} chosen={step.sendBack} onToggle={(id) => patch({ sendBack: toggle(step.sendBack, id) })} />
+          {panel === "settings" && <>
+            <CheckList steps={others.filter((s) => !earlier.has(s.id))} chosen={step.next} onToggle={(id) => connect(id, false)} />
+            <CheckList back steps={others.filter((s) => earlier.has(s.id) || step.sendBack.includes(s.id))} chosen={step.sendBack} onToggle={(id) => connect(id, true)} />
+          </>}
           {step.sendBack.length > 0 && (
             <>
               <label className="wf-field">
                 {t("workflow.sendBackLimit")}
-                <select value={step.sendBackLimit} onChange={(e) => patch({ sendBackLimit: Number(e.target.value) })}>
-                  {LIMITS.map((n) => <option key={n} value={n}>{n}</option>)}
-                </select>
+                <input type="number" min={0} max={MAX_SEND_BACK_LIMIT} step={1} inputMode="numeric"
+                  className="w-16 rounded-lg border bg-card px-2 py-1 text-end tabular-nums"
+                  key={step.sendBackLimit} defaultValue={step.sendBackLimit}
+                  onKeyDown={(e) => { if (e.key === "Enter") e.currentTarget.blur(); }}
+                  onBlur={(e) => {
+                    const input = e.currentTarget;
+                    if (input.validity.valid && input.value !== "") patch({ sendBackLimit: input.valueAsNumber });
+                    else input.value = String(step.sendBackLimit);
+                  }} />
               </label>
               {step.kind === "agent" && (
                 <Label className="wf-field justify-between">
@@ -365,12 +444,20 @@ const titleRef = useRef<HTMLInputElement>(null);
           )}
         </div>
         {step.kind === "agent" && step.sendBack.length > 0 && <p className="mt-2 text-[11px] leading-relaxed text-muted-foreground">{t("workflow.sendBackHint")}</p>}
-      </section>
-      <Button className="self-end hover:text-destructive-foreground" variant="ghost-muted" size="xs" onClick={remove}>
+      </section>}
+      {panel === "settings" && <Button className="self-end hover:text-destructive-foreground" variant="ghost-muted" size="xs" onClick={remove}>
         <Trash2Icon />{t("workflow.deleteStep")}
-      </Button>
+      </Button>}
     </aside>
   );
+  if (panel === "settings") return body;
+
+  return <Dialog open onOpenChange={(open) => { if (!open) close(); }}>
+    <DialogPopup className="max-w-sm">
+      <DialogTitle className="truncate px-5 pt-5 pe-10">{t("workflow.properties")}</DialogTitle>
+      {body}
+    </DialogPopup>
+  </Dialog>;
 }
 
 function CheckList({ back, steps, chosen, onToggle }: { back?: boolean; steps: WorkflowStep[]; chosen: string[]; onToggle: (id: string) => void }) {

@@ -135,7 +135,7 @@ impl Core {
 
     /// What a paired device never reads: Arco's own state, which holds the desktop's token, and
     /// the sign-ins of agents and SSH.
-    fn private_files(&self) -> workspace::Private {
+    pub(crate) fn private_files(&self) -> workspace::Private {
         let mut dirs = vec![self.home.root().to_owned()];
         dirs.extend(std::env::home_dir().map(|home| home.join(".ssh")));
         let sign_ins = crate::registry::sign_in_files(&self.home.settings_snapshot());

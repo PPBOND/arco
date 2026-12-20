@@ -358,8 +358,8 @@ impl Session {
         }
     }
 
-    pub(super) async fn event(&mut self, raw: &str) -> Result<()> {
-        match serde_json::from_str::<ServerEvent>(raw) {
+    pub(super) async fn event(&mut self, event: Result<ServerEvent>) -> Result<()> {
+        match event {
             Ok(ServerEvent::Thread {
                 thread_id,
                 seq,

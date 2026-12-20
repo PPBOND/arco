@@ -11,7 +11,7 @@ enum Reply {
 }
 
 impl RpcCall<'_> {
-    pub(super) async fn workflows(self) -> Result<Box<RawValue>> {
+    pub(super) async fn workflows(self) -> Result<Output> {
         let Self {
             state,
             client,

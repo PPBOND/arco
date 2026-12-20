@@ -6,7 +6,7 @@ uniffi::setup_scaffolding!();
 mod session;
 mod vault;
 mod view;
-pub use arco_relay_client::Connection;
+pub use arco_relay_client::{Connection, packet};
 pub use vault::Vault;
 pub use view::{Approval, ConfirmedDraft, Entry, Prompt, View};
 

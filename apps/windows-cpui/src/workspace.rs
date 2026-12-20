@@ -119,6 +119,7 @@ pub struct Workspace {
     // frame that shows that line.
     pub(crate) note_anchor: Option<cpui::Response>,
     pub(crate) note_blocked: bool,
+    pub(crate) after_save: Option<(String, u32, u32)>,
     note_attempt: Option<(Value, String)>,
     pub lane: u16,
     pub(crate) graph_vertical: Option<f32>,
@@ -274,6 +275,7 @@ impl Workspace {
         self.note_drag = None;
         self.note_anchor = None;
         self.note_blocked = false;
+        self.after_save = None;
         self.note_attempt = None;
         self.context_pending = false;
         self.context_rows = 0;

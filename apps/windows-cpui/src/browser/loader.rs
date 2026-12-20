@@ -1,5 +1,4 @@
-//! Wry calls two WebView2 entry points through webview2-com-sys. On MSVC
-//! provide those symbols here so the linker need not pull in the C++ loader.
+//! Resolve Wry's two WebView2 entry points lazily on Windows x64, including GNU.
 use libloading::os::windows::{LOAD_LIBRARY_SEARCH_SYSTEM32, Library};
 use std::{
     ffi::c_void, fs::OpenOptions, io::Read, os::windows::fs::OpenOptionsExt, path::Path,
@@ -59,10 +58,6 @@ fn loader() -> Option<&'static Loader> {
         .as_ref()
 }
 
-pub(super) fn available() -> bool {
-    loader().is_some()
-}
-
 // SAFETY: these are the two system-ABI functions declared by the bindings.
 // The caller owns the pointers; the forwarding layer never dereferences them.
 #[unsafe(export_name = "GetAvailableCoreWebView2BrowserVersionString")]
@@ -97,6 +92,17 @@ mod tests {
         assert!(load(&file).is_none());
         std::fs::write(&file, b"not a Microsoft loader").unwrap();
         assert!(load(&file).is_none());
+    }
+
+    #[test]
+    #[ignore = "run from a directory without WebView2Loader.dll"]
+    fn absent_loader_disables_only_the_browser() {
+        let mut app = crate::Conversation::default();
+        assert!(!app.browser_available());
+        app.open_link("guide.html");
+        assert!(app.workspace.open);
+        assert_eq!(app.workspace.path, "guide.html");
+        assert!(app.browser.is_none());
     }
 
     #[test]

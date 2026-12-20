@@ -144,6 +144,63 @@ fn cancelled_database_discovery_cannot_become_a_missing_profile() {
 }
 
 #[test]
+fn codex_child_task_labels_survive_state_and_rollout_discovery() {
+    let root = tempfile::tempdir().unwrap();
+    let state = Connection::open(root.path().join("state_1.sqlite")).unwrap();
+    state
+        .execute_batch("CREATE TABLE threads(id, source, agent_path, name);")
+        .unwrap();
+    let source = json!({"subagent":{"thread_spawn":{"parent_thread_id":"p","agent_path":"/root/drive_relay"}}});
+    state.execute("INSERT INTO threads VALUES ('child',?1,NULL,NULL),('renamed',?1,NULL,'My title'),('other',?1,'/root/mobile',NULL)", [source.to_string()]).unwrap();
+    let result = inventory(root.path(), false).unwrap();
+    let title = |id: &str| result.files[id].record.as_ref().unwrap().title.as_str();
+    assert_eq!(title("child"), "drive_relay");
+    assert_eq!(title("renamed"), "My title");
+    assert_eq!(title("other"), "mobile");
+    let path = root.path().join("child.jsonl");
+    fs::write(
+        &path,
+        json!({"type":"session_meta","payload":{"source":source}}).to_string(),
+    )
+    .unwrap();
+    let child = rollout_header(&path, "child".into()).unwrap().unwrap();
+    assert_eq!(child.title, "drive_relay");
+    let id = "01a07c95-7d45-7983-a759-ad414c92947e";
+    let sessions = root.path().join("sessions");
+    fs::create_dir(&sessions).unwrap();
+    let path = sessions.join(format!("rollout-2026-09-07T00-00-00-{id}.jsonl"));
+    fs::write(
+        &path,
+        format!(
+            "{}\n",
+            json!({"type":"session_meta","payload":{"id":id,"source":source}})
+        ),
+    )
+    .unwrap();
+    state
+        .execute(
+            "INSERT INTO threads VALUES (?1,?2,NULL,NULL)",
+            [
+                id,
+                &json!({"subagent":{"thread_spawn":{"parent_thread_id":"p","agent_role":"reviewer"}}}).to_string(),
+            ],
+        )
+        .unwrap();
+    let result = inventory(root.path(), false).unwrap();
+    let record = result.files[id].record.as_ref().unwrap();
+    assert_eq!(record.title, "drive_relay");
+    let summary = crate::service::summary("codex", record.clone());
+    assert_eq!(
+        read_tail(root.path(), &path, &summary, None)
+            .unwrap()
+            .unwrap()
+            .summary
+            .title,
+        "drive_relay"
+    );
+}
+
+#[test]
 fn web_state_records_cannot_be_reintroduced_by_projections() {
     let root = tempfile::tempdir().unwrap();
     let state = Connection::open(root.path().join("state_1.sqlite")).unwrap();

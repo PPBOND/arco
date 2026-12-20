@@ -18,6 +18,8 @@ mod continuity;
 mod core_host;
 #[path = "../../desktop/src/desktop_state.rs"]
 mod desktop_state;
+mod file_download;
+mod file_links;
 mod quit;
 #[cfg(windows)]
 mod relay;
@@ -165,6 +167,8 @@ struct Conversation {
     #[cfg(windows)]
     guest: Option<Box<relay::Guest>>,
     panel_picker: bool,
+    file_menu: Option<file_links::FileMenu>,
+    download: Option<file_download::Download>,
     #[cfg(windows)]
     browser: Option<Box<browser::Browser>>,
     #[cfg(windows)]

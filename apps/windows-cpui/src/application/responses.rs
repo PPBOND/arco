@@ -30,6 +30,7 @@ impl Conversation {
 
     fn dispatch_reply(&mut self, id: u64, pending: Pending, value: Value) {
         match pending {
+            Pending::Download => self.download_reply(id, Ok(value)),
             Pending::Workspace(request) => self.dispatch_workspace(id, request, value),
             Pending::Workflow(request) => self.workflow_reply(request, value),
             Pending::Settings(request) => self.dispatch_settings(request, value),
@@ -95,7 +96,7 @@ impl Conversation {
                 self.reply_data(key, generation, revision, value)
             }
             #[cfg(windows)]
-            Pending::Asset(job) => self.asset_reply(job, Ok(value)),
+            Pending::Asset(job) => self.asset_json_reply(job, value),
         }
     }
 
@@ -206,6 +207,13 @@ impl Conversation {
 
     fn dispatch_catalogue(&mut self, request: CatalogueRequest, value: Value) {
         match request {
+            CatalogueRequest::LinkedChildren {
+                generation,
+                started,
+                cursor,
+            } => {
+                self.receive_linked_children(generation, started, cursor, value);
+            }
             CatalogueRequest::Unread {
                 requested,
                 remaining,

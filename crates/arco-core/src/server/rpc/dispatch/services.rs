@@ -1,6 +1,6 @@
 use super::*;
 impl RpcCall<'_> {
-    pub(super) async fn services(self) -> Result<Box<RawValue>> {
+    pub(super) async fn services(self) -> Result<Output> {
         match self.method {
             "search.threads" => self.search_threads().await,
             "remote.status" => self.remote_status().await,
@@ -46,7 +46,7 @@ impl RpcCall<'_> {
             _ => unknown(self.method),
         }
     }
-    async fn search_threads(self) -> Result<Box<RawValue>> {
+    async fn search_threads(self) -> Result<Output> {
         let Self {
             state,
             client,
@@ -75,7 +75,7 @@ impl RpcCall<'_> {
         output(result)
     }
 
-    async fn remote_status(self) -> Result<Box<RawValue>> {
+    async fn remote_status(self) -> Result<Output> {
         let Self { state, client, .. } = self;
 
         if !client.remote() {
@@ -84,7 +84,7 @@ impl RpcCall<'_> {
         output(auth::status(state, Some(client)))
     }
 
-    async fn remote_set(self) -> Result<Box<RawValue>> {
+    async fn remote_set(self) -> Result<Output> {
         let Self {
             state,
             client,
@@ -102,7 +102,7 @@ impl RpcCall<'_> {
         output(status)
     }
 
-    fn remote_create_pairing(self) -> Result<Box<RawValue>> {
+    fn remote_create_pairing(self) -> Result<Output> {
         let Self { state, client, .. } = self;
         let core = &state.core;
 
@@ -114,7 +114,7 @@ impl RpcCall<'_> {
         output(pairing)
     }
 
-    fn remote_revoke_device(self) -> Result<Box<RawValue>> {
+    fn remote_revoke_device(self) -> Result<Output> {
         let Self {
             state,
             client,
@@ -126,7 +126,7 @@ impl RpcCall<'_> {
         output(auth::revoke(state, client, &params.device_id)?)
     }
 
-    async fn voice_install(self) -> Result<Box<RawValue>> {
+    async fn voice_install(self) -> Result<Output> {
         let Self {
             state,
             client,
@@ -139,7 +139,7 @@ impl RpcCall<'_> {
         output(core.voice_install(parse(params)?).await?)
     }
 
-    async fn voice_uninstall(self) -> Result<Box<RawValue>> {
+    async fn voice_uninstall(self) -> Result<Output> {
         let Self {
             state,
             client,
@@ -152,7 +152,7 @@ impl RpcCall<'_> {
         output(core.voice_uninstall(parse(params)?).await?)
     }
 
-    fn voice_warmup(self) -> Result<Box<RawValue>> {
+    fn voice_warmup(self) -> Result<Output> {
         let Self { state, .. } = self;
         let core = &state.core;
 
@@ -160,19 +160,19 @@ impl RpcCall<'_> {
         empty()
     }
 
-    fn voice_status(self) -> Result<Box<RawValue>> {
+    fn voice_status(self) -> Result<Output> {
         let Self { state, .. } = self;
         let core = &state.core;
         output(core.voice_status()?)
     }
 
-    async fn voice_transcribe(self) -> Result<Box<RawValue>> {
+    async fn voice_transcribe(self) -> Result<Output> {
         let Self { state, params, .. } = self;
         let core = &state.core;
         output(core.voice_transcribe(parse(params)?).await?)
     }
 
-    async fn voice_cleanup(self) -> Result<Box<RawValue>> {
+    async fn voice_cleanup(self) -> Result<Output> {
         let Self { state, params, .. } = self;
         let core = &state.core;
         output(core.voice_cleanup(parse(params)?).await?)

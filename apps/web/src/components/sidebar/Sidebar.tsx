@@ -830,10 +830,11 @@ function VirtualRows({
 function LoadAllRow() {
   const t = useT();
   const loading = useStore((s) => s.loadingMore);
+  const refreshing = useStore((s) => s.refreshingThreads);
   return (
     <button
       type="button"
-      disabled={loading}
+      disabled={loading || refreshing}
       onClick={() => void actions.loadMoreThreads()}
       className="mt-2 h-8 w-full rounded-md px-(--sidebar-row-content-inset) text-left text-xs text-sidebar-muted-foreground hover:bg-sidebar-row-hover hover:text-sidebar-foreground disabled:opacity-60"
     >
@@ -845,11 +846,12 @@ function LoadAllRow() {
 function MoreRow({ row, onToggle }: { row: Extract<SidebarRow, { kind: "more" }>; onToggle: (path: string) => void }) {
   const t = useT();
   const loading = useStore((s) => s.loadingProjects.has(row.path));
+  const refreshing = useStore((s) => s.refreshingThreads);
   const showLocal = !row.expanded && row.hidden > 0;
   return (
     <button
       type="button"
-      disabled={loading && !showLocal}
+      disabled={!showLocal && (loading || (refreshing && row.remote > 0))}
       aria-busy={loading}
       onClick={() => {
         if (!row.expanded && row.hidden > 0) onToggle(row.path);
@@ -1244,20 +1246,36 @@ export function SidebarContent() {
   const groupsOpen = usePrefs((s) => s.sidebarGroupsOpen);
   const [expandedMore, setExpandedMore] = useState<Record<string, boolean>>({});
   const [childrenOpen, setChildrenOpen] = useState<Record<string, boolean>>({});
-  const [childrenLoading, setChildrenLoading] = useState<Record<string, boolean>>({});
+  const epoch = useStore((s) => s.catalogEpoch);
+  const [childrenLoading, setChildrenLoading] = useState<Record<string, string>>({});
   const toggleMore = useCallback((path: string) => setExpandedMore((current) => ({ ...current, [path]: !current[path] })), []);
   const toggleSection = useCallback((group: SectionGroup, open: boolean) => setSidebarGroupOpen(group, open), []);
   const toggleGroup = useCallback((group: string, open: boolean) => setSidebarGroupOpen(group, open), []);
+  const readChildren = useCallback((threadId: string) => {
+    setChildrenLoading((current) => ({ ...current, [threadId]: t("common.loading") }));
+    void actions
+      .fetchChildren(threadId)
+      .then(() => {
+        if (epoch === useStore.getState().catalogEpoch) setChildrenLoading((current) => ({ ...current, [threadId]: "" }));
+      })
+      .catch((error: unknown) => {
+        if (epoch !== useStore.getState().catalogEpoch) return;
+        const message = errorMessage(error);
+        toast.error(message);
+        setChildrenLoading((current) => ({ ...current, [threadId]: message }));
+      });
+  }, [epoch, t]);
   const toggleChildren = useCallback((threadId: string) => {
     const open = !childrenOpen[threadId];
     setChildrenOpen((current) => ({ ...current, [threadId]: open }));
-    if (!open) return;
-    setChildrenLoading((current) => ({ ...current, [threadId]: true }));
-    void actions
-      .fetchChildren(threadId)
-      .catch((error: unknown) => toast.error(errorMessage(error)))
-      .finally(() => setChildrenLoading((current) => ({ ...current, [threadId]: false })));
-  }, [childrenOpen]);
+    if (open) readChildren(threadId);
+  }, [childrenOpen, readChildren]);
+  const lastEpoch = useRef(epoch);
+  useEffect(() => {
+    if (lastEpoch.current === epoch) return;
+    lastEpoch.current = epoch;
+    for (const id of Object.keys(childrenOpen)) if (childrenOpen[id]) readChildren(id);
+  }, [childrenOpen, epoch, readChildren]);
 
   const childrenOf = useMemo(() => {
     const map = new Map<string, ThreadSummary[]>();
@@ -1285,7 +1303,7 @@ export function SidebarContent() {
       if (!open) return;
       const children = childrenOf.get(thread.id) ?? [];
       if (children.length === 0) {
-        out.push({ kind: "empty", key: `ce:${prefix}:${thread.id}`, text: childrenLoading[thread.id] ? t("common.loading") : t("drawer.noChildren"), nested: true });
+        out.push({ kind: "empty", key: `ce:${prefix}:${thread.id}`, text: childrenLoading[thread.id] || t("drawer.noChildren"), nested: true });
       }
       for (const child of children) out.push({ kind: "thread", key: `c:${prefix}:${thread.id}:${child.id}`, thread: child, parentId: thread.id });
     };

@@ -106,6 +106,30 @@ pub struct WorkspaceFileParams {
     pub path: String,
 }
 
+/// An explicit download from a paired computer. The destination is local to the caller.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct WorkspaceDownloadParams {
+    pub cwd: String,
+    pub path: String,
+    #[ts(type = "number")]
+    pub offset: u64,
+    pub snapshot: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct WorkspaceDownloadResult {
+    pub snapshot: String,
+    #[ts(type = "number")]
+    pub offset: u64,
+    #[ts(type = "number")]
+    pub size_bytes: u64,
+    pub base64: String,
+}
+
 /// `workspace.readAsset`: a file that a previewed HTML page loads, such as the page itself or
 /// its styles, scripts, images, fonts and data, read in chunks.
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]

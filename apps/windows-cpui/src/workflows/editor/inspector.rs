@@ -4,8 +4,6 @@ use super::{
     assets, canvas,
 };
 
-const LIMITS: [u32; 7] = [0, 1, 2, 3, 5, 10, 20];
-
 pub(super) fn branch(steps: &[WorkflowStep], id: &str) -> Option<(usize, usize)> {
     let parent = steps.iter().find(|s| s.next.iter().any(|n| n == id));
     let peers = steps.iter().filter(|s| match parent {
@@ -40,7 +38,13 @@ fn caption(ui: &mut Ui<'_>, key: &'static str) {
         .font_semibold();
 }
 
-fn links(ui: &mut Ui<'_>, back: bool, choices: &[(&str, &str)], chosen: &mut Vec<String>) {
+fn links(
+    ui: &mut Ui<'_>,
+    back: bool,
+    choices: &[(&str, &str)],
+    chosen: &[String],
+    action: &mut Option<(String, bool)>,
+) {
     let theme = ui.theme();
     let (key, icon, ink) = if back {
         ("workflow.sendBackTargets", "undo-2", theme.danger)
@@ -48,7 +52,7 @@ fn links(ui: &mut Ui<'_>, back: bool, choices: &[(&str, &str)], chosen: &mut Vec
         ("workflow.onComplete", "corner-down-right", theme.accent)
     };
     let title = assets::t(key);
-    let summary = match chosen.as_slice() {
+    let summary = match chosen {
         [] => assets::t(if back {
             "workflow.unset"
         } else {
@@ -138,7 +142,7 @@ fn links(ui: &mut Ui<'_>, back: bool, choices: &[(&str, &str)], chosen: &mut Vec
                 ui.row().h(32).w_fill().items_center().children(|ui| {
                     let mut on = chosen.iter().any(|s| s == id);
                     if ui.checkbox(&mut on, label).changed() {
-                        toggle(chosen, id);
+                        *action = Some((id.to_owned(), back));
                     }
                 });
             });
@@ -357,6 +361,135 @@ pub(super) fn prompt_dialog(ui: &mut Ui<'_>, editor: &mut Editor) {
         });
 }
 
+fn identity(ui: &mut Ui<'_>, step: &mut WorkflowStep, agents: &[(String, String)]) {
+    ui.row().w_fill().gap(6).items_center().children(|ui| {
+        let mut title = ui.theme();
+        title.font_size = 17.;
+        let field = ui.with_theme(title, |ui| {
+            ui.text_input(&mut step.title)
+                .unframed()
+                .w_fill()
+                .placeholder(assets::t("workflow.stepTitle"))
+                .aria_label(assets::t("workflow.stepTitle"))
+                .response()
+        });
+        if assets::button(ui, "file-pen", assets::t("workflow.stepTitle")) {
+            ui.focus(&field);
+            ui.select_text(&field, 0..step.title.len());
+        }
+    });
+    let theme = ui.theme();
+    let agent_icon = assets::icon_color_at(
+        ui,
+        "bot",
+        false,
+        if step.kind == WorkflowStepKind::Agent {
+            theme.accent
+        } else {
+            theme.muted_foreground
+        },
+        14.,
+    );
+    let human_icon = assets::icon_color_at(
+        ui,
+        "hand",
+        false,
+        if step.kind == WorkflowStepKind::Human {
+            theme.warning
+        } else {
+            theme.muted_foreground
+        },
+        14.,
+    );
+    if ui
+        .segmented(&mut step.kind)
+        .inset(2.)
+        .w_fill()
+        .aria_label(assets::t("workflow.role"))
+        .children(|group| {
+            group
+                .item(WorkflowStepKind::Agent, assets::t("workflow.agentStep"))
+                .icon(&agent_icon);
+            group
+                .item(WorkflowStepKind::Human, assets::t("workflow.humanStep"))
+                .icon(&human_icon);
+        })
+    {
+        step.agent_id = if step.kind == WorkflowStepKind::Agent {
+            agents.first().map(|a| a.0.clone())
+        } else {
+            None
+        };
+        step.options.clear();
+    }
+}
+
+fn model_fields(
+    ui: &mut Ui<'_>,
+    step: &mut WorkflowStep,
+    agents: &[(String, String)],
+    options: &std::collections::HashMap<String, Vec<ConfigOption>>,
+    pending: &std::collections::HashSet<String>,
+    policy_agent: bool,
+    acts: &mut Vec<Act>,
+) {
+    if step.kind == WorkflowStepKind::Agent {
+        let options = step.agent_id.as_ref().and_then(|a| options.get(a));
+        if let Some(agent) = &step.agent_id
+            && options.is_none()
+            && !pending.contains(agent)
+        {
+            acts.push(Act::Options(agent.clone()));
+        }
+        execution(ui, step, agents, options.map_or(&[], Vec::as_slice));
+        if policy_agent {
+            ui.text(assets::t("workflow.antigravityNote"))
+                .text_size(11.)
+                .muted()
+                .w_fill();
+        }
+    }
+}
+
+pub(super) fn quick_dialog(
+    ui: &mut Ui<'_>,
+    editor: &mut Editor,
+    agents: &[(String, String)],
+    policy_agent: bool,
+    acts: &mut Vec<Act>,
+) {
+    let key = "workflow-model";
+    if !ui.is_dialog_open(key) {
+        return;
+    }
+    let Some(step) = editor
+        .template
+        .steps
+        .iter_mut()
+        .find(|s| Some(&s.id) == editor.selected.as_ref())
+    else {
+        return;
+    };
+    ui.dialog(key)
+        .title(assets::t("workflow.properties"))
+        .w(380)
+        .children(|ui| {
+            identity(ui, step, agents);
+            model_fields(
+                ui,
+                step,
+                agents,
+                &editor.options,
+                &editor.options_pending,
+                policy_agent,
+                acts,
+            );
+            if ui.button(assets::t("common.close")).primary().clicked() {
+                ui.close_dialog(key);
+            }
+        });
+}
+
 pub(super) fn inspector(
     ui: &mut Ui<'_>,
     editor: &mut Editor,
@@ -387,67 +520,9 @@ pub(super) fn inspector(
         }
     }
     let mut remove = false;
+    let mut link = None;
     ui.column().w_fill().gap(10).children(|ui| {
-        ui.row().w_fill().gap(6).items_center().children(|ui| {
-            let mut title = ui.theme();
-            title.font_size = 17.;
-            let field = ui.with_theme(title, |ui| {
-                ui.text_input(&mut step.title)
-                    .unframed()
-                    .w_fill()
-                    .placeholder(assets::t("workflow.stepTitle"))
-                    .aria_label(assets::t("workflow.stepTitle"))
-                    .response()
-            });
-            if assets::button(ui, "file-pen", assets::t("workflow.stepTitle")) {
-                ui.focus(&field);
-                ui.select_text(&field, 0..step.title.len());
-            }
-        });
-        let theme = ui.theme();
-        let agent_icon = assets::icon_color_at(
-            ui,
-            "bot",
-            false,
-            if step.kind == WorkflowStepKind::Agent {
-                theme.accent
-            } else {
-                theme.muted_foreground
-            },
-            14.,
-        );
-        let human_icon = assets::icon_color_at(
-            ui,
-            "hand",
-            false,
-            if step.kind == WorkflowStepKind::Human {
-                theme.warning
-            } else {
-                theme.muted_foreground
-            },
-            14.,
-        );
-        if ui
-            .segmented(&mut step.kind)
-            .inset(2.)
-            .w_fill()
-            .aria_label(assets::t("workflow.role"))
-            .children(|group| {
-                group
-                    .item(WorkflowStepKind::Agent, assets::t("workflow.agentStep"))
-                    .icon(&agent_icon);
-                group
-                    .item(WorkflowStepKind::Human, assets::t("workflow.humanStep"))
-                    .icon(&human_icon);
-            })
-        {
-            step.agent_id = if step.kind == WorkflowStepKind::Agent {
-                agents.first().map(|a| a.0.clone())
-            } else {
-                None
-            };
-            step.options.clear();
-        }
+        identity(ui, step, agents);
         let task = if step.kind == WorkflowStepKind::Human {
             "workflow.question"
         } else {
@@ -487,27 +562,20 @@ pub(super) fn inspector(
                 })
             });
         });
-        if step.kind == WorkflowStepKind::Agent {
-            let options = step.agent_id.as_ref().and_then(|a| editor.options.get(a));
-            if let Some(agent) = &step.agent_id
-                && options.is_none()
-                && !editor.options_pending.contains(agent)
-            {
-                acts.push(Act::Options(agent.clone()));
-            }
-            execution(ui, step, agents, options.map_or(&[], Vec::as_slice));
-            if policy_agent {
-                ui.text(assets::t("workflow.antigravityNote"))
-                    .text_size(11.)
-                    .muted()
-                    .w_fill();
-            }
-        }
+        model_fields(
+            ui,
+            step,
+            agents,
+            &editor.options,
+            &editor.options_pending,
+            policy_agent,
+            acts,
+        );
         caption(ui, "workflow.routing");
         group(ui, |ui| {
-            links(ui, false, &later, &mut step.next);
+            links(ui, false, &later, &step.next, &mut link);
             ui.separator();
-            links(ui, true, &targets, &mut step.send_back);
+            links(ui, true, &targets, &step.send_back, &mut link);
             if !step.send_back.is_empty() {
                 ui.separator();
                 ui.row()
@@ -519,8 +587,13 @@ pub(super) fn inspector(
                         ui.text(assets::t("workflow.sendBackLimit"))
                             .text_size(12.)
                             .w_fill();
-                        let limits = LIMITS.map(|n| (n, n));
-                        ui.select(&mut step.send_back_limit, &limits).small();
+                        ui.number_input(
+                            &mut step.send_back_limit,
+                            0..=arco_proto::rpc::MAX_SEND_BACK_LIMIT,
+                        )
+                        .small()
+                        .w(80)
+                        .aria_label(assets::t("workflow.sendBackLimit"));
                     });
                 if step.kind == WorkflowStepKind::Agent {
                     ui.separator();
@@ -553,10 +626,13 @@ pub(super) fn inspector(
     if remove {
         let id = step.id.clone();
         editor.remove(&id);
+    } else if let Some((to, back)) = link {
+        let id = step.id.clone();
+        editor.link_error = !editor.connect(&id, &to, back);
     }
 }
 
-fn toggle(list: &mut Vec<String>, id: &str) {
+pub(super) fn toggle(list: &mut Vec<String>, id: &str) {
     if let Some(at) = list.iter().position(|x| x == id) {
         list.remove(at);
     } else {

@@ -347,6 +347,110 @@ fn a_run_paused_on_its_limit_shows_where_and_how_to_continue() {
 }
 
 #[test]
+fn live_badge_sends_the_chosen_limit_once_and_uses_the_confirmed_run() {
+    use crate::{
+        backend::{Backend, Command},
+        test_driver::Driver,
+    };
+    use cpui::accesskit::Role;
+    let mut app = fixture();
+    let (backend, mut commands) = Backend::recording();
+    app.0.backend = Some(backend);
+    app.0.product.connected = true;
+    let mut run = paused_run();
+    run.template.steps[3].title = "交叉评审".into();
+    app.0.workflow_updated(run.clone());
+    app.0.product.workflows.page = Some(Page::Run(run.id.clone()));
+    let mut d = Driver::with_size(app, 1440., 940.);
+    for _ in 0..4 {
+        d.frame();
+    }
+    d.click(Role::Button, "1/3");
+    for _ in 0..3 {
+        d.frame();
+    }
+    // A single edge used one return, but this reviewer has spent three shared rounds.
+    let label = assets::t("workflow.sendBackLimit");
+    let confirm = assets::t("common.confirm");
+    assert_eq!(d.node(Role::TextInput, label).value(), Some("3"));
+    d.type_text("2");
+    d.frame();
+    assert_eq!(d.node(Role::TextInput, label).value(), Some("2"));
+    assert!(d.node(Role::Button, confirm).is_disabled());
+    d.key(cpui::Key::Enter);
+    d.key(cpui::Key::Escape);
+    for _ in 0..3 {
+        d.frame();
+    }
+    d.click(Role::Button, "3/3");
+    for _ in 0..3 {
+        d.frame();
+    }
+    d.type_text("100");
+    d.frame();
+    assert_eq!(d.node(Role::TextInput, label).value(), Some("100"));
+    save(&d.r, "limit-paused");
+    assert!(
+        !std::iter::from_fn(|| commands.try_recv().ok())
+            .any(|c| matches!(c, Command::Rpc(_, "workflows.setLimit", _)))
+    );
+    d.key(cpui::Key::Enter);
+    d.frame();
+    let calls: Vec<_> = std::iter::from_fn(|| commands.try_recv().ok())
+        .filter_map(|c| match c {
+            Command::Rpc(id, "workflows.setLimit", p) => Some((id, p)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(
+        calls[0].1,
+        json!({"runId":"run-1","stepId":"review","limit":100})
+    );
+    assert_eq!(
+        d.app.0.product.workflows.runs["run-1"].template.steps[3].send_back_limit,
+        3
+    );
+    run.template.steps[3].send_back_limit = 100;
+    run.updated_at += 1;
+    run.status = arco_proto::rpc::WorkflowRunStatus::Running;
+    run.attention.clear();
+    run.steps[3].status = arco_proto::rpc::WorkflowStepStatus::Running;
+    d.app.0.receive_reply(calls[0].0, json!({"run":run}));
+    for _ in 0..4 {
+        d.frame();
+    }
+    d.node(Role::Button, "3/100");
+    d.click(Role::Button, "1/100");
+    for _ in 0..3 {
+        d.frame();
+    }
+    save(&d.r, "limit-running");
+    d.type_text("4");
+    d.frame();
+    d.click(Role::Button, confirm);
+    let (request, params) = std::iter::from_fn(|| commands.try_recv().ok())
+        .find_map(|c| match c {
+            Command::Rpc(id, "workflows.setLimit", p) => Some((id, p)),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(params["limit"], 4);
+    d.app
+        .0
+        .reject_reply(request, "bad_request".into(), "Rejected".into());
+    d.frame();
+    d.node(Role::Button, "1/100");
+    run.status = arco_proto::rpc::WorkflowRunStatus::Done;
+    run.updated_at += 1;
+    d.app.0.workflow_updated(run);
+    for _ in 0..3 {
+        d.frame();
+    }
+    assert!(d.node(Role::Button, "3/100").is_disabled());
+}
+
+#[test]
 fn the_editor_offers_only_upstream_steps_as_send_back_targets() {
     let mut app = fixture();
     app.0.product.workflows.templates = vec![template()];
@@ -506,6 +610,215 @@ fn long_human_prompt_does_not_show_agent_controls() {
 }
 
 #[test]
+fn graph_edits_work_without_the_inspector_and_reach_the_save_request() {
+    use crate::{
+        backend::{Backend, Command},
+        test_driver::{Driver, center},
+    };
+    use cpui::accesskit::Role;
+    let mut app = fixture();
+    let (backend, mut commands) = Backend::recording();
+    app.0.backend = Some(backend);
+    app.0.product.connected = true;
+    app.0.product.workflows.templates = vec![template()];
+    app.0.open_workflows(Page::Template(Some("flow".into())));
+    let mut d = Driver::with_size(app, 1440., 1040.);
+    for _ in 0..4 {
+        d.frame();
+    }
+    assert!(!labels(&d.ctx, Role::TextInput).contains(&assets::t("workflow.stepTitle").into()));
+    let at = |d: &Driver<Fixture>, name: &str| center(&d.node(Role::Button, name));
+    let drag = |d: &mut Driver<Fixture>, from, to| {
+        d.ctx.input.pointer = Some(from);
+        d.ctx.input.pressed = true;
+        d.ctx.input.down = true;
+        d.frame();
+        d.ctx.input.pointer = Some(to);
+        d.frame();
+        d.ctx.input.down = false;
+        d.ctx.input.released = true;
+        d.frame();
+        d.frame();
+        d.frame();
+    };
+    let (x, y) = at(&d, "Design");
+    drag(&mut d, (x, y), (x - 108., y + 11.));
+    let moved = at(&d, "Design");
+    assert!((moved.0 - x + 108.).abs() < 3., "{moved:?} vs {x},{y}");
+    let port = |key: &'static str, title: &str| format!("{} · {title}", assets::t(key));
+    let start = at(&d, &port("workflow.pickNext", "Design"));
+    let end = at(&d, "Review");
+    drag(&mut d, start, end);
+    let start = at(&d, &port("workflow.pickBack", "Code"));
+    drag(&mut d, start, moved);
+    d.click(Role::Button, &port("workflow.pickNext", "Review"));
+    d.click(Role::Button, "Design");
+    d.frame();
+    save(&d.r, "workflow-invalid-link");
+    let (code_x, code_y) = at(&d, "Code");
+    d.click_at((code_x, code_y - 13.));
+    d.frame();
+    d.frame();
+    d.node(Role::TextInput, assets::t("workflow.stepTitle"));
+    save(&d.r, "workflow-card-model");
+    d.key(cpui::Key::Escape);
+    d.frame();
+    d.frame();
+    d.click(Role::Button, assets::t("common.save"));
+    let saved = std::iter::from_fn(|| commands.try_recv().ok())
+        .find_map(|c| match c {
+            Command::Rpc(_, "workflows.saveTemplate", p) => {
+                Some(serde_json::from_value::<WorkflowTemplate>(p["template"].clone()).unwrap())
+            }
+            _ => None,
+        })
+        .unwrap();
+    assert!(saved.steps[0].y > 0.);
+    assert!(saved.steps[0].next.iter().any(|s| s == "review"));
+    assert_eq!(saved.steps[1].send_back, ["design"]);
+    assert_eq!(saved.steps[3].next, ["accept"]);
+    d.app.0.product.workflows.templates = vec![saved];
+    d.app.0.open_workflows(Page::Template(Some("flow".into())));
+    for _ in 0..4 {
+        d.frame();
+    }
+    assert!((at(&d, "Design").0 - moved.0).abs() < 3.);
+    save(&d.r, "workflow-graph");
+    d.click(Role::Button, assets::t("workflow.deleteStep"));
+    d.frame();
+    assert!(!labels(&d.ctx, Role::Button).contains(&"Design".to_string()));
+    d.click(Role::Button, assets::t("common.undo"));
+    for _ in 0..4 {
+        d.frame();
+    }
+    assert!((at(&d, "Design").0 - moved.0).abs() < 3.);
+    d.click(Role::Button, assets::t("workflow.arrange"));
+    for _ in 0..4 {
+        d.frame();
+    }
+    save(&d.r, "graph-arranged");
+    assert!(
+        (at(&d, "Design").0 - x).abs() < 3.,
+        "before {x}, arranged {:?}",
+        at(&d, "Design")
+    );
+    let (cx, cy) = at(&d, "Code");
+    d.click_at((cx, cy + 23.));
+    d.frame();
+    d.frame();
+    d.node(Role::MultilineTextInput, assets::t("workflow.task"));
+    d.key(cpui::Key::Escape);
+    d.frame();
+    d.frame();
+    d.click(Role::Button, "0/3");
+    d.frame();
+    d.frame();
+    d.node(Role::TextInput, assets::t("workflow.sendBackLimit"));
+    d.type_text("100");
+    d.frame();
+    d.key(cpui::Key::Enter);
+    for _ in 0..3 {
+        d.frame();
+    }
+    d.node(Role::Button, "0/100");
+}
+
+#[test]
+fn graph_starter_shows_both_ports_and_the_limit_without_a_panel() {
+    use crate::test_driver::Driver;
+    use cpui::accesskit::Role;
+    let mut app = fixture();
+    assets::set_current(&app.0.product.prefs, false);
+    app.0.product.agents.push(serde_json::from_value(json!({
+        "id":"claude","name":"Claude Code","kind":"claude","installed":true,"auth":{"state":"ok","methods":[]},
+        "capabilities":{"imageInput":true,"midTurnInput":true,"resume":true,"listSessions":true}
+    })).unwrap());
+    app.0.open_workflows(Page::Template(None));
+    let mut d = Driver::with_size(app, 1300., 940.);
+    for _ in 0..4 {
+        d.frame();
+    }
+    d.click(Role::Button, assets::t("workflow.fixFlow"));
+    for _ in 0..4 {
+        d.frame();
+    }
+    let handle = format!(
+        "{} · {}",
+        assets::t("workflow.pickBack"),
+        assets::t("workflow.fix")
+    );
+    let action =
+        |key: &'static str, step: &'static str| format!("{} · {}", assets::t(key), assets::t(step));
+    let next = action("workflow.next", "workflow.diagnose");
+    let beside = action("workflow.beside", "workflow.diagnose");
+    let select = |d: &mut Driver<Fixture>, key: &'static str| {
+        let title = assets::t(key);
+        let rect = d.node(Role::Button, title).bounds().unwrap();
+        d.click_at((((rect.x0 + rect.x1) / 2.) as f32, rect.y0 as f32 + 20.));
+        for _ in 0..3 {
+            d.frame();
+        }
+    };
+    let visible =
+        |d: &Driver<Fixture>, label: &str| labels(&d.ctx, Role::Button).iter().any(|v| v == label);
+    assert!(!visible(&d, &next) && !visible(&d, &beside));
+    save(&d.r, "actions-idle");
+    select(&mut d, "workflow.diagnose");
+    assert!(visible(&d, &next) && visible(&d, &beside));
+    save(&d.r, "actions-selected");
+    select(&mut d, "workflow.diagnose");
+    assert!(!visible(&d, &next) && !visible(&d, &beside));
+    select(&mut d, "workflow.diagnose");
+    select(&mut d, "workflow.fix");
+    let other = action("workflow.next", "workflow.fix");
+    assert!(visible(&d, &other) && !visible(&d, &next));
+    d.key(cpui::Key::Escape);
+    d.frame();
+    assert!(!visible(&d, &other));
+    select(&mut d, "workflow.diagnose");
+    d.click_at((352., 260.));
+    d.frame();
+    assert!(!visible(&d, &next));
+    d.click(Role::Button, &handle);
+    d.frame();
+    assert!(!visible(&d, &other));
+    save(&d.r, "workflow-pick");
+    d.click(Role::Button, assets::t("workflow.diagnose"));
+    for _ in 0..4 {
+        d.frame();
+    }
+    assert_eq!(
+        labels(&d.ctx, Role::Button)
+            .iter()
+            .filter(|s| s.as_str() == "0/3")
+            .count(),
+        2
+    );
+    save(&d.r, "workflow-starter");
+    assert_eq!(
+        labels(&d.ctx, Role::Button)
+            .iter()
+            .filter(|s| s.as_str() == assets::t("workflow.deleteStep"))
+            .count(),
+        3
+    );
+    select(&mut d, "workflow.diagnose");
+    d.click(Role::Button, &next);
+    for _ in 0..3 {
+        d.frame();
+    }
+    d.node(Role::Button, assets::t("workflow.newStep"));
+    assert!(!visible(&d, &next));
+    select(&mut d, "workflow.diagnose");
+    d.click(Role::Button, &beside);
+    for _ in 0..3 {
+        d.frame();
+    }
+    d.node(Role::Button, assets::t("workflow.parallelStep"));
+    save(&d.r, "workflow-added");
+}
+
+#[test]
 fn compact_agent_menu_preserves_the_step_and_switches_its_provider() {
     use cpui::accesskit::Role;
     let mut app = fixture();
@@ -522,6 +835,8 @@ fn compact_agent_menu_preserves_the_step_and_switches_its_provider() {
         d.frame();
     }
     let label = assets::t("workflow.agent");
+    d.click(Role::Button, assets::t("workflow.properties"));
+    d.frame();
     d.click(Role::Button, &format!("{label} · Codex"));
     d.frame();
     d.click(Role::MenuItem, "Claude Code");
@@ -551,6 +866,8 @@ fn expanded_description_only_applies_on_confirmation() {
     for _ in 0..4 {
         d.frame();
     }
+    d.click(Role::Button, assets::t("workflow.properties"));
+    d.frame();
     for (action, apply) in [("common.cancel", false), ("workflow.applyPrompt", true)] {
         d.click(Role::Button, assets::t("workflow.expandPrompt"));
         for _ in 0..3 {
@@ -710,6 +1027,8 @@ fn workflow_entry_and_creation_work_with_both_sidebar_widths() {
         } else {
             "workflow.task"
         });
+        d.click(Role::Button, assets::t("workflow.properties"));
+        d.frame();
         let prompt = d.node(Role::MultilineTextInput, label);
         assert!(prompt.value().unwrap_or("").is_empty());
         save(
@@ -760,6 +1079,8 @@ fn workflow_plus_opens_editable_parallel_review_without_running() {
     for _ in 0..4 {
         d.frame();
     }
+    d.click(Role::Button, assets::t("workflow.properties"));
+    d.frame();
     let prompt = d.node(Role::MultilineTextInput, assets::t("workflow.task"));
     assert_eq!(prompt.value(), Some(assets::t("workflow.codePrompt")));
     assert!(d.app.0.product.workflows.runs.is_empty());

@@ -1,6 +1,6 @@
 use super::*;
 impl RpcCall<'_> {
-    pub(super) async fn threads(self) -> Result<Box<RawValue>> {
+    pub(super) async fn threads(self) -> Result<Output> {
         match self.method {
             "threads.list" => self.thread_list().await,
             "threads.setDeleted" => self.thread_set_deleted().await,
@@ -39,7 +39,7 @@ impl RpcCall<'_> {
             _ => unknown(self.method),
         }
     }
-    async fn thread_list(self) -> Result<Box<RawValue>> {
+    async fn thread_list(self) -> Result<Output> {
         let Self {
             state,
             client,
@@ -66,10 +66,13 @@ impl RpcCall<'_> {
                     .map_err(internal)?;
             }
         }
+        if matches!(client, Client::Relay(_)) {
+            return crate::server::relay::encoding::catalog(&page);
+        }
         output(page)
     }
 
-    async fn thread_set_deleted(self) -> Result<Box<RawValue>> {
+    async fn thread_set_deleted(self) -> Result<Output> {
         let Self {
             state,
             client,
@@ -109,7 +112,7 @@ impl RpcCall<'_> {
         empty()
     }
 
-    async fn thread_active(self) -> Result<Box<RawValue>> {
+    async fn thread_active(self) -> Result<Output> {
         let Self { state, client, .. } = self;
         let core = &state.core;
 
@@ -120,7 +123,7 @@ impl RpcCall<'_> {
         output(page)
     }
 
-    async fn thread_lookup(self) -> Result<Box<RawValue>> {
+    async fn thread_lookup(self) -> Result<Output> {
         let Self {
             state,
             client,
@@ -134,7 +137,7 @@ impl RpcCall<'_> {
         output(off_runtime(core, move |core| core.lookup_threads(params)).await?)
     }
 
-    fn thread_close(self) -> Result<Box<RawValue>> {
+    fn thread_close(self) -> Result<Output> {
         let Self {
             connection, params, ..
         } = self;
@@ -145,7 +148,7 @@ impl RpcCall<'_> {
         empty()
     }
 
-    async fn thread_find(self) -> Result<Box<RawValue>> {
+    async fn thread_find(self) -> Result<Output> {
         let Self { state, params, .. } = self;
         let core = &state.core;
 
@@ -159,7 +162,7 @@ impl RpcCall<'_> {
         }
     }
 
-    async fn thread_start(self) -> Result<Box<RawValue>> {
+    async fn thread_start(self) -> Result<Output> {
         let Self {
             state,
             client,
@@ -209,7 +212,7 @@ impl RpcCall<'_> {
         output(ThreadResult { thread: summary }).map_err(|_| delivery_unknown())
     }
 
-    async fn thread_fork(self) -> Result<Box<RawValue>> {
+    async fn thread_fork(self) -> Result<Output> {
         let Self {
             state,
             connection,
@@ -225,7 +228,7 @@ impl RpcCall<'_> {
         output(ThreadResult { thread: summary })
     }
 
-    async fn thread_rollback(self) -> Result<Box<RawValue>> {
+    async fn thread_rollback(self) -> Result<Output> {
         let Self {
             state,
             connection,
@@ -240,7 +243,7 @@ impl RpcCall<'_> {
     }
 
     /// Closes only this connection's own handle, for the desktop and paired devices alike.
-    fn thread_close_side_chat(self) -> Result<Box<RawValue>> {
+    fn thread_close_side_chat(self) -> Result<Output> {
         let Self {
             connection, params, ..
         } = self;
@@ -249,7 +252,7 @@ impl RpcCall<'_> {
         empty()
     }
 
-    async fn thread_send(self) -> Result<Box<RawValue>> {
+    async fn thread_send(self) -> Result<Output> {
         let Self {
             state,
             client,
@@ -296,7 +299,7 @@ impl RpcCall<'_> {
         empty().map_err(|_| delivery_unknown())
     }
 
-    async fn thread_cancel_queued(self) -> Result<Box<RawValue>> {
+    async fn thread_cancel_queued(self) -> Result<Output> {
         let Self {
             state,
             client,
@@ -325,7 +328,7 @@ impl RpcCall<'_> {
         empty()
     }
 
-    async fn thread_steer_queued(self) -> Result<Box<RawValue>> {
+    async fn thread_steer_queued(self) -> Result<Output> {
         let Self {
             state,
             client,
@@ -344,7 +347,7 @@ impl RpcCall<'_> {
         empty()
     }
 
-    async fn thread_interrupt(self) -> Result<Box<RawValue>> {
+    async fn thread_interrupt(self) -> Result<Output> {
         if matches!(self.client, Client::Relay(_)) {
             let params: RelayInterruptParams = parse(self.params)?;
             self.state
@@ -366,7 +369,7 @@ impl RpcCall<'_> {
         empty()
     }
 
-    async fn thread_set_option(self) -> Result<Box<RawValue>> {
+    async fn thread_set_option(self) -> Result<Output> {
         let Self { state, params, .. } = self;
         let core = &state.core;
 
@@ -380,7 +383,7 @@ impl RpcCall<'_> {
         )
     }
 
-    async fn thread_respond(self) -> Result<Box<RawValue>> {
+    async fn thread_respond(self) -> Result<Output> {
         let (params, guard) = if matches!(self.client, Client::Relay(_)) {
             let params: RelayRespondParams = parse(self.params)?;
             (
@@ -398,7 +401,7 @@ impl RpcCall<'_> {
         empty()
     }
 
-    async fn thread_update(self) -> Result<Box<RawValue>> {
+    async fn thread_update(self) -> Result<Output> {
         let Self { state, params, .. } = self;
         let core = &state.core;
 
@@ -410,7 +413,7 @@ impl RpcCall<'_> {
         output(ThreadResult { thread })
     }
 
-    async fn thread_acknowledge_failure(self) -> Result<Box<RawValue>> {
+    async fn thread_acknowledge_failure(self) -> Result<Output> {
         let Self { state, params, .. } = self;
         let core = &state.core;
 
@@ -420,7 +423,7 @@ impl RpcCall<'_> {
         })
     }
 
-    async fn thread_detach(self) -> Result<Box<RawValue>> {
+    async fn thread_detach(self) -> Result<Output> {
         let Self { state, params, .. } = self;
         let core = &state.core;
 
@@ -432,7 +435,7 @@ impl RpcCall<'_> {
         empty()
     }
 
-    async fn thread_raw(self) -> Result<Box<RawValue>> {
+    async fn thread_raw(self) -> Result<Output> {
         let Self { state, params, .. } = self;
         let core = &state.core;
 
@@ -440,7 +443,7 @@ impl RpcCall<'_> {
         output(off_runtime(core, move |core| core.thread_raw(params)).await?)
     }
 
-    async fn thread_open(self) -> Result<Box<RawValue>> {
+    async fn thread_open(self) -> Result<Output> {
         let Self {
             state,
             connection,
@@ -451,19 +454,19 @@ impl RpcCall<'_> {
         output(open_thread(core, connection, params).await?)
     }
 
-    async fn thread_items(self) -> Result<Box<RawValue>> {
+    async fn thread_items(self) -> Result<Output> {
         let Self { state, params, .. } = self;
         let core = &state.core;
         output(thread_items(core, params).await?)
     }
 
-    async fn thread_rewind_files(self) -> Result<Box<RawValue>> {
+    async fn thread_rewind_files(self) -> Result<Output> {
         let Self { state, params, .. } = self;
         let core = &state.core;
         output(core.rewind_thread_files(parse(params)?).await?)
     }
 
-    async fn thread_side_question(self) -> Result<Box<RawValue>> {
+    async fn thread_side_question(self) -> Result<Output> {
         let Self { state, params, .. } = self;
         let core = &state.core;
         output(core.side_question(parse(params)?).await?)

@@ -5,6 +5,7 @@ import { relativeTime } from "~/lib/format";
 import { cn } from "~/lib/utils";
 import { DRAWER_MIN, WORKSPACE_CHAT_MIN, clampDrawerWidth, setDrawerWidth, setWorkspaceChatWidth, usePrefs } from "~/state/prefs";
 import { actions, useStore } from "~/state/store";
+import { errorMessage } from "~/state/toast";
 import { AgentIcon } from "./AgentIcon";
 import { PaneResizeHandle } from "./PaneResizeHandle";
 import { ChildOutcome, callOfChild } from "./chat/ChildOutcome";
@@ -103,6 +104,9 @@ function ChildSessionsList({ parentId }: { parentId: string }) {
   const parent = useStore((s) => s.threads[parentId] ?? s.open[parentId]?.summary);
   const items = useStore((s) => s.open[parentId]?.items);
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+  const [attempt, setAttempt] = useState(0);
+  const epoch = useStore((s) => s.catalogEpoch);
   const children = useMemo(
     () => Object.values(threads).filter((thread) => thread.parent?.threadId === parentId).sort((a, b) => (a.createdAt ?? a.updatedAt) - (b.createdAt ?? b.updatedAt)),
     [threads, parentId],
@@ -117,12 +121,15 @@ function ChildSessionsList({ parentId }: { parentId: string }) {
   }, [items]);
 
   useEffect(() => {
+    let current = true;
     setLoading(true);
+    setError("");
     actions
       .fetchChildren(parentId)
-      .catch(() => undefined)
-      .finally(() => setLoading(false));
-  }, [parentId]);
+      .catch((e: unknown) => { if (current) setError(errorMessage(e)); })
+      .finally(() => { if (current) setLoading(false); });
+    return () => { current = false; };
+  }, [parentId, attempt, epoch]);
 
   return (
     <>
@@ -139,7 +146,11 @@ function ChildSessionsList({ parentId }: { parentId: string }) {
         </Tip>
       </div>
       <div className="min-h-0 flex-1 overflow-y-auto p-2">
-        {children.length === 0 && !loading ? <p className="px-2 py-6 text-center text-sm text-muted-foreground">{t("drawer.noChildren")}</p> : null}
+        {error && <div role="alert" className="flex items-center gap-2 px-2 py-3 text-sm text-error">
+          <span className="min-w-0 flex-1 wrap-anywhere">{error}</span>
+          <Button size="sm" variant="ghost" onClick={() => setAttempt((n) => n + 1)}>{t("common.retry")}</Button>
+        </div>}
+        {children.length === 0 && !loading && !error ? <p className="px-2 py-6 text-center text-sm text-muted-foreground">{t("drawer.noChildren")}</p> : null}
         {children.map((child) => (
           <button
             key={child.id}
@@ -153,6 +164,8 @@ function ChildSessionsList({ parentId }: { parentId: string }) {
               <span className="shrink-0 text-2xs text-muted-foreground/80">{t(`drawer.link.${child.parent.confidence}`)}</span>
             ) : null}
             <ChildOutcome
+              parentId={parentId}
+              childId={child.id}
               child={child}
               call={calls.get(child.id)}
               callRunning={calls.get(child.id)?.status === "in_progress" && !!parent && (parent.live || parent.status !== "idle")}

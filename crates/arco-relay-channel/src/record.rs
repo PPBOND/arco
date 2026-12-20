@@ -4,6 +4,9 @@ use serde::{Deserialize, Serialize};
 
 pub use arco_relay_wire::PAYLOAD as FRAGMENT;
 pub const LIMIT: usize = 32 * 1024 * 1024;
+// Priority replies are an endpoint convention inside opaque relay frames.
+pub const PRIORITY_LIMIT: usize = 4 * 1024;
+const _: () = assert!(PRIORITY_LIMIT < FRAGMENT);
 const TAG: usize = 16;
 const PREFIX: usize = 4;
 const AUTH_LIMIT: usize = 1024;
@@ -66,6 +69,50 @@ impl Channel {
 
     pub fn total(&self) -> usize {
         self.total
+    }
+    pub fn assembly_capacity(&self) -> usize {
+        self.total + TAG
+    }
+
+    pub fn assembling(&self) -> bool {
+        !self.input.is_empty()
+    }
+
+    // With more than one fragment left, the next ordinary record must be full.
+    // A short authenticated response can therefore pass without a second buffer
+    // for the bulk transfer or a change to the last fragment's interpretation.
+    pub fn can_reply(&self) -> bool {
+        self.sending
+            .is_some_and(|(size, offset)| size - offset > FRAGMENT)
+    }
+
+    pub fn encode_reply(&mut self, data: &[u8]) -> Result<Vec<u8>> {
+        self.ready()?;
+        ensure!(
+            self.can_reply() && self.noise.sending_nonce() < u32::MAX as u64,
+            "unexpected reply"
+        );
+        check_priority(data)?;
+        self.seal(data)
+    }
+
+    pub fn decode_response(&mut self, cipher: &[u8]) -> Result<Option<Vec<u8>>> {
+        if self.assembling()
+            && self.total - self.input.len() > FRAGMENT
+            && cipher.len() <= PRIORITY_LIMIT + TAG
+        {
+            self.ready()?;
+            ensure!(
+                cipher.len() > TAG && self.noise.receiving_nonce() < u32::MAX as u64,
+                "invalid reply"
+            );
+            let mut plain = vec![0; cipher.len()];
+            let n = self.noise.read_message(cipher, &mut plain)?;
+            plain.truncate(n);
+            check_priority(&plain)?;
+            return Ok(Some(plain));
+        }
+        self.decode_bytes(cipher)
     }
 
     pub fn auth(&mut self, msg: &Auth) -> Result<Vec<u8>> {
@@ -137,6 +184,12 @@ impl Channel {
 
     /// Any error is terminal. The caller must discard the connection.
     pub fn decode(&mut self, cipher: &[u8]) -> Result<Option<String>> {
+        self.decode_bytes(cipher)?
+            .map(|bytes| String::from_utf8(bytes).map_err(|_| anyhow::anyhow!("invalid UTF-8")))
+            .transpose()
+    }
+
+    pub fn decode_bytes(&mut self, cipher: &[u8]) -> Result<Option<Vec<u8>>> {
         self.ready()?;
         ensure!(
             self.noise.receiving_nonce() < u32::MAX as u64,
@@ -155,7 +208,7 @@ impl Channel {
             if cipher.len() != FRAME {
                 plain.truncate(n);
                 self.total = n;
-                return text(plain);
+                return Ok(Some(plain));
             }
             self.total = u32::from_be_bytes(plain[..PREFIX].try_into().unwrap()) as usize;
             ensure!(
@@ -177,10 +230,9 @@ impl Channel {
         // Give ring space for the authentication tag so it can open in place.
         let required = offset + cipher.len();
         if self.input.capacity() < required {
-            let next = (self.input.capacity() * 2)
-                .max(required)
-                .min(self.total + TAG);
-            self.input.try_reserve_exact(next - offset)?;
+            // The authenticated length has passed admission before fragment two.
+            // Grow once instead of moving the assembled prefix at every doubling.
+            self.input.try_reserve_exact(self.total + TAG - offset)?;
         }
         self.input.resize(required, 0);
         let n = self.noise.read_message(cipher, &mut self.input[offset..])?;
@@ -188,12 +240,18 @@ impl Channel {
         if self.input.len() < self.total {
             return Ok(None);
         }
-        text(std::mem::take(&mut self.input))
+        Ok(Some(std::mem::take(&mut self.input)))
     }
 }
 
-fn text(input: Vec<u8>) -> Result<Option<String>> {
-    Ok(Some(
-        String::from_utf8(input).map_err(|_| anyhow::anyhow!("invalid UTF-8"))?,
-    ))
+fn check_priority(data: &[u8]) -> Result<()> {
+    ensure!(
+        (10..=PRIORITY_LIMIT).contains(&data.len())
+            && data
+                .last()
+                .is_some_and(|&kind| kind == crate::packet::Kind::Reply as u8
+                    || kind == crate::packet::Kind::Error as u8),
+        "expected small RPC reply"
+    );
+    Ok(())
 }

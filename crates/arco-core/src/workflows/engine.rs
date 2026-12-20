@@ -186,7 +186,10 @@ impl<'a> Machine<'a> {
     pub(super) fn set_limit(&mut self, step: &str, limit: u32) -> Result<()> {
         self.check_step(step)?;
         if limit > super::MAX_LIMIT {
-            return Err(bad_request("A step may send back at most 20 times"));
+            return Err(bad_request(format!(
+                "A step may send back at most {} times",
+                super::MAX_LIMIT
+            )));
         }
         let used = self.state(step).send_back_used;
         if limit < used {

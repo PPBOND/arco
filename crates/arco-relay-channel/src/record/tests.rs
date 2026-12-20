@@ -139,6 +139,34 @@ fn fragments_and_replay() -> Result<()> {
     Ok(())
 }
 #[test]
+fn priority_reply_keeps_bulk_offset_and_final_record_unambiguous() -> Result<()> {
+    use crate::packet::{self, Kind};
+    let (mut client, mut host) = channels(false)?;
+    let mut reply = vec![0x80];
+    packet::finish(&mut reply, Kind::Reply, 77)?;
+    for tail in [1, reply.len(), PRIORITY_LIMIT, FRAGMENT] {
+        let data = vec![0xff; FRAGMENT * 2 + tail];
+        assert!(client.decode_response(&host.encode(&data, 0)?)?.is_none());
+        assert!(host.can_reply());
+        assert!(host.encode_reply(&[0; 8]).is_err());
+        let urgent = host.encode_reply(&reply)?;
+        assert_eq!(client.decode_response(&urgent)?, Some(reply.clone()));
+        assert!(client.assembling());
+        assert!(
+            client
+                .decode_response(&host.encode(&data, FRAGMENT)?)?
+                .is_none()
+        );
+        assert!(!host.can_reply());
+        assert!(host.encode_reply(&reply).is_err());
+        let final_record = host.encode(&data, FRAGMENT * 2)?;
+        assert_eq!(client.decode_response(&final_record)?, Some(data));
+        assert!(!client.assembling());
+    }
+    Ok(())
+}
+
+#[test]
 fn invalid_lengths_order_and_tampering() -> Result<()> {
     for declared in [0, FRAGMENT, LIMIT + 1] {
         let (mut a, mut b) = channels(false)?;

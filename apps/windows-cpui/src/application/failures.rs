@@ -275,7 +275,8 @@ impl Conversation {
     fn review_failure(&mut self, pending: &Pending, code: &str, message: &mut String) -> bool {
         if let Pending::Workspace(WorkspaceRequest::ReviewNote { generation, .. }) = pending {
             if *generation == self.workspace.detail_revision {
-                self.workspace.note_blocked =
+                self.workspace.after_save = None;
+                self.workspace.note_blocked |=
                     message.contains("snapshot changed") || message.contains("diff changed");
                 self.workspace.error = std::mem::take(message);
             }
@@ -386,11 +387,14 @@ impl Conversation {
                 base,
                 generation,
             }) => self.worktree_created(cwd, base, generation, Err(message)),
+            // A missing inline label must not interrupt the main conversation.
+            Pending::Catalogue(CatalogueRequest::LinkedChildren { .. }) => {}
             Pending::Catalogue(CatalogueRequest::Page {
                 scope, revision, ..
             }) => {
                 self.reject_catalogue_page(scope, revision, message);
             }
+            Pending::Download => self.download_reply(id, Err(message)),
             // The page shows the failure. It never reaches the conversation's status.
             #[cfg(windows)]
             Pending::Asset(job) => self.asset_reply(job, Err((code, message))),

@@ -39,8 +39,12 @@ pub(crate) fn for_each_bare<'a>(text: &'a str, mut found: impl FnMut(usize, &'a 
 }
 
 pub(crate) fn target((key, hit): (Option<&str>, cpui::Response)) -> Option<String> {
-    key.filter(|url| hit.clicked() || (cfg!(windows) && web(url).is_some()))
-        .map(str::to_owned)
+    key.filter(|url| {
+        hit.clicked()
+            || (cfg!(windows) && web(url).is_some())
+            || (hit.secondary_clicked() && crate::document::file_link(url).is_some())
+    })
+    .map(str::to_owned)
 }
 
 #[cfg(not(windows))]
@@ -61,6 +65,7 @@ mod windows {
 
     #[derive(Default)]
     pub(crate) struct LinkUi {
+        pub(crate) available: Option<bool>,
         menu: Option<Url>,
         opening: bool,
         prompt: Option<Request>,
@@ -239,6 +244,7 @@ mod windows {
             if !crate::browser::allowed(url.as_str()) {
                 self.status = t("links.credentials").into();
             } else if ui.input().secondary {
+                self.browser_available();
                 self.link_ui.menu = Some(url);
                 self.link_ui.opening = true;
             } else {
@@ -256,7 +262,12 @@ mod windows {
             flip: bool,
         ) {
             let host = url.host_str().unwrap();
-            let (destination, ask) = plan(&self.product.prefs, host, explicit, flip);
+            let (mut destination, mut ask) = plan(&self.product.prefs, host, explicit, flip);
+            if (destination == Internal || ask) && !self.browser_available() {
+                // A saved choice of the internal browser is not consent to open an external app.
+                destination = System;
+                ask = true;
+            }
             let req = Request {
                 site: site(host).to_owned(),
                 url,
@@ -343,6 +354,9 @@ mod windows {
                             ui.menu_label(authority);
                         }
                         for dest in [System, Internal] {
+                            if dest == Internal && self.link_ui.available == Some(false) {
+                                continue;
+                            }
                             let icon = assets::icon_color_at(
                                 ui,
                                 dest.icon(),
@@ -449,6 +463,9 @@ mod windows {
                         });
                     ui.column().gap(8).w_fill().children(|ui| {
                         for dest in [req.destination, req.destination.other()] {
+                            if dest == Internal && self.link_ui.available == Some(false) {
+                                continue;
+                            }
                             if dest.choice(ui, dest == req.destination) {
                                 chosen = Some(dest);
                             }
@@ -563,6 +580,7 @@ mod windows {
         #[test]
         fn dark_link_surfaces() {
             let mut app = Conversation::default();
+            app.link_ui.available = Some(true);
             app.product.prefs = json!({"language":"zh","openLinksIn":"session"});
             let mut d = Driver::with_size(Fixture(app), 640., 440.);
             d.ctx.set_theme(cpui::Theme {
@@ -585,8 +603,29 @@ mod windows {
         }
 
         #[test]
+        fn missing_webview_leaves_the_external_choice_to_the_user() {
+            let mut app = Conversation::default();
+            app.link_ui.available = Some(false);
+            app.product.prefs = json!({"language":"zh","linkSites":{"example.org":"session"}});
+            let mut d = Driver::with_size(Fixture(app), 720., 480.);
+            d.frame();
+            d.click(Role::Link, "项目主页");
+            d.frame();
+            d.node(Role::Button, System.label());
+            assert!(
+                !d.nodes()
+                    .iter()
+                    .any(|(_, n)| n.label() == Some(Internal.label()))
+            );
+            assert!(d.app.0.browser.is_none());
+            d.click(Role::Button, t("common.cancel"));
+            assert_eq!(d.app.0.product.prefs["linkSites"]["example.org"], "session");
+        }
+
+        #[test]
         fn menu_targets_the_right_link_and_keeps_the_saved_choice() {
             let mut app = Conversation::default();
+            app.link_ui.available = Some(true);
             app.product.prefs = json!({"language":"zh","linkSites":{"example.com":"browser"}});
             let mut d = Driver::with_size(Fixture(app), 720., 480.);
             d.frame();

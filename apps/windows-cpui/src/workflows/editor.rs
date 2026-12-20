@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 
 use super::{
     Page, Request,
-    canvas::{self, Canvas, Hit},
+    canvas::{self, Canvas, Edit, Hit},
 };
 use crate::{Conversation, application::Pending, assets};
 
@@ -33,7 +33,18 @@ fn new_id(prefix: &str) -> String {
     format!("{prefix}-{now:x}{:x}", NEXT.fetch_add(1, Ordering::Relaxed))
 }
 
+struct Removed {
+    step: WorkflowStep,
+    index: usize,
+    start: Vec<String>,
+    edges: Vec<(Vec<String>, Vec<String>)>,
+}
+
 pub(crate) struct Editor {
+    removed: Option<Box<Removed>>,
+    gesture: canvas::Gesture,
+    panel: bool,
+    link_error: bool,
     template: WorkflowTemplate,
     selected: Option<String>,
     prompt_draft: Option<(String, String)>,
@@ -61,6 +72,10 @@ impl Editor {
             updated_at: 0,
         });
         Self {
+            removed: None,
+            gesture: Default::default(),
+            panel: false,
+            link_error: false,
             selected: template.steps.first().map(|s| s.id.clone()),
             prompt_draft: None,
             template,
@@ -101,6 +116,7 @@ impl Editor {
     #[cfg(test)]
     pub(crate) fn select(&mut self, id: &str) {
         self.selected = Some(id.to_owned());
+        self.panel = true;
     }
 
     fn step_mut(&mut self, id: &str) -> Option<&mut WorkflowStep> {
@@ -130,6 +146,8 @@ impl Editor {
 
     /// A new step after the selected one: it takes over the selected step's next steps.
     fn add_after(&mut self, kind: WorkflowStepKind, agent: Option<String>) {
+        self.removed = None;
+        self.gesture = Default::default();
         let title = if kind == WorkflowStepKind::Human {
             "workflow.humanStep"
         } else {
@@ -148,13 +166,17 @@ impl Editor {
     }
 
     /// A new step beside `id`: the same steps before and after it, so both run at once.
-    fn add_beside(&mut self, id: &str) {
-        let Some(anchor) = self.template.steps.iter().find(|s| s.id == id).cloned() else {
+    fn add_beside(&mut self, id: &str, left: bool, fallback: Option<&str>) {
+        let Some(index) = self.template.steps.iter().position(|s| s.id == id) else {
             return;
         };
+        let anchor = &self.template.steps[index];
         let mut step = Self::blank(
             WorkflowStepKind::Agent,
-            anchor.agent_id.clone(),
+            anchor
+                .agent_id
+                .clone()
+                .or_else(|| fallback.map(str::to_owned)),
             assets::t("workflow.parallelStep"),
         );
         step.next = anchor.next.clone();
@@ -165,16 +187,25 @@ impl Editor {
                 other.next.push(new.clone());
             }
         }
-        self.template.steps.push(step);
+        self.template.steps.insert(index + usize::from(!left), step);
+        self.removed = None;
+        self.gesture = Default::default();
+        self.template.start.clear();
         self.selected = Some(new);
     }
 
     /// Removing a step keeps a chain connected: a lone predecessor takes over its next steps.
     fn remove(&mut self, id: &str) {
-        let Some(gone) = self.template.steps.iter().find(|s| s.id == id).cloned() else {
+        let Some(index) = self.template.steps.iter().position(|s| s.id == id) else {
             return;
         };
-        self.template.steps.retain(|s| s.id != id);
+        let gone = self.template.steps.remove(index);
+        let edges = self
+            .template
+            .steps
+            .iter()
+            .map(|s| (s.next.clone(), s.send_back.clone()))
+            .collect();
         for step in &mut self.template.steps {
             if step.next.iter().any(|n| n == id) {
                 step.next = if step.next.len() == 1 {
@@ -185,8 +216,139 @@ impl Editor {
             }
             step.send_back.retain(|b| b != id);
         }
-        self.template.start.retain(|s| s != id);
+        let invalid: Vec<_> = self
+            .template
+            .steps
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| !s.send_back.is_empty())
+            .map(|(i, s)| (i, ancestors(&self.template.steps, &s.id)))
+            .collect();
+        for (i, earlier) in invalid {
+            self.template.steps[i]
+                .send_back
+                .retain(|s| earlier.contains(s));
+        }
+        self.removed = Some(Box::new(Removed {
+            step: gone,
+            index,
+            edges,
+            start: std::mem::take(&mut self.template.start),
+        }));
+        self.gesture = Default::default();
         self.selected = None;
+        self.panel = false;
+    }
+
+    fn undo_remove(&mut self) {
+        let Some(removed) = self.removed.take() else {
+            return;
+        };
+        // Restore only topology, retaining text, options and moves made since deletion.
+        for (step, (next, back)) in self.template.steps.iter_mut().zip(removed.edges) {
+            step.next = next;
+            step.send_back = back;
+        }
+        self.template.start = removed.start;
+        self.selected = Some(removed.step.id.clone());
+        self.template.steps.insert(removed.index, removed.step);
+        self.gesture = Default::default();
+        self.link_error = false;
+    }
+
+    fn connect(&mut self, from: &str, to: &str, back: bool) -> bool {
+        let steps = &self.template.steps;
+        if from == to || !steps.iter().any(|s| s.id == to) {
+            return false;
+        }
+        let Some(index) = steps.iter().position(|s| s.id == from) else {
+            return false;
+        };
+        let earlier = ancestors(steps, from);
+        if back {
+            let step = &mut self.template.steps[index];
+            if !earlier.contains(to) && !step.send_back.iter().any(|id| id == to) {
+                return false;
+            }
+            inspector::toggle(&mut step.send_back, to);
+        } else {
+            if earlier.contains(to) {
+                return false;
+            }
+            let steps = &mut self.template.steps;
+            if let Some(i) = steps[index].next.iter().position(|s| s == to) {
+                let removed = steps[index].next.remove(i);
+                if steps.iter().any(|s| {
+                    !s.send_back.is_empty() && {
+                        let upstream = ancestors(steps, &s.id);
+                        s.send_back.iter().any(|target| !upstream.contains(target))
+                    }
+                }) {
+                    steps[index].next.insert(i, removed);
+                    return false;
+                }
+            } else {
+                steps[index].next.push(to.to_owned());
+            }
+            self.template.start.clear();
+        }
+        self.removed = None;
+        true
+    }
+
+    fn handle(&mut self, ui: &mut Ui<'_>, hit: Hit, agent: Option<&str>) {
+        self.link_error = false;
+        self.gesture.actions = matches!(&hit,Hit::Card(id) if self.gesture.pick.is_none()
+            && (!self.gesture.actions || self.selected.as_ref() != Some(id)));
+        if !matches!(hit, Hit::Card(_)) {
+            self.gesture.pick = None;
+        }
+        match hit {
+            Hit::Card(id) => self.selected = Some(id),
+            Hit::Edit(Edit::Pick(id, back)) => {
+                self.gesture.pick = back.map(|back| (id.clone(), back));
+                self.selected = Some(id);
+            }
+            Hit::Limit(id, limit) => {
+                if let Some(step) = self.step_mut(&id) {
+                    step.send_back_limit = limit;
+                }
+                self.selected = Some(id);
+            }
+            Hit::Edit(Edit::Move(id, x, y)) => {
+                if let Some(step) = self.step_mut(&id) {
+                    step.x = x.into();
+                    step.y = y.into();
+                }
+                self.selected = Some(id);
+            }
+            Hit::Edit(Edit::Link(from, to, back)) => {
+                self.link_error = !self.connect(&from, &to, back);
+                self.selected = Some(from);
+            }
+            Hit::Edit(Edit::Beside(id, left)) => self.add_beside(&id, left, agent),
+            Hit::Edit(Edit::After(id)) => {
+                let provider = self
+                    .step_mut(&id)
+                    .and_then(|s| s.agent_id.clone())
+                    .or_else(|| agent.map(str::to_owned));
+                self.selected = Some(id);
+                self.add_after(WorkflowStepKind::Agent, provider);
+            }
+            Hit::Edit(Edit::Delete(id)) => self.remove(&id),
+            Hit::Edit(Edit::Prompt(id)) => {
+                self.selected = Some(id.clone());
+                if let Some(step) = self.step_mut(&id) {
+                    self.prompt_draft = Some((id, step.prompt.clone()));
+                    ui.open_dialog("workflow-prompt");
+                }
+            }
+            Hit::Edit(Edit::Model(id)) => {
+                self.selected = Some(id);
+                ui.open_dialog("workflow-model");
+            }
+        }
+        ui.request_repaint();
     }
 
     fn parallel_titles(&self) -> Vec<String> {
@@ -264,6 +426,7 @@ impl Editor {
         self.selected = Some(first.id.clone());
         self.template.start.clear();
         self.template.steps = vec![first, second, approval];
+        self.removed = None;
     }
 }
 
@@ -421,6 +584,36 @@ impl Conversation {
             .gap(0)
             .children(|ui| {
                 header(ui, &mut editor, &agents, &mut acts);
+                if !editor.template.steps.is_empty() {
+                    let pick = editor.gesture.pick.as_ref().map(|(_, back)| *back);
+                    let key = match pick {
+                        Some(true) => "workflow.pickBack",
+                        Some(false) => "workflow.pickNext",
+                        None if editor.link_error => "workflow.invalidLink",
+                        _ => "workflow.graphHint",
+                    };
+                    ui.row()
+                        .w_fill()
+                        .h(30)
+                        .gap(8)
+                        .justify_center()
+                        .items_center()
+                        .children(|ui| {
+                            ui.text(assets::t(key)).text_size(12.).text_color(
+                                if pick == Some(true) || editor.link_error {
+                                    theme.danger
+                                } else if pick.is_some() {
+                                    theme.accent
+                                } else {
+                                    theme.muted_foreground
+                                },
+                            );
+                            if pick.is_some() && assets::button(ui, "x", assets::t("common.cancel"))
+                            {
+                                editor.gesture.pick = None;
+                            }
+                        });
+                }
                 if editor.start_open {
                     start_form(ui, &mut editor, &projects, remote, &mut acts);
                 }
@@ -434,19 +627,22 @@ impl Conversation {
                         let canvas = Canvas {
                             steps: &editor.template.steps,
                             run: None,
-                            selected: editor.selected.as_deref(),
+                            selected: editor.selected.as_deref().filter(|_| {
+                                editor.gesture.actions
+                                    || editor.gesture.pick.is_some()
+                                    || editor.panel
+                            }),
                             editing: true,
+                            connected: self.product.connected,
                         };
-                        canvas.show(ui, &mut hits, |_, _| {});
+                        canvas.show(ui, &mut hits, Some(&mut editor.gesture), |_, _| {});
                     });
                     for hit in hits {
-                        match hit {
-                            Hit::Card(id) => editor.selected = Some(id),
-                            Hit::Beside(id) => editor.add_beside(&id),
-                            Hit::Badge(id) => editor.selected = Some(id),
-                        }
+                        editor.handle(ui, hit, agents.first().map(|a| a.0.as_str()));
                     }
-                    if let Some(selected) = editor.selected.clone() {
+                    if editor.panel
+                        && let Some(selected) = editor.selected.clone()
+                    {
                         let panel_w = (ui.available_width() * 0.31).clamp(278., 350.);
                         // Reserve the toolbar, window chrome and panel header. Let short
                         // inspectors end at the last action instead of stretching to the floor.
@@ -495,7 +691,7 @@ impl Conversation {
                                                 .text_size(11.);
                                             }
                                             if assets::button(ui, "x", assets::t("common.close")) {
-                                                editor.selected = None;
+                                                editor.panel = false;
                                             }
                                         });
                                         ui.key(&selected, |ui| {
@@ -526,6 +722,7 @@ impl Conversation {
                 });
             });
         prompt_dialog(ui, &mut editor);
+        inspector::quick_dialog(ui, &mut editor, &agents, policy_agent, &mut acts);
         let mut back = false;
         for act in acts {
             match act {
@@ -579,6 +776,9 @@ fn header(ui: &mut Ui<'_>, editor: &mut Editor, agents: &[(String, String)], act
             .unframed()
             .w_fill()
             .aria_label(assets::t("workflow.name"));
+        if editor.removed.is_some() && assets::button(ui, "undo-2", assets::t("common.undo")) {
+            editor.undo_remove();
+        }
         if editor.template.steps.is_empty() {
             return;
         }
@@ -603,17 +803,23 @@ fn header(ui: &mut Ui<'_>, editor: &mut Editor, agents: &[(String, String)], act
         {
             editor.add_after(WorkflowStepKind::Human, None);
         }
-        if let Some(selected) = editor.selected.clone() {
-            let branch = assets::icon_color_at(ui, "git-branch", false, ui.theme().foreground, 13.);
-            if ui
-                .button(assets::t("workflow.parallelStep"))
-                .ghost()
-                .icon(&branch)
-                .small()
-                .clicked()
-            {
-                editor.add_beside(&selected);
+        if editor.selected.is_some() {
+            if assets::button(ui, "settings", assets::t("workflow.properties")) {
+                editor.gesture.actions = false;
+                editor.panel = !editor.panel;
             }
+        }
+        if ui
+            .button(assets::t("workflow.arrange"))
+            .small()
+            .ghost()
+            .clicked()
+        {
+            for step in &mut editor.template.steps {
+                step.x = 0.;
+                step.y = 0.;
+            }
+            editor.gesture = Default::default();
         }
         ui.row().w(1).h(18).bg(divider).children(|_| {});
         if ui.button(assets::t("common.save")).small().clicked() {
@@ -717,6 +923,20 @@ fn ancestors(steps: &[WorkflowStep], id: &str) -> HashSet<String> {
 #[cfg(test)]
 mod starter_tests {
     use super::*;
+    #[test]
+    fn undo_restores_links_without_overwriting_later_edits() {
+        let mut e = Editor::new(None);
+        e.apply_starter(Starter::Fix, Some("codex"));
+        let mut expected = e.template.clone();
+        e.remove(&expected.steps[1].id);
+        assert_eq!(e.template.steps[0].next, [expected.steps[2].id.clone()]);
+        e.template.steps[0].title = "Edited".into();
+        expected.steps[0].title = "Edited".into();
+        e.undo_remove();
+        assert_eq!(e.template, expected);
+        assert!(!e.connect(&expected.steps[1].id, &expected.steps[2].id, false));
+        assert_eq!(e.template, expected);
+    }
     #[test]
     fn starters_only_create_editable_steps_with_valid_return_targets() {
         for starter in [Starter::Fix, Starter::Review] {

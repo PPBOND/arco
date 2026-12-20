@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import type { WorkflowRun } from "~/api/bindings/WorkflowRun";
+import { MAX_SEND_BACK_LIMIT } from "~/api/protocol";
 import { ArcoMark } from "~/components/ArcoMark";
-import { ArchiveIcon, ArrowLeftIcon, MinusIcon, PlusIcon, SquareFillIcon } from "~/components/icons";
+import { ArchiveIcon, ArrowLeftIcon, SquareFillIcon } from "~/components/icons";
 import { Button } from "~/components/ui/button";
 import { type MessageKey, useT } from "~/i18n";
 import { cn } from "~/lib/utils";
@@ -15,9 +16,8 @@ const ACTIVE = new Set(["queued", "running", "awaiting_input"]);
 export function RunView({ run }: { run: WorkflowRun }) {
   const t = useT();
   const selected = useStore((s) => s.route.view === "workflow" && s.route.runId === run.id ? s.route.stepId ?? null : null);
-  const [limitFor, setLimitFor] = useState<{ stepId: string; x: number; y: number } | null>(null);
+
   const select = (stepId?: string) => {
-    setLimitFor(null);
     if (stepId && run.template.steps.some((s) => s.id === stepId && s.kind === "agent") && document.activeElement instanceof HTMLElement) {
       document.activeElement.blur();
     }
@@ -42,7 +42,7 @@ export function RunView({ run }: { run: WorkflowRun }) {
     const deciding = state?.status === "awaiting_decision" || attention?.remedy === "decide";
     if (!live || (!attention && !deciding)) return null;
     const allowReturn = !!steps.find((s) => s.id === stepId)?.sendBack.length;
-    const exhausted = attention?.remedy === "raise_limit" && (state?.sendBackUsed ?? 0) >= 20;
+    const exhausted = attention?.remedy === "raise_limit" && (state?.sendBackUsed ?? 0) >= MAX_SEND_BACK_LIMIT;
     return (
       <div className="flex flex-col gap-1.5" onClick={(event) => event.stopPropagation()}>
         {attention ? <div className="max-h-14 overflow-auto rounded-lg bg-destructive/8 px-2 py-1 text-[11px] break-words text-destructive-foreground">{attention.reason}</div> : null}
@@ -87,22 +87,15 @@ export function RunView({ run }: { run: WorkflowRun }) {
             {run.archived ? t("workflow.unarchive") : t("workflow.archive")}
           </Button>
         </div>
-        <div ref={canvasRef} className="relative min-h-0 flex-1 overflow-auto" onClick={() => setLimitFor(null)}>
+        <div ref={canvasRef} className="relative min-h-0 flex-1 overflow-auto">
           <WorkflowCanvas
             steps={steps}
             run={run}
             selectedId={selected}
             onSelect={select}
             renderExtra={extra}
-            onBadge={(stepId, anchor) => {
-              if (!live) return;
-              const box = anchor.getBoundingClientRect();
-              const host = canvasRef.current!.getBoundingClientRect();
-              const x = Math.max(0, Math.min(box.left - host.left, host.width - 232));
-              setLimitFor({ stepId, x: x + canvasRef.current!.scrollLeft, y: box.bottom - host.top + canvasRef.current!.scrollTop + 6 });
-            }}
+            onLimit={(id, limit) => workflowActions.setLimit(run.id, id, limit)}
           />
-          {limitFor ? <LimitStepper run={run} {...limitFor} /> : null}
         </div>
         <RunBar run={run} live={live} activeTitles={activeTitles} onLocate={(id) => {
           select(id);
@@ -150,33 +143,6 @@ function RunBar({ run, live, activeTitles, onLocate }: { run: WorkflowRun; live:
           {t("workflow.stopRun")}
         </Button>
       ) : null}
-    </div>
-  );
-}
-
-function LimitStepper({ run, stepId, x, y }: { run: WorkflowRun; stepId: string; x: number; y: number }) {
-  const t = useT();
-  const step = run.template.steps.find((s) => s.id === stepId);
-  if (!step) return null;
-  const used = run.steps.find((s) => s.stepId === stepId)?.sendBackUsed ?? 0;
-  const limit = step.sendBackLimit;
-  const paused = run.attention.some((a) => a.stepId === stepId && a.remedy === "raise_limit");
-  const set = (value: number) => void workflowActions.setLimit(run.id, stepId, value);
-  return (
-    <div className="absolute z-20 w-56 rounded-xl border bg-popover p-3 shadow-lg" style={{ left: x, top: y }} onClick={(event) => event.stopPropagation()}>
-      <div className="text-xs text-muted-foreground">{t("workflow.limitTitle", { step: step.title })}</div>
-      <div className="my-2 flex items-center gap-2">
-        <Button size="icon-xs" variant="outline" disabled={limit <= Math.max(1, used)} onClick={() => set(limit - 1)} aria-label="-">
-          <MinusIcon />
-        </Button>
-        <span className="w-8 text-center font-semibold tabular-nums">{limit}</span>
-        <Button size="icon-xs" variant="outline" disabled={limit >= 20} onClick={() => set(limit + 1)} aria-label="+">
-          <PlusIcon />
-        </Button>
-      </div>
-      <div className={cn("text-[11px]", paused ? "text-info-foreground" : "text-muted-foreground")}>
-        {paused ? t("workflow.limitPaused") : t("workflow.limitUsed", { used })}
-      </div>
     </div>
   );
 }

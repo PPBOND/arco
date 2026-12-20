@@ -2,7 +2,7 @@ import type { ServerEvent } from "~/api/bindings/ServerEvent";
 import type { WorkflowRun } from "~/api/bindings/WorkflowRun";
 import type { WorkflowStep } from "~/api/bindings/WorkflowStep";
 import type { WorkflowTemplate } from "~/api/bindings/WorkflowTemplate";
-import { type Params, type Result, RpcFailure } from "~/api/protocol";
+import { MAX_SEND_BACK_LIMIT, type Params, type Result, RpcFailure } from "~/api/protocol";
 
 /** What the workflow mock needs from the mock core. */
 export interface MockHost {
@@ -72,6 +72,9 @@ export class MockWorkflows {
     return {
       "workflows.templates": () => ({ templates: this.templates }),
       "workflows.saveTemplate": ({ template }) => {
+        if (template.steps.some((step) => !Number.isInteger(step.sendBackLimit) || step.sendBackLimit < 0 || step.sendBackLimit > MAX_SEND_BACK_LIMIT)) {
+          throw new RpcFailure("bad_request", "Invalid send-back limit");
+        }
         const previous = this.templates.find((t) => t.id === template.id);
         if (template.updatedAt !== (previous?.updatedAt ?? 0)) {
           throw new RpcFailure("bad_request", "Workflow changed or was deleted. Reopen the template before saving.");
@@ -95,26 +98,21 @@ export class MockWorkflows {
       "workflows.decide": ({ runId, stepId, decision, note }) =>
         this.change(runId, (run) => {
           const state = this.state(run, stepId);
+          run.attention = run.attention.filter((a) => a.stepId !== stepId);
           if (decision === "approve") state.status = "done";
           else {
             const back = this.def(run, stepId).sendBack;
             if (!back.length) return this.attention(run, stepId, "Sent back, but this step has no step to send back to", "decide");
-            for (const target of back) this.sendBack(run, stepId, target, [note || "Not approved yet"]);
+            this.sendBack(run, stepId, note || "Not approved yet");
           }
-          run.attention = run.attention.filter((a) => a.stepId !== stepId);
         }),
       "workflows.setLimit": ({ runId, stepId, limit }) =>
-        this.change(runId, (run) => {
-          const used = this.state(run, stepId).sendBackUsed;
-          if (limit < used) throw new RpcFailure("bad_request", "The limit cannot be lower than the send-backs already used");
-          this.def(run, stepId).sendBackLimit = limit;
-          if (run.attention.some((a) => a.stepId === stepId && a.remedy === "raise_limit") && limit > used) {
-            run.attention = run.attention.filter((a) => a.stepId !== stepId);
-            this.state(run, stepId).status = "running";
-          }
-        }),
+        this.change(runId, (run) => this.setLimit(run, stepId, limit)),
       "workflows.resume": ({ runId, stepId }) =>
         this.change(runId, (run) => {
+          if (run.attention.some((a) => a.stepId === stepId && a.remedy === "raise_limit")) {
+            return this.setLimit(run, stepId, this.state(run, stepId).sendBackUsed + 1);
+          }
           run.attention = run.attention.filter((a) => a.stepId !== stepId);
           this.state(run, stepId).status = "running";
         }),
@@ -163,12 +161,7 @@ export class MockWorkflows {
       const def = this.def(run, state.stepId);
       // A review fails its first round and sends both of its targets back.
       if (def.sendBack.length && state.sendBackUsed === 0) {
-        const limit = def.sendBackLimit;
-        if (limit === 0) {
-          this.attention(run, def.id, "Sent back 0/0 times and still not passed", "raise_limit");
-          continue;
-        }
-        for (const target of def.sendBack) this.sendBack(run, def.id, target, [`Fix the edge cases in ${this.def(run, target).title}`]);
+        this.sendBack(run, def.id);
         continue;
       }
       state.status = "done";
@@ -194,15 +187,39 @@ export class MockWorkflows {
     }
   }
 
-  private sendBack(run: WorkflowRun, from: string, target: string, comments: string[]) {
+  private setLimit(run: WorkflowRun, stepId: string, limit: number) {
+    const used = this.state(run, stepId).sendBackUsed;
+    if (run.status === "done" || run.status === "stopped" || !Number.isInteger(limit) || limit < used || limit > MAX_SEND_BACK_LIMIT) {
+      throw new RpcFailure("bad_request", "Invalid limit for this run");
+    }
+    this.def(run, stepId).sendBackLimit = limit;
+    if (limit > used && run.attention.some((a) => a.stepId === stepId && a.remedy === "raise_limit")) {
+      run.attention = run.attention.filter((a) => a.stepId !== stepId);
+      this.sendBack(run, stepId);
+    }
+  }
+
+  private sendBack(run: WorkflowRun, from: string, note?: string) {
     const reviewer = this.state(run, from);
-    if (reviewer.status !== "awaiting_fix") reviewer.sendBackUsed += 1;
+    const def = this.def(run, from);
+    const round = reviewer.sendBackUsed + 1;
+    for (const target of def.sendBack) {
+      const state = this.state(run, target);
+      if (!state.feedback.some((f) => f.fromStep === from && f.round === round)) {
+        state.feedback.push({ fromStep: from, comments: [note ?? `Fix the edge cases in ${this.def(run, target).title}`], round });
+      }
+    }
+    if (round > def.sendBackLimit) {
+      return this.attention(run, from, `Sent back ${reviewer.sendBackUsed}/${def.sendBackLimit} times and still not passed`, "raise_limit");
+    }
+    reviewer.sendBackUsed = round;
     reviewer.status = "awaiting_fix";
-    const state = this.state(run, target);
-    state.feedback = [{ fromStep: from, comments, round: reviewer.sendBackUsed }];
-    state.sentBack += 1;
-    state.status = "pending";
-    run.sendBacks[`${from}>${target}`] = (run.sendBacks[`${from}>${target}`] ?? 0) + 1;
+    for (const target of def.sendBack) {
+      const state = this.state(run, target);
+      state.sentBack += 1;
+      state.status = "pending";
+      run.sendBacks[`${from}>${target}`] = (run.sendBacks[`${from}>${target}`] ?? 0) + 1;
+    }
   }
 
   private attention(run: WorkflowRun, stepId: string, reason: string, remedy: "raise_limit" | "decide" | "continue") {

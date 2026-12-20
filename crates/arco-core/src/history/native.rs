@@ -395,7 +395,7 @@ fn skip_record(line: &[u8]) -> bool {
 #[cfg(feature = "codex")]
 pub(crate) use codex::ProjectionCache;
 #[cfg(feature = "codex")]
-pub(super) use codex::{fallback as codex_fallback, read_tail, usage as codex_usage};
+pub(super) use codex::{fallback as codex_fallback, read_tail, rollout_task, usage as codex_usage};
 
 #[cfg(feature = "codex")]
 mod codex;

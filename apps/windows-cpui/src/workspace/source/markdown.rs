@@ -47,7 +47,7 @@ impl Conversation {
         }
         if let Some(link) = clicked_link
             && !self.web_link(ui, &link)
-            && let Some(row) = self.follow_preview_link(&link, &base)
+            && let Some(row) = self.follow_preview_link(ui, &link, &base)
         {
             ui.set_top_row(&list, row, 0.);
         }
@@ -217,7 +217,6 @@ impl Conversation {
         let mut theme = ui.theme();
         theme.control_height_sm = 24.;
         theme.muted = accent;
-        let blocked = self.workspace.note_blocked || self.note_pending();
         let clicked = ui
             .row()
             .absolute()
@@ -233,12 +232,11 @@ impl Conversation {
                         .icon_size(14.)
                         .ghost()
                         .small()
-                        .disabled(blocked)
                         .tooltip(&label)
                         .clicked()
                 })
             });
-        if clicked {
+        if clicked && !self.defer_review_click(ui, "source", start, end) {
             self.workspace.selection = Some(("source".into(), start, end));
         }
     }
@@ -272,8 +270,6 @@ impl Conversation {
         if finished
             && !ui.input().pressed
             && !ui.input().cancel
-            && !self.workspace.note_blocked
-            && !self.note_pending()
             && let Some((selection, false)) = ui.document_selection(group)
             && let Some((start, end)) = review::markdown_selection_range(
                 &self.workspace.markdown_ranges,
@@ -282,11 +278,12 @@ impl Conversation {
                     .unwrap_or(0) as u32,
                 selection,
             )
+            && !self.defer_review_click(ui, "source", start, end)
         {
             self.workspace.selection = Some(("source".into(), start, end));
         }
     }
-    fn follow_preview_link(&mut self, link: &str, base: &str) -> Option<usize> {
+    fn follow_preview_link(&mut self, ui: &mut Ui<'_>, link: &str, base: &str) -> Option<usize> {
         if reqwest::Url::parse(link)
             .is_ok_and(|url| matches!(url.scheme(), "http" | "https" | "mailto"))
         {
@@ -306,6 +303,14 @@ impl Conversation {
                     .map(|path| markdown_target(&self.workspace.cwd, base, &path)),
             };
             if let Some(path) = path {
+                if self.file_path_action(
+                    ui,
+                    &path,
+                    Some(&self.workspace.cwd.clone()),
+                    anchor.is_some(),
+                ) {
+                    return None;
+                }
                 self.read_file(path);
                 self.workspace.markdown_anchor = anchor;
             } else if raw.is_empty()

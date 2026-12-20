@@ -228,6 +228,7 @@ impl Visible {
 }
 #[derive(Default)]
 pub(crate) struct Projection {
+    pub(crate) child_activity: HashMap<String, (u64, crate::child::Outcome)>,
     records: Index<Metadata>,
     pictures: images::Index,
     spans: Index<Span>,
@@ -256,6 +257,8 @@ impl Projection {
         let first = *keys.last()?;
         let turn = self.records.get(first)?.turn.clone();
         let mut tail = Projection::default();
+        self.child_activity.retain(|_, (at, _)| *at >= first);
+        tail.child_activity = std::mem::take(&mut self.child_activity);
         tail.set_running(self.running);
         for ordinal in keys.into_iter().rev() {
             let mut record = self.records.get(ordinal)?.clone();

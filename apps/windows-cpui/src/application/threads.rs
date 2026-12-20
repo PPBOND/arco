@@ -129,6 +129,7 @@ impl Conversation {
             self.new_thread(None);
             self.product.new_thread_open = false;
         }
+        self.close_background_chats(Some(&removed));
         self.product.side_questions.forget(&removed);
         self.product.sidebar.dirty = true;
         self.sync_subscriptions();
@@ -160,7 +161,7 @@ impl Conversation {
         self.retain_current_session();
         self.cancel_main_history();
         self.close_child();
-        self.close_side_chat();
+        self.park_side_chat();
         self.workspace.open = false;
         #[cfg(windows)]
         self.cancel_voice();

@@ -622,6 +622,8 @@ pub use access::reviewed_access;
 pub use access::verify_reviewed_access;
 use access::*;
 mod discovery;
+pub use discovery::codex_child_label;
 pub use discovery::codex_internal_source;
+pub use discovery::codex_task_name;
 pub use discovery::codex_web_source;
 pub use discovery::session_is_internal;

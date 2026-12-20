@@ -405,6 +405,32 @@ fn a_file_read_in_chunks_is_answered_once_whole() {
 }
 
 #[test]
+fn binary_asset_reaches_the_waiting_preview() {
+    let (mut app, mut commands, token) = view();
+    let answers = Answers::default();
+    ask(
+        &app,
+        1,
+        request("GET", &token, "/raw.png"),
+        answers.reply(1),
+    );
+    app.serve_previews();
+    let id = reads(&mut commands)[0].0;
+    let data = vec![0, 255, 1, 128];
+    app.update_model(crate::backend::Update::Asset(
+        id,
+        arco_mobile::packet::Asset {
+            data: data.clone(),
+            mime_type: "image/png".into(),
+            size_bytes: 4,
+        },
+    ));
+    assert_eq!(answers.statuses(), [(1, 200)]);
+    assert_eq!(answers.get(1).1, data);
+    assert!(app.product.pending.is_empty());
+}
+
+#[test]
 fn failed_reads_answer_as_http_statuses() {
     let (mut app, mut commands, token) = view();
     let answers = Answers::default();

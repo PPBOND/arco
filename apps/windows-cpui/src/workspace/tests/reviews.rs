@@ -1,6 +1,51 @@
 use super::*;
 
 #[test]
+fn review_click_waits_for_save_but_not_for_agent_or_background_reads() {
+    use cpui::accesskit::Role;
+    struct Lines(Conversation);
+    impl cpui::App for Lines {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            for line in 1..=3 {
+                self.0.review_gutter(ui, "source", line, 40.);
+            }
+            self.0.note_drag_end(ui);
+        }
+    }
+    let mut app = trace_fixture();
+    let mut thread = crate::render_tests::conversation_fixture()
+        .product
+        .thread
+        .take()
+        .unwrap();
+    thread.status = arco_proto::ThreadStatus::Running;
+    app.product.thread = Some(thread);
+    app.refresh_open_workspace();
+    let mut d = crate::test_driver::Driver::new(Lines(app));
+    d.click(Role::Button, "1");
+    assert_eq!(d.app.0.workspace.selection.as_ref().unwrap().1, 1);
+    d.app.0.workspace.note = "saving".into();
+    d.app.0.save_note();
+    let id = d.app.0.product.next;
+    d.click(Role::Button, "2");
+    assert_eq!(d.app.0.workspace.selection.as_ref().unwrap().1, 1);
+    assert_eq!(d.app.0.workspace.after_save.as_ref().unwrap().1, 2);
+    d.app
+        .0
+        .receive_reply(id, json!({"id":"n1","text":"saving"}));
+    assert_eq!(d.app.0.workspace.selection.as_ref().unwrap().1, 2);
+    assert!(d.app.0.workspace.note.is_empty());
+    d.app.0.workspace.note = "keep".into();
+    d.app.0.save_note();
+    let retry = d.app.0.product.next;
+    d.click(Role::Button, "3");
+    d.app.0.reject_reply(retry, "busy".into(), "failed".into());
+    assert_eq!(d.app.0.workspace.selection.as_ref().unwrap().1, 2);
+    assert_eq!(d.app.0.workspace.note, "keep");
+    assert!(d.app.0.workspace.after_save.is_none());
+}
+
+#[test]
 fn note_receipts_clear_only_the_submitted_draft_and_prevent_duplicate_sends() {
     let mut app = Conversation::default();
     app.read_file("file.rs".into());

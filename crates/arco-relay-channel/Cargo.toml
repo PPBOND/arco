@@ -14,15 +14,19 @@ name = "records"
 harness = false
 
 [features]
-wasm = ["dep:wasm-bindgen", "dep:js-sys"]
+wasm = ["dep:wasm-bindgen", "dep:js-sys", "dep:serde-wasm-bindgen"]
 
 [dependencies]
 anyhow = "1"
 serde.workspace = true
 serde_json.workspace = true
+rmp-serde = "1.3.1"
+base64 = "0.22"
+arco-proto = { path = "../arco-proto" }
 arco-relay-wire.workspace = true
 url = "2"
 wasm-bindgen = { version = "0.2", optional = true }
+serde-wasm-bindgen = { version = "0.6.5", optional = true }
 js-sys = { version = "0.3", optional = true }
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 snow = { version = "=0.10.3", default-features = false, features = ["std", "use-curve25519", "ring-resolver"] }

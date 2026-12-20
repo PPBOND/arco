@@ -15,6 +15,14 @@ pub enum Scope {
 
 const PROJECT_READS: usize = 4;
 
+#[derive(Default)]
+pub(crate) struct Refresh {
+    pub threads: Vec<ThreadSummary>,
+    pub pages: usize,
+    pub cursor: Option<String>,
+    pub started: u64,
+}
+
 #[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum PageStatus {
     #[default]
@@ -27,6 +35,8 @@ pub(crate) enum PageStatus {
 
 #[derive(Default)]
 pub struct Page {
+    pub(crate) depth: usize,
+    pub(crate) refresh: Option<Refresh>,
     pub(crate) status: PageStatus,
     pub(crate) cursor: Option<String>,
     pub(crate) overlap: u8,
@@ -49,6 +59,9 @@ impl Page {
         self.status = if success {
             PageStatus::Ready
         } else {
+            if self.refresh.is_some() {
+                self.refresh = Some(Refresh::default());
+            }
             PageStatus::Failed
         };
         true
@@ -127,6 +140,57 @@ fn params(scope: &Scope, cursor: Option<String>, prefs: &serde_json::Value) -> T
 }
 
 impl Conversation {
+    pub(crate) fn ensure_linked_children(&mut self, item: &arco_proto::Item) {
+        let arco_proto::ItemKind::ToolCall(call) = &item.kind else {
+            return;
+        };
+        if !self.product.connected || self.selected.is_empty()
+            || !call.child_thread_ids.iter().any(|id| !self.product.catalogue.ids.contains_key(id))
+            || self.product.pending.values().any(|p| matches!(p, Pending::Catalogue(
+                CatalogueRequest::LinkedChildren { generation, .. }) if *generation == self.generation))
+        {
+            return;
+        }
+        self.read_linked_children(None, self.product.catalogue.clock);
+    }
+
+    fn read_linked_children(&mut self, cursor: Option<String>, started: u64) {
+        // Paired computers can list a parent's children but cannot use threads.lookup.
+        let query = params(
+            &Scope::Children(self.selected.clone()),
+            cursor.clone(),
+            &self.product.prefs,
+        );
+        self.rpc(
+            "threads.list",
+            json!(query),
+            Pending::Catalogue(CatalogueRequest::LinkedChildren {
+                generation: self.generation,
+                started,
+                cursor,
+            }),
+        );
+    }
+
+    pub(crate) fn receive_linked_children(
+        &mut self,
+        generation: u64,
+        started: u64,
+        cursor: Option<String>,
+        value: serde_json::Value,
+    ) {
+        if generation != self.generation || !self.product.connected {
+            return;
+        }
+        let Ok(page) = serde_json::from_value::<ThreadsListResult>(value) else {
+            return;
+        };
+        self.upsert_page(page.threads, started);
+        if page.next_cursor.is_some() && page.next_cursor != cursor {
+            self.read_linked_children(page.next_cursor, started);
+        }
+    }
+
     pub(crate) fn restore_unread(&mut self) {
         if !self.product.ready || !self.product.catalogue.loaded || !self.product.connected {
             return;
@@ -320,7 +384,7 @@ impl Conversation {
 
     // A first-page refresh can race a user-initiated read. Only a different
     // query invalidates the outstanding project cursors.
-    fn sync_project_filter(&mut self) {
+    pub(crate) fn sync_project_filter(&mut self) {
         let filter = json!(root_params(&self.product.prefs, None));
         let catalog = &mut self.product.catalogue;
         if catalog.project_filter.as_ref() != Some(&filter) {
@@ -367,11 +431,35 @@ impl Conversation {
         });
         for scope in scopes {
             let page = catalogue.pages.entry(scope.clone()).or_default();
+            if let Some(window) = &mut page.refresh {
+                window.started = catalogue.clock;
+            }
             page.status = PageStatus::Queued;
             page.overlap = 0;
             catalogue.project_queue.push_back(scope);
         }
         self.product.sidebar.dirty = true;
+        self.pump_project_pages();
+    }
+
+    pub(crate) fn refresh_project_pages(&mut self) {
+        let state = &mut self.product.catalogue;
+        state.project_queue.clear();
+        for (scope, page) in &mut state.pages {
+            if !matches!(scope, Scope::Project(_)) || page.status == PageStatus::Idle {
+                continue;
+            }
+            // Keep the previous window and cursor usable until its replacement is complete.
+            if page.pending() && page.refresh.is_none() {
+                page.depth += 1;
+            }
+            page.refresh = Some(Refresh {
+                started: state.clock,
+                ..Default::default()
+            });
+            page.status = PageStatus::Queued;
+            state.project_queue.push_back(scope.clone());
+        }
         self.pump_project_pages();
     }
 
@@ -428,7 +516,12 @@ impl Conversation {
         }
         let revision = self.product.next + 1;
         page.status = PageStatus::Loading(revision);
-        let query = params(&scope, page.cursor.clone(), &self.product.prefs);
+        let cursor = if let Some(window) = &page.refresh {
+            window.cursor.clone()
+        } else {
+            page.cursor.clone()
+        };
+        let query = params(&scope, cursor, &self.product.prefs);
         self.rpc(
             "threads.list",
             json!(query),
@@ -460,7 +553,49 @@ impl Conversation {
         let result = serde_json::from_value::<ThreadsListResult>(value);
         page.complete(revision, result.is_ok());
         match result {
+            Ok(result) if page.refresh.is_some() => {
+                let mut window = page.refresh.take().unwrap();
+                window.pages += 1;
+                window.threads.extend(result.threads);
+                if result.next_cursor.is_some() && window.cursor == result.next_cursor {
+                    page.status = PageStatus::Failed;
+                    page.refresh = Some(Refresh::default());
+                } else if window.pages < page.depth && result.next_cursor.is_some() {
+                    window.cursor = result.next_cursor;
+                    page.refresh = Some(window);
+                    page.status = PageStatus::Idle;
+                    self.load_page(scope, false);
+                    return;
+                } else {
+                    page.cursor = result.next_cursor;
+                    page.overlap = 0;
+                    page.depth = window.pages;
+                    if let Scope::Project(path) = scope {
+                        let ids: HashSet<_> =
+                            window.threads.iter().map(|t| t.id.as_str()).collect();
+                        let previous = self.catalog.len();
+                        self.catalog.retain(|t| {
+                            t.cwd.as_deref() != Some(path.as_str())
+                                || t.parent.is_some()
+                                || ids.contains(t.id.as_str())
+                                || t.id == self.selected
+                                || t.live
+                                || needs_attention(t)
+                                || self.product.prefs["unreadCompleted"][&t.id] == true
+                                || self
+                                    .product
+                                    .catalogue
+                                    .changes
+                                    .get(&t.id)
+                                    .is_some_and(|&at| at > window.started)
+                        });
+                        self.reindex_after_removal(previous);
+                    }
+                    self.upsert_page(window.threads, window.started);
+                }
+            }
             Ok(result) => {
+                page.depth += 1;
                 // The global list and the group start at different cursors. A project
                 // page can consist entirely of rows that were already in the global list.
                 let repeated = result.next_cursor.is_some() && page.cursor == result.next_cursor;
@@ -504,13 +639,13 @@ impl Conversation {
     }
     pub(crate) fn reset_catalogue(&mut self, threads: Vec<ThreadSummary>, started: u64) {
         self.sync_project_filter();
-        let pending: HashSet<_> = self
+        let paged: HashSet<_> = self
             .product
             .catalogue
             .pages
             .iter()
             .filter_map(|(scope, page)| match scope {
-                Scope::Project(path) if page.pending() => Some(path.as_str()),
+                Scope::Project(path) if page.status != PageStatus::Idle => Some(path.as_str()),
                 _ => None,
             })
             .collect();
@@ -521,7 +656,7 @@ impl Conversation {
                 || thread
                     .cwd
                     .as_deref()
-                    .is_some_and(|path| pending.contains(path))
+                    .is_some_and(|path| paged.contains(path))
                 || thread.id == self.selected
                 || thread.live
                 || needs_attention(thread)
@@ -534,7 +669,17 @@ impl Conversation {
                     .is_some_and(|&revision| revision > started)
                 || page_ids.contains(thread.id.as_str())
         });
-        // Retain preserves order. Only removals invalidate existing row positions.
+        self.reindex_after_removal(previous_len);
+        let pages = &mut self.product.catalogue.pages;
+        let old_pages = pages.len();
+        pages.retain(|scope, page| {
+            page.status != PageStatus::Idle || matches!(scope, Scope::Children(_))
+        });
+        self.product.sidebar.dirty |= pages.len() != old_pages;
+        self.upsert_page(threads, started);
+    }
+
+    fn reindex_after_removal(&mut self, previous_len: usize) {
         if self.catalog.len() != previous_len {
             self.product.catalogue.ids = self
                 .catalog
@@ -544,11 +689,6 @@ impl Conversation {
                 .collect();
             self.product.sidebar.dirty = true;
         }
-        let pages = &mut self.product.catalogue.pages;
-        let old_pages = pages.len();
-        pages.retain(|scope, page| page.pending() || matches!(scope, Scope::Children(_)));
-        self.product.sidebar.dirty |= pages.len() != old_pages;
-        self.upsert_page(threads, started);
     }
 }
 

@@ -1,4 +1,4 @@
-import { ProjectPages } from "./projectPages";
+import { ProjectPages, readThreadPages } from "./projectPages";
 import { create } from "zustand";
 import { shallow } from "zustand/shallow";
 import { authApi, client } from "~/api/client";
@@ -169,12 +169,15 @@ interface State {
   drafts: Record<string, Draft>;
   unconfirmedDrafts: Record<string, boolean>;
   sideQuestions: Record<string, SideQuestion[]>;
+  sideDrafts: Record<string, string>;
   authLost: boolean;
   /** Cursor of the newest-first list; null when everything is loaded. */
   threadsCursor: string | null;
   /** Per project: undefined = not paged yet, null = all of it loaded, string = more after this. */
   projectCursors: Record<string, string | null>;
   loadingMore: boolean;
+  refreshingThreads: boolean;
+  catalogEpoch: number;
   loadingProjects: ReadonlySet<string>;
   /** Threads that finished while the user was looking elsewhere; cleared when the thread is opened. */
   unreadCompleted: Record<string, boolean>;
@@ -282,10 +285,13 @@ export const useStore = create<State>(() => ({
   drafts: {},
   unconfirmedDrafts: {},
   sideQuestions: {},
+  sideDrafts: {},
   authLost: false,
   threadsCursor: null,
   projectCursors: {},
   loadingMore: false,
+  refreshingThreads: false,
+  catalogEpoch: 0,
   loadingProjects: new Set<string>(),
   unreadCompleted: getStoredUnreadCompleted(),
   gitStatus: {},
@@ -411,12 +417,13 @@ export function isThreadRemoved(id: string) {
   return summaryRemovedAt.has(id);
 }
 
-function mergeSummaries(threads: ThreadSummary[]) {
+function mergeSummaries(threads: ThreadSummary[], stale?: string[]) {
   threads = threads.filter((thread) => !isExcludedCodexThread(thread));
-  if (threads.length === 0) return;
+  if (threads.length === 0 && !stale?.length) return;
   noticeTransitions(threads);
   const version = ++summaryVersion;
   const next = { ...get().threads };
+  if (stale) for (const id of stale) delete next[id];
   const unreadCompleted = { ...get().unreadCompleted };
   let unreadChanged = false;
   for (const thread of threads) {
@@ -515,10 +522,12 @@ function handleEvent(event: ServerEvent) {
     case "threads.removed": {
       const version = ++summaryVersion;
       const threads = { ...get().threads };
+      const sideDrafts = { ...get().sideDrafts };
       const unreadCompleted = { ...get().unreadCompleted };
       let unreadChanged = false;
       for (const id of event.data.threadIds) {
         delete threads[id];
+        delete sideDrafts[id];
         summaryUpdatedAt.delete(id);
         summaryRemovedAt.set(id, version);
         if (unreadCompleted[id]) {
@@ -526,7 +535,7 @@ function handleEvent(event: ServerEvent) {
           unreadChanged = true;
         }
       }
-      set(unreadChanged ? { threads, unreadCompleted } : { threads });
+      set({ threads, sideDrafts, ...(unreadChanged ? { unreadCompleted } : {}) });
       if (unreadChanged) saveUnreadCompleted(unreadCompleted);
       for (const id of event.data.threadIds) {
         if (recentThreads.has(id)) actions.closeThread(id);
@@ -577,7 +586,9 @@ function handleEvent(event: ServerEvent) {
 const FIRST_PAGE = 500;
 const PROJECT_PAGE = 200;
 let threadsLoadGen = 0;
+let threadsDepth = 1;
 const projectPages = new ProjectPages();
+const projectDepth = new Map<string, number>();
 let projectFilter = "";
 
 function mergePage(rows: ThreadSummary[], started: number) {
@@ -587,23 +598,63 @@ function mergePage(rows: ThreadSummary[], started: number) {
 
 async function loadThreads(sidebarReady?: Promise<void>) {
   const generation = ++threadsLoadGen;
+  projectPages.reset();
+  childLoads.clear();
+  set({ refreshingThreads: true, loadingMore: false, catalogEpoch: generation });
+  try {
+    await refreshThreads(generation, sidebarReady);
+  } finally {
+    if (generation === threadsLoadGen) set({ refreshingThreads: false, loadingProjects: new Set<string>() });
+  }
+}
+
+async function refreshThreads(generation: number, sidebarReady?: Promise<void>) {
   const startedVersion = summaryVersion;
   const api = client();
   const listParams = rootListParams();
   const filter = JSON.stringify(listParams);
   if (filter !== projectFilter) {
     projectFilter = filter;
-    projectPages.reset();
+    threadsDepth = 1;
+    projectDepth.clear();
     set({ loadingProjects: new Set<string>(), projectCursors: {}, threadsCursor: null });
   }
   const [page, active] = await Promise.all([
-    api.request("threads.list", { ...listParams, limit: FIRST_PAGE }),
+    readThreadPages(
+      (cursor) => api.request("threads.list", { ...listParams, limit: FIRST_PAGE, ...(cursor ? { cursor } : {}) }),
+      threadsDepth, () => generation === threadsLoadGen,
+    ),
     api.request("threads.active", {}).catch((error: unknown) => {
       if (error instanceof RpcFailure && error.code === "not_found") return { threads: [] };
       throw error;
     }),
   ]);
-  if (generation !== threadsLoadGen) return;
+  if (!page || generation !== threadsLoadGen) return;
+
+  // Root cursors and per-folder cursors belong to the same refresh generation.
+  const windows = new Map<string, NonNullable<Awaited<ReturnType<typeof readThreadPages>>>>();
+  const failed = new Set<string>();
+  const pending = get().loadingProjects;
+  const paths = new Set([...projectDepth.keys(), ...pending]);
+  if (page.nextCursor && paths.size) {
+    await Promise.all(Array.from(paths, (path) => projectPages.request(path, async (current) => {
+      const depth = (projectDepth.get(path) ?? 0) + Number(pending.has(path));
+      try {
+        const window = await readThreadPages((cursor) => api.request("threads.list", {
+          ...listParams, projectPath: path, limit: PROJECT_PAGE, ...(cursor ? { cursor } : {}),
+        }), depth, current);
+        if (window) windows.set(path, window);
+      } catch (error) {
+        if (!current()) return;
+        failed.add(normalizePathKey(path));
+        toast.error(errorMessage(error), {
+          label: translate(resolvedLanguage(usePrefs.getState().language), "common.retry"),
+          onClick: () => void loadThreads().catch((e) => toast.error(errorMessage(e))),
+        });
+      }
+    })));
+    if (generation !== threadsLoadGen) return;
+  }
 
   const extraById = new Map<string, ThreadSummary>();
   let extraScanComplete = !listParams.sources && listParams.includeInternal && page.nextCursor === null;
@@ -650,9 +701,22 @@ async function loadThreads(sidebarReady?: Promise<void>) {
     (summaryUpdatedAt.get(thread.id) ?? 0) > startedVersion && latest[thread.id] ? latest[thread.id]! : thread;
 
   const map: Record<string, ThreadSummary> = {};
-  for (const thread of Object.values(latest)) if (thread.parent && open[thread.parent.threadId]) map[thread.id] = thread;
+  const projectCursors: State["projectCursors"] = {};
   const inProgress = (thread: ThreadSummary) => !thread.parent && (needsThreadAttention(thread) || thread.live);
-  for (const thread of Object.values(latest)) if (inProgress(thread)) map[thread.id] = thread;
+  for (const thread of Object.values(latest)) {
+    if (thread.parent || inProgress(thread) || (failed.size && failed.has(normalizePathKey(thread.cwd)))) map[thread.id] = thread;
+  }
+  for (const path of paths) {
+    const window = windows.get(path);
+    if (!window) {
+      if (!page.nextCursor) projectDepth.delete(path);
+      else if (Object.hasOwn(get().projectCursors, path)) projectCursors[path] = get().projectCursors[path]!;
+      continue;
+    }
+    projectDepth.set(path, window.pages);
+    projectCursors[path] = window.nextCursor;
+    for (const thread of window.threads) if (!isExcludedCodexThread(thread) && !removedDuringLoad(thread.id)) map[thread.id] = keepNewer(thread);
+  }
   for (const { summary } of Object.values(open)) if (inProgress(summary) && !removedDuringLoad(summary.id)) map[summary.id] ??= keepNewer(summary);
   for (const thread of page.threads) if (!isExcludedCodexThread(thread) && !removedDuringLoad(thread.id)) map[thread.id] = keepNewer(thread);
   for (const thread of active.threads) if (!isExcludedCodexThread(thread) && !removedDuringLoad(thread.id)) map[thread.id] ??= keepNewer(thread);
@@ -679,11 +743,12 @@ async function loadThreads(sidebarReady?: Promise<void>) {
       map[id] ??= latest[id]!;
     }
   }
+  threadsDepth = page.pages;
   set({
     threads: map,
     threadsLoaded: true,
     threadsCursor: page.nextCursor,
-    projectCursors: {},
+    projectCursors,
     ...(unreadChanged ? { unreadCompleted } : {}),
   });
   if (unreadChanged) saveUnreadCompleted(unreadCompleted);
@@ -774,17 +839,41 @@ function rootListParams() {
   };
 }
 
-async function loadChildren(threadId: string) {
-  const page = await client().request("threads.list", {
-    parentId: threadId,
-    includeChildren: true,
-    includeInternal: true,
-    includeArchived: true,
-    limit: 100,
-  });
-  const threads = page.threads.filter((thread) => !isExcludedCodexThread(thread));
-  mergeSummaries(threads);
-  return threads;
+const childLoads = new Map<string, Promise<ThreadSummary[]>>();
+function loadChildren(threadId: string) {
+  const pending = childLoads.get(threadId);
+  if (pending) return pending;
+  const started = summaryVersion;
+  const api = client();
+  const generation = threadsLoadGen;
+  const current = () => generation === threadsLoadGen && (summaryRemovedAt.get(threadId) ?? 0) <= started;
+  const rows: ThreadSummary[] = [];
+  const task = readThreadPages(
+    (cursor) => api.request("threads.list", {
+      parentId: threadId, includeChildren: true, includeInternal: true, includeArchived: true,
+      limit: PROJECT_PAGE, ...(cursor ? { cursor } : {}),
+    }),
+    Infinity, current, rows,
+  ).then((page) => {
+      if (!page || !current()) return [];
+      const ids = new Set(rows.map((row) => row.id));
+      const stale: string[] = [];
+      for (const thread of Object.values(get().threads)) {
+        if (thread.parent?.threadId === threadId && !ids.has(thread.id) && (summaryUpdatedAt.get(thread.id) ?? 0) <= started) stale.push(thread.id);
+      }
+      const visible = rows.filter((row) => !isExcludedCodexThread(row));
+      mergeSummaries(visible.filter((row) => (summaryRemovedAt.get(row.id) ?? 0) <= started && (summaryUpdatedAt.get(row.id) ?? 0) <= started), stale);
+      return visible;
+    }, (error: unknown) => {
+      if (!current()) return [];
+      if (rows.length) mergePage(rows, started);
+      throw error;
+    })
+    .finally(() => {
+      if (childLoads.get(threadId) === task) childLoads.delete(threadId);
+    });
+  childLoads.set(threadId, task);
+  return task;
 }
 
 let prefsLoaded = false;
@@ -869,7 +958,7 @@ export function startSync() {
           if (get().app?.remoteClient) {
             draftStorageKey = null;
             sendAttempts.clear();
-            set({ authLost: true, drafts: {}, unconfirmedDrafts: {} });
+            set({ authLost: true, drafts: {}, unconfirmedDrafts: {}, sideDrafts: {} });
           } else {
             set({ authLost: true });
           }
@@ -1609,6 +1698,13 @@ export const actions = {
     set({ rightDrawer: { kind: "side" } });
   },
 
+  setSideDraft(threadId: string, text: string) {
+    const sideDrafts = { ...get().sideDrafts };
+    if (text) sideDrafts[threadId] = text;
+    else delete sideDrafts[threadId];
+    set({ sideDrafts });
+  },
+
   clearSide(threadId: string) {
     const { [threadId]: _, ...sideQuestions } = get().sideQuestions;
     set({ sideQuestions });
@@ -1691,7 +1787,7 @@ export const actions = {
   /** Next page of the flat, newest-first list. */
   async loadMoreThreads() {
     const cursor = get().threadsCursor;
-    if (!cursor || get().loadingMore) return;
+    if (!cursor || get().loadingMore || get().refreshingThreads) return;
     const generation = threadsLoadGen;
     const started = summaryVersion;
     set({ loadingMore: true });
@@ -1699,17 +1795,18 @@ export const actions = {
       const page = await client().request("threads.list", { ...rootListParams(), limit: FIRST_PAGE, cursor });
       if (generation !== threadsLoadGen) return;
       mergePage(page.threads, started);
+      threadsDepth++;
       set({ threadsCursor: page.nextCursor === cursor ? null : page.nextCursor });
     } catch (error) {
       if (generation === threadsLoadGen) toast.error(errorMessage(error));
     } finally {
-      set({ loadingMore: false });
+      if (generation === threadsLoadGen) set({ loadingMore: false });
     }
   },
 
   loadProjectThreads(path: string) {
-    if (get().projectCursors[path] === null) return Promise.resolve();
-    const filter = projectFilter;
+    if (get().refreshingThreads || get().projectCursors[path] === null) return Promise.resolve();
+    const version = projectPages.version;
     set({ loadingProjects: new Set(get().loadingProjects).add(path) });
     return projectPages.request(path, async (current) => {
       let cursor = get().projectCursors[path];
@@ -1723,13 +1820,14 @@ export const actions = {
         const overlap = page.threads.length > 0 && page.threads.every((t) => known[t.id]);
         mergePage(page.threads, started);
         cursor = page.nextCursor === cursor ? null : page.nextCursor;
+        projectDepth.set(path, (projectDepth.get(path) ?? 0) + 1);
         set({ projectCursors: { ...get().projectCursors, [path]: cursor } });
         if (!overlap) break;
       }
     }).catch((error: unknown) => {
-      if (filter === projectFilter) toast.error(errorMessage(error));
+      if (version === projectPages.version) toast.error(errorMessage(error));
     }).finally(() => {
-      if (filter !== projectFilter) return;
+      if (version !== projectPages.version) return;
       const loadingProjects = new Set(get().loadingProjects);
       loadingProjects.delete(path);
       set({ loadingProjects });

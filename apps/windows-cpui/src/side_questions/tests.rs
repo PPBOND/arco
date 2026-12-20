@@ -277,7 +277,7 @@ fn btw_is_reserved_when_unsupported_and_stays_out_of_the_main_queue() {
 }
 
 #[test]
-fn side_chat_cancels_on_clear_switch_and_disconnect_and_ignores_old_replies() {
+fn side_chat_survives_switch_but_clear_and_disconnect_invalidate_old_replies() {
     let (Fixture(mut app), mut wire) = fixture("en", false);
     let parent = app.selected.clone();
     app.drafts
@@ -308,15 +308,21 @@ fn side_chat_cancels_on_clear_switch_and_disconnect_and_ignores_old_replies() {
     assert!(rpcs(&mut wire).is_empty());
     app.restart_side_chat();
     assert!(app.ask_side("a new explicit question", None));
-    let (_, retry) = question(&mut wire);
+    let (pending, retry) = question(&mut wire);
     assert_ne!(retry["chatId"], next["chatId"]);
     assert_eq!(retry["requireExisting"], false);
     app.open("codex:another".into());
     assert!(!app.side_open());
-    assert!(rpcs(&mut wire).iter().any(|(_, method, close)| {
-        *method == "threads.closeSideChat" && close["chatId"] == retry["chatId"]
-    }));
+    assert!(
+        !rpcs(&mut wire)
+            .iter()
+            .any(|(_, method, _)| *method == "threads.closeSideChat")
+    );
+    app.recent.clear();
+    app.sync_subscriptions();
+    assert!(matches!(wire.try_recv(), Ok(Command::Subscriptions(ids)) if ids.contains(&parent)));
     app.open_side_chat();
+    app.receive_reply(pending, json!({"answer":"Background answer"}));
     assert!(
         app.product
             .side_questions
@@ -325,6 +331,134 @@ fn side_chat_cancels_on_clear_switch_and_disconnect_and_ignores_old_replies() {
             .unwrap()
             .entries
             .is_empty()
+    );
+    app.open(parent);
+    let restored = app.product.side_questions.panel.as_ref().unwrap();
+    assert_eq!(restored.chat, retry["chatId"].as_u64().unwrap());
+    assert!(restored.requested && !restored.ended);
+    let answer = restored.entries.last().unwrap();
+    assert!(!answer.archived);
+    assert!(matches!(&answer.state, Answer::Text(text) if text == "Background answer"));
+}
+
+#[test]
+fn returning_while_a_side_question_runs_preserves_its_draft_and_followup() {
+    let (Fixture(mut app), mut wire) = fixture("zh", false);
+    let parent = app.selected.clone();
+    app.open_side_chat();
+    assert!(app.ask_side("检查主分支", None));
+    let (id, first) = question(&mut wire);
+    app.product.side_questions.panel.as_mut().unwrap().draft = "下一问".into();
+    app.new_thread(None);
+    assert!(!app.side_open());
+    app.open(parent);
+    let panel = app.product.side_questions.panel.as_ref().unwrap();
+    assert!(panel.busy());
+    assert_eq!(panel.draft, "下一问");
+    app.receive_reply(id, json!({"answer":"已确认主分支"}));
+    let mut d = Driver::with_size(Fixture(app), 1440., 900.);
+    for _ in 0..3 {
+        d.frame();
+    }
+    visible_text(&d, "已确认主分支");
+    crate::render_tests::save(&d.r, "side-chat-restored");
+    assert!(d.app.0.ask_side("下一问", None));
+    let (_, next) = question(&mut wire);
+    assert_eq!(next["chatId"], first["chatId"]);
+    assert_eq!(next["requireExisting"], true);
+}
+
+#[test]
+fn offline_archives_do_not_evict_drafts_or_reopen_the_child_drawer() {
+    let (Fixture(mut app), _wire) = fixture("en", false);
+    let original = app.selected.clone();
+    app.open_children(original.clone());
+    app.open_side_chat();
+    app.product.side_questions.panel.as_mut().unwrap().draft = "keep this".into();
+    app.reload_child();
+    assert!(app.side_open());
+    app.close_side_chat();
+    for n in 0..SIDE_CHAT_LIMIT {
+        app.selected = format!("codex:{n}");
+        app.open_side_chat();
+        assert!(app.ask_side("question", None));
+        app.park_side_chat();
+    }
+    app.side_link_lost();
+    app.selected = original;
+    app.open_side_chat();
+    assert_eq!(
+        app.product.side_questions.panel.as_ref().unwrap().draft,
+        "keep this"
+    );
+}
+
+#[test]
+fn resync_keeps_the_workspace_in_front_of_a_background_chat() {
+    let (Fixture(mut app), mut wire) = fixture("en", false);
+    app.open_side_chat();
+    assert!(app.ask_side("running", None));
+    let (id, _) = question(&mut wire);
+    app.show_workspace_at("files", "C:/workspace".into());
+    app.reopen();
+    assert!(app.workspace.open && !app.side_open());
+    app.receive_reply(id, json!({"answer":"ready"}));
+    app.open_side_chat();
+    assert!(
+        matches!(&app.product.side_questions.panel.as_ref().unwrap().entries[0].state, Answer::Text(text) if text == "ready")
+    );
+}
+
+#[test]
+fn background_side_chats_keep_twelve_active_questions_and_release_only_idle_handles() {
+    let (Fixture(mut app), mut wire) = fixture("en", false);
+    let mut pending = Vec::new();
+    for n in 0..12 {
+        app.selected = format!("codex:{n}");
+        app.open_side_chat();
+        assert!(app.ask_side("question", None));
+        pending.push(question(&mut wire));
+        app.park_side_chat();
+    }
+    app.selected = "codex:next".into();
+    app.open_side_chat();
+    assert!(!app.ask_side("blocked", None));
+    assert!(app.status.contains("12"));
+    assert!(rpcs(&mut wire).is_empty());
+    app.product.side_questions.panel.as_mut().unwrap().draft = "unsent".into();
+    app.park_side_chat();
+    app.open_side_chat();
+    assert_eq!(
+        app.product.side_questions.panel.as_ref().unwrap().draft,
+        "unsent"
+    );
+    app.receive_reply(pending[3].0, json!({"answer":"Done"}));
+    app.receive_reply(pending[1].0, json!({"answer":"Later"}));
+    assert!(app.ask_side("next", None));
+    let requests = rpcs(&mut wire);
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].1, "threads.closeSideChat");
+    assert_eq!(requests[0].2["chatId"], pending[3].1["chatId"]);
+    assert_eq!(requests[1].1, "threads.sideChat");
+    app.park_side_chat();
+    app.selected = "codex:3".into();
+    app.open_side_chat();
+    let saved = app.product.side_questions.panel.as_ref().unwrap();
+    assert!(matches!(&saved.entries[0].state, Answer::Text(text) if text == "Done"));
+    app.remove_threads(vec!["codex:4".into()]);
+    assert!(
+        rpcs(&mut wire)
+            .iter()
+            .any(|(_, method, p)| *method == "threads.closeSideChat"
+                && p["chatId"] == pending[4].1["chatId"])
+    );
+    app.update_model(Update::Disconnected("offline".into()));
+    assert!(app.product.side_questions.background.is_empty());
+    assert!(
+        !app.product
+            .pending
+            .values()
+            .any(|p| matches!(p, Pending::SideQuestion { .. }))
     );
 }
 

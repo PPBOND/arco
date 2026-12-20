@@ -2,6 +2,7 @@ use super::*;
 
 impl Conversation {
     pub(super) fn set_item(&mut self, item: arco_proto::Item) {
+        self.ensure_linked_children(&item);
         if matches!(&item.kind, arco_proto::ItemKind::Request(request) if request.resolution.is_some())
         {
             self.product
@@ -73,7 +74,12 @@ impl Conversation {
                 seq,
                 event,
             } => self.route_thread_event(&thread_id, seq, event),
-            ServerEvent::IndexProgress { done: true, .. } => self.refresh(),
+            // Index changes arrive as thread events. A first-page reload would discard older pages.
+            ServerEvent::IndexProgress { done: true, .. }
+                if !self.product.catalogue.loaded && !self.catalog_pending =>
+            {
+                self.refresh()
+            }
             ServerEvent::ThreadsRemoved { thread_ids } => self.remove_threads(thread_ids),
             ServerEvent::ThreadsUpserted { threads } => self.apply_thread_updates(threads),
             ServerEvent::ThreadCompleted { thread } => {
@@ -219,8 +225,20 @@ impl Conversation {
             Update::Failed(e) => {
                 self.status = e;
                 self.catalog_pending = false;
+                self.product.catalogue.refresh = None;
+                if self.product.connected && self.product.catalogue.again {
+                    self.refresh();
+                }
             }
             Update::Reply(id, value) => self.receive_reply(id, value),
+            #[cfg(windows)]
+            Update::Asset(id, asset) => {
+                if let Some(crate::application::Pending::Asset(job)) =
+                    self.product.pending.remove(&id)
+                {
+                    self.asset_reply(job, Ok(asset));
+                }
+            }
             Update::Rejected(id, code, message) => self.reject_reply(id, code, message),
             Update::SideChatOpenDeferred(id) => self.side_open_deferred(id),
             Update::SideChatRejected(id, code, message) => {
@@ -330,7 +348,15 @@ impl Conversation {
         self.product.notices.reset_transport();
         self.product.connected = true;
         // A previous transport cannot complete outstanding project reads.
-        self.product.catalogue.project_filter = None;
+        if same_host {
+            self.product.catalogue.project_queue.clear();
+            self.product.catalogue.pages.retain(|scope, page| {
+                matches!(scope, catalogue::Scope::Project(_)) || !page.pending()
+            });
+            self.product.sidebar.dirty = true;
+        } else {
+            self.product.catalogue.project_filter = None;
+        }
         self.product.host.app_info = Some(info);
         #[cfg(windows)]
         if let Some(guest) = self.guest.as_deref_mut() {
@@ -338,9 +364,11 @@ impl Conversation {
         }
         self.status.clear();
         self.catalog_pending = false;
+        self.product.catalogue.refresh = None;
         // The same core keeps the view usable while its state is read again. `prefs.get` below
         // starts a read that holds back local preference writes until the host's values arrive.
         if !same_host {
+            self.product.catalogue.root_filter = None;
             self.product.ready = false;
         }
         self.product.new_options = Default::default();
@@ -367,6 +395,7 @@ impl Conversation {
     }
 
     fn backend_error(&mut self, message: String) {
+        self.download = None;
         self.recent.clear();
         self.snapshot_ready = false;
         self.product.connected = false;
@@ -400,6 +429,7 @@ impl Conversation {
     }
 
     fn disconnected(&mut self, message: String) {
+        self.download = None;
         self.recent
             .mark_all_dirty(hot_sessions::DirtyReason::Disconnected);
         self.snapshot_ready = false;
@@ -431,8 +461,46 @@ impl Conversation {
         &mut self,
         cursor: Option<String>,
         reset: bool,
-        threads: Vec<arco_proto::ThreadSummary>,
+        mut threads: Vec<arco_proto::ThreadSummary>,
     ) {
+        let state = &mut self.product.catalogue;
+        if state.again
+            && state.root_filter.as_ref()
+                != Some(&serde_json::json!(catalogue::root_params(
+                    &self.product.prefs,
+                    None
+                )))
+        {
+            state.refresh = None;
+            self.catalog_pending = false;
+            self.refresh();
+            return;
+        }
+        // Replace the visible window only after rereading its previous depth on resync.
+        if reset {
+            let mut refresh = state.refresh.take().unwrap_or_default();
+            refresh.pages += 1;
+            refresh.threads.append(&mut threads);
+            if refresh.pages < state.depth
+                && let Some(next) = &cursor
+            {
+                if refresh.cursor.as_ref() == Some(next) {
+                    self.update_model(Update::Failed("Repeated catalogue cursor".into()));
+                    return;
+                }
+                refresh.cursor = cursor.clone();
+                state.refresh = Some(refresh);
+                self.request(Command::Catalog(serde_json::json!(catalogue::root_params(
+                    &self.product.prefs,
+                    cursor
+                ))));
+                return;
+            }
+            state.depth = refresh.pages;
+            threads = refresh.threads;
+        } else {
+            state.depth += 1;
+        }
         self.catalog_pending = false;
         let cursor =
             cursor.filter(|next| reset || self.product.catalogue.cursor.as_ref() != Some(next));

@@ -5,7 +5,7 @@ pub(super) async fn call(
     client: &Client,
     connection: &mut Connection,
     request: RpcRequest,
-) -> Result<Box<RawValue>> {
+) -> Result<Output> {
     let core = &state.core;
     let params = request.params;
     let method = request.method.as_str();
@@ -42,7 +42,7 @@ struct RpcCall<'a> {
     method: &'a str,
     params: Value,
 }
-fn unknown(method: &str) -> Result<Box<RawValue>> {
+fn unknown(method: &str) -> Result<Output> {
     Err(AgentError::new(
         ErrorCode::NotFound,
         format!("Unknown RPC method: {method}"),

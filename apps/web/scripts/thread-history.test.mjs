@@ -118,7 +118,37 @@ test("streaming keeps the latest text synchronously and notifies once per frame"
 });
 
 import { foldedPreambleIds } from "../src/components/chat/foldedPreambles.ts";
-import { ProjectPages } from "../src/state/projectPages.ts";
+import { ProjectPages, readThreadPages } from "../src/state/projectPages.ts";
+import { childActivity } from "../src/components/chat/childActivity.ts";
+
+test("child launch completion spins until the child reports its own outcome", () => {
+  const step = (title, agentThreadId) => ({ type: "tool_call", kind: "agent", title, status: "completed", output: { agentThreadId } });
+  const started = step("started", "a");
+  assert.equal(childActivity([started], "codex:a", started), "running");
+  const items = [started, step("started", "b"), step("completed", "a")];
+  assert.equal(childActivity(items, "codex:a", started), "completed");
+  assert.equal(childActivity(items, "codex:b"), "running");
+  assert.equal(childActivity([...items, step("failed", "b")], "codex:b"), "failed");
+  const resume = { ...started, name: "resumeAgent", output: { a: { status: "running" } } };
+  assert.equal(childActivity([...items, resume], "codex:a"), "running");
+  assert.equal(childActivity([{ ...started, status: "failed", output: null, childThreadIds: ["codex:a"] }], "codex:a"), "failed");
+});
+
+test("resync follows the new cursor to the previous depth and children reach the last page", async () => {
+  const rows = Array.from({ length: 1001 }, (_, id) => ({ id }));
+  const read = async (cursor = "0") => {
+    const end = Number(cursor) + 500;
+    return { threads: rows.slice(Number(cursor), end), nextCursor: end < rows.length ? String(end) : null };
+  };
+  const window = await readThreadPages(read, 2, () => true);
+  assert.equal(window.threads.length, 1000);
+  assert.equal(window.nextCursor, "1000");
+  const children = await readThreadPages(read, Infinity, () => true);
+  assert.deepEqual(children.threads, rows);
+  assert.equal(children.nextCursor, null);
+  assert.equal(await readThreadPages(read, 2, () => false), undefined);
+  await assert.rejects(readThreadPages(() => read(), Infinity, () => true), /Repeated/);
+});
 
 test("shared turn IDs and empty stream fragments cannot bury replies across prompts", () => {
   const user = { type: "user_message", turnId: "same" };
@@ -128,6 +158,21 @@ test("shared turn IDs and empty stream fragments cannot bury replies across prom
     user, text("third"), tool, { ...text("empty"), streaming: true, text: "" }];
   assert.deepEqual([...foldedPreambleIds(items, false)], ["intro"]);
   assert.deepEqual([...foldedPreambleIds([user, text("progress"), tool, text("latest")], true)], []);
+});
+
+test("child pages survive a timeout and a repeated filter gets a fresh generation", async () => {
+  const rows = [];
+  const first = Array.from({ length: 200 }, (_, id) => ({ id }));
+  await assert.rejects(readThreadPages(async (cursor) => {
+    if (cursor) throw Error("timeout");
+    return { threads: first, nextCursor: "next" };
+  }, Infinity, () => true, rows), /timeout/);
+  assert.deepEqual(rows, first);
+  const pages = new ProjectPages();
+  const original = pages.version;
+  pages.reset();
+  pages.reset();
+  assert.notEqual(pages.version, original);
 });
 
 test("project requests deduplicate, drain after failures and drop obsolete filters", async () => {

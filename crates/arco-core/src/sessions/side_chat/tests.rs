@@ -174,15 +174,34 @@ fn close_cancels_only_matching_connection_chat_and_rejects_late_admission() {
     let mut first = Slot::default();
     let mut second = Slot::default();
     let started = first.prepare(params(1)).unwrap();
+    let mut other = params(2);
+    other.id.thread_id = "codex:other".into();
+    let concurrent = first.prepare(other.clone()).unwrap();
+    assert!(started.closed.has_changed().is_ok());
     let independent = second.prepare(params(1)).unwrap();
     assert!(first.prepare(params(1)).is_err());
     first.close(&params(2).id);
     assert!(started.closed.has_changed().is_ok());
     first.close(&params(1).id);
     assert!(started.closed.has_changed().is_err());
+    assert!(concurrent.closed.has_changed().is_ok());
+    drop(concurrent);
+    other.require_existing = true;
+    let continued = first.prepare(other).unwrap();
+    let mut at_capacity = Vec::new();
+    for id in 3..=13 {
+        let mut ask = params(id);
+        ask.id.thread_id = format!("codex:{id}");
+        at_capacity.push(first.prepare(ask).unwrap());
+    }
+    assert!(matches!(first.prepare(params(14)), Err(e) if e.code == ErrorCode::Busy));
+    assert!(continued.closed.has_changed().is_ok());
+    assert!(at_capacity.iter().all(|q| q.closed.has_changed().is_ok()));
+    first.close_thread("codex:other");
+    assert!(continued.closed.has_changed().is_err());
     assert!(independent.closed.has_changed().is_ok());
     assert!(first.prepare(params(1)).is_err());
-    assert!(first.prepare(params(2)).is_ok());
+    assert!(first.prepare(params(14)).is_ok());
     let mut continuation = params(1);
     continuation.require_existing = true;
     let missing = Slot::default().prepare(continuation);

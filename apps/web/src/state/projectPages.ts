@@ -1,3 +1,26 @@
+import type { ThreadsListResult } from "../api/bindings/ThreadsListResult";
+
+/** Rebuild the loaded window from the fresh first page, following only its cursors. */
+export async function readThreadPages(
+  read: (cursor?: string) => Promise<ThreadsListResult>,
+  depth: number,
+  current: () => boolean,
+  threads: ThreadsListResult["threads"] = [],
+) {
+  const seen = new Set<string>();
+  let cursor: string | undefined;
+  for (let pages = 1; ; pages++) {
+    const page = await read(cursor);
+    if (!current()) return;
+    threads.push(...page.threads);
+    const nextCursor = page.nextCursor;
+    if (nextCursor && seen.has(nextCursor)) throw new Error("Repeated thread cursor");
+    if (!nextCursor || pages >= depth) return { threads, nextCursor, pages };
+    seen.add(nextCursor);
+    cursor = nextCursor;
+  }
+}
+
 /** One outstanding page per folder. A new filter cancels queued work and
  * invalidates running responses without borrowing additional request slots. */
 export class ProjectPages {
@@ -5,6 +28,8 @@ export class ProjectPages {
   private generation = 0;
   private readonly pending = new Map<string, Promise<void>>();
   private readonly queue: Array<{ run: () => void; cancel: () => void }> = [];
+
+  get version() { return this.generation; }
 
   reset() {
     this.generation++;

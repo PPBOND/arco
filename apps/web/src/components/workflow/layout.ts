@@ -14,6 +14,8 @@ export interface Box {
 
 export interface Layout {
   boxes: Record<string, Box>;
+  roots: string[];
+  startX: number;
   width: number;
   height: number;
 }
@@ -42,20 +44,25 @@ export function layoutSteps(steps: WorkflowStep[], available: number, expanded?:
   const w = Math.min(296, Math.max(248, (available - 112 - (widest - 1) * gap) / widest));
   const width = Math.max(available, widest * w + (widest - 1) * gap + 104);
   const boxes: Record<string, Box> = {};
+  let right = width;
+  let bottom = TOP;
   let y = TOP;
   rows.forEach((row) => {
     if (!row) return;
     const span = row.length * w + (row.length - 1) * gap;
     let tallest = 0;
     row.forEach((step, column) => {
-      const x = (width - span) / 2 + column * (w + gap);
-      const h = expanded?.has(step.id) ? (step.sendBack.length ? 286 : 218) : 174;
+      const x = step.y > 0 ? Math.max(40, Math.min(step.x, 12000)) : (width - span) / 2 + column * (w + gap);
+      const top = step.y > 0 ? Math.max(TOP, Math.min(step.y, 16000)) : y;
+      const h = expanded?.has(step.id) ? (step.sendBack.length ? 286 : 218) : expanded ? 174 : 184;
       tallest = Math.max(tallest, h);
-      boxes[step.id] = { x, y, w, h, cx: x + w / 2, cy: y + h / 2 };
+      boxes[step.id] = { x, y: top, w, h, cx: x + w / 2, cy: top + h / 2 };
+      right = Math.max(right, x + w + 50);
+      bottom = Math.max(bottom, top + h + ROW_GAP);
     });
     y += tallest + ROW_GAP;
   });
-  return { boxes, width, height: TOP + y };
+  return { boxes, roots: (rows[0] ?? []).map((s) => s.id), startX: width / 2, width: right, height: Math.max(TOP + y, bottom) };
 }
 
 export function forwardPath(from: Box, to: Box) {
@@ -81,7 +88,7 @@ export function backPath(from: Box, to: Box, layout: Layout, lane: number) {
   const ty = to.cy - 12;
   const mid = 0.125 * sx + 0.75 * control + 0.125 * tx;
   const outside = left ? mid - 6 : mid + 6;
-  const middle = to.x > to.w && layout.width - to.x - to.w > to.w;
+  const middle = (left ? outside < 136 : outside > layout.width - 136) && to.x > to.w && layout.width - to.x - to.w > to.w;
   const badgeX = middle ? to.cx + (left ? 60 : -60) : left ? Math.max(136, outside) : Math.min(layout.width - 136, outside);
   return {
     d: `M ${sx} ${sy} C ${control} ${sy}, ${control} ${ty}, ${tx} ${ty}`,

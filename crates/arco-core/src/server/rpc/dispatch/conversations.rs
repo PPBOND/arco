@@ -1,6 +1,6 @@
 use super::*;
 impl RpcCall<'_> {
-    pub(super) async fn conversations(self) -> Result<Box<RawValue>> {
+    pub(super) async fn conversations(self) -> Result<Output> {
         match self.method {
             "conversations.capabilities" | "conversations.recoveryOptions" => {
                 self.conversation_capabilities().await
@@ -29,7 +29,7 @@ impl RpcCall<'_> {
             _ => unknown(self.method),
         }
     }
-    async fn conversation_capabilities(self) -> Result<Box<RawValue>> {
+    async fn conversation_capabilities(self) -> Result<Output> {
         let Self { state, client, .. } = self;
         let core = &state.core;
 
@@ -38,7 +38,7 @@ impl RpcCall<'_> {
         output(off_runtime(core, |core| Ok(core.conversation_health())).await?)
     }
 
-    async fn conversation_recover(self) -> Result<Box<RawValue>> {
+    async fn conversation_recover(self) -> Result<Output> {
         let Self {
             state,
             client,
@@ -58,7 +58,7 @@ impl RpcCall<'_> {
         output(off_runtime(core, |core| Ok(core.conversation_health())).await?)
     }
 
-    async fn conversation_close_estimate(self) -> Result<Box<RawValue>> {
+    async fn conversation_close_estimate(self) -> Result<Output> {
         let Self {
             state,
             client,
@@ -85,7 +85,7 @@ impl RpcCall<'_> {
         output(core.conversation_usage(thread).await?)
     }
 
-    async fn conversation_set_model_budget(self) -> Result<Box<RawValue>> {
+    async fn conversation_set_model_budget(self) -> Result<Output> {
         let Self {
             state,
             client,
@@ -104,7 +104,7 @@ impl RpcCall<'_> {
         output(core.conversation_usage(thread).await?)
     }
 
-    async fn conversation_set_budget(self) -> Result<Box<RawValue>> {
+    async fn conversation_set_budget(self) -> Result<Output> {
         let Self {
             state,
             client,
@@ -120,7 +120,7 @@ impl RpcCall<'_> {
         output(core.conversation_usage(id).await?)
     }
 
-    async fn conversation_resume_takeover(self) -> Result<Box<RawValue>> {
+    async fn conversation_resume_takeover(self) -> Result<Output> {
         let Self {
             state,
             client,
@@ -138,7 +138,7 @@ impl RpcCall<'_> {
         empty()
     }
 
-    async fn conversation_recover_entry(self) -> Result<Box<RawValue>> {
+    async fn conversation_recover_entry(self) -> Result<Output> {
         let Self {
             state,
             client,
@@ -157,7 +157,7 @@ impl RpcCall<'_> {
         output(core.recovery_payload(seq, blocks).await?)
     }
 
-    async fn conversation_resume(self) -> Result<Box<RawValue>> {
+    async fn conversation_resume(self) -> Result<Output> {
         let Self {
             state,
             client,
@@ -175,7 +175,7 @@ impl RpcCall<'_> {
         empty()
     }
 
-    fn conversation_cached_commands(self) -> Result<Box<RawValue>> {
+    fn conversation_cached_commands(self) -> Result<Output> {
         let Self {
             state,
             client,
@@ -188,7 +188,7 @@ impl RpcCall<'_> {
         output(core.composer_catalogue(parse(params)?)?)
     }
 
-    fn conversation_targets(self) -> Result<Box<RawValue>> {
+    fn conversation_targets(self) -> Result<Output> {
         let Self {
             state,
             client,
@@ -204,7 +204,7 @@ impl RpcCall<'_> {
         output(core.targets(cwd))
     }
 
-    async fn conversation_bindings(self) -> Result<Box<RawValue>> {
+    async fn conversation_bindings(self) -> Result<Output> {
         let Self {
             state,
             client,
@@ -218,7 +218,7 @@ impl RpcCall<'_> {
         output(core.bindings(params.thread_ids).await?)
     }
 
-    async fn conversation_timeline(self) -> Result<Box<RawValue>> {
+    async fn conversation_timeline(self) -> Result<Output> {
         let Self {
             state,
             client,
@@ -231,7 +231,7 @@ impl RpcCall<'_> {
         output(core.timeline_page(parse(params)?).await?)
     }
 
-    async fn conversation_active_member(self) -> Result<Box<RawValue>> {
+    async fn conversation_active_member(self) -> Result<Output> {
         let Self {
             state,
             client,
@@ -245,7 +245,7 @@ impl RpcCall<'_> {
         output(core.active_member(params.thread_id).await?)
     }
 
-    fn conversation_status(self) -> Result<Box<RawValue>> {
+    fn conversation_status(self) -> Result<Output> {
         let Self {
             state,
             client,
@@ -279,7 +279,7 @@ impl RpcCall<'_> {
         })
     }
 
-    fn conversation_cancel(self) -> Result<Box<RawValue>> {
+    fn conversation_cancel(self) -> Result<Output> {
         let Self {
             state,
             client,
@@ -303,7 +303,7 @@ impl RpcCall<'_> {
         empty()
     }
 
-    async fn conversation_choose_route(self) -> Result<Box<RawValue>> {
+    async fn conversation_choose_route(self) -> Result<Output> {
         let Self {
             state,
             client,
@@ -322,7 +322,7 @@ impl RpcCall<'_> {
         empty()
     }
 
-    async fn conversation_prepare_resend(self) -> Result<Box<RawValue>> {
+    async fn conversation_prepare_resend(self) -> Result<Output> {
         let Self {
             state,
             client,
@@ -350,7 +350,7 @@ impl RpcCall<'_> {
         output(core.recovery_payload(seq, blocks).await?)
     }
 
-    async fn conversation_acknowledge_unknown(self) -> Result<Box<RawValue>> {
+    async fn conversation_acknowledge_unknown(self) -> Result<Output> {
         let Self {
             state,
             client,
@@ -376,7 +376,7 @@ impl RpcCall<'_> {
         empty()
     }
 
-    async fn conversation_page(self) -> Result<Box<RawValue>> {
+    async fn conversation_page(self) -> Result<Output> {
         let Self {
             state,
             client,
@@ -389,7 +389,7 @@ impl RpcCall<'_> {
         output(core.conversation_page(parse(params)?).await?)
     }
 
-    async fn conversation_usage(self) -> Result<Box<RawValue>> {
+    async fn conversation_usage(self) -> Result<Output> {
         let Self {
             state,
             client,
@@ -403,7 +403,7 @@ impl RpcCall<'_> {
         output(core.conversation_usage(params.thread_id).await?)
     }
 
-    async fn conversation_preview(self) -> Result<Box<RawValue>> {
+    async fn conversation_preview(self) -> Result<Output> {
         let Self {
             state,
             client,
@@ -422,7 +422,7 @@ impl RpcCall<'_> {
         )
     }
 
-    async fn conversation_submit(self) -> Result<Box<RawValue>> {
+    async fn conversation_submit(self) -> Result<Output> {
         let Self {
             state,
             client,

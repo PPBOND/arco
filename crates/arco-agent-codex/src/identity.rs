@@ -153,6 +153,24 @@ fn gateway_override_and_legacy_account() {
 }
 
 #[test]
+fn codex_child_task_labels_prefer_names_then_the_assigned_task() {
+    let mut thread = json!({
+        "id":"child", "agentNickname":"Ada", "agentRole":"reviewer",
+        "source":{"subAgent":{"threadSpawn":{"parentThreadId":"parent","agentPath":"/root/desktop_relay"}}}
+    });
+    let child = mapping::record(&thread).unwrap();
+    assert_eq!(child.parent_native_id.as_deref(), Some("parent"));
+    assert_eq!(child.title, "desktop_relay");
+    thread["agentPath"] = json!("/root/default");
+    assert_eq!(mapping::record(&thread).unwrap().title, "desktop_relay");
+    thread["name"] = json!("My title");
+    assert_eq!(mapping::record(&thread).unwrap().title, "My title");
+    thread["name"] = json!(null);
+    thread["source"]["subAgent"]["threadSpawn"]["agentPath"] = json!(null);
+    assert_eq!(mapping::record(&thread).unwrap().title, "reviewer");
+}
+
+#[test]
 fn native_subagent_source_survives_an_interactive_originator() {
     let record = mapping::record(&json!({
         "id": "child", "originator": "codex_cli_rs", "source": "subAgentCompact"

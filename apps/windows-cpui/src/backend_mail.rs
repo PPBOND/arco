@@ -89,6 +89,11 @@ fn weight(update: &Update) -> usize {
         Update::DesktopReady(info, prefs) => payload_size(&(info, prefs)),
         Update::Notify(info) => payload_size(info),
         Update::Reply(_, value) => payload_size(value),
+        #[cfg(windows)]
+        Update::Asset(_, asset) => asset
+            .data
+            .capacity()
+            .saturating_add(asset.mime_type.capacity()),
         Update::Rejected(_, code, msg)
         | Update::ThreadFailed(_, code, msg)
         | Update::SideChatRejected(_, code, msg) => code.len().saturating_add(msg.len()),

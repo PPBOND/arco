@@ -206,10 +206,48 @@ fn widths(preferred: &[f32], minimum: f32, available: f32) -> Vec<f32> {
     }
 }
 
+fn artifact(cells: &[Run]) -> Option<(&str, &str, &'static str)> {
+    let [run] = cells else { return None };
+    let link = run.link.as_deref()?;
+    let (path, lines) = crate::document::file_link(link)?;
+    if lines.is_some() || run.math || run.annotation {
+        return None;
+    }
+    Some((
+        link,
+        crate::document::file_link_label(&run.text, path),
+        crate::file_links::artifact_icon(path)?,
+    ))
+}
+
+const CELL_PAD: f32 = 12.;
+
+fn artifact_icon_size(size: f32) -> f32 {
+    (size * 1.1).round()
+}
+
 fn measure_cell(ui: &Ui<'_>, cell: &Cell, size: f32, font: FontKind, math: &mut Math) -> f32 {
+    let runs = &cell.row[cell.column];
+    if let Some((_, name, _)) = artifact(runs) {
+        let face = Font::new(font, ui.theme().text_size(size));
+        return ui.font_system().measure(face, name).ceil()
+            + artifact_icon_size(size)
+            + 5.
+            + 2. * CELL_PAD
+            + 6.;
+    }
     let mut width = 0.;
     let mut line: f32 = 0.;
-    for run in &cell.row[cell.column] {
+    for (index, run) in runs.iter().enumerate() {
+        if let Some(link) = run.link.as_deref()
+            && (index == 0 || runs[index - 1].link != run.link)
+        {
+            if crate::rich_text::is_web(link) {
+                line += (size * 0.94).round() + 5.;
+            } else if !run.code && crate::document::file_link(link).is_some() {
+                line += (size * 16. / 15.).round() + 6.;
+            }
+        }
         if run.math
             && let Some(image) = math.get(
                 &run.text,
@@ -223,9 +261,12 @@ fn measure_cell(ui: &Ui<'_>, cell: &Cell, size: f32, font: FontKind, math: &mut 
             continue;
         }
         let font = if run.code {
-            Font::new(FontKind::Mono, size * crate::typography::INLINE_SCALE)
+            Font::new(
+                FontKind::Mono,
+                ui.theme().text_size(size * crate::typography::INLINE_SCALE),
+            )
         } else {
-            Font::new(font, size)
+            Font::new(font, ui.theme().text_size(size))
         }
         .weight(crate::typography::weight(run, cell.header));
         let font = if run.italic { font.italic() } else { font };
@@ -240,7 +281,7 @@ fn measure_cell(ui: &Ui<'_>, cell: &Cell, size: f32, font: FontKind, math: &mut 
             line += 4.;
         }
     }
-    f32::max(width, line) + 24.
+    f32::max(width, line).ceil() + 2. * CELL_PAD + 3.
 }
 
 fn fitted_widths(preferred: &[f32], minimum: f32, available: f32, fill: bool) -> Vec<f32> {
@@ -265,7 +306,7 @@ fn measured_widths(
     let font = style.font;
     let key = (
         font,
-        size.to_bits(),
+        ui.theme().text_size(size).to_bits(),
         ui.font_system().revision(),
         style.fill,
     );
@@ -469,7 +510,11 @@ fn paint_cells(
         .w(content_width)
         .gap(0)
         .items_stretch()
-        .bg(background)
+        .bg(if header {
+            background.mix(muted, 0.7)
+        } else {
+            background
+        })
         // A body row under the pointer is tinted, so the eye keeps its line
         // across wide columns.
         .when(!header, |row| {
@@ -484,18 +529,57 @@ fn paint_cells(
                 };
                 ui.column()
                     .w(widths.get(column).copied().unwrap_or(6. * size * 0.9 + 24.))
-                    .px(12)
-                    .py(6.4)
+                    .px(CELL_PAD)
+                    .py(if header { 8. } else { 6. })
+                    .justify_center()
                     .children(|ui| {
-                        if let Some(link) =
-                            crate::runs_aligned(ui, cell, size * 0.9, header, math, font, align)
-                        {
+                        let action = match artifact(cell) {
+                            Some(file) => artifact_link(ui, file, size * 0.9, font, align),
+                            None => {
+                                crate::runs_aligned(ui, cell, size * 0.9, header, math, font, align)
+                            }
+                        };
+                        if let Some(link) = action {
                             clicked = Some(link);
                         }
                     });
             }
         });
     clicked
+}
+
+fn artifact_link(
+    ui: &mut Ui<'_>,
+    (link, label, icon): (&str, &str, &str),
+    size: f32,
+    font: FontKind,
+    align: Align,
+) -> Option<String> {
+    let side = artifact_icon_size(size);
+    let tint = crate::work_header::token(match icon {
+        "archive" => "warningForeground",
+        "layers" => "successForeground",
+        "file-cog" => "infoForeground",
+        _ => "mutedForeground",
+    });
+    let mark = assets::icon_color_at(ui, icon, false, tint, side);
+    let mut hint = None;
+    let hit = ui
+        .rich_text::<&str>(|rich| {
+            rich.reference(label, link, Some((&mark, side)));
+            hint = rich.last_link_hover();
+        })
+        .w_fill()
+        .font(font)
+        .text_size(size)
+        .line_height(size * 1.55)
+        .text_align(align)
+        .selectable()
+        .pointer_key();
+    if let Some(hit) = hint {
+        crate::rich_text::address_hint(ui, &hit, link);
+    }
+    crate::web_links::target(hit)
 }
 
 fn row_border(ui: &mut Ui<'_>, header: bool, width: f32) {

@@ -1,6 +1,7 @@
 use super::*;
 
 pub(super) struct Links<'a> {
+    pub projection: &'a crate::work_projection::Projection,
     pub catalog: &'a [ThreadSummary],
     pub catalog_ids: &'a HashMap<String, usize>,
     pub agents: &'a [arco_proto::AgentInfo],
@@ -28,31 +29,34 @@ impl Links<'_> {
             let name = format!("{delegated} · {title} · {}", assets::t("item.inspect"));
             let active = self.active_child == Some(child.as_str());
             ui.column().w_fill().pl(28).py(4).children(|ui| {
-                if ui
-                    .action_row(name, Some(active), |ui, response| {
-                        let (bg, border) = child_colors(ui, active, response.hovered());
-                        ui.row()
-                            .w_fill()
-                            .px(10)
-                            .py(6)
-                            .gap(8)
-                            .items_center()
-                            .border(1, border)
-                            .rounded(8)
-                            .bg(bg)
-                            .children(|ui| {
-                                child_label(ui, agent_id, &delegated, title);
-                                crate::child::outcome_icon(
-                                    ui,
-                                    summary.map(|s| s.status),
-                                    Some(&tool.call),
-                                    running,
-                                );
-                                ui.text(assets::t("item.inspect")).text_size(12.).muted();
-                            });
-                    })
-                    .clicked()
-                {
+                let mut state = None;
+                let row = ui.action_row(name, Some(active), |ui, response| {
+                    let (bg, border) = child_colors(ui, active, response.hovered());
+                    ui.row()
+                        .w_fill()
+                        .px(10)
+                        .py(6)
+                        .gap(8)
+                        .items_center()
+                        .border(1, border)
+                        .rounded(8)
+                        .bg(bg)
+                        .children(|ui| {
+                            child_label(ui, agent_id, &delegated, title);
+                            state = crate::child::outcome_icon(
+                                ui,
+                                summary.map(|s| s.status),
+                                Some(&tool.call),
+                                running,
+                                self.projection.latest_child_outcome(child),
+                            );
+                            ui.text(assets::t("item.inspect")).text_size(12.).muted();
+                        });
+                });
+                if let Some(label) = state {
+                    ui.aria_description(&row, label);
+                }
+                if row.clicked() {
                     *self.navigate = Some(child.clone());
                 }
             });

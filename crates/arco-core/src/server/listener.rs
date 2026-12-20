@@ -225,8 +225,6 @@ pub(super) async fn handshake(
             response
         } else {
             rpc::Response {
-                delivery: false,
-                _lease: None,
                 id: request.id,
                 error: Some(
                     arco_agent_api::AgentError::new(

@@ -1,19 +1,23 @@
-use super::{Entry, HashSet, Panel, State, THREADS_TO_KEEP};
+use super::{Entry, HashSet, Panel, SIDE_CHAT_LIMIT, State};
 
 // Keep only text. A restored pane gets a new handle, no native fork or overrides.
 pub(super) struct SavedChat {
     thread: String,
-    draft: String,
     pub(super) entries: Vec<Entry>,
 }
 
 impl State {
     pub(crate) fn forget(&mut self, removed: &HashSet<String>) {
         self.recent.retain(|chat| !removed.contains(&chat.thread));
+        self.drafts.retain(|id, _| !removed.contains(id));
     }
 
     pub(super) fn retain_text(&mut self, mut panel: Panel) {
-        if panel.entries.is_empty() && panel.draft.is_empty() {
+        if !panel.draft.is_empty() {
+            self.drafts
+                .insert(panel.thread.clone(), std::mem::take(&mut panel.draft));
+        }
+        if panel.entries.is_empty() {
             return;
         }
         panel.archive();
@@ -21,14 +25,14 @@ impl State {
             entry.blocks = None;
         }
         self.recent.retain(|chat| chat.thread != panel.thread);
-        if self.recent.len() == THREADS_TO_KEEP {
-            self.recent.pop_front();
-        }
         self.recent.push_back(SavedChat {
             thread: panel.thread,
-            draft: panel.draft,
             entries: panel.entries,
         });
+        // Saved text owns no native handle, even when every background slot is busy.
+        if self.recent.len() > SIDE_CHAT_LIMIT {
+            self.recent.pop_front();
+        }
     }
 
     pub(super) fn restore_panel(&mut self, thread: &str) -> Panel {
@@ -38,11 +42,12 @@ impl State {
             .iter()
             .position(|c| c.thread == thread)
             .and_then(|at| self.recent.remove(at));
-        let Some(saved) = saved else {
-            return Panel::new(chat, thread.to_owned(), Vec::new());
-        };
-        let mut panel = Panel::new(chat, saved.thread, saved.entries);
-        panel.draft = saved.draft;
+        let mut panel = Panel::new(
+            chat,
+            thread.to_owned(),
+            saved.map(|s| s.entries).unwrap_or_default(),
+        );
+        panel.draft = self.drafts.remove(thread).unwrap_or_default();
         panel.layout();
         panel
     }

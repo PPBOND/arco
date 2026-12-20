@@ -10,6 +10,9 @@ use cpui::{Color, LineCap, Path, StrokeStyle, Ui};
 
 use crate::assets;
 
+mod gesture;
+pub(super) use gesture::{Edit, Gesture};
+
 const COL_GAP: f32 = 48.;
 const TOP: f32 = 82.;
 const WRAPPED_HEIGHT: f32 = 167.;
@@ -94,6 +97,7 @@ pub(super) fn first_upper(value: &str) -> String {
 
 #[derive(Clone, Copy)]
 pub(super) struct Box {
+    root: bool,
     x: f32,
     y: f32,
     w: f32,
@@ -111,6 +115,7 @@ impl Box {
 
 pub(super) struct Layout {
     boxes: HashMap<String, Box>,
+    start_x: f32,
     row_gap: f32,
     width: f32,
     height: f32,
@@ -151,6 +156,8 @@ pub(super) fn layout(steps: &[WorkflowStep], run: Option<&WorkflowRun>, availabl
     // The live view reserves a bottom bar for decisions and stop controls.
     let row_gap = if run.is_some() { 42. } else { 54. };
     let mut boxes = HashMap::new();
+    let mut right = width;
+    let mut bottom = TOP;
     let mut y = TOP;
     for row_steps in by_row {
         let count = row_steps.len() as f32;
@@ -181,25 +188,44 @@ pub(super) fn layout(steps: &[WorkflowStep], run: Option<&WorkflowRun>, availabl
                 None if card_w < 280. => WRAPPED_HEIGHT,
                 _ => 148.,
             };
-            boxes.insert(step.id.clone(), Box { x, y, w: card_w, h });
+            let h = if run.is_none() { h + 10. } else { h };
+            let (x, card_y) = if step.y > 0. {
+                let x = (step.x as f32).clamp(40., 12000.);
+                let y = (step.y as f32).clamp(TOP, 16000.);
+                right = right.max(x + card_w + 50.);
+                bottom = bottom.max(y + h + row_gap);
+                (x, y)
+            } else {
+                (x, y)
+            };
+            boxes.insert(
+                step.id.clone(),
+                Box {
+                    x,
+                    y: card_y,
+                    w: card_w,
+                    h,
+                    root: y == TOP,
+                },
+            );
             row_height = row_height.max(h);
         }
         y += row_height + row_gap;
     }
     Layout {
+        start_x: width / 2.,
         boxes,
         row_gap,
-        width,
-        height: y,
+        width: right,
+        height: y.max(bottom),
     }
 }
 
 /// What the user did on the canvas this frame.
 pub(super) enum Hit {
     Card(String),
-    /// The badge of a send-back edge from this step.
-    Badge(String),
-    Beside(String),
+    Limit(String, u32),
+    Edit(Edit),
 }
 
 struct Back<'s> {
@@ -216,6 +242,7 @@ pub(super) struct Canvas<'a> {
     pub run: Option<&'a WorkflowRun>,
     pub selected: Option<&'a str>,
     pub editing: bool,
+    pub connected: bool,
 }
 
 impl Canvas<'_> {
@@ -228,9 +255,13 @@ impl Canvas<'_> {
         &self,
         ui: &mut Ui<'_>,
         hits: &mut Vec<Hit>,
+        mut gesture: Option<&mut Gesture>,
         mut extra: impl FnMut(&mut Ui<'_>, &str),
     ) {
-        let layout = layout(self.steps, self.run, ui.available_width());
+        let mut layout = layout(self.steps, self.run, ui.available_width());
+        if let Some(g) = gesture.as_deref_mut() {
+            g.update(ui, &mut layout, hits);
+        }
         let backs = self.backs(&layout);
         let theme = ui.theme();
         let idle = if theme.is_dark() {
@@ -240,7 +271,7 @@ impl Canvas<'_> {
         };
         let danger = Color::hex(0xff3b30);
         ui.column().w(layout.width).h(layout.height).children(|ui| {
-            ui.canvas(layout.width, layout.height).paint(|p| {
+            let surface = ui.canvas(layout.width, layout.height).paint(|p| {
                 let dot = theme.foreground.alpha(0.075);
                 // One dashed stroke per row keeps the number of draw commands bounded.
                 for y in (11..layout.height as usize).step_by(22) {
@@ -249,21 +280,30 @@ impl Canvas<'_> {
                     p.stroke_path(&row, StrokeStyle::new(1.35).dash(&[1.35, 20.65], 0.), dot);
                 }
                 self.paint_edges(p, &layout, &backs, idle, theme.success, danger);
-                for b in layout.boxes.values() {
-                    if b.y == TOP {
-                        let cx = layout.width / 2.;
-                        let mut path = Path::new();
-                        path.move_to(cx, 42.)
-                            .cubic_to(cx, 66., b.cx(), 58., b.cx(), b.y - 4.);
-                        p.stroke_path(&path, StrokeStyle::new(1.6), idle);
-                        arrow(p, (b.cx(), b.y - 4.), (0., 1.), idle);
-                    }
+                for b in layout.boxes.values().filter(|b| b.root) {
+                    let cx = layout.start_x;
+                    let mut path = Path::new();
+                    path.move_to(cx, 42.)
+                        .cubic_to(cx, 66., b.cx(), 58., b.cx(), b.y - 4.);
+                    p.stroke_path(&path, StrokeStyle::new(1.6), idle);
+                    arrow(p, (b.cx(), b.y - 4.), (0., 1.), idle);
+                }
+                if let Some(g) = gesture.as_deref() {
+                    g.paint(p, &layout, theme.accent, danger);
                 }
             });
+            if let Some(g) = gesture.as_deref_mut() {
+                g.origin = (surface.rect().x, surface.rect().y);
+                if surface.clicked() {
+                    g.actions = false;
+                    g.pick = None;
+                    ui.request_repaint();
+                }
+            }
             ui.row()
                 .absolute()
                 .top(8)
-                .left((layout.width - 132.) / 2.)
+                .left(layout.start_x - 66.)
                 .w(132)
                 .h(34)
                 .rounded_full()
@@ -281,9 +321,9 @@ impl Canvas<'_> {
                 });
             for step in self.steps {
                 let at = layout.boxes[&step.id];
-                self.card(ui, step, at, hits, &mut extra);
+                self.card(ui, step, at, hits, gesture.as_deref_mut(), &mut extra);
                 for y in [at.y, at.y + at.h] {
-                    if y == at.y || !step.next.is_empty() {
+                    if y == at.y || (!self.editing && !step.next.is_empty()) {
                         ui.row()
                             .absolute()
                             .left(at.cx() - 3.5)
@@ -296,9 +336,19 @@ impl Canvas<'_> {
                             .children(|_| {});
                     }
                 }
+                if let Some(g) = gesture.as_deref_mut() {
+                    g.ports(ui, step, at, self.selected == Some(&step.id), hits);
+                }
             }
             for back in &backs {
-                self.badge(ui, &layout, back, hits);
+                ui.key(
+                    (
+                        self.run.map(|run| run.id.as_str()),
+                        &back.from.id,
+                        back.target,
+                    ),
+                    |ui| self.badge(ui, &layout, back, hits),
+                );
             }
         });
     }
@@ -427,7 +477,10 @@ impl Canvas<'_> {
             .copied()
             .unwrap_or(0);
         let limit = back.from.send_back_limit;
-        let width = if limit > 5 {
+        let draft = ui.local_mut("limit-draft", || None::<(String, bool)>, Option::take);
+        let width = if draft.is_some() || limit == 100 {
+            124.
+        } else if limit > 5 {
             100.
         } else {
             88. + limit as f32 * 7.
@@ -455,12 +508,137 @@ impl Canvas<'_> {
         };
         let theme = ui.theme();
         let label = format!("{used}/{limit}");
-        ui.column()
+        let ended = self.run.is_some_and(|r| {
+            matches!(
+                r.status,
+                arco_proto::rpc::WorkflowRunStatus::Done
+                    | arco_proto::rpc::WorkflowRunStatus::Stopped
+            )
+        });
+        if let Some((mut text, first)) = draft
+            && !ended
+        {
+            let min = self.state(&back.from.id).map_or(0, |s| s.send_back_used);
+            let enabled = self.editing || self.connected;
+            let mut done = ui.take_key(cpui::Key::Escape);
+            let (_, row) = ui
+                .row()
+                .absolute()
+                .left(left)
+                .top(y - 15.)
+                .w(width)
+                .h(30)
+                .rounded_full()
+                .items_center()
+                .pl(7)
+                .pr(3)
+                .gap(4)
+                .bg(theme.surface)
+                .border(1, theme.accent.alpha(0.55))
+                .shadow_sm()
+                .children_with_response(|ui| {
+                    gesture::badge_icon(ui, theme.danger);
+                    ui.text(format_args!("{used} /"))
+                        .text_size(12.)
+                        .muted()
+                        .tabular_nums(true);
+                    let field = ui
+                        .text_input(&mut text)
+                        .aria_label(assets::t("workflow.sendBackLimit"))
+                        .unframed()
+                        .small()
+                        .w_fill()
+                        .response();
+                    if first {
+                        ui.focus(&field);
+                        ui.select_text(&field, 0..text.len());
+                    }
+                    let value = text.parse::<u32>().ok().filter(|v| {
+                        text.bytes().all(|b| b.is_ascii_digit())
+                            && (min..=arco_proto::rpc::MAX_SEND_BACK_LIMIT).contains(v)
+                    });
+                    let ok = enabled && value.is_some();
+                    let icon = assets::icon_color_at(
+                        ui,
+                        "check",
+                        false,
+                        if ok {
+                            theme.accent
+                        } else {
+                            theme.muted_foreground
+                        },
+                        15.,
+                    );
+                    let label = assets::t("common.confirm");
+                    let paused = self.run.is_some_and(|r| {
+                        r.attention.iter().any(|a| {
+                            a.step_id == back.from.id
+                                && a.remedy == arco_proto::rpc::WorkflowRemedy::RaiseLimit
+                        })
+                    });
+                    let confirm = ui
+                        .button(label)
+                        .small()
+                        .icon(&icon)
+                        .icon_size(15.)
+                        .icon_only()
+                        .tooltip(if paused {
+                            assets::t("workflow.limitPaused")
+                        } else {
+                            label
+                        })
+                        .ghost()
+                        .disabled(!ok)
+                        .response();
+                    if !done && ok && (field.submitted() || confirm.clicked()) {
+                        if let Some(n) = value
+                            && n != limit
+                        {
+                            hits.push(Hit::Limit(back.from.id.clone(), n));
+                        }
+                        done = true;
+                    }
+                    if !enabled {
+                        ui.tooltip(&field, assets::t("native.reconnecting"));
+                    }
+                    if value.is_none() {
+                        ui.column()
+                            .absolute()
+                            .top(32)
+                            .left(22)
+                            .w(width - 44.)
+                            .rounded(8)
+                            .bg(theme.surface)
+                            .items_center()
+                            .children(|ui| {
+                                ui.text(format!(
+                                    "{min} – {}",
+                                    arco_proto::rpc::MAX_SEND_BACK_LIMIT
+                                ))
+                                .text_size(11.)
+                                .text_color(theme.danger);
+                            });
+                    }
+                });
+            let outside = ui.input().pressed
+                && ui
+                    .pointer()
+                    .is_some_and(|(x, y)| !row.rect().contains(x, y));
+            if done || outside {
+                ui.request_repaint();
+            } else {
+                ui.local_mut("limit-draft", || None, |slot| *slot = Some((text, false)));
+            }
+            return;
+        }
+        let clicked = ui
+            .column()
             .absolute()
             .left(left)
             .top(y - 11.)
             .w(width)
             .h(22)
+            .disabled(ended)
             .children(|ui| {
                 let response = ui.action_row(&label, None, |ui, _| {
                     ui.row()
@@ -474,18 +652,7 @@ impl Canvas<'_> {
                         .border(1, theme.foreground.alpha(0.09))
                         .shadow(6, 2, Color::hex(0).alpha(0.07))
                         .children(|ui| {
-                            let icon =
-                                assets::icon_color_at(ui, "undo-2", false, theme.danger, 11.);
-                            ui.row()
-                                .w(15)
-                                .h(15)
-                                .items_center()
-                                .justify_center()
-                                .rounded_full()
-                                .bg(theme.danger.alpha(0.09))
-                                .children(|ui| {
-                                    ui.image(&icon).size(11, 11);
-                                });
+                            gesture::badge_icon(ui, theme.danger);
                             ui.text(assets::t("workflow.back"))
                                 .text_size(10.5)
                                 .font_medium();
@@ -500,16 +667,25 @@ impl Canvas<'_> {
                                 });
                         });
                 });
+                if ended {
+                    return false;
+                }
                 ui.tooltip(
                     &response,
                     &assets::t("workflow.backBadgeTitle")
                         .replace("{used}", &used.to_string())
                         .replace("{limit}", &limit.to_string()),
                 );
-                if response.clicked() {
-                    hits.push(Hit::Badge(back.from.id.clone()));
-                }
+                response.clicked()
             });
+        if clicked {
+            ui.local_mut(
+                "limit-draft",
+                || None,
+                |draft| *draft = Some((limit.to_string(), true)),
+            );
+            ui.request_repaint();
+        }
     }
 
     fn card(
@@ -518,6 +694,7 @@ impl Canvas<'_> {
         step: &WorkflowStep,
         at: Box,
         hits: &mut Vec<Hit>,
+        gesture: Option<&mut Gesture>,
         extra: &mut impl FnMut(&mut Ui<'_>, &str),
     ) {
         let theme = ui.theme();
@@ -550,42 +727,44 @@ impl Canvas<'_> {
             .w(at.w)
             .h(at.h)
             .children(|ui| {
-                let clicked = ui
-                    .action_row(&step.title, None, |ui, _| {
-                        ui.column()
-                            .w(at.w)
-                            .h(at.h)
-                            .px(15)
-                            .py(13)
-                            .gap(9)
-                            .rounded(20)
-                            .bg(theme.surface)
-                            .when(human, |s| {
-                                s.bg_gradient(cpui::Gradient::linear(
-                                    180.,
-                                    if theme.is_dark() {
-                                        Color::hex(0x473323)
-                                    } else {
-                                        Color::hex(0xfff0df)
-                                    },
-                                    theme.surface,
-                                ))
-                            })
-                            .border(1, edge)
-                            .when(selected || urgent, |s| s.ring(3, tint.alpha(0.15)))
-                            .shadow(
-                                14,
-                                5,
-                                if selected {
-                                    theme.accent.alpha(0.12)
+                let response = ui.action_row(&step.title, None, |ui, _| {
+                    ui.column()
+                        .w(at.w)
+                        .h(at.h)
+                        .px(15)
+                        .py(13)
+                        .gap(9)
+                        .rounded(20)
+                        .bg(theme.surface)
+                        .when(human, |s| {
+                            s.bg_gradient(cpui::Gradient::linear(
+                                180.,
+                                if theme.is_dark() {
+                                    Color::hex(0x473323)
                                 } else {
-                                    Color::hex(0).alpha(0.065)
+                                    Color::hex(0xfff0df)
                                 },
-                            )
-                            .children(|ui| self.card_body(ui, step, state, at.h == WRAPPED_HEIGHT));
-                    })
-                    .clicked();
-                if clicked {
+                                theme.surface,
+                            ))
+                        })
+                        .border(1, edge)
+                        .when(selected || urgent, |s| s.ring(3, tint.alpha(0.15)))
+                        .shadow(
+                            14,
+                            5,
+                            if selected {
+                                theme.accent.alpha(0.12)
+                            } else {
+                                Color::hex(0).alpha(0.065)
+                            },
+                        )
+                        .children(|ui| {
+                            self.card_body(ui, step, state, self.editing && at.w < 280.)
+                        });
+                });
+                if let Some(g) = gesture {
+                    g.card(ui, &response, step, at, hits);
+                } else if response.clicked() {
                     hits.push(Hit::Card(step.id.clone()));
                 }
                 ui.column()
@@ -595,34 +774,6 @@ impl Canvas<'_> {
                     .w(at.w - 30.)
                     .children(|ui| extra(ui, &step.id));
             });
-        if self.editing && (selected || self.selected.is_none()) {
-            ui.row()
-                .absolute()
-                .left(at.x + at.w + 6.)
-                .top(at.y + 22.)
-                .w(26)
-                .h(26)
-                .rounded_full()
-                .bg(theme.surface)
-                .border(1, theme.foreground.alpha(0.08))
-                .shadow_sm()
-                .items_center()
-                .justify_center()
-                .children(|ui| {
-                    let icon = assets::icon_color_at(ui, "plus", false, theme.accent, 15.);
-                    if ui
-                        .button(assets::t("workflow.addBeside"))
-                        .icon(&icon)
-                        .icon_only()
-                        .ghost()
-                        .small()
-                        .tooltip(assets::t("workflow.addBeside"))
-                        .clicked()
-                    {
-                        hits.push(Hit::Beside(step.id.clone()));
-                    }
-                });
-        }
     }
 
     fn card_body(
@@ -638,6 +789,7 @@ impl Canvas<'_> {
         ui.row()
             .h(19)
             .w_fill()
+            .pr(if self.editing { 25. } else { 0. })
             .gap(5)
             .items_center()
             .children(|ui| {
@@ -718,7 +870,16 @@ impl Canvas<'_> {
             .h(if wrap { 36. } else { 17. })
             .w_fill()
             .children(|ui| {
-                ui.text(&step.prompt)
+                let prompt = if self.editing && step.prompt.is_empty() {
+                    assets::t(if human {
+                        "workflow.question"
+                    } else {
+                        "workflow.task"
+                    })
+                } else {
+                    &step.prompt
+                };
+                ui.text(prompt)
                     .text_size(12.)
                     .muted()
                     .w_fill()
@@ -768,27 +929,27 @@ impl Canvas<'_> {
                                 12.,
                             );
                             ui.image(&icon).size(12, 12);
-                            ui.text(assets::t(if parallel {
-                                "workflow.parallel"
-                            } else {
-                                "workflow.next"
-                            }))
-                            .text_size(11.)
-                            .muted();
-                            ui.spacer();
-                            let next = self
-                                .steps
-                                .iter()
-                                .find(|s| s.id == step.next[0])
-                                .map_or("", |s| s.title.as_str());
-                            let label = if parallel {
-                                format!("× {}", step.next.len())
-                            } else {
-                                next.to_owned()
-                            };
-                            ui.row().max_w(128).children(|ui| {
-                                ui.text(label).text_size(11.).muted().truncate();
-                            });
+                            if parallel {
+                                ui.text(assets::t("workflow.parallel"))
+                                    .text_size(11.)
+                                    .muted();
+                                ui.spacer();
+                                ui.text(format_args!("× {}", step.next.len()))
+                                    .text_size(11.)
+                                    .muted();
+                            } else if let Some(target) =
+                                self.steps.iter().find(|s| s.id == step.next[0])
+                            {
+                                if !self.editing {
+                                    ui.text(assets::t("workflow.next")).text_size(11.).muted();
+                                    ui.spacer();
+                                }
+                                ui.text(&target.title)
+                                    .text_size(11.)
+                                    .muted()
+                                    .truncate()
+                                    .w_fill();
+                            }
                         }
                     } else {
                         let used = state.map_or(0, |s| s.send_back_used);
@@ -824,7 +985,7 @@ fn arrow(p: &mut cpui::Painter<'_>, tip: (f32, f32), dir: (f32, f32), color: Col
 /// Dots for small limits, a ring above five; the count is written beside it.
 fn used_meter(ui: &mut Ui<'_>, used: u32, limit: u32, color: Color) {
     if limit > 5 {
-        ui.canvas(12, 12).paint(|p| {
+        ui.canvas(12, 12).pointer_events_none().paint(|p| {
             p.circle((6., 6.), 4.5, 1.6, color.alpha(0.25));
             let share = used.min(limit) as f32 / limit as f32;
             let point = |a: f32| (6. + a.cos() * 4.5, 6. + a.sin() * 4.5);
@@ -840,7 +1001,7 @@ fn used_meter(ui: &mut Ui<'_>, used: u32, limit: u32, color: Color) {
         return;
     }
     let width = (limit.max(1) * 7) as f32;
-    ui.canvas(width, 12.).paint(|p| {
+    ui.canvas(width, 12.).pointer_events_none().paint(|p| {
         for i in 0..limit {
             let center = (3.5 + i as f32 * 7., 6.);
             if i < used {

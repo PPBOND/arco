@@ -53,6 +53,24 @@ pub(crate) fn rollout_record(parts: &[PathBuf], id: String) -> Result<Option<Ses
     Ok(Some(record.classify("codex")))
 }
 
+pub(in crate::history) fn rollout_task(path: &Path, id: &str) -> Option<String> {
+    let row = json_lines::<Value>(path).ok()?.next()?.ok()?;
+    let meta = &row["payload"];
+    if row["type"] != "session_meta" || meta["id"] != id || codex_web_source(&meta["source"]) {
+        return None;
+    }
+    task_label(meta)
+}
+
+fn task_label(meta: &Value) -> Option<String> {
+    arco_agent_api::codex_child_label(
+        &meta["source"],
+        meta["agent_path"].as_str(),
+        meta["agent_role"].as_str(),
+        meta["agent_nickname"].as_str(),
+    )
+}
+
 pub(super) fn rollout_header(path: &Path, id: String) -> Result<Option<SessionRecord>> {
     let mut record = blank(id, path, "Codex thread");
     record.resumable = true;
@@ -68,6 +86,11 @@ pub(super) fn rollout_header(path: &Path, id: String) -> Result<Option<SessionRe
                 record.source = source_kind(&payload["source"], record.origin.as_deref());
                 record.internal = codex_internal_source(&payload["source"]);
                 record.parent_native_id = parent(&payload["source"]);
+                if record.parent_native_id.is_some()
+                    && let Some(task) = task_label(payload)
+                {
+                    record.title = task;
+                }
                 record.created_at =
                     timestamp(&payload["timestamp"]).or_else(|| timestamp(&row["timestamp"]));
                 record.cwd = string(payload, "cwd").map(PathBuf::from);

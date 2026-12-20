@@ -110,6 +110,57 @@ async fn control_match_bridge_disconnect() -> Result<()> {
 }
 
 #[tokio::test]
+#[cfg(feature = "test-support")]
+async fn cancelled_read_keeps_bulk_deadline_across_priority_reply() -> Result<()> {
+    use arco_relay_channel::{generate_keypair, packet::Kind};
+    let (secret, host_key) = generate_keypair()?;
+    let target = Target {
+        origin: "https://relay.example".into(),
+        route: random::<24>()?,
+        host_key,
+    };
+    let id = random::<16>()?;
+    let mut left = Handshake::initiator(&target, &generate_key()?, &id, None)?;
+    let offer = left.write(None)?;
+    let (mut right, first) = Handshake::responder(&target, &secret, &id, None, &offer)?;
+    right.read(first)?;
+    left.read(&right.write(None)?)?;
+    let (mut guest, mut host) = (left.split()?, right.split()?);
+    host.verify(&guest.auth(&Auth::Confirm {})?)?;
+    guest.verify(&host.auth(&Auth::Accepted {
+        device_id: "device".into(),
+        parent_id: id,
+    })?)?;
+    let (link, mut peer) = Link::test_pair().await?;
+    let mut client = Connection::new(link, guest, "device".into());
+    let mut bulk = Vec::new();
+    let payload = "x".repeat(3 * FRAGMENT);
+    packet::write(&mut bulk, &payload)?;
+    packet::finish(&mut bulk, Kind::Reply, 8)?;
+    peer.write(host.encode(&bulk, 0)?).await?;
+    client.test_wait_readable().await?;
+    assert!(
+        timeout(Duration::from_millis(25), client.recv_packet())
+            .await
+            .is_err()
+    );
+    let times = client.input.times.expect("first fragment accepted");
+    let mut small = vec![0x80];
+    packet::finish(&mut small, Kind::Reply, 9)?;
+    peer.write(host.encode_reply(&small)?).await?;
+    assert_eq!(client.recv_packet().await?, (Kind::Reply, 9, vec![0x80]));
+    assert_eq!(client.input.times, Some(times));
+    for offset in (FRAGMENT..bulk.len()).step_by(FRAGMENT) {
+        peer.write(host.encode(&bulk, offset)?).await?;
+    }
+    let (kind, id, data) = client.recv_packet().await?;
+    assert_eq!((kind, id), (Kind::Reply, 8));
+    assert_eq!(packet::decode::<String>(&data)?, payload);
+    assert!(client.input.times.is_none());
+    Ok(())
+}
+
+#[tokio::test]
 async fn idle_half_open_expires() -> Result<()> {
     let tcp = TcpListener::bind("127.0.0.1:0").await?;
     let address = tcp.local_addr()?;

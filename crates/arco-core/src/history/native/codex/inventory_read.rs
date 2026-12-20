@@ -72,6 +72,10 @@ fn include_web_sessions(
     }
     inventory.files.retain(|id, _| !web_ids.contains(id));
     for file in inventory.files.values_mut() {
+        if file.record.is_none() {
+            // Rollout-only metadata has no record_mark to invalidate old placeholder titles.
+            file.mark.push_str(":task-name");
+        }
         if file.record.as_ref().is_none_or(|record| {
             record.resumable || record.origin.as_deref() == Some("history projection")
         }) {
@@ -99,16 +103,14 @@ pub(super) fn read_state(
             web_ids.insert(id);
             continue;
         }
-        let title = column(row, "name").or_else(|| column(row, "title"));
-        let preview = column(row, "preview").or_else(|| column(row, "first_user_message"));
         let archived = row.get::<_, bool>("archived").unwrap_or_default();
         let rollout = column(row, "rollout_path").map(PathBuf::from);
-        let record = summary_record(row, src, &id, title, preview);
         let file = files.remove(&id);
         let (mut paths, disk_mark) = file.map(|file| (file.paths, file.mark)).unwrap_or_default();
         if paths.is_empty() {
             paths.extend(rollout.filter(|path| valid_state_rollout(path, &id, profile_root)));
         }
+        let record = summary_record(row, src, &id, paths.first().map(PathBuf::as_path));
         let stamp = paths
             .first()
             .and_then(|path| file_mark(path))
@@ -131,16 +133,34 @@ pub(super) fn summary_record(
     row: &rusqlite::Row<'_>,
     src: Value,
     id: &str,
-    title: Option<String>,
-    preview: Option<String>,
+    rollout: Option<&Path>,
 ) -> arco_agent_api::SessionRecord {
     let origin = column(row, "originator");
     let parent = column(row, "attached_thread_parent_id").or_else(|| parent(&src));
+    let title =
+        column(row, "name").or_else(|| column(row, "title").filter(|t| t != "Codex thread"));
+    let preview = column(row, "preview").or_else(|| column(row, "first_user_message"));
 
     SessionRecord {
         native_id: id.to_owned(),
         title: title
             .or_else(|| preview.clone())
+            .or_else(|| {
+                parent.as_ref()?;
+                let path = column(row, "agent_path");
+                if let Some(task) = arco_agent_api::codex_task_name(&src, path.as_deref()) {
+                    return Some(task.to_owned());
+                }
+                if let Some(task) = rollout.and_then(|file| rollout_task(file, id)) {
+                    return Some(task);
+                }
+                arco_agent_api::codex_child_label(
+                    &src,
+                    None,
+                    column(row, "agent_role").as_deref(),
+                    column(row, "agent_nickname").as_deref(),
+                )
+            })
             .unwrap_or_else(|| "Codex thread".into()),
         preview,
         cwd: column(row, "cwd").map(PathBuf::from),

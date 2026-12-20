@@ -19,6 +19,20 @@ pub(crate) fn read_asset(
     offset: u64,
     private: &Private,
 ) -> Result<WorkspaceAssetResult> {
+    let chunk = read_asset_bytes(root, raw, offset, private)?;
+    Ok(WorkspaceAssetResult {
+        mime_type: chunk.mime_type,
+        base64: STANDARD.encode(chunk.data),
+        size_bytes: chunk.size_bytes,
+    })
+}
+
+pub(crate) fn read_asset_bytes(
+    root: &Path,
+    raw: &str,
+    offset: u64,
+    private: &Private,
+) -> Result<arco_relay_channel::packet::Asset> {
     let root = files::directory(root)?;
     let path = relative_path(raw)?;
     if raw.split(std::path::is_separator).any(hidden) || !valid_preview_path(&path) {
@@ -40,7 +54,7 @@ pub(crate) fn read_asset(
         return Err(bad_request("Asset exceeds the 64 MiB limit"));
     }
     let wanted = size_bytes.saturating_sub(offset).min(ASSET_CHUNK);
-    let mut data = Vec::with_capacity(wanted as usize);
+    let mut data = Vec::with_capacity(wanted as usize + mime_type.len() + 18);
     if wanted > 0 {
         file.seek(SeekFrom::Start(offset)).map_err(internal)?;
         file.take(wanted).read_to_end(&mut data).map_err(internal)?;
@@ -52,9 +66,9 @@ pub(crate) fn read_asset(
     } else {
         size_bytes
     };
-    Ok(WorkspaceAssetResult {
+    Ok(arco_relay_channel::packet::Asset {
         mime_type: mime_type.into(),
-        base64: STANDARD.encode(&data),
+        data,
         size_bytes,
     })
 }

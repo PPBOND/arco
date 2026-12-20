@@ -157,32 +157,31 @@ impl Connection {
 }
 
 #[derive(Serialize)]
+#[serde(untagged)]
+pub(super) enum Output {
+    Json(Box<RawValue>),
+    #[serde(skip)]
+    Packet(super::relay::encoding::Packet),
+}
+
+#[derive(Serialize)]
 pub(super) struct Response {
-    // Serialization of the outer Relay envelope can still fail after commit.
-    #[serde(skip)]
-    pub(super) delivery: bool,
-    #[serde(skip)]
-    pub(super) _lease: Option<arco_relay_client::memory::Lease>,
     pub(super) id: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) result: Option<Box<RawValue>>,
+    pub(super) result: Option<Output>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) error: Option<RpcError>,
 }
 
 impl Response {
-    pub(super) fn new(id: u64, result: Result<Box<RawValue>>) -> Self {
+    pub(super) fn new(id: u64, result: Result<Output>) -> Self {
         match result {
             Ok(result) => Self {
-                delivery: false,
-                _lease: super::relay::encoding::take(),
                 id,
                 result: Some(result),
                 error: None,
             },
             Err(error) => Self {
-                delivery: false,
-                _lease: None,
                 id,
                 result: None,
                 error: Some(error.into()),
@@ -223,14 +222,20 @@ pub(super) async fn dispatch(
     request: RpcRequest,
 ) -> Response {
     let id = request.id;
-    let delivery = matches!(request.method.as_str(), "threads.start" | "threads.send");
+    let delivery = matches!(client, Client::Relay(_))
+        && matches!(request.method.as_str(), "threads.start" | "threads.send");
     let future = async {
-        let mut reply = Response::new(id, call(state, client, connection, request).await);
-        reply.delivery = delivery;
-        reply
+        let result = call(state, client, connection, request).await;
+        Response::new(id, result)
     };
     if let Client::Relay(principal) = client {
-        super::relay::encoding::scoped(state.auth.relay.memory.device(&principal.id), future).await
+        super::relay::encoding::scoped(
+            state.auth.relay.memory.device(&principal.id),
+            id,
+            delivery,
+            future,
+        )
+        .await
     } else {
         future.await
     }
@@ -252,14 +257,14 @@ pub(super) async fn relay_open(
     core: &Arc<crate::Core>,
     connection: &mut Connection,
     params: Value,
-) -> Result<Box<RawValue>> {
+) -> Result<Output> {
     let snapshot = open_thread(core, connection, params).await?;
     let subscription = connection
         .subscriptions
         .get(&snapshot.thread.id)
         .ok_or_else(|| crate::not_found("Unknown thread"))?;
     let actions = subscription.thread.relay_actions()?;
-    super::relay::encoding::result(&RelayThreadOpenResult { snapshot, actions })
+    super::relay::encoding::open(&RelayThreadOpenResult { snapshot, actions })
 }
 
 /// `threads.open` without the JSON step: the snapshot, with the connection subscribed after it.
@@ -368,14 +373,16 @@ fn voice_model_params_allow_legacy_and_targeted_requests() {
     assert_eq!(params.model_id.as_deref(), Some("qwen3-asr"));
 }
 
-fn output(value: impl Serialize) -> Result<Box<RawValue>> {
+fn output(value: impl Serialize) -> Result<Output> {
     if super::relay::encoding::LIMITED.try_with(|_| ()).is_ok() {
         return super::relay::encoding::result(&value);
     }
-    serde_json::value::to_raw_value(&value).map_err(internal)
+    serde_json::value::to_raw_value(&value)
+        .map(Output::Json)
+        .map_err(internal)
 }
 
-fn empty() -> Result<Box<RawValue>> {
+fn empty() -> Result<Output> {
     output(Empty::default())
 }
 

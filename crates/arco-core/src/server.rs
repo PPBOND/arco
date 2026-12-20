@@ -102,10 +102,10 @@ impl JsonReply {
     }
 
     pub fn result(&self) -> Option<&str> {
-        self.0
-            .result
-            .as_deref()
-            .map(serde_json::value::RawValue::get)
+        match self.0.result.as_ref()? {
+            rpc::Output::Json(raw) => Some(raw.get()),
+            rpc::Output::Packet(_) => None,
+        }
     }
 
     pub fn error(&self) -> Option<&RpcError> {
@@ -127,8 +127,6 @@ impl DesktopFrame {
 
     fn busy(id: u64, message: &str) -> Self {
         Self::reply(rpc::Response {
-            delivery: false,
-            _lease: None,
             id,
             result: None,
             error: Some(RpcError {
@@ -243,9 +241,9 @@ impl Socket {
         match self {
             Self::Relay(socket) => Some(
                 socket
-                    .recv()
+                    .recv_bytes()
                     .await
-                    .map(|s| Message::Text(s.into()))
+                    .map(|s| Message::Binary(s.into()))
                     .map_err(|_| "Relay closed".into()),
             ),
             Self::Web(socket) => socket
@@ -262,9 +260,11 @@ impl Socket {
     async fn send(&mut self, frame: DesktopFrame) -> std::result::Result<(), String> {
         match self {
             Self::Relay(socket) => {
-                let (text, _lease) = relay::encoding::frame(&frame, socket.budget.as_ref())?;
-                drop(frame);
-                socket.send(&text).await.map_err(|_| "Relay closed".into())
+                let packet = relay::encoding::frame(frame, socket.budget.as_ref())?;
+                socket
+                    .send_bytes(&packet.data)
+                    .await
+                    .map_err(|_| "Relay closed".into())
             }
             Self::Web(socket) => {
                 let text = frame.text().map_err(|e| e.to_string())?;

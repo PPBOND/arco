@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod packet;
 mod record;
 pub use record::*;
 #[cfg(feature = "wasm")]

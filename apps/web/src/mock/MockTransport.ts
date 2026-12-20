@@ -1002,6 +1002,9 @@ export class MockTransport implements Transport {
     "workspace.readAsset": () => {
       throw new RpcFailure("not_found", "Page assets are unavailable in the mock");
     },
+    "workspace.downloadFile": () => {
+      throw new RpcFailure("not_found", "Remote downloads are unavailable in the mock");
+    },
     "workspace.worktrees": (params) => {
       if (!/[\\/]arco(?:-preview-drawer)?$/i.test(params.cwd)) return { isRepo: false, mainRoot: null, worktrees: [] };
       const main = params.cwd.replace(/-preview-drawer$/i, "");

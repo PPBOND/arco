@@ -510,7 +510,20 @@ fn projected_tool(id: &str, mut raw: Value, collab: bool) -> ItemKind {
         title,
         status: projected_status(raw["status"].as_str()),
         input: Some(json!({ "prompt": raw["prompt"], "completedAtMs": raw["completedAtMs"] })),
-        output: collab.then(|| json!({ "receiverThreadIds": raw["receiverThreadIds"] })),
+        output: collab.then(|| {
+            // Match the live lookup by child ID without copying agent messages into the tool.
+            let mut output = json!({ "receiverThreadIds": raw["receiverThreadIds"].take() });
+            if let Some(states) = raw["agentsStates"].as_object() {
+                for (id, state) in states {
+                    if id != "receiverThreadIds"
+                        && let Some(status) = state["status"].as_str()
+                    {
+                        output[id] = json!({"status":status});
+                    }
+                }
+            }
+            output
+        }),
         content: if collab {
             Vec::new()
         } else {

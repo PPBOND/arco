@@ -25,6 +25,7 @@ impl Conversation {
         self.product.dialogs.confirm = None;
         self.product.dialogs.confirm_shown = None;
         self.close_side_chat();
+        self.close_background_chats(None);
         #[cfg(windows)]
         self.cancel_voice();
         self.history.cancel(history_load::Lane::Main);

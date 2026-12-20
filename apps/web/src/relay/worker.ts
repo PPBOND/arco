@@ -6,9 +6,11 @@ interface Channel {
   handshake(cipher: Uint8Array): Uint8Array<ArrayBuffer>;
   fingerprint(): string;
   accept(cipher: Uint8Array): string;
-  start_encode(text: string): void;
+  enqueue(request: unknown): boolean;
+  at_boundary(): boolean;
   next_fragment(): Uint8Array<ArrayBuffer> | undefined;
-  decode(cipher: Uint8Array): string | undefined;
+  decode(cipher: Uint8Array): unknown;
+  assembling(): boolean;
   free(): void;
 }
 interface Wasm {
@@ -31,8 +33,7 @@ let epoch = 0;
 let deadline = 0;
 let renewal = 0;
 let active = false;
-const queue: string[] = [];
-let queuedBytes = 0;
+let writing = false;
 const send = (type: string, value?: unknown) => postMessage({ type, value, epoch });
 
 function list() {
@@ -44,8 +45,7 @@ function list() {
 }
 
 function close() {
-  queue.length = 0;
-  queuedBytes = 0;
+  writing = false;
   clearTimeout(deadline);
   clearTimeout(renewal);
   active = false;
@@ -60,30 +60,27 @@ function close() {
 // cancellation and inbound frames remain responsive on a slow uplink.
 async function write(ws: WebSocket, cipher: Channel, generation: number) {
   try {
-    while (queue.length && ws === connection && epoch === generation) {
-      const text = queue[0]!;
-      cipher.start_encode(text);
-      const end = performance.now() + 120000;
-      for (;;) {
-        if (ws.bufferedAmount > 256 * 1024) {
-          let previous = ws.bufferedAmount;
-          let progress = performance.now();
-          while (ws.bufferedAmount > 64 * 1024) {
-            await new Promise(resolve => setTimeout(resolve, 10));
-            if (ws !== connection || generation !== epoch) return;
-            if (ws.bufferedAmount < previous) progress = performance.now();
-            previous = ws.bufferedAmount;
-            if (performance.now() - progress > 10000 || performance.now() > end) throw Error();
-          }
+    writing = true;
+    let end = performance.now() + 120000;
+    while (ws === connection && epoch === generation) {
+      const frame = cipher.next_fragment();
+      if (!frame) break;
+      if (ws.bufferedAmount > 256 * 1024) {
+        let previous = ws.bufferedAmount;
+        let progress = performance.now();
+        while (ws.bufferedAmount > 64 * 1024) {
+          await new Promise(resolve => setTimeout(resolve, 10));
+          if (ws !== connection || generation !== epoch) return;
+          if (ws.bufferedAmount < previous) progress = performance.now();
+          previous = ws.bufferedAmount;
+          if (performance.now() - progress > 10000 || performance.now() > end) throw Error();
         }
-        if (ws.readyState !== WebSocket.OPEN || performance.now() > end) throw Error();
-        const frame = cipher.next_fragment();
-        if (!frame) break;
-        ws.send(frame);
       }
-      queue.shift();
-      queuedBytes -= text.length * 2;
+      if (ws.readyState !== WebSocket.OPEN || performance.now() > end) throw Error();
+      ws.send(frame);
+      if (cipher.at_boundary()) end = performance.now() + 120000;
     }
+    if (ws === connection) writing = false;
   } catch { if (ws === connection) fail("Disconnected"); }
 }
 
@@ -150,15 +147,17 @@ function open(card: Card, offer?: string) {
         active = true;
         send("verified", { id: card.id, device: id });
       } else if (state === "rpc") {
-        const text = cipher.decode(frame);
-        if (text === undefined) {
-          fragmentStart ||= Date.now();
-          timeout(Math.max(0, Math.min(10000, fragmentStart + 120000 - Date.now())));
+        const packet = cipher.decode(frame);
+        if (cipher.assembling()) {
+          if (packet === undefined) {
+            fragmentStart ||= Date.now();
+            timeout(Math.max(0, Math.min(10000, fragmentStart + 120000 - Date.now())));
+          }
         } else {
           fragmentStart = 0;
           clearTimeout(deadline);
-          send("rpc", text);
         }
+        if (packet !== undefined) send("rpc", packet);
       } else throw Error();
     } catch { if (ws === connection) fail("Authentication or protected storage failed"); }
   };
@@ -232,9 +231,7 @@ self.onmessage = async ({ data }) => {
       case "close": pending = undefined; close(); list(); break;
       case "rpc": {
         if (!connection || !channel || !active || connection.readyState !== WebSocket.OPEN) throw Error();
-        queuedBytes += data.text.length * 2;
-        if (queue.length >= 32 || queuedBytes > 64 * 1024 * 1024) throw Error();
-        if (queue.push(data.text) === 1) void write(connection, channel, epoch);
+        if (channel.enqueue(data.request) && !writing) void write(connection, channel, epoch);
       }
     }
   } catch {

@@ -1,6 +1,6 @@
 //! Optional right-hand browser pane. Only a submitted URL creates a platform webview.
 pub(super) mod comments;
-#[cfg(all(target_env = "msvc", target_arch = "x86_64"))]
+#[cfg(target_arch = "x86_64")]
 mod loader;
 pub(super) mod mcp;
 #[cfg(test)]
@@ -15,7 +15,17 @@ use wry::{
 };
 
 const TABS: f32 = 38.;
-const DOWNLOAD: &str = "https://developer.microsoft.com/microsoft-edge/webview2/";
+
+fn installed() -> bool {
+    wry::webview_version().is_ok_and(|version| !version.is_empty())
+}
+
+impl Conversation {
+    // Probe only on a browser action. Opening Arco and rendering local files need no WebView2.
+    pub(crate) fn browser_available(&mut self) -> bool {
+        *self.link_ui.available.get_or_insert_with(installed)
+    }
+}
 
 /// Keep browser chrome and comment surfaces neutral without altering the chat theme.
 pub(crate) fn chrome_theme(theme: cpui::Theme) -> cpui::Theme {
@@ -83,7 +93,6 @@ struct Tab {
     checked_at: Option<std::time::Instant>,
     source_dirty: Rc<std::cell::Cell<bool>>,
     source_events: bool,
-    runtime_missing: bool,
     grant: Option<mcp::Grant>,
     navigated: std::sync::Arc<std::sync::atomic::AtomicU64>,
     title: Rc<RefCell<String>>,
@@ -371,16 +380,6 @@ impl Browser {
                                         });
                                     });
                                 }
-                                if tab.runtime_missing
-                                    && ui
-                                        .button(tr(
-                                            "下载 Microsoft WebView2",
-                                            "Get Microsoft WebView2",
-                                        ))
-                                        .clicked()
-                                {
-                                    let _ = shell::open_url(DOWNLOAD);
-                                }
                             });
                     }
                 });
@@ -598,18 +597,6 @@ impl Tab {
         if let Some(view) = &self.view {
             view.load_url(&url).map_err(|e| e.to_string())?;
         } else {
-            #[cfg(all(target_env = "msvc", target_arch = "x86_64"))]
-            if !loader::available() {
-                return Err(if assets::current_language().starts_with("zh") {
-                    "缺少或无法验证 WebView2Loader.dll，请使用完整安装包或解压完整便携包。"
-                } else {
-                    "WebView2Loader.dll is missing or invalid. Install Arco or extract the entire portable ZIP."
-                }.into());
-            }
-            self.runtime_missing = wry::webview_version().is_err();
-            if self.runtime_missing {
-                return Err("Microsoft Edge WebView2 Runtime unavailable".into());
-            }
             let root = std::env::var_os("ARCO_HOME")
                 .map(PathBuf::from)
                 .or_else(|| std::env::home_dir().map(|p| p.join(".arco")))

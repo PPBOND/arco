@@ -125,6 +125,33 @@ async fn relay_saved_settings_and_rotation_preserve_identity() -> Result<()> {
 
 #[tokio::test]
 async fn relay_pair_recover_authorize_and_revoke() -> Result<()> {
+    paired_session(Scenario::Normal).await
+}
+
+#[tokio::test]
+#[ignore = "mixed-load RPC timing with a deliberately slow reader"]
+async fn measure_relay_control_during_large_reply() -> Result<()> {
+    paired_session(Scenario::Measure).await
+}
+
+#[tokio::test]
+async fn relay_hello_rejects_local_credentials_before_dispatch() -> Result<()> {
+    paired_session(Scenario::LocalCredential).await
+}
+
+#[tokio::test]
+async fn short_control_error_passes_an_in_progress_reply() -> Result<()> {
+    paired_session(Scenario::ControlError).await
+}
+
+enum Scenario {
+    Normal,
+    Measure,
+    LocalCredential,
+    ControlError,
+}
+
+async fn paired_session(scenario: Scenario) -> Result<()> {
     let (_dir, server, generation, target) = fixture().await?;
     let state = server.state.clone();
     let device = generate_key()?;
@@ -216,29 +243,55 @@ async fn relay_pair_recover_authorize_and_revoke() -> Result<()> {
     });
     let mut transport = Connection::new(host, channel, device_id.clone());
     let mut client = Connection::new(client, remote, device_id.clone());
+    if matches!(scenario, Scenario::LocalCredential) {
+        let params = json!({
+            "clientName":"test", "protocolVersion":arco_proto::PROTOCOL_VERSION,
+            "session":state.core.home.new_process_session()?
+        });
+        let request = arco_relay_client::packet::request(1, "app.hello", &params)?;
+        client.send_bytes(&request).await?;
+        assert!(principal.valid(&state));
+        let mut socket = Socket::Relay(Box::new(transport));
+        let error = hello(&mut socket, &state, &principal)
+            .await
+            .err()
+            .context("accepted local credentials")?;
+        assert_eq!(error.to_string(), "invalid hello");
+        drop(socket);
+        assert!(
+            timeout(Duration::from_secs(2), client.recv_packet())
+                .await?
+                .is_err()
+        );
+        return Ok(());
+    }
     // A control is consumed while the multi-fragment transfer is in progress.
     // A subsequent ordinary command must be retained, exactly once.
     let large = "x".repeat(8 * 1024 * 1024);
     let (seen, ready) = tokio::sync::oneshot::channel();
-    let mut seen = Some(seen);
-    let send = transport.send_servicing(&large, |s| {
-        if s == "stop" {
-            seen.take().unwrap().send(()).unwrap();
-            true
-        } else {
-            false
+    struct Stop(Option<tokio::sync::oneshot::Sender<()>>);
+    impl arco_relay_client::ControlHandler for Stop {
+        async fn handle(&mut self, s: &[u8], _: bool) -> Result<arco_relay_client::Service> {
+            if s == b"stop" {
+                self.0.take().unwrap().send(()).unwrap();
+                Ok(arco_relay_client::Service::Consumed)
+            } else {
+                Ok(arco_relay_client::Service::Defer)
+            }
         }
-    });
+    }
+    let mut stop = Stop(Some(seen));
+    let send = transport.send_servicing(large.as_bytes(), &mut stop);
     let controller = async {
-        client.send("stop").await?;
-        client.send("ordinary").await?;
+        client.send_bytes(b"stop").await?;
+        client.send_bytes(b"ordinary").await?;
         // Withhold reads until the reverse direction was actually serviced.
         timeout(Duration::from_secs(5), ready).await??;
-        client.recv().await
+        client.recv_bytes().await
     };
     let ((), body) = tokio::try_join!(send, controller)?;
-    assert_eq!(body, large);
-    assert_eq!(transport.recv().await?, "ordinary");
+    assert_eq!(body, large.as_bytes());
+    assert_eq!(transport.recv_bytes().await?, b"ordinary");
     let mut socket = Socket::Relay(Box::new(transport));
     let task = tokio::spawn({
         let state = state.clone();
@@ -258,6 +311,56 @@ async fn relay_pair_recover_authorize_and_revoke() -> Result<()> {
     assert_eq!(hello["result"]["remoteClient"], true);
     assert_eq!(hello["result"]["relayActionsV1"], true);
     let status = call(&mut client, 2, "remote.status", json!({})).await?;
+    if matches!(scenario, Scenario::Normal) {
+        let active = call(&mut client, 6, "threads.active", json!({})).await?;
+        assert!(active["result"]["threads"].is_array());
+        let catalog = call(&mut client, 7, "threads.list", json!({"limit":10})).await?;
+        assert!(catalog["result"]["threads"].is_array());
+        let page = _dir.path().join("public");
+        std::fs::create_dir(&page)?;
+        let bytes = vec![0xfd; 2 * 1024 * 1024];
+        std::fs::write(page.join("icon.png"), &bytes)?;
+        client
+            .send_bytes(&arco_relay_client::packet::request(
+                8,
+                "workspace.readAsset",
+                &json!({"root":page,"path":"icon.png","offset":0}),
+            )?)
+            .await?;
+        let (kind, id, body) = timeout(Duration::from_secs(5), client.recv_packet()).await??;
+        assert_eq!((kind, id), (arco_relay_client::packet::Kind::Asset, 8));
+        let asset = arco_relay_client::packet::Asset::parse(body)?;
+        assert_eq!(asset.data.len(), bytes.len());
+        assert!(asset.data == bytes);
+        let blocked = call(
+            &mut client,
+            9,
+            "workspace.readAsset",
+            json!({"root":page,"path":"../outside.png"}),
+        )
+        .await?;
+        assert!(blocked.get("error").is_some());
+        // Downloads follow the paired computer's project permissions, not the HTML asset grant.
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        std::fs::write(page.join("release.zip"), &bytes)?;
+        let mut request = json!({"cwd":page, "path":"release.zip", "offset":0, "snapshot":null});
+        let denied = call(&mut client, 91, "workspace.downloadFile", request.clone()).await?;
+        assert!(denied.get("error").is_some());
+        state.core.add_project(arco_proto::rpc::ProjectAddParams {
+            path: page.to_string_lossy().into_owned(),
+        })?;
+        let mut downloaded = Vec::new();
+        for id in 92..94 {
+            let reply = call(&mut client, id, "workspace.downloadFile", request.clone()).await?;
+            let result = &reply["result"];
+            assert_eq!(result["offset"], downloaded.len() as u64);
+            assert_eq!(result["sizeBytes"], bytes.len() as u64);
+            downloaded.extend(STANDARD.decode(result["base64"].as_str().unwrap())?);
+            request["offset"] = json!(downloaded.len());
+            request["snapshot"] = result["snapshot"].clone();
+        }
+        assert!(downloaded == bytes);
+    }
     assert_eq!(status["result"]["devices"][0]["id"], device_id);
     assert_eq!(status["result"]["devices"][0]["platform"], "android");
     assert_eq!(status["result"]["devices"][0]["model"], "Pixel 9");
@@ -267,6 +370,82 @@ async fn relay_pair_recover_authorize_and_revoke() -> Result<()> {
     assert!(status["result"].get("relayProfileId").is_none());
     assert!(status["result"].get("relayOrigin").is_none());
     assert!(status["result"].get("relaySavedId").is_none());
+    if matches!(scenario, Scenario::ControlError) {
+        use arco_relay_channel::packet::{self, Kind};
+        let payload = "x".repeat(8 * 1024 * 1024);
+        state
+            .core
+            .prefs_set(&device_id, json!({"fixture":payload}))?;
+        client
+            .send_bytes(&packet::request(13, "prefs.get", &json!({}))?)
+            .await?;
+        timeout(Duration::from_secs(5), client.test_wait_readable()).await??;
+        client
+            .send_bytes(&packet::request(14, "threads.relayActions", &json!({}))?)
+            .await?;
+        let (kind, id, body) = timeout(Duration::from_secs(5), client.recv_packet()).await??;
+        assert_eq!((kind, id), (Kind::Error, 14));
+        assert_eq!(packet::decode::<Value>(&body)?["code"], "bad_request");
+        let (kind, id, body) = timeout(Duration::from_secs(5), client.recv_packet()).await??;
+        assert_eq!((kind, id), (Kind::Reply, 13));
+        assert!(packet::decode::<Value>(&body)?["prefs"]["fixture"] == payload);
+    }
+    if matches!(scenario, Scenario::Measure) {
+        let idle = Instant::now();
+        let idle_reply = call(&mut client, 10, "app.presence", json!({"visible":true})).await?;
+        let idle_time = idle.elapsed();
+        ensure!(idle_reply.get("result").is_some(), "idle presence failed");
+        let size = 8 * 1024 * 1024;
+        state
+            .core
+            .prefs_set(&device_id, json!({"fixture":"x".repeat(size)}))?;
+        for pause_ms in [0, 150] {
+            client
+                .send(r#"{"id":11,"method":"prefs.get","params":{}}"#)
+                .await?;
+            timeout(Duration::from_secs(15), client.test_wait_readable()).await??;
+            let start = Instant::now();
+            client
+                .send(r#"{"id":12,"method":"app.presence","params":{"visible":true}}"#)
+                .await?;
+            if pause_ms != 0 {
+                sleep(Duration::from_millis(pause_ms)).await;
+            }
+            let mut bulk = None;
+            let mut control = None;
+            while bulk.is_none() || control.is_none() {
+                let (kind, id, bytes) =
+                    timeout(Duration::from_secs(15), client.recv_packet()).await??;
+                let elapsed = start.elapsed();
+                if kind != arco_relay_client::packet::Kind::Reply {
+                    continue;
+                }
+                if id == 11 {
+                    ensure!(bulk.replace(bytes).is_none(), "duplicate bulk reply");
+                } else if id == 12 {
+                    ensure!(
+                        control.replace((bytes, elapsed)).is_none(),
+                        "duplicate presence reply"
+                    );
+                }
+            }
+            let (reply, control_time) = control.unwrap();
+            let bulk: Value = arco_relay_client::packet::decode(&bulk.unwrap())?;
+            ensure!(
+                bulk["prefs"]["fixture"].as_str().map(str::len) == Some(size),
+                "incorrect bulk reply"
+            );
+            ensure!(
+                arco_relay_client::packet::decode::<Value>(&reply)? == json!({}),
+                "incorrect presence reply"
+            );
+            eprintln!(
+                "idle_presence_us={} mixed_presence_us={} reader_pause_ms={pause_ms}",
+                idle_time.as_micros(),
+                control_time.as_micros()
+            );
+        }
+    }
     for method in [
         "remote.set",
         "remote.checkRelay",
@@ -329,42 +508,6 @@ async fn relay_failed_revoke_blocks_reactivation_until_repaired() -> Result<()> 
             .grants
             .is_empty()
     );
-    Ok(())
-}
-
-#[tokio::test]
-async fn relay_hello_rejects_local_credentials_before_dispatch() -> Result<()> {
-    let (_dir, server, generation, _) = fixture().await?;
-    let state = &server.state;
-    let id = format!("relay:{}", random::<16>()?);
-    let peer = random::<32>()?;
-    {
-        let mut guard = state.auth.relay.active.lock().unwrap();
-        guard.as_mut().unwrap().profile.grants.push(Grant {
-            peer: peer.clone(),
-            device: RemoteDevice {
-                platform: None,
-                model: None,
-                id: id.clone(),
-                name: "fixture".into(),
-                current: false,
-                created_at: now(),
-                last_seen_at: None,
-            },
-        });
-    }
-    let principal = auth::Client::Relay(Principal {
-        generation,
-        id,
-        peer,
-    });
-    assert!(principal.valid(state));
-    let (tx, incoming) = tokio::sync::mpsc::channel(1);
-    let (outgoing, mut rx) = tokio::sync::mpsc::channel(1);
-    let mut socket = Socket::Local { incoming, outgoing };
-    tx.send(json!({"id":1,"method":"app.hello","params":{"clientName":"test","protocolVersion":arco_proto::PROTOCOL_VERSION,"session":state.core.home.new_process_session()?}}).to_string()).await?;
-    assert!(hello(&mut socket, state, &principal).await.is_err());
-    assert!(rx.try_recv().is_err());
     Ok(())
 }
 

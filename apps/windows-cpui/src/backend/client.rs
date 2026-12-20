@@ -5,11 +5,52 @@ use std::time::Duration;
 
 type PendingRequests = std::collections::HashMap<u64, (Command, Instant)>;
 
+#[cfg(all(test, windows))]
+#[tokio::test]
+async fn malformed_download_reply_rejects_the_original_ui_request() {
+    let (tx, updates) = mail::channel();
+    let mailbox = Mailbox {
+        tx,
+        scheduled: Arc::new(AtomicBool::new(false)),
+        waker: Waker::new(|| {}),
+    };
+    let (_, incoming) = queue::unbounded_channel();
+    let (outgoing, _) = queue::unbounded_channel();
+    let mut client = Client::new(Socket::Channel { incoming, outgoing }, &mailbox);
+    let mut pending = PendingRequests::from([(
+        7,
+        (
+            Command::Rpc(55, "workspace.downloadFile", json!({})),
+            Instant::now(),
+        ),
+    )]);
+    client
+        .route_packet(Received::Reply(Reply::Binary(7, vec![])), &mut pending)
+        .await
+        .unwrap();
+    assert!(pending.is_empty());
+    assert!(
+        matches!(updates.try_recv(),Ok(Update::Rejected(55,code,_)) if code=="invalid_response")
+    );
+}
+
 #[derive(serde::Serialize)]
 struct Request<'a> {
     id: u64,
-    method: &'static str,
+    method: &'a str,
     params: Cow<'a, Value>,
+}
+
+impl Socket {
+    fn encode_request(&self, request: &Request<'_>) -> Result<Message> {
+        #[cfg(windows)]
+        if matches!(self, Self::Relay(_)) {
+            return Ok(Message::Binary(
+                packet::request(request.id, request.method, &request.params)?.into(),
+            ));
+        }
+        Ok(Message::Text(serde_json::to_string(request)?.into()))
+    }
 }
 
 impl Command {
@@ -92,15 +133,12 @@ impl Client<'_> {
             relay.forget(thread);
         }
         self.next += 1;
-        self.socket
-            .send(Message::Text(
-                json!({
-                    "id": self.next, "method": "threads.close", "params": {"threadId": thread}
-                })
-                .to_string()
-                .into(),
-            ))
-            .await
+        let msg = self.socket.encode_request(&Request {
+            id: self.next,
+            method: "threads.close",
+            params: Cow::Owned(json!({"threadId":thread})),
+        })?;
+        self.socket.send(msg).await
     }
 
     pub(super) async fn subscriptions(&mut self, ids: Vec<String>) -> Result<()> {
@@ -128,6 +166,24 @@ impl Client<'_> {
             .await
             .context("Core connection closed")??;
         match frame {
+            #[cfg(windows)]
+            Incoming::Packet(kind, id, body) => Ok(match kind {
+                packet::Kind::Event | packet::Kind::Delta => {
+                    Received::Event(Arc::new(packet::event(kind, id, &body)?))
+                }
+                packet::Kind::Reply | packet::Kind::Catalog => {
+                    Received::Reply(Reply::Binary(id, body))
+                }
+                packet::Kind::Asset => {
+                    Received::Reply(Reply::Asset(id, packet::Asset::parse(body)?))
+                }
+                packet::Kind::Error => Received::Reply(Reply::Json(WireReply {
+                    id: Some(id),
+                    error: Some(packet::decode(&body)?),
+                    text: "".into(),
+                    result: None,
+                })),
+            }),
             Incoming::Desktop(DesktopFrame::Reply(reply)) => {
                 Ok(Received::Reply(Reply::Desktop(reply)))
             }
@@ -152,13 +208,12 @@ impl Client<'_> {
     pub(super) async fn call(&mut self, method: &str, params: Value) -> Result<Reply> {
         self.next += 1;
         let id = self.next;
-        self.socket
-            .send(Message::Text(
-                json!({"id":id,"method":method,"params":params})
-                    .to_string()
-                    .into(),
-            ))
-            .await?;
+        let msg = self.socket.encode_request(&Request {
+            id,
+            method,
+            params: Cow::Owned(params),
+        })?;
+        self.socket.send(msg).await?;
         tokio::time::timeout(std::time::Duration::from_secs(20), async {
             loop {
                 let frame = self.receive().await?;
@@ -289,12 +344,26 @@ impl Client<'_> {
                 Command::Open(g, _) | Command::Earlier(g, ..) => Some(*g),
                 _ => None,
             };
+            let rpc = match &command {
+                Command::Rpc(id, method, _) => Some((*id, *method)),
+                _ => None,
+            };
             if let Err(error) = self.reply(command, reply).await {
                 let message = format!("{error:#}");
                 self.mailbox
-                    .post(match generation {
-                        Some(g) => Update::ThreadFailed(g, "invalid_response".into(), message),
-                        None => Update::Failed(message),
+                    .post(match (generation, rpc) {
+                        (Some(g), _) => Update::ThreadFailed(g, "invalid_response".into(), message),
+                        (_, Some((id, method))) => {
+                            // A malformed reply does not establish whether a write was applied.
+                            let code = match method {
+                                "workspace.downloadFile"
+                                | "workspace.readAsset"
+                                | "threads.list" => "invalid_response",
+                                _ => "delivery_unknown",
+                            };
+                            Update::Rejected(id, code.into(), message)
+                        }
+                        _ => Update::Failed(message),
                     })
                     .await;
             }
@@ -339,13 +408,13 @@ impl Client<'_> {
             self.next += 1;
             let id = self.next;
             relay.optimistic.insert(id);
-            let message = serde_json::to_string(&Request {
+            let message = self.socket.encode_request(&Request {
                 id,
                 method,
                 params: Cow::Owned(guarded),
             })?;
             pending.insert(id, (command, Instant::now() + timeout_for(method)));
-            return self.socket.send(Message::Text(message.into())).await;
+            return self.socket.send(message).await;
         }
         let mut command = command;
         if let (Some(relay), Command::Rpc(_, "remote.revokeDevice", params)) =
@@ -365,16 +434,17 @@ impl Client<'_> {
         let request = command.request(id, open_limit);
         let method = request.method;
         crate::startup_trace::step(format_args!("send {method} id={id}"));
-        let message = serde_json::to_string(&request)?;
+        let message = self.socket.encode_request(&request)?;
         if method == "app.presence"
             && let Some(relay) = self.relay.as_mut()
         {
             relay.sent_control(id);
         }
         if !closing_side {
-            pending.insert(id, (command, Instant::now() + timeout_for(method)));
+            let deadline = Instant::now() + timeout_for(method);
+            pending.insert(id, (command, deadline));
         }
-        self.socket.send(Message::Text(message.into())).await
+        self.socket.send(message).await
     }
 
     /// Reads a thread's guard values ahead of any action, after an approval arrived or a turn
@@ -388,12 +458,12 @@ impl Client<'_> {
         };
         self.next = id;
         relay.sent_control(id);
-        let message = serde_json::to_string(&Request {
+        let message = self.socket.encode_request(&Request {
             id,
             method: "threads.relayActions",
             params: Cow::Owned(json!({ "threadId": thread })),
         })?;
-        self.socket.send(Message::Text(message.into())).await
+        self.socket.send(message).await
     }
 
     /// A relay host takes an answer or a Stop only with the session incarnation, and the action
@@ -409,7 +479,7 @@ impl Client<'_> {
     ) -> Result<()> {
         self.next += 1;
         let id = self.next;
-        let message = serde_json::to_string(&Request {
+        let message = self.socket.encode_request(&Request {
             id,
             method: "threads.relayActions",
             params: Cow::Owned(json!({ "threadId": thread })),
@@ -425,7 +495,7 @@ impl Client<'_> {
                 Instant::now() + timeout_for("threads.relayActions"),
             ),
         );
-        self.socket.send(Message::Text(message.into())).await
+        self.socket.send(message).await
     }
 
     async fn send_guarded(
@@ -457,14 +527,14 @@ impl Client<'_> {
         };
         self.next += 1;
         let id = self.next;
-        let message = serde_json::to_string(&Request {
+        let message = self.socket.encode_request(&Request {
             id,
             method,
             params: Cow::Owned(guarded),
         })?;
         let command = Command::Rpc(request, method, params);
         pending.insert(id, (command, Instant::now() + timeout_for(method)));
-        self.socket.send(Message::Text(message.into())).await
+        self.socket.send(message).await
     }
 
     async fn expire_requests(&mut self, pending: &mut PendingRequests) {
@@ -513,6 +583,18 @@ impl Client<'_> {
                 )),
             ),
             Command::Earlier(g, ..) => Update::Earlier(g, reply.page()?),
+            #[cfg(windows)]
+            Command::Rpc(id, "threads.list", _) if matches!(reply, Reply::Binary(..)) => {
+                Update::Reply(
+                    id,
+                    serde_json::to_value(reply.result::<ThreadsListResult>()?)?,
+                )
+            }
+            #[cfg(windows)]
+            Command::Rpc(id, "workspace.readAsset", _) => match reply {
+                Reply::Asset(_, asset) => Update::Asset(id, asset),
+                other => Update::Reply(id, other.result()?),
+            },
             Command::Rpc(id, ..) => Update::Reply(id, reply.result()?),
             Command::Subscriptions(_) => return Ok(()),
         };

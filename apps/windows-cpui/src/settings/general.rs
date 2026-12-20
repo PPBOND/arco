@@ -28,19 +28,24 @@ impl Conversation {
         });
         #[cfg(windows)]
         group(ui, |ui| {
-            self.select_pref(
-                ui,
-                "openLinksIn",
-                "links.mode",
-                "browser",
-                &[
-                    ("browser", "links.system"),
-                    ("session", "links.internal"),
-                    ("ask", "links.ask"),
-                ],
-            );
+            let available = self.link_ui.available != Some(false);
+            if available {
+                self.select_pref(
+                    ui,
+                    "openLinksIn",
+                    "links.mode",
+                    "browser",
+                    &[
+                        ("browser", "links.system"),
+                        ("session", "links.internal"),
+                        ("ask", "links.ask"),
+                    ],
+                );
+            }
             if self.product.prefs["openLinksIn"] != "ask" {
-                row_divider(ui);
+                if available {
+                    row_divider(ui);
+                }
                 let mut confirm = self.product.prefs["confirmLinks"] != false;
                 if switch_row(ui, "links.confirm", None, &mut confirm) {
                     self.pref("confirmLinks", json!(confirm));

@@ -320,6 +320,7 @@ impl Conversation {
                 .question_drafts
                 .remove(&(self.selected.clone(), item.id.clone()));
         }
+        self.ensure_linked_children(&item);
         let target = self.history.lanes[Lane::Main.index()]
             .as_mut()
             .and_then(|batch| batch.staged.as_mut())

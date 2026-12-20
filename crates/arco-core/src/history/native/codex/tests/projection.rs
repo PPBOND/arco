@@ -23,6 +23,20 @@ fn cancelled_jsonl_rows_are_errors_instead_of_successful_partial_history() {
 }
 
 #[test]
+fn projected_wait_preserves_only_child_outcomes_and_receivers() {
+    let raw = json!({"id":"w","type":"collabAgentToolCall","tool":"wait","status":"completed",
+        "receiverThreadIds":["a","b"],"agentsStates":{"a":{"status":"completed","message":"answer"},"b":{"status":"errored"}}});
+    let item = projected_item(raw, None, None, true).unwrap();
+    let ItemKind::ToolCall(call) = item.kind else {
+        panic!()
+    };
+    assert_eq!(
+        call.output.unwrap(),
+        json!({"receiverThreadIds":["a","b"],"a":{"status":"completed"},"b":{"status":"errored"}})
+    );
+}
+
+#[test]
 fn projected_collaboration_uses_the_live_tool_title_and_interrupted_status() {
     for (name, expected) in [
         (json!("spawnAgent"), "spawnAgent"),

@@ -74,6 +74,9 @@ impl Conversation {
         self.pump_backend();
         // Its preview pages read from the computer even while the view is hidden.
         self.serve_previews();
+        if !shown {
+            self.advance_download(None);
+        }
         if throttled && let Some(backend) = &mut self.backend {
             backend.defer_updates(now + HIDDEN_PAUSE);
         }
@@ -107,6 +110,7 @@ impl Conversation {
 
     /// The window left this view. Its native page hides and its microphone stops.
     pub(super) fn conceal_computer(&mut self, ui: &mut Ui<'_>) {
+        self.hide_download(ui);
         self.hide_browser_pane(ui);
         self.cancel_voice();
     }
