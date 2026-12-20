@@ -1,14 +1,12 @@
 # Desktop entry points
 
-The [desktop launcher](../apps/desktop/src-tauri/src/main.rs) starts `arco-desktop`. On Windows it handles SSH password requests before handing normal startup to the [native CPUI desktop](../apps/windows-cpui/README.md). The window, tray and Rust core run in one process. The default connector uses authenticated in-memory channels. The core also serves the browser client for paired devices.
-
-On macOS and Linux, a Tauri 2 window opens the URL served by the core. On those platforms, `apps/desktop/frontend/` supplies the temporary startup page. Windows builds use the native resource compiler and package directly with NSIS.
+The [desktop launcher](../apps/desktop/src/main.rs) starts the same [native CPUI window](../apps/windows-cpui/README.md) on Windows, macOS and Linux. The Rust core and window share a process and communicate over authenticated in-memory channels. Paired browsers load a separate web client from the core. Windows also handles SSH password requests before normal startup.
 
 ## Run in development
 
-Follow the [checkout instructions](../CONTRIBUTING.md#prepare-a-checkout) first. On Windows, `cargo run --locked -p arco-desktop` starts the embedded core and window. On macOS and Linux, add `--features webview-build` for the platform shell and its permission manifests. For a cross-build, transfer the [Windows executable](../apps/windows-cpui/README.md#build-from-source) to the target machine.
+Follow the [checkout instructions](../CONTRIBUTING.md#prepare-a-checkout) first. Run `cargo run --locked -p arco-desktop` on the target system.
 
-Run with a disposable `ARCO_HOME` for testing. Use the default connection to reproduce ordinary startup. To diagnose transport differences on Windows, `CPUI_DIAGNOSTIC_TRANSPORT=websocket` routes the embedded client through the loopback server. Unset it before measuring normal desktop behavior.
+Run with a disposable `ARCO_HOME` for testing. Use the default connection to reproduce ordinary startup. To diagnose transport differences, `CPUI_DIAGNOSTIC_TRANSPORT=websocket` routes the embedded client through the loopback server. Unset it before measuring normal desktop behavior.
 
 To attach to a separately running development core, set `ARCO_DESKTOP_URL` to its full local launch URL, including the `#token=…` fragment printed by `arco serve`. Keep that value private. Clear the variable to restore embedded operation.
 
@@ -32,17 +30,15 @@ With the embedded core, open **Settings → Agents → Codex → CLI & models**.
 - **Additional model IDs** accepts up to 32 identifiers separated by commas. Arco stores these in the agent's `ARCO_CODEX_MODELS` override and removes the override before starting the CLI. Native choices win duplicates. Manual entries grant no access and add no synthetic reasoning or speed choices.
 - The desktop checks for local changes about every two minutes. A changed binary, root `config.toml` or referenced `model_catalog_json` triggers revalidation. A catalog older than the executable is a hint, not proof of missing models. Arco leaves the original TOML and catalog files intact.
 
-## Window and tray
+## Windows tray and login
 
-With an embedded core, **Keep running when the window closes** in **Settings → General** takes effect immediately. The core saves it as `closeToTray` in `config.json`. The tray's **Open Arco** action restores the window. **Quit** stops the core and exits. On macOS, selecting Arco in the Dock also restores its window.
+With an embedded core, **Keep running when the window closes** in **Settings → General** takes effect immediately. The core saves it as `closeToTray` in `config.json`. The tray's **Open Arco** action restores the window. **Quit** stops the core and exits.
 
 **Start at sign-in** registers the current user's login entry with `--autostart`. The application starts in the tray with its window hidden. The switch reads the current system entry so that a change in the OS is reflected in Settings.
 
 | Platform | Login entry |
 | --- | --- |
 | Windows | `Arco` under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`. The uninstaller removes this entry. |
-| macOS | `~/Library/LaunchAgents/Arco.plist` |
-| Linux | `~/.config/autostart/Arco.desktop` |
 
 A second launch normally focuses the existing window. Use `--new-instance`, `ARCO_MULTI_INSTANCE=1` or a distinct executable name for a separate window. Each embedded core needs a separate `ARCO_HOME` because the core holds an exclusive lock.
 
@@ -59,29 +55,20 @@ If the process stays open or the executable is locked, retry after quitting
 the remaining instance or cancel to keep the existing executable. Silent
 installs return a failure instead of forcing an exit.
 
-### Other desktop platforms
+### macOS and Linux
 
-Prepare the browser assets with `pnpm --dir apps/web build` from the root. Run `pnpm dlx @tauri-apps/cli build` from `apps/desktop` to bundle for the host. The bundle configuration enables `webview-build`. Use `cargo build --locked --release -p arco-desktop --features webview-build` at the root for the executable alone.
+Prepare the pinned CPUI SDK with `node apps/windows-cpui/prepare-sdk.mjs`. Build the paired browser client with `pnpm --dir apps/web build`, then run `cargo build --locked --release -p arco-desktop` at the repository root. The executable and packaging scripts use the same Cargo target directory.
 
-### macOS
+On macOS, install the Xcode command line tools first. Run `bash apps/desktop/package-macos.sh` for an app bundle and a DMG under `target/desktop-bundle`. Local builds use an ad hoc signature unless a signing identity is provided.
 
-Install the command line tools with `xcode-select --install`. Bundle outputs include `bundle/macos/Arco.app` and `bundle/dmg/Arco_*.dmg`.
-
-### Linux
-
-On Debian or Ubuntu, install the desktop dependencies before building.
+On Ubuntu x86-64, install the build and packaging dependencies first.
 
 ```sh
 sudo apt update
-sudo apt install -y \
-  build-essential curl wget file libssl-dev \
-  libwebkit2gtk-4.1-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev \
-  libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev \
-  patchelf
+sudo apt install -y build-essential pkg-config curl libssl-dev libfontconfig1-dev libxkbcommon-dev libxkbcommon-x11-0 libx11-dev libxcursor1 libxi6 libxrandr2 libasound2-dev squashfs-tools xvfb xauth x11-utils libglib2.0-bin
 ```
 
-The AppImage bundler uses `patchelf`. Install `fuse` or `libfuse2` to run
-the resulting AppImage on distros without FUSE 3.
+After compiling, run `bash apps/desktop/package-linux.sh` to produce a DEB and AppImage under `target/desktop-bundle`. Set `ARCO_APPIMAGE_RUNTIME` to use an existing copy of the pinned x86-64 runtime. The script checks its SHA-256 before packaging.
 
 The Linux release workflow launches the resulting AppImage before uploading it. This smoke test checks the window, Python ACP handshake, default file opener and listener shutdown.
 
@@ -91,7 +78,7 @@ APPIMAGE_EXTRACT_AND_RUN=1 xvfb-run -a node .github/scripts/smoke-appimage.mjs p
 
 ## Release checklist
 
-1. Confirm the destination repository, approved platforms and release revision. Choose a new version. Keep the root and native Cargo manifests, both lockfiles, `apps/web/package.json` and `apps/desktop/src-tauri/tauri.conf.json` in sync. Match the tag, binary and installer to that version.
+1. Confirm the destination repository, approved platforms and release revision. Choose a new version. Keep the root and native Cargo manifests, both lockfiles and `apps/web/package.json` in sync. Match the tag, binary and installer to that version.
 2. Run `node scripts/check-native-options.mjs` after Codex or Claude Code updates and before a release. Review newly exposed options. Run the affected tests and compare [release performance](performance.md) under matching conditions.
 3. Verify installation, upgrade and rollback on Windows, including settings, session access, tray behavior and shutdown. Keep existing data recoverable. Record the exact build, checksums and test scope.
 4. Follow [signed Windows updates](../apps/windows-cpui/README.md#signed-windows-updates). Sign the final installer on the maintainer's local machine. Keep the private key off build hosts and CI. Verify the manifest, detached signature and installer together, including cancellation before restart.

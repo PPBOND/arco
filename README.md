@@ -64,7 +64,7 @@
 <details>
 <summary><strong>原生界面、内置浏览器与网页操作权限</strong></summary>
 
-Windows 主界面由 CPUI 绘制，与 Rust 会话核心在同一进程内运行。按 <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>L</kbd> 展开或收起浏览器，首次访问网页时才启动 WebView2。打开链接时可以按网站记住浏览器选择。右键可临时切换或忘记选择，按住 <kbd>Shift</kbd> 点击可用内置浏览器打开。
+Windows、macOS 和 Linux 的主界面均由 CPUI 绘制，与 Rust 会话核心在同一进程内运行。[桌面构建指南](docs/desktop.md) 提供各平台的打包步骤。Windows 上按 <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>L</kbd> 展开或收起浏览器，首次访问网页时才启动 WebView2。打开链接时可以按网站记住浏览器选择。右键可临时切换或忘记选择，按住 <kbd>Shift</kbd> 点击可用内置浏览器打开。
 
 Arco 原样发送你输入的消息，不注入隐藏提示词，也不会擅自添加工具或 MCP 服务。若要让 AI 操作网页，请手动配置 [Arco Browser MCP](apps/windows-cpui/README.md#optional-ai-control-over-mcp)，点击地址栏的星光图标并用配对码连接。
 
@@ -422,7 +422,7 @@ Arco 会使用内置公钥验证应用内更新的签名与版本。Windows 验�
 
 | 组件 | 职责 |
 | :--- | :--- |
-| [**Windows 桌面**](apps/windows-cpui/README.md) | CPUI 绘制会话、编辑框与文件视图，处理窗口、输入法与桌面交互 |
+| [**CPUI 桌面**](apps/windows-cpui/README.md) | CPUI 绘制会话、编辑框与文件视图，处理窗口、输入法与桌面交互 |
 | [**Rust 核心**](crates/arco-core) | 调用编程工具，管理会话生命周期，读取历史并维护索引 |
 | [**通信协议**](docs/API.md) | 定义桌面、浏览器与核心之间的请求和事件 |
 | [**远程 Web 客户端**](apps/web) | 为配对设备提供浏览器界面，由核心提供静态资源 |

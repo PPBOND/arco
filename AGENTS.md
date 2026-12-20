@@ -2,7 +2,7 @@
 
 Arco brings conversations from installed coding agents into one desktop app. Each agent manages its own account, permissions and transcripts. Arco owns the interface, session lifecycle, search index and access for paired devices.
 
-**Windows renders natively in Rust with CPUI.** Start at [the desktop entry](apps/desktop/src-tauri/src/lib.rs), which exports `arco_windows_cpui::run`. The window and Rust core share a process. The default desktop connector carries authenticated RPC in memory. Paired browsers use the [React client](apps/web) over HTTP and WebSocket. The two clients share a protocol and have separate rendering code.
+**Windows, macOS and Linux render natively in Rust with CPUI.** Start at [the desktop entry](apps/desktop/src/lib.rs), which exports `arco_windows_cpui::run`. The window and Rust core share a process. The default desktop connector carries authenticated RPC in memory. Paired browsers use the [React client](apps/web) over HTTP and WebSocket. The two clients share a protocol and have separate rendering code.
 
 ## Find the right layer
 
@@ -16,11 +16,12 @@ Arco brings conversations from installed coding agents into one desktop app. Eac
 | RPC, remote access, browser UI | [Protocol](crates/arco-proto), [server](crates/arco-core/src/server.rs), [browser UI](apps/web/src) | [API](docs/API.md), [security policy](SECURITY.md) and both clients |
 | Windows SSH | [Session UI](apps/windows-cpui/src/ssh.rs) and [ConPTY](crates/arco-ssh-terminal) | Separate sessions, resize, paste, disconnect and child cleanup |
 
-Read the linked guide before changing its layer. Trace one real interaction from input to the owning state and back to the visible result. Fix a shared rule once in its owner. Keep protocol translation in adapters, authorization in the core and presentation in each client. Preserve Arco's focus on conversations, review and remote access. Leave general-purpose editing and workflow orchestration to dedicated tools.
+Read the linked guide before changing its layer. Trace one real interaction from input to the owning state and back to the visible result. Fix a shared rule once in its owner. Keep protocol translation in adapters, authorization in the core and presentation in each client. Preserve Arco's focus on conversations, review and remote access. Workflows that run agent sessions as steps, with review, send-back and human decisions, belong in Arco. Leave general-purpose editing to dedicated tools.
 
 ## Preserve user intent and data
 
 - **Send exactly what the user submits.** Never inject instructions, tools, skills, MCP servers, wrappers or previous messages. Show restored drafts and voice transcripts in the composer before sending. Pass explicit choices through supported native options. Never replay an unconfirmed send on reconnect.
+- **Label workflow messages.** A workflow the user configured may send its step instructions and review feedback into the sessions it runs. Show each such message in the session with the step that produced it. Follow each agent's automation policy before running it as a step. See [Antigravity](docs/agents/antigravity.md).
 - **Use installed runtimes.** Launch the configured agent binary. Leave installation, sign-in and agent credentials to the agent. Download optional voice models only on request. Never extract, copy or forward agent credentials. Keep remembered SSH passwords in Windows Credential Manager and out of preferences and logs.
 - **Respect the source of each session.** Keep the originating account and data directory through discovery, open and resume. Open foreign stores read-only. Never checkpoint another application's SQLite WAL, repair its files or create configuration there. Keep Arco state under `~/.arco` or `ARCO_HOME`. Only explicit workspace actions may change project files or create worktrees.
 - **Enforce access in the core.** Keep remote access opt-in. Check the caller, operation and resolved project path on every protected request. Preserve local-only actions even when clients hide the control. Exclude tokens, prompts, private paths and raw logs from public reports.

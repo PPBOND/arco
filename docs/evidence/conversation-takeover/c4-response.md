@@ -1,0 +1,68 @@
+# C4 implementation response for C5
+
+The independent review count is [4 of 6](code-review.md). Design approval remains at D5. The [C4 report](c4-reviewer-report.md) assessed the previous 780ddb34… tree. This response records implementation work and self-tests only. No new reviewer or review verdict is claimed.
+
+## Metering and routing
+
+| Finding | Change and evidence |
+| --- | --- |
+| C4-01 | [Core](../../../crates/arco-core/src/conversation.rs) releases output reserves for both possible and confirmed operations at a matched terminal boundary. A received acknowledgement may promote anchors immediately. A confirmed terminal turn without counters keeps an estimate. A newly attributed zero Codex delta settles at zero. Tests cover Received followed by missing usage and duplicate confirmation, zero followed by a late correction, and two models with a missing first sample. |
+| C4-02 | The [Claude adapter](../../../crates/arco-agent-claude/src/session.rs) differences process-local modelUsage counters and sends a managed TurnBreakdown before the terminal item. Core persists the provider rows and applies the verified split once. A missing or decreasing series invalidates the difference. If the aggregate cannot cover the main usage, only the main loop is counted and marked partialMainLoop. Tests cover consecutive child deltas, counter reset, late replacement of main-only charges, model warning, pause and duplicate reads. |
+| C4-03 | Last main-lane message input including caches plus its output supplies live context_used. Claude never falls back to the sum of request inputs. Tests distinguish 60k context from 1.2M cumulative input, a missing occupancy and the last request on a multi-request turn. |
+| C4-04 | [ACP](../../../crates/arco-agent-acp/src/session.rs) hashes its live sequence with process-random keys. Zero remains reserved for replay. The test verifies 1,024 distinct nonzero live values. This is a probabilistic 64-bit identifier, with no cross-process uniqueness proof. Startup drops old live ordinal matches, releases the output reserve and retains the estimate. A regression checks that a replayed ordinal cannot bill a missed operation. |
+| C4-05 | Side questions reserve one request. Ordinary messages reserve three. On success without counters only the side estimate remains. Tests compare the exact arithmetic and cover side completion under ledger contention. |
+| C4-06 | Each reset records the greatest admitted sequence as a cutoff. Late changes to earlier rows adjust the applicable baseline. Open reserves remain visible as carried until settlement. Model resets have independent cutoffs. Lifetime totals are labeled separately. The correction test checks both model and conversation exposure after a late increase. No historical period browser is provided. |
+| C4-07 | The [usage panel](../../../apps/windows-cpui/src/completions.rs) shows a chart icon, current period, cumulative inputs and outputs, model policy controls, thresholds, partial counts, side estimates, carryover, unallocated amounts and a source per measured turn. Missing values use a dash. Preview labels the existing exposure as pre-send. The budget editor and [API](../../API.md) explain that a running turn can exceed the threshold. The desktop-only setModelBudget RPC accepts a known agent and model key. Windows tests exercise the save payload. |
+| C4-08 | Meter samples without an operation on an enrolled member are kept in gaps, separated from attributed spend. The member is sampled again before reuse. A later match removes its gap. The repeated unallocated sample test checks separate counts and unchanged exposure. External activity is only observable in a reader snapshot. An unmatched historical sample in the visible window can appear in gaps. A combined Codex delta with no distinct boundaries cannot reliably be split among multiple unseen requests. |
+| C4-09 | The broader Claude output-on-error confirmation applies only to managed submissions. An unbound prompt retains the legacy success requirement. Paired tests exercise both modes. |
+| C4-10 | A positive model limit blocks common ambiguous identifiers including default, auto, unknown, opus, sonnet and haiku for that agent. Verified Claude provider differences use the returned concrete IDs. Budgets remain scoped by agent. No global identity is inferred for arbitrary provider aliases. Auxiliary model choice can occur after admission. |
+| C4-11 | Local content estimates include a rounded-up 25% margin. Unknown context is disclosed. The smaller conversation or model headroom bounds preview context after allowing for request count and output reserve. Queue dispatch re-prices the preserved body with fresh occupancy before checking limits. The fixed overhead cannot predict arbitrary provider tools, retries or system instructions. |
+| C4-12 | Earlier member labels include their reported account or unknown profile. The desktop requires each earlier source to be approved separately. Core verifies approvedSources against the recomputed preview, and the receipt fingerprint includes the list. A label does not authenticate historical account ownership. The CPUI consent test exercises an additional source. |
+| C4-13 | [Old vm2 counts](vm2-verification.md) are marked superseded. The CPUI test now uses the shared JSON-lines handoff header, structured section and blank-line terminator. It asserts parsing, separate approval and unchanged body and envelope. It is a fixture, not an end-to-end model send. |
+
+## Existing conversations and cost of a closed panel
+
+The model picker offers a change of agent in existing threads. The destination remains a draft selection until submission. The @ picker groups models, files and skills. Slash looks up provider commands and supported skill mentions, preserving the provider's insertion spelling. A provider that exposes neither interface cannot supply a verified list. Arco avoids starting every installed provider to populate a menu.
+
+The usage button caches its bitmap by color and scale. With the panel closed the renderer returns before constructing a popover, cloning a thread identifier or fetching usage. Closing drops the data. Stale health replies cannot trigger another lookup after closing or reopening. The test drives 32 closed frames and checks RPC traffic. Separate interactions cover toggling, Escape, outside click, explicit close and a late reply. A normal unbound send uses the in-memory member set. Managed sends still require their transactional admission and settlement even if the panel stays closed. No claim of zero rendering cost is made.
+
+## Scope retained for review
+
+* C1-04c and C2-14 retain fail-closed behavior for ambiguous legacy attempts. Correlated rejections hold the route and preserve recoverable content. The receipt now includes saved hold reasons. A duplicate legacy key can still return delivery_unknown after restart. Native APIs cannot guarantee exactly-once execution without a provider receipt.
+* C2-03 and C2-04 now release stale reserves on restart, separate unallocated counters and distinguish the ACP instance. A live request still uses the latest eligible dispatch boundary in the bounded window unless stronger evidence exists. An unobserved boundary or provider rewrite can defeat attribution. A stale attempt is never replayed just to recover metrics.
+* C1-08 retains bounded earlier-member tails and quotation checks. It cannot restore every older decision or automatically grant a multi-hop transfer. C1-11 provisional native sessions remain visible under existing paired-device authorization. C1-02 remains a documented subset of the design protocol. C1-13 model controls now cover known keys. Limits do not constrain work already dispatched.
+* The design, protocol version and browser business logic are unchanged. No session was launched with real subscription credentials. No publishing, tagging or committing took place.
+
+## Build and execution checks
+
+The user authorized vm2 when the NAS hosts were unreachable. All four NAS endpoints closed before SSH authentication again on the ordered retry. The remote-vm instructions were re-read before remote jobs and the instruction digest was checked for changes. vm2 reported four logical CPUs and about 7.5 GiB of RAM. Occupancy and memory were checked per job. Two jobs per Cargo build were used for concurrent final builds. The build used the isolated Rust 1.100.1 image, Linux and Windows GNU targets, locked dependencies and the pinned CPUI SDK from the previous verification. The worker received the same Rust input files as the local worktree. No local Cargo build ran.
+
+~~~sh
+cargo test --locked -j 2 -p arco-proto -p arco-agent-api -p arco-agent-codex -p arco-agent-claude -p arco-agent-acp -p arco-core --all-features --no-fail-fast -- --test-threads=2
+cargo test --locked --release --target x86_64-pc-windows-gnu --manifest-path apps/windows-cpui/Cargo.toml --lib --no-run -j 2
+CARGO_TARGET_DIR=/job/desktop cargo build --locked --release --target x86_64-pc-windows-gnu -p arco-desktop -j 2
+~~~
+
+* Linux compile and execution succeeded. 531 passed, zero failed and 13 ignored, including 263 Core passes. Separate fake ACP, Claude and Codex processes, transport and WebSocket fixtures completed. The initial focused run revealed a bad test assumption about when Received promotes an anchor. The test now checks the wrong terminal before Received, verifies promotion at Received, then checks release and idempotence at the terminal boundary.
+* Cross-compilation of the Windows GNU release test harness and desktop product succeeded. Two missing documentation warnings came from the pinned SDK. All 13 Rust files synchronized for this round matched SHA-256 on vm2. The last adjustment affected only the Windows test module panel_perf_tests.rs.
+* The final Windows harness ran with one test thread in an isolated profile. 660 passed, zero failed and 17 ignored. 118 frames were exported. The earlier harness before the benchmark-only adjustment produced the same counts. The usage panel, grouped @ menu, native skill insertion, cross-provider selection and consent were exercised by simulated CPUI input. Closed-panel tests check 32 idle frames and delayed replies. They do not time a production ledger.
+* The first attempt to sample the existing model-picker benchmark returned an error inside an otherwise passing test. Its old locator omitted the displayed capitalized effort. After correcting that fixture and adding a separate usage-panel fixture, the five-round optimized Windows offscreen samples returned null errors. The 1440 × 900 logical fixture used 1.25 scale. Usage open first-frame medians were 6.377 ms cold and 1.536 ms warm, with 0.967 ms for the first close frame. Model picker numbers were 8.521, 5.841 and 2.346 ms respectively. Both open samples reached the 40-frame polling ceiling after the first frame. These are rendering observations with simulated data. No completion-time, idle CPU or before/after improvement is inferred.
+* A separate Windows process used a disposable replay workspace. Startup reported ready, rows and agents. The program remained responsive, no conversations.sqlite3 existed before interaction and the test window exited normally. The observed startup peak working set was 64,704,512 bytes. This is a single fixture observation.
+* NSIS 3.13 packaged the unsigned x64 setup on vm2. In a fresh network-disabled Wine container, silent installation succeeded, the installed executable matched the desktop build byte for byte and silent uninstall removed it. Wine emitted XDG_RUNTIME_DIR diagnostics. The user's Windows installation was untouched. Windows verified the transferred setup SHA-256 and 1.1.0 product version.
+* Rust formatting was applied to the changed implementation files. The existing panel benchmark has unrelated whole-file rustfmt differences that were left alone. Tracked and disposable-index whitespace checks passed. 56 relative document links were checked.
+* The optional bounded_handoff_profile Rust check was run separately on vm2 with one test thread and the unoptimized test profile. For 1,000 iterations per tier the 1,500, 6,000 and 16,000 budgets yielded 1,248, 5,928 and 15,912 estimated tokens respectively. Total elapsed microseconds per batch were 204449439, 203486046 and 204714135. This synthetic 96-item check validates allowance bounds. It does not measure release switching latency. Part of the run overlapped a Windows test build.
+* NAS same-core SMT sampling, A/B latency, peak-memory and token-cost comparisons and real paid model interaction remain unverified. vm2 and local isolated Windows observations are supplementary. No claim about provider billing or absolute performance follows from the fixture counts.
+
+## Frozen inputs
+
+Base d47a1dc2852aa2d6fee03e96546c2f3b40294087. The step and task prohibit committing. The tracked patch digest excludes new untracked files.
+
+| Component | SHA-256 |
+| --- | --- |
+| Tracked git diff --binary, 34 files, +4152/-239 | b88060f6e2a4e750cb8f9869838d25f4a60a4bf754990e90e1b8bf461851bae8 |
+| Core conversation.rs | e35f853e0bd8c411e9c555bef28412578822c86fe1c7b94cba31b7fead409052 |
+| Protocol conversation.rs | 633a0119444861898f10559bcd94e3e088857cfa88216227628f48bf3836815b |
+| Design with D5 amendments | 574c664f266755fbf8a0f1a679697ddc19c8c9b6ca9924abc329b836a0602ed3 |
+| Windows CPUI test executable with panel benchmark | d07cc530dea1943b4e5e24db030e56ae2845a3f78b7753c563a14ca24492d431 |
+| Windows desktop executable | 0d29c3390e13c93a76640eb8234401340fff6363caf411122a1a51eafd0d006e |
+| Arco-1.1.0-windows-x64-setup.exe, 12,924,209 bytes | d765f932d90a00527c9aa48b8d86e70895e8b879375ee35a724d73a857f95553 |

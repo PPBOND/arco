@@ -11,7 +11,7 @@ pnpm --dir apps/web build
 cargo build --locked --release -p arco-cli --features claude,codex,acp,antigravity-store
 ```
 
-The [registry](../crates/arco-core/src/registry.rs) builds adapters from settings. Tests and embedders can pass a custom registry to `Core::new`. The [desktop host](../apps/desktop/src-tauri/src/core.rs) binds a `Server` and awaits `serve` with a shutdown signal. On Windows, it also creates an authenticated in-process connector for the CPUI window.
+The [registry](../crates/arco-core/src/registry.rs) builds adapters from settings. Tests and embedders can pass a custom registry to `Core::new`. The [desktop host](../apps/desktop/src/core.rs) binds a `Server` and awaits `serve` with a shutdown signal. It also creates an authenticated in-process connector for the CPUI window.
 
 ## Core responsibilities
 

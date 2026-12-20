@@ -1,0 +1,48 @@
+# C2 implementation response for C3
+
+The [C2 report](c2-reviewer-report.md) is unchanged. The [independent review counter](code-review.md) remains 2/6. This response accepts the reported defects. The following evidence consists of inspected source and newly authored Rust cases. No case has run in this implementation step. The [C1 corrections](c1-response.md#corrections-after-c2) supersede the earlier evidence claims.
+
+## Corrections from C3
+
+This document describes the earlier implementation. The C2 refresh block was misplaced in the queue edit handler, which failed compilation. The original static checks missed this. The subsequent user-authorized [vm2 build](vm2-verification.md) exposed and fixed it outside the C3 review snapshot.
+
+At C2 the matcher selected eligible operations by ordinal. Turn IDs prevented duplicates. Startup overwrote original hold reasons and incorrectly promoted possible writes. Unknown and superseded payloads were retained. Unmeasured terminal rows retained the admission estimate, including the three-request multiplier, as provisional spend. A late ACP rejection left the target active and had discarded the handoff. A Received reply could confirm without reconciling the route. The C2 extraction used labels and file names without command and status evidence. Resume compared cached permissions. Rollback invalidated all coverage involving the thread. See the [C3 response](c3-response.md) for changes and remaining limitations.
+
+## Changes by finding
+
+| Finding | Implementation and relevant cases |
+| --- | --- |
+| C2-01 | [Core session test](../../../crates/arco-core/src/sessions.rs) now passes a borrowed ThreadSetOptionParams to admit_model_change. Checked the call against the signature. Rust compilation remains blocked. |
+| C2-02 | [Core preview](../../../crates/arco-core/src/conversation.rs) waits behind existing work before extraction. CPUI displays the waiting phase during preview. Approval happens on the resulting context. If the source changes again, submit refuses stale consent and CPUI requests fresh review. reservation_wait_is_cancellable_and_releases_the_saved_body covers the waiting path. Later independent sends still return busy during the gate. |
+| C2-03 | settle_side releases output reserve on completion. Unmeasured terminal turns and checked unknowns retain an estimate and release reserve. Reset subtracts closed exposure while open holds stay charged. Legacy payload-less queued rows become cancelled. See finalization_waits_for_a_busy_ledger_and_releases_side_reserve, missing_first_count_does_not_shift_the_second_model and startup_preserves_uncertain_attempts_and_recovers_only_unsent_bodies. |
+| C2-04 | observe consumes terminal boundaries before processing optional counters. Managed prompts wait for their own turn and explicit queued steering is refused. Matching uses the native turn key and dispatch ordinal. The missing-counter case checks two different operation models. Missing or rewritten native identities and aggregate-only Codex samples still require live verification. |
+| C2-05 | Commit SQLite membership before the state-file backup. A valid ledger repairs a stale membership list, while an identity mismatch enters recovery. startup_repairs_stale_membership_backup_without_reset covers stale state. A fresh agent may still create a native thread before returning its ID to Core. |
+| C2-06 | Store intended existing destination, submitted block digest, revision and pending evidence at dispatch. reconcile_proof requires a matching user item on the same turn. A checked or newer route cannot be overwritten. The [desktop panel](../../../apps/windows-cpui/src/completions.rs) requires a route choice on acknowledgement. late_evidence_cannot_undo_a_newer_route_choice covers mismatch, duplicate and explicit-choice cases. Unknown new sessions without a returned ID require manual inspection. |
+| C2-07 | Admission and failed-drain holds retain their custody and can be retried after rechecking model and conversation budgets. Reattachment precedes drain. Rollback of an uncertain steer is avoided by disabling managed mid-turn steering. Desktop resume is separate from recovery to draft. Native queue flags still lack the complete Appendix B set of simultaneous reasons. |
+| C2-08 | [chooseRoute](../../../crates/arco-core/src/server/rpc.rs) permits an explicit surviving idle member when the old active session is deleted, missing or non-resumable. It rechecks membership, active ID and unresolved operations in the transaction. Ambiguous provider outages fail closed. survivor_requires_current_membership_and_no_uncertain_dispatch checks the transaction. GUI deletion and reactivation need runtime coverage. |
+| C2-09 | Only proven non-delivery permits restoration. Restore failure is logged without replacing the send error. ambiguous_delivery_is_never_a_model_restore_signal checks the predicate and reply classes. |
+| C2-10 | Ledger calls await a bounded permit. The permit contention case holds all 16, starts a settlement and then releases capacity. Startup reconciles an interrupted write as unknown. Disk I/O failure remains distinguishable from contention. |
+| C2-11 | Version 2 startup reconciliation converts dispatching to unknown, parks queued bodies with recovery reasons, cancels legacy orphans and preserves waiting reservations for draft recovery. The copy and discard actions are separate. No automatic re-dispatch. The startup case runs reconciliation twice in its fixture. |
+| C2-12 | resumeTakeover parks prior managed entries as returned holds. resume retries the old queue only with no active reservation. takeover_resume_parks_the_old_body_without_draining_it and stopped_managed_queue_allows_desktop_control_and_resume cover managed and pre-enrollment queues. Older unjournaled entries require explicit draft return. |
+| C2-13 | Recovery clears managed flags and operation maps on loaded threads. The stopped-queue case also checks reset_management. |
+| C2-14 | Idle status is null. Conflicting intent digests return bad_request. Definite prior rejection, cancellation and supersession report their disposition with busy. Held payloads have persisted reasons. idle_is_not_unknown_delivery covers null. This remains a smaller receipt contract than Appendix B. |
+| C2-15 | Unknown acknowledgement holds the route gate and operations lock, checks an additional member without blocking, and accepts only unknown. dispatch_in_progress_cannot_be_acknowledged_as_unknown covers the usage projection before and after restart. |
+| C2-16 | The Core wait deadline is 23 hours against the [CPUI transport](../../../apps/windows-cpui/src/backend.rs) deadline of 24 hours. The usage panel can signal cancellation even after a local pending request disappears. No wall-clock duration run. |
+| C2-17 | Handoff prefix hashing runs outside the ledger mutex on a blocking worker. Added a root/phase index, model and provisional rollups, and cleanup of temporary custody and proof rows. Compact receipt history remains durable for deduplication. No timing claim. |
+| C2-18 | Updated the [method catalogue](../../API.md#11-desktop-conversation-methods) and [security disclosure](../../../SECURITY.md#paired-device-remote-boundaries). Removed the unused allocation writer, retained existing historical rows, enabled WAL, introduced a store identity marker and wrapped long ledger SQL. |
+
+## Earlier ACP concern and remaining design differences
+
+[Agent API](../../../crates/arco-agent-api/src/lib.rs) provides a scoped result channel. [ACP](../../../crates/arco-agent-acp/src/session.rs) classifies the correlated reply with session-update and interaction observation before converting it into display status. apply_reply updates the exact receipt, preserves a rejected body for manual recovery, and freezes uncertain delivery. See correlated_reply_requires_clean_observation_for_rejection. Ordinary native auth behavior remains unchanged.
+
+The original design requires stronger isolation and evidence than this candidate provides. Native rows and provisional approvals remain visible within existing paired authority. A provisional route can become visible before the correlated result. A late clean rejection returns the body for review without replay or an implicit switch to the previous model. Exact proof can fail after adapter-specific normalization. Cross-account grant lineage, historical pins, raw cache-creation counters and adaptive request percentiles remain incomplete. Interrupted reservations restore body and attachments for a new decision. They do not restore consent. A dropped connection during deferred preview can leave a waiting record until restart. These differences need independent review.
+
+## Verification
+
+Windows PowerShell 7.7.1, base d47a1dc2852aa2d6fee03e96546c2f3b40294087. The original C2 report SHA-256 is 8e8c1c5dc2a2f2a44af9c4770118041ac6ce44e80d666aa18554b8aecec15fa5. No commits, tags, pushes or publication.
+
+Four ordered, key-only checks of the four configured NAS endpoints all closed before SSH authentication. remote-vm skill SHA-256 [private digest]. There was no eligible NAS login, selected host, remote checkout, job count or affinity mask. No fallback compilation.
+
+* Static inspection covered 19 Rust files, both lockfiles (12 and 10 Arco packages), 16 conversation RPC names, local links in six documents and Git whitespace including untracked sources.
+* Compilation is unverified for Core including tests, desktop and standalone CPUI. No Clippy run.
+* Execution remains pending for Rust tests, Windows CPUI, browser compatibility, native provider runs, crash injection and comparative performance. No latency, memory or usage measurements were collected.

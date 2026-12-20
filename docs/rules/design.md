@@ -55,7 +55,7 @@ cargo run --locked --manifest-path scripts/architecture/Cargo.toml -- --check cr
 
 For cross builds, run the compiled audit executable on Windows from the same root.
 The default roots include `crates`, `apps/windows-cpui/src`, `apps/windows-cpui/tests`,
-`apps/desktop/src-tauri/src`, `apps/desktop/src-tauri/build.rs` and
+`apps/desktop/src`, `apps/desktop/build.rs` and
 `scripts/architecture/src`. Pass specific files or directories to change the
 scope. Output columns are kind, line count, path, start line and name. The
 summary goes to standard error. Report mode lists all findings. `--check`

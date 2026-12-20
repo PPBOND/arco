@@ -7,15 +7,14 @@ For the source layout, ownership rules, naming conventions and size audit, see
 
 ```mermaid
 flowchart TD
-    Native[Windows CPUI window] -->|Authenticated desktop connector|Core[arco-core]
+    Native[Windows, macOS and Linux CPUI window] -->|Authenticated desktop connector|Core[arco-core]
     Web[Remote web client] -->|HTTP and WebSocket|Core
-    Tauri["macOS and Linux · Tauri shell"] -->|HTTP and WebSocket|Core
     Core --> Index[SQLite and FTS5]
     Core -->|Read only|History[Native agent history stores]
     Core -->|stdio and owned process trees|Agents[Installed Claude, Codex and ACP runtimes]
 ```
 
-The desktop app and `arco serve` use the same Rust core. On Windows, [the desktop entry](../apps/desktop/src-tauri/src/lib.rs) starts CPUI and the core in one process. The [native backend](../apps/windows-cpui/src/backend.rs) uses an authenticated in-memory connector. Paired browsers load the React client over HTTP and use WebSocket for RPC. Both transports share the [protocol](API.md) and core authorization rules.
+The desktop app and `arco serve` use the same Rust core. [The desktop entry](../apps/desktop/src/lib.rs) starts CPUI and the core in one process. The [native backend](../apps/windows-cpui/src/backend.rs) uses an authenticated in-memory connector. Paired browsers load the React client over HTTP and use WebSocket for RPC. Both transports share the [protocol](API.md) and core authorization rules.
 
 The [desktop guide](desktop.md) covers single-instance activation, the tray, startup at sign-in and the diagnostic transport. The [SSH terminal](../crates/arco-ssh-terminal) runs on Windows using ConPTY. Its passwords, when explicitly saved, live in Windows Credential Manager.
 
@@ -50,7 +49,7 @@ Adapters implement `arco_agent_api::Agent` and emit `SessionEvent`s. The core as
 
 Detection: a binary is looked up in `Settings.agents[id].binaryPath`, then `PATH`, then well-known install locations (npm global shims are resolved to the real executable; the Claude desktop app's bundled `claude` and Devin Desktop's bundled `devin` are fallbacks). Detection never installs or downloads anything.
 
-The Linux AppImage loads its desktop libraries from the bundle. Agent processes and the workspace's Git, system file opener, editor, and terminal commands inherit the host environment with AppImage mount paths removed. Paths outside the bundle and configured agent environment overrides remain available.
+The Linux AppImage uses system desktop libraries. Agent processes and the workspace's Git, system file opener, editor, and terminal commands inherit the host environment with AppImage mount paths removed. Paths outside the bundle and configured agent environment overrides remain available.
 
 ### Codex: `codex app-server`
 
@@ -104,7 +103,7 @@ One generic ACP v1 client (`agent-client-protocol` crate or a small hand-written
 - The `idleReleaseMinutes` setting controls live sessions with no running turn, open request, queued message, side question, or post-prompt descendant still running. The same work makes quitting or installing an update ask first. On multiplexed runtimes, descendant protection applies to all attached sessions. Runtime helpers that appear late can also hold the process open. Later calls restart released runtimes on demand. Dormant protocol history polls slow down to about once a minute. File changes and open history threads still trigger timely refreshes.
 - Windows uses a Job Object with `KILL_ON_JOB_CLOSE` for each owned process tree. On Unix a watchdog in the original process group detects stop, drop, and loss of the core, including a hard kill. It kills the original group. On Linux (`/proc`) and macOS (`libproc`) it also checks the descendant tree every 50 ms and at shutdown, and kills recorded descendants that moved to other groups or sessions after checking PID and start time. This covers up to 8,192 tracked processes per tree. A process that leaves the group and is reparented between snapshots can escape Unix tracking. Browsers launched through the system sign-in flow outside the owned process tree remain under system control.
 
-The Windows BTW panel sends a question over its own connection-scoped handle. Codex uses the parent session's existing app-server and provider. Its ephemeral thread stays outside the core's session registry and has its own event reader. The reader returns text and declines host interactions on the child. It answers an inherited dynamic tool call with a failed result and keeps the chat. A command, file change, MCP, multi-agent, web search or image generation item ends the chat. Closing the side chat interrupts only its child turn and unsubscribes the child with zero native unload delay. A delayed allocation response still releases the temporary thread. Claude Code uses the live session's native `side_question` control, with a request-specific cancellation and a bounded copy of earlier side exchanges.
+The BTW panel sends a question over its own connection-scoped handle. Codex uses the parent session's existing app-server and provider. Its ephemeral thread stays outside the core's session registry and has its own event reader. The reader returns text and declines host interactions on the child. It answers an inherited dynamic tool call with a failed result and keeps the chat. It also ignores Codex's own resource and template listing notifications. Other MCP calls, commands, file changes, multi-agent calls, web searches and image generation end the chat. Closing the side chat interrupts only its child turn and unsubscribes the child with zero native unload delay. A delayed allocation response still releases the temporary thread. Claude Code uses the live session's native `side_question` control, with a request-specific cancellation and a bounded copy of earlier side exchanges.
 
 At each Codex side send, the core takes a bounded pass over the newest main items. The initial fork inherits native history. Arco tracks the reference cursor by item ordinal and checks the prefixes of changing text, so an in-progress answer can contribute its new suffix or completion after the next explicit question. The reference can include tool status without tool output. There is no background context copy or model traffic between questions. The desktop context preview reads already loaded rows on demand. A closed panel keeps a limited in-memory text transcript and drops its Markdown rendering state.
 
@@ -174,6 +173,18 @@ Matching prefers exact evidence, then prompts, then matching directories and exe
 
 `arco threads` lists indexed roots, including archived roots. `arco threads --children-of <id>` lists children. `arco threads --search <phrase>` searches titles and messages. `arco links` lists the tier and both thread IDs and titles.
 
+## Workflows
+
+Opening the workflow view loads templates and a page of 20 runs. Ordinary chat startup needs neither request. A live step registers its own waiter and reads confirmed turn ends from its session timeline from the delivery cursor. The workflow never consumes the shared UI event queue. Only a normal turn end can advance a step. An ambiguous review, missing target or conflicting verdict requires a human decision.
+
+The core serializes state changes on the blocking pool and atomically saves each run before dispatching work. A stop cancels outstanding waiters, including starts that have yet to return their session ID. Resuming a rejected send preserves its original instructions. An uncertain delivery is never automatically replayed. Two reviews targeting the same session must wait for all outstanding revisions.
+
+A [workflow](../crates/arco-core/src/workflows.rs) runs agent and human steps from a saved template. Each agent step is one session, started and written to through the same paths as `threads.start`, `threads.send` and `threads.interrupt`. Later rounds of a step continue its session. Every message the workflow writes starts with a label naming the workflow and step, and the user's own messages to a step session are sent unchanged.
+
+A step starts when every step leading to it is done, so a merge after parallel steps starts once. A step with send-back targets is a review: its last answer must end with an `arco-review` JSON block giving pass or fail and the step each comment is for. A failing review sends back only the steps its comments name; the steps between them and the review run again before the review does. Each review has a send-back limit that the user can change during the run. When it is used up, an unreadable verdict appears, a session fails or stops without finishing a turn, or the user stops a step, the step waits for the user with a stated remedy. Nothing is resent on its own.
+
+The run file `workflows/runs/<id>.json` in Arco's data directory is the source of truth and is replaced atomically after each change. On restart, steps that were running wait for the user. Step sessions record their run in their Arco overlay (`state.json`), because index links are recomputed; lists treat `workflow:<run id>` as their parent, so they stay out of the root list and appear under the run. Archiving a run archives its step sessions in Arco's state only. Parallel agent steps can run in detached worktrees that the user approves when starting; Arco never merges or removes them.
+
 ## Server and remote access
 
 - The server binds `127.0.0.1`. The desktop client can explicitly enable remote access and start Tailscale Serve on HTTPS port `8443` for the machine's Tailscale DNS name. Arco runs a process-scoped Serve entry in the background. Disabling remote access or exiting removes that entry. If the Serve process exits, Core clears its address and pending pairing code, disconnects its clients, and publishes the new status. Arco refuses to take an occupied port `8443`.
@@ -181,7 +192,7 @@ Matching prefers exact evidence, then prompts, then matching directories and exe
 - LAN access binds a second listener on the private IPv4 address of the interface that carries the default route (same port when free), serving the same app over plain HTTP. Requests on it are classified by the listener, never by `Host`: they must name that exact address, accept only an `http` origin, never reach local token exchange, and use the TCP peer for pairing limits (`X-Forwarded-For` is ignored). Stopping LAN access closes the listener and its sockets.
 - With `remoteResume` on, the server restarts the method kept in `state.json` (`remote`, cleared when the user stops remote access) at launch, retrying for about a minute while Tailscale or the network comes up; the last failure is reported as `resumeError`.
 - All HTTP routes and WebSocket upgrades check `Host` and any supplied `Origin`. The active remote authority must match the configured proxy or Arco's active Serve entry. Only the loopback origin supports local token exchange. Stopping remote access or switching its origin clears the pairing code and disconnects sockets on the old origin.
-- The embedded Windows connector uses a process-local session. Network clients on loopback exchange their bootstrap token for a local session token. Remote devices exchange a single-use, 10-minute code for a paired session token. Global and per-peer budgets apply to each pairing code. The core stores session hashes and validates the supplied token in `app.hello` or the HTTP bearer header. WebSockets must authenticate within four seconds. Disabling remote access or revoking a device closes its remote sockets. The local client can revoke its issued session tokens through `remote.revokeDevice` with device ID `local`.
+- The embedded desktop connector uses a process-local session. Network clients on loopback exchange their bootstrap token for a local session token. Remote devices exchange a single-use, 10-minute code for a paired session token. Global and per-peer budgets apply to each pairing code. The core stores session hashes and validates the supplied token in `app.hello` or the HTTP bearer header. WebSockets must authenticate within four seconds. Disabling remote access or revoking a device closes its remote sockets. The local client can revoke its issued session tokens through `remote.revokeDevice` with device ID `local`.
 - HTTP endpoints: `GET /api/health`, `POST /api/auth/local`, `POST /api/auth/pair`, `GET /api/ws`, and the static UI with SPA fallback. Everything else goes over the WebSocket (see `docs/API.md`).
 - The core embeds the browser client from `apps/web/dist` at build time. In development `ARCO_WEB_DIR` serves it from disk, and the Vite dev server proxies `/api` to the core.
 

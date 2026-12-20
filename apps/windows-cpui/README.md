@@ -1,8 +1,12 @@
-# Native Windows desktop
+# Native CPUI desktop
 
-The shipping [arco-desktop entry](../desktop/src-tauri/src/lib.rs) calls [`arco_windows_cpui::run`](src/lib.rs). CPUI draws the window on the CPU. The [backend](src/backend.rs) talks to the embedded Rust core through an authenticated in-process connector. Paired browsers use the separate [web client](../web). Node.js is a development dependency for preparing assets and replaying test data.
+Windows, macOS and Linux share this crate. See the [build guide](../../docs/desktop.md) for platform-specific packaging. The [arco-desktop entry](../desktop/src/lib.rs) calls [`arco_windows_cpui::run`](src/lib.rs). CPUI draws the window on the CPU. The [backend](src/backend.rs) talks to the embedded Rust core through an authenticated in-process connector. Paired browsers use the separate [web client](../web). Node.js is a development dependency for preparing assets and replaying test data.
 
 ## Images in conversations
+
+The desktop can preview local PNG, JPEG, GIF and WebP files outside the project.
+Images larger than 4 MiB and up to 64 MiB use a reduced still preview.
+The original file stays unchanged. Network images never load automatically.
 
 For an agent that accepts images, focus the composer and press Ctrl+V or choose
 **+ → Paste image**. Clipboard pixels take priority over accompanying text.
@@ -86,7 +90,9 @@ Older conversation segments use the same Markdown rendering and file links as cu
 
 ## Reviewing a turn
 
-After a turn ends, expand the changed files below its answer. Select a file to see the recorded patches or use **Review** to see them together. Counts add up the edits reported by completed tools, including repeated edits to the same file. Shell commands that report no diff contribute no files. Right-click a text selection to copy it across paragraphs.
+After a turn ends, choose **Review** or a file below the answer. The right panel shows a directory tree and line counts for that turn's recorded patches. The arrows beside a file name step through repeated edits to that file. Counts add up the edits reported by completed tools. Shell commands that report no diff contribute no files.
+
+Click a line number on the old or new side of the diff, or drag across a range, and save a comment. It joins the conversation draft for you to review before sending. This panel uses only the recorded changes. Open the Git panel separately to inspect the current worktree.
 
 For a local conversation, **Undo** and **Commit & create PR** ask for confirmation. Arco verifies the recorded edits against HEAD and the current files using a temporary Git index. Staged edits to those paths or additional changes in the same files block the operation. Undo removes files added by the turn. Choose **Commit locally** to keep the commit on the current branch without publishing.
 

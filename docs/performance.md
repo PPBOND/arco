@@ -86,10 +86,19 @@ fragments to the old join and incremental append paths. It excludes network
 and inference time. All three check the result after timing.
 
 For cache checks, open a settled thread, page back past 600 items and switch
-away and back within 30 seconds. Check the newest 50 items, the retained
+away and back within ten minutes. Check the newest 50 items, the retained
 anchor if it belongs to that page, and the cursor for the next older read.
-The aggregate cache still accepts at most 600 items, 4,096 rows and 8 MiB
-of estimated data. A changed snapshot or pending work can force a fresh read.
+The local cache retains up to 16 recent conversations for ten minutes.
+They share a budget of 2,400 items, 16,384 rows and 32 MiB of estimated data.
+Each conversation still compacts beyond 600 items or 4,096 rows. A changed
+snapshot or pending work can force a fresh read. Run `perf_revisit_after_minute`
+to simulate a minute away and measure cache hits and time to the first drawn
+tail, excluding disk and transport.
+
+When collapsed tool groups leave a page shorter than the viewport, check
+that the reader fills it without wheel input. It should request at most two
+older pages automatically, stop once the viewport fills, and never retry a
+stalled cursor automatically. A scrollable page still waits for upward input.
 
 For stream checks, queue a page followed by one text byte and verify there
 is no resync. Separately overflow the delta budget and verify one resync.

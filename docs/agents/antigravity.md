@@ -23,6 +23,6 @@ Google's statements, newest first. Forum replies are from Google staff and descr
 ## What this means in Arco
 
 - Using Antigravity in Arco with a personal Google sign-in is the supported case: an interactive client, the official binary, the user's own prompts.
-- Antigravity gets the same features as every other agent. Arco has no orchestration features for any agent, so there is nothing to switch off.
+- Antigravity gets the same interactive features as every other agent. Arco's workflows dispatch tasks to agent sessions without a human driving each prompt, so they refuse Antigravity steps: a template with one cannot be saved or started.
 - Arco shows sessions that were started by another agent through a CLI (for example Claude running `agy -p`) like any other linked session; it only reads them. Whether to delegate work to Antigravity from another agent is the user's decision. Google's supported route for that is API-key mode (`"modelProvider": "gemini"` with `GEMINI_API_KEY`, or Google Cloud), which is outside the consumer-plan restriction. In Arco, an API key can be given to the Antigravity agent as an environment variable in Settings, and the agent's `gemini-api-key` sign-in method is offered next to the others.
 - Outside first-party IDE integrations, the models Antigravity offers over ACP are decided by Google and may be limited to Gemini models.

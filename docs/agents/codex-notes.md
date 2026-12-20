@@ -88,8 +88,11 @@ delegation and other active integrations. The side turn uses the same
 restrictions and routes host requests to a deny response. A fork inherits the
 parent's dynamic tools, and no fork option removes them. Arco refuses each call
 with a failed tool result, so nothing runs and the side turn can still answer.
-A command, file change, MCP, multi-agent, web search or image generation item
-ends the side chat. The error names the item type and any server or tool name
+Codex can report its own `list_mcp_resources` and `list_mcp_resource_templates`
+as MCP items. Arco ignores these notifications from `codex` and keeps the
+answer and follow-up context. Resource reads, other MCP calls, commands, file
+changes, multi-agent calls, web searches and image generation still end the
+side chat. The error names the item type and any server or tool name
 that is a short plain identifier, never arguments, commands or paths.
 `thread_unload_delay_secs: 0` is set only in
 the ephemeral fork's configuration. Closing an active side turn sends
