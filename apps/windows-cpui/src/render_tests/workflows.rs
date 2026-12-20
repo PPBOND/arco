@@ -738,6 +738,11 @@ fn workflow_plus_opens_editable_parallel_review_without_running() {
         d.frame();
     }
     assert!(!d.app.0.panel_picker);
+    assert!(
+        !labels(&d.ctx, Role::Button)
+            .iter()
+            .any(|s| s == assets::t("workflow.newTemplate"))
+    );
     d.click(Role::Button, assets::t("workflow.reviewFlow"));
     for _ in 0..4 {
         d.frame();

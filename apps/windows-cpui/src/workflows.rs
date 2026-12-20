@@ -354,7 +354,9 @@ impl Conversation {
                     {
                         acts.push(Act::Open(Page::List));
                     }
-                    if assets::button(ui, "plus", assets::t("workflow.newTemplate")) {
+                    if !matches!(state.page, Some(Page::Template(_)))
+                        && assets::button(ui, "plus", assets::t("workflow.newTemplate"))
+                    {
                         acts.push(Act::Open(Page::Template(None)));
                     }
                 });

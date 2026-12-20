@@ -16,6 +16,7 @@ const row =
 export function WorkflowSidebarSection() {
   const t = useT();
   const runs = useWorkflows((s) => s.runs);
+  const editing = useStore((s) => s.route.view === "workflow" && s.route.templateId !== null);
   const active = useStore((s) => s.route.view === "workflow");
   const openRun = useStore((s) => (s.route.view === "workflow" ? s.route.runId : null));
   const [showRecent, setShowRecent] = useState(false);
@@ -40,10 +41,12 @@ export function WorkflowSidebarSection() {
           <TreeStructureIcon className="size-4" />
           {t("workflow.sidebar")}
         </button>
-        <button type="button" aria-label={t("workflow.newTemplate")} title={t("workflow.newTemplate")} className="grid size-7 cursor-pointer place-items-center rounded-lg text-sidebar-muted-foreground hover:bg-sidebar-row-hover hover:text-sidebar-foreground"
-          onClick={() => actions.navigate({ view: "workflow", runId: null, templateId: "new" })}>
-          <PlusIcon className="size-4" />
-        </button>
+        {!editing && (
+          <button type="button" aria-label={t("workflow.newTemplate")} title={t("workflow.newTemplate")} className="grid size-7 cursor-pointer place-items-center rounded-lg text-sidebar-muted-foreground hover:bg-sidebar-row-hover hover:text-sidebar-foreground"
+            onClick={() => actions.navigate({ view: "workflow", runId: null, templateId: "new" })}>
+            <PlusIcon className="size-4" />
+          </button>
+        )}
       </div>
       {groups.attention.length ? <GroupTitle text={t("workflow.groupAttention")} /> : null}
       {groups.attention.map(runRow)}
