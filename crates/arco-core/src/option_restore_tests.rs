@@ -701,6 +701,18 @@ enum SwitchFailure {
     TakeoverDormantUnreported,
 }
 
+async fn wait_for_attached_options(thread: &Thread, session: &OptionSession) {
+    // Attach queues both the initial and restored options. Preview must see the final access mode.
+    let expected = session.options();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while thread.snapshot(Some(1)).options != expected {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("attached settings must reach the thread snapshot");
+}
+
 async fn exercise_dormant_send(selection: Option<&str>, failure: Option<SwitchFailure>) {
     let root = tempfile::tempdir().unwrap();
     let home = Home::open(root.path().join(".arco"), root.path().into()).unwrap();
@@ -813,6 +825,7 @@ async fn exercise_dormant_send(selection: Option<&str>, failure: Option<SwitchFa
         assert_eq!(session.options()[2].current_value, "plan");
     } else if failure.is_some() {
         thread.attach(None).await.unwrap();
+        wait_for_attached_options(&thread, &session).await;
         session.calls.lock().unwrap().clear();
     }
     if ordinary {
@@ -899,19 +912,7 @@ async fn exercise_dormant_send(selection: Option<&str>, failure: Option<SwitchFa
         thread.attach(None).await.unwrap();
         assert_eq!(session.options()[0].current_value, "fast-model");
         assert_eq!(session.options()[2].current_value, "plan");
-        tokio::time::timeout(Duration::from_secs(3), async {
-            loop {
-                let reopened = thread.snapshot(Some(1));
-                if reopened.options[0].current_value == "fast-model"
-                    && reopened.options[2].current_value == "plan"
-                {
-                    break;
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("attached settings must reach the thread snapshot");
+        wait_for_attached_options(&thread, &session).await;
         session.detach().await;
         return;
     }
@@ -946,7 +947,11 @@ async fn exercise_dormant_send(selection: Option<&str>, failure: Option<SwitchFa
             let receipt = core
                 .receipt(client_message_id, thread.snapshot(Some(1)).thread)
                 .await;
-            assert_eq!(receipt.op.phase, arco_proto::conversation::Phase::Rejected);
+            assert_eq!(
+                receipt.op.phase,
+                arco_proto::conversation::Phase::Rejected,
+                "takeover error: {error:?}"
+            );
             assert!(session.sent.lock().unwrap().as_ref().unwrap().is_empty());
             assert_eq!(core.home.saved_thread_options(&id), saved);
             if failure == SwitchFailure::TakeoverDormantUnreported {
