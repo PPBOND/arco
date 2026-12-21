@@ -267,7 +267,7 @@ impl Conversation {
         let mode = self.default_send_mode();
         let label = assets::t(if side_command {
             "side.ask"
-        } else if can_steer && mode == "queue" {
+        } else if self.composer_running() && mode == "queue" {
             "composer.queue"
         } else if can_steer {
             "composer.steer"

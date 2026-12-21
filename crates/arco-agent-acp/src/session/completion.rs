@@ -2,9 +2,21 @@ use super::*;
 
 impl AcpSession {
     pub(super) fn complete_prompt(&self, turn_id: &str, reply: Reply) {
+        self.complete_prompt_part(turn_id, None, reply);
+    }
+
+    pub(super) fn complete_prompt_part(
+        &self,
+        turn_id: &str,
+        injection: Option<&str>,
+        reply: Reply,
+    ) {
         self.connection.observe_auth("session/prompt", &reply);
         let mut state = self.state.lock().unwrap();
         if state.turn.as_ref().is_none_or(|turn| turn.id != turn_id) {
+            return;
+        }
+        if state.resolve_agy_input(injection, &reply) {
             return;
         }
         if matches!(&reply, Err(Error::Remote(error)) if error.code == -32000) {
@@ -114,7 +126,11 @@ impl AcpSession {
         end_item_id
     }
 
-    pub(super) async fn steer(self: &Arc<Self>, turn_id: String, message: String) -> Result<()> {
+    pub(super) async fn steer_kiro(
+        self: &Arc<Self>,
+        turn_id: String,
+        message: String,
+    ) -> Result<()> {
         let session = Arc::downgrade(self);
         let reply = self
             .connection

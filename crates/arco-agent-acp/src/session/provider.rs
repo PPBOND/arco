@@ -15,66 +15,66 @@ impl Session for AcpSession {
     }
 
     fn can_send_during_turn(&self, content: &[ContentBlock], awaiting_input: bool) -> bool {
-        if self.kiro_steering {
+        if awaiting_input {
+            false
+        } else if self.kiro_steering {
             matches!(content, [ContentBlock::Text { .. }])
+        } else if self.connection.agent_id == "antigravity" {
+            self.steerable_turn().is_some()
         } else {
-            !awaiting_input
+            self.steering
+        }
+    }
+
+    fn steerable_turn(&self) -> Option<String> {
+        if !self.steering && !self.kiro_steering {
+            return None;
+        }
+        let state = self.state.lock().unwrap();
+        let turn = if state.antigravity {
+            state.eligible_agy_turn()
+        } else {
+            state.turn.as_ref().filter(|turn| {
+                !state.closed
+                    && !state.detaching
+                    && state.interactions.is_empty()
+                    && !turn.autonomous
+                    && turn.pending > 0
+            })
+        };
+        turn.map(|t| t.id.clone())
+    }
+
+    async fn steer(&self, turn: &str, content: Vec<ContentBlock>) -> Result<()> {
+        if self.connection.agent_id == "antigravity" {
+            self.steer_agy(turn, content).await
+        } else if self.steering || self.kiro_steering {
+            self.send_input(content, Some(turn)).await
+        } else {
+            Err(AgentError::new(
+                ErrorCode::Busy,
+                "This agent does not support mid-turn input",
+            ))
         }
     }
 
     async fn send(&self, content: Vec<ContentBlock>) -> Result<()> {
-        arco_agent_api::preparing_prompt();
-        let prompt = mapping::prompt(&content, &self.cwd, self.image)?;
-        let _outbound = self.outbound.lock().await;
-        let requires_auth = self.connection.auth_state() == arco_proto::AuthState::Required;
-        if requires_auth && !self.connection.recover_auth(None).await? {
-            return Err(AgentError::new(
-                ErrorCode::AuthRequired,
-                "Sign in to the agent first",
-            ));
+        if self.connection.agent_id == "antigravity"
+            && arco_agent_api::SINGLE_SUBMISSION.try_with(|_| ()).is_err()
+            && let Some(turn) = self.steerable_turn()
+        {
+            return self.steer_agy(&turn, content).await;
         }
-        let session = self
-            .connection
-            .session(&self.id)
-            .ok_or_else(|| agent_error(Error::Closed))?;
-        arco_agent_api::claim_prompt(self)?;
-        let (turn_id, steering) = {
-            let mut state = self.state.lock().unwrap();
-            state.ensure_open()?;
-            let session_running = Self::record_prompt(&mut state);
-            if session_running && arco_agent_api::SINGLE_SUBMISSION.try_with(|_| ()).is_ok() {
-                return Err(AgentError::new(
-                    ErrorCode::Busy,
-                    "Managed input requires a new ACP turn",
-                ));
+        self.send_input(content, None).await
+    }
+
+    async fn release_steer_on_stop(&self) {
+        if self.connection.agent_id == "antigravity" {
+            loop {
+                self.steer_pending.notified().await;
+                self.state.lock().unwrap().abandon_steer_receipt();
             }
-            if let Some(turn) = state.turn.as_mut().filter(|_| self.kiro_steering) {
-                let [ContentBlock::Text { text }] = content.as_slice() else {
-                    return Err(AgentError::new(
-                        ErrorCode::Busy,
-                        "Kiro steering requires text",
-                    ));
-                };
-                if turn.steering.queued.len() >= 32 {
-                    return Err(AgentError::new(
-                        ErrorCode::Busy,
-                        "Kiro steering queue is full",
-                    ));
-                }
-                turn.steering.early = Some(HashMap::new());
-                (turn.id.clone(), Some(text.clone()))
-            } else {
-                if session_running && !self.steering {
-                    return Err(AgentError::new(
-                        ErrorCode::Busy,
-                        "An ACP turn is already running",
-                    ));
-                }
-                Self::queue_user_turn(&mut state, content);
-                (state.turn.as_ref().unwrap().id.clone(), None)
-            }
-        };
-        self.submit_turn(steering, turn_id, session, prompt).await
+        }
     }
 
     async fn interrupt(&self) -> Result<()> {
@@ -287,6 +287,79 @@ impl AcpSession {
 }
 
 impl AcpSession {
+    async fn send_input(&self, content: Vec<ContentBlock>, expected: Option<&str>) -> Result<()> {
+        arco_agent_api::preparing_prompt();
+        let prompt = mapping::prompt(&content, &self.cwd, self.image)?;
+        let _outbound = self.outbound.lock().await;
+        let requires_auth = self.connection.auth_state() == arco_proto::AuthState::Required;
+        if requires_auth && !self.connection.recover_auth(None).await? {
+            return Err(AgentError::new(
+                ErrorCode::AuthRequired,
+                "Sign in to the agent first",
+            ));
+        }
+        let session = self
+            .connection
+            .session(&self.id)
+            .ok_or_else(|| agent_error(Error::Closed))?;
+        arco_agent_api::claim_prompt(self)?;
+        let (turn_id, steering) = {
+            let mut state = self.state.lock().unwrap();
+            state.ensure_open()?;
+            let session_running = if let Some(turn) = expected {
+                if !state.interactions.is_empty()
+                    || state
+                        .turn
+                        .as_ref()
+                        .is_none_or(|active| active.id != turn || active.autonomous)
+                {
+                    return Err(AgentError::new(
+                        ErrorCode::Busy,
+                        "The ACP turn changed or needs an answer",
+                    ));
+                }
+                true
+            } else {
+                Self::record_prompt(&mut state)
+            };
+            if expected.is_none()
+                && session_running
+                && arco_agent_api::SINGLE_SUBMISSION.try_with(|_| ()).is_ok()
+            {
+                return Err(AgentError::new(
+                    ErrorCode::Busy,
+                    "Managed input requires a new ACP turn",
+                ));
+            }
+            if let Some(turn) = state.turn.as_mut().filter(|_| self.kiro_steering) {
+                let [ContentBlock::Text { text }] = content.as_slice() else {
+                    return Err(AgentError::new(
+                        ErrorCode::Busy,
+                        "Kiro steering requires text",
+                    ));
+                };
+                if turn.steering.queued.len() >= 32 {
+                    return Err(AgentError::new(
+                        ErrorCode::Busy,
+                        "Kiro steering queue is full",
+                    ));
+                }
+                turn.steering.early = Some(HashMap::new());
+                (turn.id.clone(), Some(text.clone()))
+            } else {
+                if session_running && (!self.steering || state.antigravity) {
+                    return Err(AgentError::new(
+                        ErrorCode::Busy,
+                        "An ACP turn is already running",
+                    ));
+                }
+                Self::queue_user_turn(&mut state, content);
+                (state.turn.as_ref().unwrap().id.clone(), None)
+            }
+        };
+        self.submit_turn(steering, turn_id, session, prompt).await
+    }
+
     fn queue_user_turn(state: &mut State, content: Vec<ContentBlock>) {
         state.flush_user();
         state.end_message();
@@ -336,7 +409,7 @@ impl AcpSession {
     ) -> Result<()> {
         if let Some(message) = steering {
             arco_agent_api::writing_prompt(Some(&turn_id));
-            return session.steer(turn_id, message).await;
+            return session.steer_kiro(turn_id, message).await;
         }
         session
             .submit_prompt(

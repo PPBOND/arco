@@ -252,6 +252,17 @@ pub struct ThreadQueueCancelParams {
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export, optional_fields)]
+pub struct ThreadSteerQueuedParams {
+    pub thread_id: String,
+    pub queue_id: String,
+    pub stop_and_send: Option<bool>,
+    pub incarnation: Option<String>,
+    pub turn_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, optional_fields)]
 pub struct ThreadForkParams {
     pub thread_id: String,
     pub turn_id: Option<String>,

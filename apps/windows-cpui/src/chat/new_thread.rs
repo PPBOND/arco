@@ -1,22 +1,41 @@
 use super::{Conversation, Pending, Ui, assets, json};
 
 impl Conversation {
+    pub(crate) fn main_turn_running(&self) -> bool {
+        self.product.thread.as_ref().is_some_and(|thread| {
+            thread.id == self.selected
+                && (thread.status == arco_proto::ThreadStatus::Running
+                    || (thread.status == arco_proto::ThreadStatus::AwaitingInput
+                        && !self.timeline.requests.is_empty()))
+                && self.timeline.requests.values().all(|r| {
+                    r.resolution.is_some()
+                        || r.request_id
+                            .starts_with(arco_agent_api::CODEX_ASYNC_QUESTION)
+                })
+        })
+    }
+
     pub(crate) fn can_steer(&self) -> bool {
-        crate::work_projection::running(self.product.thread.as_ref())
-            && self.product.thread.as_ref().is_some_and(|thread| {
-                self.product
-                    .agents
-                    .iter()
-                    .any(|agent| agent.id == thread.agent_id && agent.capabilities.mid_turn_input)
-            })
+        self.main_turn_running()
+            && self
+                .composer_agent()
+                .is_some_and(|agent| agent.capabilities.mid_turn_input)
+    }
+    pub(crate) fn can_stop_and_send(&self) -> bool {
+        self.main_turn_running()
+            && self.timeline.requests.is_empty()
+            && self
+                .composer_agent()
+                .is_some_and(|agent| !agent.capabilities.mid_turn_input)
     }
     pub(crate) fn default_send_mode(&self) -> &'static str {
-        if self.can_steer() && self.product.prefs["runningSendMode"] == "steer" {
+        if self.can_steer() && self.product.prefs["runningSendMode"] != "queue" {
             "steer"
         } else {
             "queue"
         }
     }
+
     pub(crate) fn new_view(&mut self, ui: &mut Ui<'_>) {
         let width = ui.available_width();
         let inset = self.column_margin(width);

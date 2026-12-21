@@ -6,6 +6,25 @@ impl Runtime<'_> {
         let session = &params["sessionId"];
         self.expected_session = session.clone();
         match params["prompt"][0]["text"].as_str().unwrap() {
+            "hold first" if self.scenario == "handshake-version" => {
+                self.prompt_id = id.clone();
+                chunk(session, "agent_thought_chunk", "Thinking");
+                return;
+            }
+            "refused steer" if self.scenario == "handshake-version" => {
+                output(
+                    json!({"id":id, "error":{"code":-32603,"message":"The running prompt is waiting for a permission or question answer"}}),
+                );
+                return;
+            }
+            "second" | "third" if self.scenario == "handshake-version" => {
+                output(json!({"id":self.prompt_id,"result":{"stopReason":"end_turn"}}));
+                self.prompt_id = id.clone();
+                chunk(session, "agent_message_chunk", "Continuing");
+                if params["prompt"][0]["text"] == "second" {
+                    return;
+                }
+            }
             "crash" => std::process::exit(71),
             "cancel" => {
                 self.prompt_id = id.clone();

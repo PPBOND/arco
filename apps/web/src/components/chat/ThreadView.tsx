@@ -48,6 +48,7 @@ import { SignInCard } from "./NewThread";
 import { prepare } from "./OptionPicker";
 import { sourceLabel } from "./sourceLabel";
 import { Timeline, isPendingRequest } from "./Timeline";
+import { turnRunning } from "~/lib/turnRunning";
 
 let expandChildrenOnLoad = new URLSearchParams(location.search).get("expand") === "children";
 
@@ -554,6 +555,7 @@ function ThreadComposer({ thread }: { thread: OpenThread }) {
   const bypassMemoryScope = usePrefs((s) => s.bypassMemoryScope);
   const agentName = agent?.name ?? summary.agentId;
   const running = summary.status === "running" || summary.status === "awaiting_input";
+  const working = turnRunning(summary.status, thread.pendingRequests);
   const [signIn, setSignIn] = useState(false);
   const [changingThread, setChangingThread] = useState<string | null>(null);
   const sideQuestion = !!agent?.capabilities.sideQuestion && summary.resumable && !thread.commands.some((command) => command.name === "btw");
@@ -583,7 +585,8 @@ function ThreadComposer({ thread }: { thread: OpenThread }) {
       queue={thread.queue}
       onCancelQueued={(queueId) => void actions.cancelQueued(summary.id, queueId)}
       onEditQueued={(entry) => actions.editQueued(summary.id, entry)}
-      onSteerQueued={(queueId) => actions.steerQueued(summary.id, queueId)}
+      onSteerQueued={working && agent && (agent.capabilities.midTurnInput || !thread.pendingRequests.length)
+        ? (queueId, stopAndSend) => actions.steerQueued(summary.id, queueId, stopAndSend) : undefined}
       onOptionChange={(optionId, value) => {
         const option = options.find((entry) => entry.id === optionId);
         setChangingThread(summary.id);
@@ -609,7 +612,7 @@ function ThreadComposer({ thread }: { thread: OpenThread }) {
       }}
       onStop={() => void actions.interrupt(summary.id)}
       running={running}
-      midTurnInput={agent?.capabilities.midTurnInput}
+      midTurnInput={working && agent?.capabilities.midTurnInput}
       imageInput={agent?.capabilities.imageInput ?? false}
       readOnly={!summary.resumable}
       placeholder={summary.resumable ? t("composer.placeholder", { agent: agentName }) : t("composer.readOnly")}

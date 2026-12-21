@@ -28,7 +28,6 @@ struct Viewport {
     native_more: bool,
     items: usize,
     history_busy: bool,
-    working_since: Option<Instant>,
     inset: f32,
 }
 
@@ -197,7 +196,6 @@ impl Conversation {
     fn timeline_viewport(&mut self, inset: f32) -> Viewport {
         let history_busy =
             self.opening || self.loading || self.history.active(history_load::Lane::Main);
-        let working_since = self.working_since();
         let projection = &self.timeline.projection;
         let past = &self.product.continuity.past;
         // On return to an older member its native prefix already occurs
@@ -233,7 +231,6 @@ impl Conversation {
             native_more,
             items,
             history_busy,
-            working_since,
             inset,
         }
     }

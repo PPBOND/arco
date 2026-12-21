@@ -178,6 +178,7 @@ impl AcpSession {
         if let Some(turn) = state.turn.as_mut() {
             turn.observed = true;
         }
+        state.abandon_steer_receipt();
         state.interactions.insert(
             id,
             PendingInteraction {

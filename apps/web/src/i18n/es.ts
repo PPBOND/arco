@@ -291,6 +291,8 @@ export const es: Record<MessageKey, string> = {
   "composer.resendAnyway": "Enviar de todos modos",
   "composer.sendOptions": "Opciones de envío",
   "composer.steer": "Enviar ahora",
+  "composer.stopAndSend": "Detener y enviar",
+  "composer.confirmStopAndSend": "¿Detener la tarea actual y enviar este mensaje a continuación?",
   "composer.queue": "Poner en cola",
   "composer.queued": "En cola",
   "composer.cancelQueued": "Cancelar",

@@ -189,11 +189,6 @@ impl Timeline {
     fn tail_start(&self) -> u64 {
         self.last_end.map_or(0, |end| end + 1)
     }
-    /// Whether the turn after the last end already shows something in progress, so a running
-    /// thread needs no separate working row.
-    pub(crate) fn live_tail(&self) -> bool {
-        self.unsettled.range(self.tail_start()..).next().is_some()
-    }
     /// When the current turn's first message was sent, in Unix milliseconds.
     pub(crate) fn turn_sent(&self) -> Option<i64> {
         self.user_times

@@ -372,6 +372,8 @@ try {
   await textOnScreen("Fake stream");
   await sendPrompt("Follow-up while approval is pending");
   await textOnScreen("Queued");
+  assert.equal(await evaluate(`!!document.querySelector('button[aria-label="Stop and send"], button[aria-label="Send now"]')`),
+    false, "a queued message cannot bypass a pending approval");
   await click("button", "Allow once");
   await waitFor(() => evaluate("window.completionNotifications === 1"), "one completion notification after the response");
   await textOnScreen("Follow-up while approval is pending");

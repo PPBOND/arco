@@ -563,6 +563,9 @@ pub trait Session: Send + Sync + 'static {
         Err(AgentError::new(ErrorCode::Busy, "Cannot steer this turn"))
     }
     async fn send(&self, content: Vec<ContentBlock>) -> Result<()>;
+    /// While Stop waits for the operation lock, release any unconfirmed input
+    /// receipt blocking it. The caller still sends the interrupt under the lock.
+    async fn release_steer_on_stop(&self) {}
     async fn interrupt(&self) -> Result<()>;
     async fn set_option(&self, option_id: &str, value: &str) -> Result<Vec<ConfigOption>>;
     async fn respond(&self, request_id: &str, resolution: RequestResolution) -> Result<()>;

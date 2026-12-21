@@ -151,7 +151,7 @@ impl Conversation {
                 ui,
                 "runningSendMode",
                 "settings.runningSend",
-                "queue",
+                "steer",
                 &[("queue", "composer.queue"), ("steer", "composer.steer")],
             );
         });

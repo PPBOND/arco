@@ -289,6 +289,8 @@ export const en = {
   "composer.resendAnyway": "Send anyway",
   "composer.sendOptions": "Send options",
   "composer.steer": "Send now",
+  "composer.stopAndSend": "Stop and send",
+  "composer.confirmStopAndSend": "Stop the current task and send this queued message next?",
   "composer.queue": "Queue message",
   "composer.queued": "Queued",
   "composer.cancelQueued": "Cancel",

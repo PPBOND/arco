@@ -181,6 +181,72 @@ impl Thread {
         Ok(state.remove_queued(&self.core(), queue_id))
     }
 
+    /// Interrupt only after an explicit choice. The ordinary end event drains
+    /// the selected entry through the same admission and receipt checks as any queued turn.
+    pub(crate) async fn stop_and_send_queued(
+        &self,
+        queue_id: &str,
+        device: &str,
+        guard: Option<&arco_proto::rpc::RelayInterruptParams>,
+    ) -> Result<()> {
+        let _gate = self
+            .route_gate
+            .try_read()
+            .map_err(|_| crate::conversation::busy())?;
+        let _operation = self.operations.lock().await;
+        let core = self.core();
+        let (session, turn) = {
+            let mut state = self.state.lock().unwrap();
+            if !state.queue.iter().any(|q| q.id == queue_id) {
+                return Ok(());
+            }
+            if device != "local"
+                && state
+                    .queue_owners
+                    .get(queue_id)
+                    .is_none_or(|owner| owner != device)
+            {
+                return Err(AgentError::new(
+                    ErrorCode::Unauthorized,
+                    "This queue entry belongs to another device",
+                ));
+            }
+            if let Some(guard) = guard {
+                state.relay.check_turn(guard)?;
+            }
+            if !state.active() || state.queue_held || state.blocking_input() {
+                return Err(crate::conversation::busy());
+            }
+            let session = state
+                .session
+                .clone()
+                .ok_or_else(crate::conversation::busy)?;
+            let turn = state
+                .relay
+                .turn
+                .clone()
+                .ok_or_else(crate::conversation::busy)?;
+            state.steering_queue = Some(queue_id.to_owned());
+            (session, turn)
+        };
+        let _guard = SteerQueueGuard(self);
+        let thread = self.state.lock().unwrap().summary.id.clone();
+        core.check_thread_visible(&thread)?;
+        session.interrupt().await?;
+        let mut state = self.state.lock().unwrap();
+        if state.relay.turn.as_ref() == Some(&turn) {
+            state.relay.turn = None;
+        }
+        if let Some(index) = state.queue.iter().position(|q| q.id == queue_id)
+            && index > 0
+            && let Some(entry) = state.queue.remove(index)
+        {
+            state.queue.push_front(entry);
+            state.emit_queue(&core);
+        }
+        Ok(())
+    }
+
     pub(crate) async fn steer_queued(&self, queue_id: &str, device: &str) -> Result<()> {
         let _gate = self
             .route_gate

@@ -133,7 +133,7 @@ export interface ComposerProps {
   queue?: QueuedMessage[];
   onCancelQueued?: (queueId: string) => void;
   onEditQueued?: (entry: QueuedMessage) => Promise<boolean>;
-  onSteerQueued?: (queueId: string) => Promise<void>;
+  onSteerQueued?: (queueId: string, stopAndSend: boolean) => Promise<void>;
   running?: boolean;
   midTurnInput?: boolean;
   imageInput: boolean;
@@ -416,9 +416,10 @@ export function Composer(props: ComposerProps) {
 
   const steerQueued = async (queueId: string) => {
     if (!props.onSteerQueued || steeringQueued || editingQueued) return;
+    if (!canSteer && !window.confirm(t("composer.confirmStopAndSend"))) return;
     setSteeringQueued(queueId);
     try {
-      await props.onSteerQueued(queueId);
+      await props.onSteerQueued(queueId, !canSteer);
     } finally {
       setSteeringQueued(null);
     }
@@ -502,12 +503,12 @@ export function Composer(props: ComposerProps) {
             >
               <span className="shrink-0 font-medium text-foreground/80">{t("composer.queued")}</span>
               <span className="min-w-0 flex-1 truncate">{queuedPreview(entry.content)}</span>
-              {props.running && props.midTurnInput && props.onSteerQueued ? (
-                <Tip label={t("composer.steer")}>
+              {props.running && props.onSteerQueued ? (
+                <Tip label={t(canSteer ? "composer.steer" : "composer.stopAndSend")}>
                   <Button
                     size="icon-xs"
                     variant="ghost"
-                    aria-label={t("composer.steer")}
+                    aria-label={t(canSteer ? "composer.steer" : "composer.stopAndSend")}
                     disabled={steeringQueued !== null || editingQueued !== null}
                     onClick={() => void steerQueued(entry.id)}
                   >

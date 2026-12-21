@@ -1,6 +1,10 @@
 use super::*;
 
 pub(super) async fn suites() {
+    antigravity_steering().await;
+    if env::args().any(|arg| arg == "agy-steer") {
+        return;
+    }
     if env::args().any(|arg| arg == "managed-steer") {
         return kiro_native_options_and_steering().await;
     }
@@ -29,6 +33,98 @@ pub(super) async fn suites() {
     ignore_startup_banner().await;
 
     println!("ACP fake-agent suites passed");
+}
+
+async fn antigravity_steering() {
+    let mut spec = SpawnSpec::new(env::current_exe().unwrap());
+    spec.args = vec!["--agent".into(), "handshake-version".into()];
+    let agy = AcpAgent::new("antigravity", "Antigravity", spec);
+    assert!(agy.info().await.capabilities.mid_turn_input);
+    assert!(agy.snapshot().unwrap().capabilities.mid_turn_input);
+    let (sink, mut events) = mpsc::unbounded_channel();
+    let session = agy
+        .start(request(vec![text("hold first")]), sink)
+        .await
+        .unwrap();
+    let turn = session.steerable_turn().unwrap();
+    assert!(!session.can_send_during_turn(&[text("wait")], true));
+    let refused = session
+        .steer(&turn, vec![text("refused steer")])
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, ErrorCode::Busy);
+    assert_eq!(session.steerable_turn().as_ref(), Some(&turn));
+    assert_eq!(
+        session
+            .steer("stale", vec![text("never send")])
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::Busy
+    );
+    arco_agent_api::SINGLE_SUBMISSION
+        .scope((), session.steer(&turn, vec![text("second")]))
+        .await
+        .unwrap();
+    assert_eq!(session.steerable_turn().as_ref(), Some(&turn));
+    session.send(vec![text("third")]).await.unwrap();
+    let (reason, seen) = until_end(&mut events).await;
+    assert_eq!(reason, StopReason::EndTurn);
+    assert!(session.steerable_turn().is_none());
+    let users = seen
+        .iter()
+        .filter_map(|event| {
+            let SessionEvent::Item(item) = event else {
+                return None;
+            };
+            let ItemKind::UserMessage { content } = &item.kind else {
+                return None;
+            };
+            assert_eq!(item.turn_id.as_ref(), Some(&turn));
+            Some(content.clone())
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        users,
+        vec![
+            vec![text("hold first")],
+            vec![text("second")],
+            vec![text("third")]
+        ]
+    );
+    let (sink, mut events) = mpsc::unbounded_channel();
+    let session = agy
+        .start(request(vec![text("hold first")]), sink)
+        .await
+        .unwrap();
+    let turn = session.steerable_turn().unwrap();
+    let result = tokio::select! {
+        stopped = session.steer(&turn, vec![text("cancel")]) => stopped,
+        _ = session.release_steer_on_stop() => panic!("stop waiter returned early"),
+    };
+    assert_eq!(result.unwrap_err().code, ErrorCode::DeliveryUnknown);
+    session.interrupt().await.unwrap();
+    let (reason, seen) = until_end(&mut events).await;
+    assert_eq!(reason, StopReason::Cancelled);
+    assert_eq!(seen.iter().filter(|e| matches!(e, SessionEvent::Item(i) if matches!(i.kind, ItemKind::UserMessage { .. }))).count(), 1);
+    agy.shutdown().await;
+    let mut spec = SpawnSpec::new(env::current_exe().unwrap());
+    spec.args = vec!["--agent".into(), "handshake-version".into()];
+    let custom = AcpAgent::new("custom", "Custom", spec).with_mid_turn_input(true);
+    let (sink, mut events) = mpsc::unbounded_channel();
+    let session = custom
+        .start(request(vec![text("hold first")]), sink)
+        .await
+        .unwrap();
+    let turn = session.steerable_turn().unwrap();
+    arco_agent_api::SINGLE_SUBMISSION
+        .scope((), session.steer(&turn, vec![text("third")]))
+        .await
+        .unwrap();
+    let (reason, _) = until_end(&mut events).await;
+    assert_eq!(reason, StopReason::EndTurn);
+    custom.shutdown().await;
+    println!("Antigravity steering chain passed");
 }
 
 async fn cancel_without_reply() {

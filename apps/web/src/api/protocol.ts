@@ -75,6 +75,7 @@ import type { ThreadItemsResult } from "./bindings/ThreadItemsResult";
 import type { ThreadOpenParams } from "./bindings/ThreadOpenParams";
 import type { ThreadOpenResult } from "./bindings/ThreadOpenResult";
 import type { ThreadQueueCancelParams } from "./bindings/ThreadQueueCancelParams";
+import type { ThreadSteerQueuedParams } from "./bindings/ThreadSteerQueuedParams";
 import type { ThreadRawParams } from "./bindings/ThreadRawParams";
 import type { ThreadRawResult } from "./bindings/ThreadRawResult";
 import type { ThreadRespondParams } from "./bindings/ThreadRespondParams";
@@ -138,7 +139,7 @@ export interface Methods {
   "threads.send": [ThreadSendParams, Empty];
   "threads.cancelQueued": [ThreadQueueCancelParams, Empty];
   "threads.editQueued": [ThreadQueueCancelParams, Empty];
-  "threads.steerQueued": [ThreadQueueCancelParams, Empty];
+  "threads.steerQueued": [ThreadSteerQueuedParams, Empty];
   "threads.fork": [ThreadForkParams, ThreadResult];
   "threads.interrupt": [ThreadIdParams, Empty];
   "threads.setOption": [ThreadSetOptionParams, OptionsResult];

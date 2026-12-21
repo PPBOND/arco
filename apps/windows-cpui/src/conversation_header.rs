@@ -26,37 +26,32 @@ impl Conversation {
         Some((thread.agent_id.clone(), project))
     }
 
-    /// When the running turn started, while nothing in it shows progress yet: the original's
-    /// working row then fills the gap between the sent message and the first thought or tool.
+    /// A streamed item can pause or scroll away while the agent keeps running.
     pub(super) fn working_since(&mut self) -> Option<Instant> {
-        let running = self
-            .product
-            .thread
-            .as_ref()
-            .is_some_and(|thread| thread.status == arco_proto::ThreadStatus::Running);
-        if !running || self.opening || self.timeline.live_tail() {
+        if !self.main_turn_running() || !self.product.connected || self.open_error.is_some() {
+            self.working_since = None;
             return None;
         }
         let end = self.timeline.last_end;
-        if let Some((thread, last_end, since)) = &self.working_since
+        let sent = self.timeline.turn_sent();
+        if let Some((thread, last_end, start, since)) = &self.working_since
             && *thread == self.selected
             && *last_end == end
+            && (*start == sent || sent.is_none())
         {
             return Some(*since);
         }
-        // The sent message's time keeps the clock across reopening; a clock far off is ignored.
+        // Keep the original elapsed time even when a long turn is reopened.
         let now = Instant::now();
         let wall = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.as_millis() as i64);
-        let since = self
-            .timeline
-            .turn_sent()
-            .map(|sent| wall - sent)
-            .filter(|ago| (0..3_600_000).contains(ago))
+        let since = sent
+            .and_then(|sent| wall.checked_sub(sent))
+            .filter(|ago| *ago >= 0 && *ago < wall)
             .and_then(|ago| now.checked_sub(std::time::Duration::from_millis(ago as u64)))
             .unwrap_or(now);
-        self.working_since = Some((self.selected.clone(), end, since));
+        self.working_since = Some((self.selected.clone(), end, sent, since));
         Some(since)
     }
 

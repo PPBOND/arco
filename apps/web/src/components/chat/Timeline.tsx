@@ -6,6 +6,7 @@ import type { ContentBlock, Item, ItemOf, RewindFilesResult } from "~/api/types"
 import { type MessageKey, type Translate, useT } from "~/i18n";
 import { pageVisible } from "~/lib/pageVisible";
 import { formatDuration } from "~/lib/format";
+import { turnRunning } from "~/lib/turnRunning";
 import { lowerBound } from "~/lib/lowerBound";
 import { cn } from "~/lib/utils";
 import { threadEvents, useLiveItem } from "~/state/liveText";
@@ -538,7 +539,7 @@ const TimelineRows = memo(function TimelineRows({ rows, previous, bottom, model,
   const cwd = useStore((s) => s.open[threadId]?.summary.cwd ?? null);
   const threadStatus = useStore((s) => s.open[threadId]?.summary.status);
   const running = threadStatus === "running" || threadStatus === "awaiting_input";
-  const working = threadStatus === "running";
+  const working = useStore((s) => turnRunning(s.open[threadId]?.summary.status, s.open[threadId]?.pendingRequests));
   const forkCaps = useStore((s) => {
     const summary = s.threads[threadId] ?? s.open[threadId]?.summary;
     if (!summary?.resumable || summary.status === "running" || summary.status === "awaiting_input") return 0;
@@ -584,7 +585,7 @@ const TimelineRows = memo(function TimelineRows({ rows, previous, bottom, model,
     [observed, items],
   );
 
-  const { turnKey, seedTs, hasVisibleLive } = useMemo(() => {
+  const { turnKey, seedTs } = useMemo(() => {
     let lastEndIdx = -1;
     for (let index = items.length - 1; index >= 0; index -= 1) {
       if (items[index]!.type === "turn_end") {
@@ -597,11 +598,8 @@ const TimelineRows = memo(function TimelineRows({ rows, previous, bottom, model,
     return {
       turnKey: lastEndIdx >= 0 ? items[lastEndIdx]!.id : "init",
       seedTs: firstUser?.ts ?? null,
-      hasVisibleLive: tail.some(isUnsettled),
     };
   }, [items]);
-
-  const showWorkingRow = working && !hasVisibleLive;
 
   return (
     <ThreadCwdContext value={cwd}>
@@ -660,7 +658,7 @@ const TimelineRows = memo(function TimelineRows({ rows, previous, bottom, model,
         })}
       </UnobservedCallsContext>
       {bottom > 0 ? <div aria-hidden style={{ height: bottom }} /> : null}
-      {showWorkingRow ? <WorkingRow key={`${threadId}:${turnKey}`} threadId={threadId} turnKey={turnKey} seedTs={seedTs} /> : null}
+      {working ? <WorkingRow key={`${threadId}:${turnKey}`} threadId={threadId} turnKey={turnKey} seedTs={seedTs} /> : null}
       {historyEdit?.kind === "edit" ? (
         <EditDialog threadId={threadId} edit={historyEdit} onClose={() => setHistoryEdit(null)} />
       ) : historyEdit?.kind === "rewind" ? (
@@ -1748,7 +1746,7 @@ function ScrollingTimeline({
               <Spinner className="text-muted-foreground" />
             </div>
           ) : rows.length === 0 ? (
-            thread.summary.status === "running" ? (
+            turnRunning(thread.summary.status, thread.pendingRequests) ? (
               <WorkingRow key={`${threadId}:empty`} threadId={threadId} turnKey="empty" seedTs={null} />
             ) : (
               <div className="mx-auto max-w-md py-16 text-center text-sm text-muted-foreground">

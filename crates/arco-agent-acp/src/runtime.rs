@@ -1,10 +1,26 @@
 use super::*;
 
+pub(super) fn agy_supports_steering(version: &str) -> bool {
+    let mut parts = version.trim().trim_start_matches('v').split('.');
+    let mut part = || parts.next()?.parse::<u32>().ok();
+    matches!((part(), part(), part()), (Some(a), Some(b), Some(c)) if (a,b,c) >= (1,5,15))
+}
+
+#[test]
+fn agy_steering_needs_a_supported_cli() {
+    for version in ["1.5.15", "1.5.30", "1.6.0", "2.0.0"] {
+        assert!(agy_supports_steering(version));
+    }
+    for version in ["", "unknown", "1.5.14", "1.5.15-beta", "1.5"] {
+        assert!(!agy_supports_steering(version));
+    }
+}
+
 impl AcpAgent {
     pub fn new(id: impl Into<String>, name: impl Into<String>, spec: SpawnSpec) -> Self {
         let id = id.into();
         Self {
-            steering: id == "antigravity",
+            steering: false,
             previous_method: (id == "devin").then(|| Arc::new(Mutex::new(None))),
             id,
             name: name.into(),
@@ -124,6 +140,10 @@ impl AcpAgent {
                     .as_bool()
                     .unwrap_or_default(),
                 steering: self.steering
+                    || (self.id == "antigravity"
+                        && initial["agentInfo"]["version"]
+                            .as_str()
+                            .is_some_and(agy_supports_steering))
                     || agent["promptCapabilities"]["midTurnInput"]
                         .as_bool()
                         .unwrap_or_default()

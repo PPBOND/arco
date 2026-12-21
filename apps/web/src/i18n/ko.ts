@@ -291,6 +291,8 @@ export const ko: Record<MessageKey, string> = {
   "composer.resendAnyway": "그대로 전송",
   "composer.sendOptions": "보내기 옵션",
   "composer.steer": "지금 보내기",
+  "composer.stopAndSend": "중지하고 전송",
+  "composer.confirmStopAndSend": "현재 작업을 중지하고 이 메시지를 먼저 전송할까요?",
   "composer.queue": "대기열에 추가",
   "composer.queued": "대기 중",
   "composer.cancelQueued": "취소",

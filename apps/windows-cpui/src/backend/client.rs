@@ -451,7 +451,8 @@ impl Client<'_> {
         }
         if let (Some(relay), Command::Rpc(request, method, params)) =
             (self.relay.as_mut(), &command)
-            && matches!(*method, "threads.respond" | "threads.interrupt")
+            && (matches!(*method, "threads.respond" | "threads.interrupt")
+                || (*method == "threads.steerQueued" && params["stopAndSend"] == true))
         {
             let method: &'static str = method;
             let thread = params["threadId"].clone();
@@ -576,7 +577,7 @@ impl Client<'_> {
                 guarded
             });
         let Some(guarded) = guarded else {
-            let message = if method == "threads.interrupt" {
+            let message = if matches!(method, "threads.interrupt" | "threads.steerQueued") {
                 STALE_TURN
             } else {
                 STALE_REQUEST

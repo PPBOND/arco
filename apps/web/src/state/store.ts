@@ -1601,9 +1601,9 @@ export const actions = {
     return true;
   },
 
-  async steerQueued(threadId: string, queueId: string) {
+  async steerQueued(threadId: string, queueId: string, stopAndSend = false) {
     try {
-      await client().request("threads.steerQueued", { threadId, queueId });
+      await client().request("threads.steerQueued", { threadId, queueId, stopAndSend });
       patchOpen(threadId, (thread) => ({ scrollSignal: thread.scrollSignal + 1 }));
     } catch (error) {
       toast.error(errorMessage(error));
@@ -1651,9 +1651,6 @@ export const actions = {
   },
 
   async setOption(threadId: string, optionId: string, value: string) {
-    patchOpen(threadId, (thread) => ({
-      options: thread.options.map((option) => (option.id === optionId ? { ...option, currentValue: value } : option)),
-    }));
     try {
       const { options } = await client().request("threads.setOption", { threadId, optionId, value });
       patchOpen(threadId, () => ({ options }));

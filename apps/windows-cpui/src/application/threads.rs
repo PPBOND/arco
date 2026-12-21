@@ -139,8 +139,36 @@ impl Conversation {
     }
 
     pub(crate) fn new_child(&mut self, parent: &str, cwd: String) {
+        let source = self.product.thread.as_ref().filter(|thread| {
+            thread.id == parent
+                && self.selected == parent
+                && thread.live
+                && thread.cwd.as_ref() == Some(&cwd)
+                && self.snapshot_ready
+        });
+        let access = source.map(|thread| {
+            let values = self
+                .product
+                .options
+                .iter()
+                .filter(|o| {
+                    arco_agent_api::is_access_option(o)
+                        && !self
+                            .product
+                            .option_edits
+                            .contains_key(&(parent.to_owned(), o.id.clone()))
+                })
+                .map(|o| (o.id.clone(), o.current_value.clone()))
+                .collect();
+            (thread.agent_id.clone(), values)
+        });
         // Native thread IDs always have a nonempty agent before the first colon.
         self.open_composer(Some(cwd), format!(":child:{parent}"));
+        if let Some((agent, values)) = access
+            && self.product.agent == agent
+        {
+            self.product.new_options.parent_access = values;
+        }
     }
 
     pub(crate) fn draft_owner(&self) -> &str {
@@ -155,6 +183,11 @@ impl Conversation {
         self.product.leave_child_draft();
         if !key.is_empty() {
             self.product.ordinary_agent = Some(self.product.agent.clone());
+            if let Some(thread) = &self.product.thread
+                && key.strip_prefix(":child:") == Some(thread.id.as_str())
+            {
+                self.product.agent.clone_from(&thread.agent_id);
+            }
         }
         self.product.new_draft_key = key;
         self.restoring_thread = false;

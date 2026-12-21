@@ -20,6 +20,7 @@ import { Composer } from "./Composer";
 import { hasModelChoices } from "./historyOptions";
 import { ProjectPicker, projectActivityAt } from "./ProjectPicker";
 import { composerControlClass } from "./OptionPicker";
+import { isDangerChoice } from "./composerOptions";
 
 
 function usable(agent: AgentInfo) {
@@ -29,6 +30,11 @@ function usable(agent: AgentInfo) {
 export function NewThread({ projectPath, agentId: routeAgent, parentId }: { projectPath: string | null; agentId: string | null; parentId?: string }) {
   const t = useT();
   const parentTitle = useStore((s) => parentId && s.threads[parentId]?.title);
+  // The parent view releases its subscription before agents.options resolves.
+  const [parent] = useState(() => {
+    const thread = parentId && useStore.getState().open[parentId];
+    return thread && thread.summary.live ? { summary: thread.summary, options: thread.options } : null;
+  });
   const agents = useStore((s) => s.agents);
   const agentsLoading = useStore((s) => s.agentsLoading);
   const settings = useStore((s) => s.settings);
@@ -88,7 +94,7 @@ export function NewThread({ projectPath, agentId: routeAgent, parentId }: { proj
     () => !!selectedName && visibleProjects.filter((p) => p.name.toLowerCase() === selectedName.toLowerCase()).length > 1,
     [selectedName, visibleProjects],
   );
-  const optionContext = JSON.stringify([agent?.id, agent?.version, effectiveCwd]);
+  const optionContext = JSON.stringify([agent?.id, agent?.version, effectiveCwd, parentId]);
   const realProjectCwd = effectiveCwd && !isScratchOrTempPath(effectiveCwd) && !isQuickChatFolder(effectiveCwd, projects, app) ? effectiveCwd : null;
   const permissionCwd = effectiveCwd ?? (app?.dataDir ? `${app.dataDir}/scratch` : null);
   const worktreeCwd = !parentId && effectiveCwd && !missingFolder && !isQuickChatFolder(effectiveCwd, projects, app) ? effectiveCwd : null;
@@ -137,7 +143,23 @@ export function NewThread({ projectPath, agentId: routeAgent, parentId }: { proj
     setDefaults(baseDefaults);
     setCommands(result.commands);
     setNeedsSession(!!result.needsSession);
-    const saved = resolveSavedAgentOptions(targetAgentId, targetPermissionCwd, result.options, bypassMemoryScope);
+    const initialOptions = (options: ConfigOption[]) => {
+      const saved = resolveSavedAgentOptions(targetAgentId, targetPermissionCwd, options, bypassMemoryScope);
+      if (!parent || parent.summary.agentId !== targetAgentId ||
+          !targetCwd || parent.summary.cwd !== targetCwd) return saved;
+      for (const option of options) {
+        if (option.category !== "mode" && !/sandbox|approval|permission|access|bypass/i.test(option.id)
+          && !option.choices.some((choice) => choice.danger)) continue;
+        const from = parent.options.find((entry) => entry.id === option.id && entry.category === option.category);
+        if (!from) continue;
+        const choice = option.choices.find((entry) => entry.value === from.currentValue);
+        if (choice && (!isDangerChoice(option, choice) || saved[option.id] === choice.value)) {
+          saved[option.id] = choice.value;
+        } else delete saved[option.id];
+      }
+      return saved;
+    };
+    const saved = initialOptions(result.options);
     setOverrides(saved);
 
     const modelOption = result.options.find((option) => option.category === "model");
@@ -168,7 +190,7 @@ export function NewThread({ projectPath, agentId: routeAgent, parentId }: { proj
         if (selectedModel?.currentValue !== savedModel) {
           setBaseOptions(modelResult.options);
           setDefaults(Object.fromEntries(modelResult.options.map((option) => [option.id, option.currentValue])));
-          const available = resolveSavedAgentOptions(targetAgentId, targetPermissionCwd, modelResult.options, bypassMemoryScope);
+          const available = initialOptions(modelResult.options);
           if (selectedModel) delete available[selectedModel.id];
           for (const option of modelResult.options) {
             if (option.category === "thought_level") delete available[option.id];
@@ -234,7 +256,7 @@ export function NewThread({ projectPath, agentId: routeAgent, parentId }: { proj
           setLoadingOptions(false);
         }
       });
-  }, [agent?.id, agent?.auth.state, agent?.version, effectiveCwd, permissionCwd, bypassMemoryScope, missingFolder]);
+  }, [agent?.id, agent?.auth.state, agent?.version, effectiveCwd, permissionCwd, bypassMemoryScope, missingFolder, parentId]);
 
   const options = useMemo(
     () =>
@@ -405,7 +427,9 @@ export function NewThread({ projectPath, agentId: routeAgent, parentId }: { proj
             const changed: Record<string, string> = {};
             for (const [id, value] of Object.entries(overrides)) {
               const option = options.find((o) => o.id === id);
-              if (option?.currentValue === value && value !== defaults[id]) changed[id] = value;
+              if (option?.currentValue === value && (value !== defaults[id] || (parentId && option.category === "mode"))) {
+                changed[id] = value;
+              }
             }
             const cwd = newWorktree && worktreeSource ? await worktreeFor(worktreeSource) : (effectiveCwd ?? "");
             savePrefs({ lastAgent: agent.id, ...(realProjectCwd ? { lastProject: realProjectCwd } : {}) });

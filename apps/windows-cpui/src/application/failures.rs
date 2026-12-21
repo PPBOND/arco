@@ -150,8 +150,15 @@ impl Conversation {
             Pending::Option(change) => self.option_failure(change, id, &code, message),
             Pending::Action {
                 method: "threads.steerQueued",
+                params,
                 ..
             } if assets::language(&self.product.prefs).starts_with("zh") => {
+                if params["stopAndSend"] == true {
+                    self.show_failure(format!(
+                        "未确认停止并发送，请先核对当前会话和队列。{message}"
+                    ));
+                    return;
+                }
                 self.show_failure(match code.as_str() {
                     "delivery_unknown" => {
                         "引导送达情况未知，请先核对会话记录，避免重复发送。".into()

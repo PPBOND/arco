@@ -799,6 +799,11 @@ export class MockTransport implements Transport {
       if (!item) return {};
       const thread = this.thread(params.threadId);
       const run = this.runs.get(params.threadId);
+      if (params.stopAndSend && run && !run.cancelled && thread.summary.status === "running") {
+        this.setQueue(params.threadId, [item, ...messages.filter((entry) => entry !== item)]);
+        run.cancelled = true;
+        return {};
+      }
       if (!run || !this.canSteer(thread)) throw new RpcFailure("busy", "The current turn cannot receive this message. It remains queued.");
       this.addItem(thread, { ...this.base(thread, run.turnId), type: "user_message", content: item.content });
       this.setQueue(params.threadId, messages.filter((entry) => entry !== item));

@@ -79,6 +79,7 @@ pub(crate) struct AcpSession {
     /// The agent's own quota command, read again after each turn.
     quota: Option<(Arc<crate::quota::QuotaReader>, SpawnSpec)>,
     outbound: AsyncMutex<()>,
+    steer_pending: tokio::sync::Notify,
     responses: AsyncMutex<()>,
     state: Mutex<State>,
     initial_options: OnceLock<AgentOptions>,
@@ -155,6 +156,13 @@ struct Turn {
 struct Steering {
     queued: HashMap<String, Vec<ContentBlock>>,
     early: Option<HashMap<String, bool>>,
+    agy: Option<AgyInput>,
+}
+
+struct AgyInput {
+    id: String,
+    content: Vec<ContentBlock>,
+    accepted: Option<tokio::sync::oneshot::Sender<Result<()>>>,
 }
 
 #[derive(Default)]
@@ -261,6 +269,8 @@ fn replay_turns(items: Vec<ItemDraft>) -> Vec<ItemDraft> {
 #[cfg(test)]
 mod tests;
 
+#[path = "session/agy.rs"]
+mod agy;
 #[path = "session/completion.rs"]
 mod completion;
 #[path = "session/events.rs"]

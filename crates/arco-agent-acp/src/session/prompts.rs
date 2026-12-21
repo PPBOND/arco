@@ -25,6 +25,7 @@ impl AcpSession {
             can_close: capabilities.close,
             quota: capabilities.quota.clone(),
             outbound: AsyncMutex::new(()),
+            steer_pending: tokio::sync::Notify::new(),
             responses: AsyncMutex::new(()),
             initial_options: OnceLock::new(),
             log,

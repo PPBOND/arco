@@ -26,6 +26,63 @@ fn turn(thread: &Thread) -> RelayInterruptParams {
 }
 
 #[tokio::test]
+async fn stop_and_send_prioritizes_only_the_confirmed_queue_entry() {
+    for managed in [false, true] {
+        let (_root, core, thread) = fixture();
+        let stale = turn(&thread);
+        {
+            let mut state = thread.state.lock().unwrap();
+            state.managed = managed;
+            state.relay.start();
+            for body in ["first", "second", "third"] {
+                state
+                    .enqueue(
+                        &core,
+                        vec![ContentBlock::Text { text: body.into() }],
+                        Some(("device".into(), body.into())),
+                    )
+                    .unwrap();
+            }
+        }
+        let current = turn(&thread);
+        assert!(
+            thread
+                .stop_and_send_queued("q:2", "device", Some(&stale))
+                .await
+                .is_err()
+        );
+        assert!(
+            thread
+                .stop_and_send_queued("q:2", "other", Some(&current))
+                .await
+                .is_err()
+        );
+        thread
+            .stop_and_send_queued("q:2", "device", Some(&current))
+            .await
+            .unwrap();
+        assert!(
+            thread
+                .stop_and_send_queued("q:1", "device", Some(&current))
+                .await
+                .is_err()
+        );
+        let mut state = thread.state.lock().unwrap();
+        assert_eq!(
+            state
+                .queue
+                .iter()
+                .map(|e| e.id.as_str())
+                .collect::<Vec<_>>(),
+            ["q:2", "q:1", "q:3"]
+        );
+        assert!(!state.ready_to_send());
+        state.status = ThreadStatus::Idle;
+        assert!(state.ready_to_send());
+    }
+}
+
+#[tokio::test]
 async fn relay_stop_holds_managed_queue_and_clears_unmanaged_only_for_current_turn() {
     for managed in [false, true] {
         let (_root, core, thread) = fixture();

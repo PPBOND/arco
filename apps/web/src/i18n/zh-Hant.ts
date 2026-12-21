@@ -291,6 +291,8 @@ export const zhHant: Record<MessageKey, string> = {
   "composer.resendAnyway": "仍要傳送",
   "composer.sendOptions": "傳送選項",
   "composer.steer": "引導",
+  "composer.stopAndSend": "停止並傳送",
+  "composer.confirmStopAndSend": "停止目前任務並優先傳送這則排隊訊息？",
   "composer.queue": "加入佇列",
   "composer.queued": "佇列中",
   "composer.cancelQueued": "取消",

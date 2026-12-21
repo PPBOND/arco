@@ -180,15 +180,13 @@ impl RowPainter<'_> {
             history_rows,
             more,
             items,
-            working_since,
             inset,
             history_busy,
             ..
         } = *viewport;
         let projection = self.view.projection;
         let mut previous = false;
-        // Rows after the timeline: the message being sent, then the working indicator.
-        let tail = usize::from(outgoing.is_some()) + usize::from(working_since.is_some());
+        let tail = usize::from(outgoing.is_some());
         // An opaque viewport lets CPUI reuse lines shifted by a whole pixel.
         let viewport = cpui::Style::column()
             .fill()
@@ -212,10 +210,8 @@ impl RowPainter<'_> {
                     (5u8, 0u64, history_rows - i)
                 } else if i < more {
                     (0u8, 0u64, 0usize)
-                } else if i == items && outgoing.is_some() {
+                } else if i == items {
                     (4u8, 0u64, 0usize)
-                } else if i >= items {
-                    (3u8, 0u64, 0usize)
                 } else {
                     projection.at(i - more + trim).unwrap().key()
                 }
@@ -253,19 +249,7 @@ impl RowPainter<'_> {
                 if i == items
                     && let Some(outgoing) = outgoing
                 {
-                    crate::user_message::outgoing(
-                        ui,
-                        inset,
-                        outgoing,
-                        false,
-                        working_since.is_none(),
-                        zh,
-                    );
-                    return;
-                }
-                if let Some(since) = working_since.filter(|_| i >= items) {
-                    work_log::working(ui, inset, since);
-                    ui.column().h(32).children(|_| {});
+                    crate::user_message::outgoing(ui, inset, outgoing, false, true, zh);
                     return;
                 }
                 self.content(ui, i - more + trim, inset, i + 1 == items && tail == 0);

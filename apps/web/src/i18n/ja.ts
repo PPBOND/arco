@@ -291,6 +291,8 @@ export const ja: Record<MessageKey, string> = {
   "composer.resendAnyway": "このまま送信",
   "composer.sendOptions": "送信オプション",
   "composer.steer": "今すぐ送信",
+  "composer.stopAndSend": "停止して送信",
+  "composer.confirmStopAndSend": "現在のタスクを停止し、このメッセージを優先して送信しますか？",
   "composer.queue": "キューに追加",
   "composer.queued": "キュー待機中",
   "composer.cancelQueued": "キャンセル",

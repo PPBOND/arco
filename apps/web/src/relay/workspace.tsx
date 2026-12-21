@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { turnRunning } from "~/lib/turnRunning";
 import {
   ArrowUp,
   Check,
@@ -187,7 +188,10 @@ export function Workspace({
     page?.threads.find((s) => s.id === thread)?.title ||
     t("新会话", "New conversation");
   const opened = !!thread || compose;
-  const name = agents.find((a) => a.id === snapshot?.thread.agentId)?.name || snapshot?.thread.agentId;
+  const activeAgent = agents.find((a) => a.id === snapshot?.thread.agentId);
+  const name = activeAgent?.name || snapshot?.thread.agentId;
+  const running = turnRunning(snapshot?.thread.status, snapshot?.pendingRequests);
+  const canSteer = running && !!activeAgent?.capabilities.midTurnInput;
   useLayoutEffect(() => {
     if (atBottom.current && scroller.current) scroller.current.scrollTop = scroller.current.scrollHeight;
   }, [snapshot]);
@@ -465,6 +469,20 @@ export function Workspace({
                     <p className="queued" key={q.id}>
                       {t("排队中", "Queued")} ·{" "}
                       {q.content.map((c) => (c.type === "text" ? c.text : c.type)).join("")}
+                      {running && activeAgent && (canSteer || !snapshot.pendingActions?.length) && snapshot.turnId && snapshot.incarnation && (
+                        <button onClick={() => {
+                          if (!canSteer && !confirm(t("停止当前任务并优先发送这条消息？", "Stop the current task and send this message next?"))) return;
+                          void run(async () => {
+                            await client.rpc("threads.steerQueued", {
+                              threadId: thread, queueId: q.id, stopAndSend: !canSteer,
+                              turnId: snapshot.turnId!, incarnation: snapshot.incarnation!,
+                            });
+                            await stream.current?.reopen();
+                          });
+                        }}>
+                          {canSteer ? t("引导", "Steer") : t("停止并发送", "Stop and send")}
+                        </button>
+                      )}
                     </p>
                   ))}
                   {snapshot?.incarnation &&
@@ -510,7 +528,7 @@ export function Workspace({
                           (thread ? snapshot : agent)
                         ) {
                           e.preventDefault();
-                          submit(false);
+                          submit(canSteer);
                         }
                       }}
                     />
@@ -536,16 +554,14 @@ export function Workspace({
                           ))}
                         </select>
                       ) : (
-                        <small>{name}</small>
+                        <small>{name}{running && t(" · 处理中", " · Working")}</small>
                       )}
                       <span className="spacer" />
                       {snapshot?.turnId && snapshot.incarnation && (
                         <>
-                          {text.trim() &&
-                            agents.find((a) => a.id === snapshot.thread.agentId)?.capabilities
-                              .midTurnInput && (
-                              <button onClick={() => submit(true)}>{t("补充", "Steer")}</button>
-                            )}
+                          {text.trim() && canSteer && (
+                            <button onClick={() => submit(false)}>{t("排队", "Queue")}</button>
+                          )}
                           <button
                             className="icon stop"
                             title={t("停止", "Stop")}
@@ -572,9 +588,9 @@ export function Workspace({
                       )}
                       <button
                         className="icon primary"
-                        aria-label={t("发送", "Send")}
+                        aria-label={canSteer ? t("引导", "Steer") : running || snapshot?.thread.status === "awaiting_input" ? t("排队", "Queue") : t("发送", "Send")}
                         disabled={!text.trim() || (thread ? !snapshot : !agent)}
-                        onClick={() => submit(false)}
+                        onClick={() => submit(canSteer)}
                       >
                         <ArrowUp />
                       </button>

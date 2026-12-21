@@ -72,13 +72,7 @@ impl Conversation {
             return;
         }
         let queue = std::mem::take(&mut self.product.queue);
-        let can_steer = self.can_steer()
-            && !self.timeline.requests.values().any(|r| {
-                r.resolution.is_none()
-                    && !r
-                        .request_id
-                        .starts_with(arco_agent_api::CODEX_ASYNC_QUESTION)
-            });
+        let can_steer = self.can_steer();
         let theme = ui.theme();
         // Use the same column as the editor, including in split and wide conversations.
         ui.column()
@@ -130,7 +124,11 @@ impl Conversation {
                         && params["threadId"] == self.selected
                         && params["queueId"] == message.id =>
                 {
-                    Some(*method)
+                    Some(if params["stopAndSend"] == true {
+                        "stopAndSend"
+                    } else {
+                        *method
+                    })
                 }
                 _ => None,
             });
@@ -146,6 +144,13 @@ impl Conversation {
             .children(|ui| {
                 let zh = assets::current_language().starts_with("zh");
                 let label = match pending {
+                    Some("stopAndSend") => {
+                        if zh {
+                            "正在停止…"
+                        } else {
+                            "Stopping…"
+                        }
+                    }
                     Some("threads.steerQueued") => {
                         if zh {
                             "引导中…"
@@ -244,8 +249,16 @@ impl Conversation {
         if assets::button(ui, "x", assets::t("composer.cancelQueued")) {
             self.action("threads.cancelQueued", params(&self.selected));
         }
-        if can_steer {
-            let label = assets::t("composer.steer");
+        let can_interrupt = self.can_stop_and_send();
+        if can_steer || can_interrupt {
+            let zh = assets::current_language().starts_with("zh");
+            let label = if can_steer {
+                assets::t("composer.steer")
+            } else if zh {
+                "停止并发送"
+            } else {
+                "Stop and send"
+            };
             let mut tint = composer_style::controls(ui);
             tint.foreground = tint.accent;
             tint.font_size_sm = 13.;
@@ -258,7 +271,17 @@ impl Conversation {
                     button.clicked()
                 }
             });
-            if send {
+            if send && can_interrupt {
+                let mut params = params(&self.selected);
+                params["stopAndSend"] = json!(true);
+                params["confirmationContext"] = json!([self.generation, self.timeline.last_end]);
+                let title = if zh {
+                    "停止当前任务，并优先发送这条排队消息？"
+                } else {
+                    "Stop the current task and send this queued message next?"
+                };
+                self.product.dialogs.confirm = Some(("threads.steerQueued", params, title.into()));
+            } else if send {
                 self.action("threads.steerQueued", params(&self.selected));
             }
         }

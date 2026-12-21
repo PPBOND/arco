@@ -236,8 +236,8 @@ struct Conversation {
     arrivals: fade::Arrivals,
     /// The generation and timeline live revision last seen at the end, for the unseen dot.
     seen_latest: (u64, u64),
-    /// The running turn's clock: thread, last turn end before it, and when it started.
-    working_since: Option<(String, Option<u64>, Instant)>,
+    /// Thread, previous turn end, source timestamp and monotonic start.
+    working_since: Option<(String, Option<u64>, Option<i64>, Instant)>,
 }
 
 /// The round button that follows the latest again, at the conversation's right edge `end`

@@ -337,13 +337,33 @@ impl RpcCall<'_> {
         } = self;
         let core = &state.core;
 
-        let params: ThreadQueueCancelParams = parse(params)?;
+        let params: ThreadSteerQueuedParams = parse(params)?;
+        let stop = params.stop_and_send == Some(true);
+        let guard = if stop && matches!(client, Client::Relay(_)) {
+            Some(RelayInterruptParams {
+                thread_id: params.thread_id.clone(),
+                incarnation: params
+                    .incarnation
+                    .ok_or_else(|| bad_request("Session replaced"))?,
+                turn_id: params.turn_id.ok_or_else(|| bad_request("Stale turn"))?,
+            })
+        } else {
+            None
+        };
         let thread = core.thread(&params.thread_id).await?;
         // Finish updating the queue even if the requesting client disconnects.
         let device = client.device_key().to_owned();
-        tokio::spawn(async move { thread.steer_queued(&params.queue_id, &device).await })
-            .await
-            .map_err(internal)??;
+        tokio::spawn(async move {
+            if stop {
+                thread
+                    .stop_and_send_queued(&params.queue_id, &device, guard.as_ref())
+                    .await
+            } else {
+                thread.steer_queued(&params.queue_id, &device).await
+            }
+        })
+        .await
+        .map_err(internal)??;
         empty()
     }
 

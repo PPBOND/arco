@@ -40,6 +40,13 @@ impl Conversation {
             self.read_only_footer(ui, inset);
             return;
         }
+        // Keep the turn status outside both scroll areas, including while history opens.
+        let status_height = if let Some(since) = self.working_since() {
+            crate::work_log::working(ui, inset - 20., since);
+            32. * ui.theme().text_scale
+        } else {
+            0.
+        };
         self.preload_models(ui);
         let owner = (
             self.generation,
@@ -47,9 +54,11 @@ impl Conversation {
             self.product.agent.as_str(),
             self.product.cwd.as_str(),
         );
-        let height =
-            (self.conversation_height(ui) - 48. - if self.product.finder.open { 36. } else { 0. })
-                .max(32.);
+        let height = (self.conversation_height(ui)
+            - 48.
+            - status_height
+            - if self.product.finder.open { 36. } else { 0. })
+        .max(32.);
         // Finish hashing before the closure borrows the conversation mutably.
         use std::hash::{DefaultHasher, Hash, Hasher};
         let mut key = DefaultHasher::new();

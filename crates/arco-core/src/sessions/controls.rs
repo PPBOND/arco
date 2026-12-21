@@ -7,10 +7,33 @@ use arco_agent_api::{MODEL_RESTORE_FAILED, is_access_option, reviewed_access};
 use arco_proto::ConfigCategory;
 
 impl Thread {
+    async fn lock_for_stop(
+        &self,
+        guard: Option<&arco_proto::rpc::RelayInterruptParams>,
+    ) -> Result<tokio::sync::MutexGuard<'_, ()>> {
+        let session = {
+            let state = self.state.lock().unwrap();
+            if let Some(params) = guard {
+                state.relay.check_turn(params)?;
+            }
+            state.session.clone()
+        };
+        let lock = self.operations.lock();
+        tokio::pin!(lock);
+        if let Some(session) = session {
+            tokio::select! {
+                biased;
+                acquired = &mut lock => return Ok(acquired),
+                _ = session.release_steer_on_stop() => {}
+            }
+        }
+        Ok(lock.await)
+    }
+
     pub(crate) async fn interrupt(&self) -> Result<()> {
         // Local Stop can cancel an in-progress takeover before it releases operations.
         let held = self.stop_takeover();
-        let _operation = self.operations.lock().await;
+        let _operation = self.lock_for_stop(None).await?;
         self.interrupt_locked(Some(held), None, None).await
     }
 
@@ -23,7 +46,7 @@ impl Thread {
         &self,
         params: arco_proto::rpc::RelayInterruptParams,
     ) -> Result<()> {
-        let _operation = self.operations.lock().await;
+        let _operation = self.lock_for_stop(Some(&params)).await?;
         self.interrupt_locked(None, Some(params), None).await
     }
 

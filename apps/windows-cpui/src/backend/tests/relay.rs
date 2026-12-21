@@ -72,6 +72,32 @@ async fn relay_answers_carry_the_guard_of_the_pending_occurrence() {
 }
 
 #[tokio::test]
+async fn relay_stop_and_send_preserves_the_queue_id_and_turn_guard() {
+    let mut driver = ChannelDriver::relay();
+    let params = json!({"threadId":"thread-1","queueId":"q-5","stopAndSend":true});
+    driver
+        .commands
+        .send(Command::Rpc(53, "threads.steerQueued", params))
+        .unwrap();
+    let read = driver.request().await;
+    assert_eq!(read["method"], "threads.relayActions");
+    driver.reply(
+        read["id"].as_u64().unwrap(),
+        guards(Some("turn-3"), None, false),
+    );
+    let sent = driver.request().await;
+    assert_eq!(sent["method"], "threads.steerQueued");
+    assert_eq!(
+        sent["params"],
+        json!({"threadId":"thread-1","queueId":"q-5","stopAndSend":true,
+        "incarnation":"incarnation-7","turnId":"turn-3"})
+    );
+    driver.reply(sent["id"].as_u64().unwrap(), json!({}));
+    assert!(matches!(driver.update().await, Update::Reply(53, _)));
+    driver.finish().await;
+}
+
+#[tokio::test]
 async fn relay_stop_binds_the_running_turn_and_refuses_an_ended_one() {
     let mut driver = ChannelDriver::relay();
     let stop = json!({"threadId": "thread-1"});

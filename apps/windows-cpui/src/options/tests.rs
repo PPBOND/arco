@@ -20,6 +20,35 @@ fn option(id: &str, category: ConfigCategory, current: &str, choices: &[&str]) -
     }
 }
 #[test]
+fn child_access_overrides_memory_but_cannot_grant_a_new_bypass() {
+    let prefs = json!({"agentOptions":{"codex":{"dangerByProject":{"repo":{"mode":"bypass"}}}}});
+    for (parent, cwd, expected) in [
+        ("read-only", "repo", "read-only"),
+        ("write", "repo", "write"),
+        ("bypass", "repo", "bypass"),
+        ("bypass", "other", "write"),
+        ("unsupported", "repo", "write"),
+    ] {
+        let mut draft = Draft::default();
+        draft.begin("codex", cwd, None, false);
+        draft.parent_access.insert("mode".into(), parent.into());
+        let mut options = [option(
+            "mode",
+            ConfigCategory::Mode,
+            "write",
+            &["read-only", "write", "bypass"],
+        )];
+        draft.accept(&prefs, "codex", cwd, &mut options, false);
+        assert_eq!(options[0].current_value, expected);
+        draft.change(&options[0], "read-only", &options);
+        draft.accept(&prefs, "codex", cwd, &mut options, false);
+        assert_eq!(draft.submitted(&options)["mode"], "read-only");
+        draft.begin("claude", cwd, None, false);
+        assert!(draft.parent_access.is_empty());
+    }
+}
+
+#[test]
 fn bypass_memory_stays_in_its_original_project_and_safe_choice_clears_it() {
     let mode = option("mode", ConfigCategory::Mode, "safe", &["safe", "bypass"]);
     let mut prefs = json!({});

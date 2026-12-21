@@ -291,6 +291,8 @@ export const zh: Record<MessageKey, string> = {
   "composer.resendAnyway": "原样重发",
   "composer.sendOptions": "发送选项",
   "composer.steer": "引导",
+  "composer.stopAndSend": "停止并发送",
+  "composer.confirmStopAndSend": "停止当前任务并优先发送这条排队消息？",
   "composer.queue": "加入队列",
   "composer.queued": "排队中",
   "composer.cancelQueued": "取消",

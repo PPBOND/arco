@@ -186,6 +186,7 @@ fn a_running_steerable_composer_keeps_one_control_line_and_its_usage_below_the_c
 fn composer_fixture(captions: &[&str; 4]) -> (crate::Conversation, cpui::FontSet) {
     use serde_json::json;
     let mut app = crate::render_tests::conversation_fixture();
+    app.product.prefs["runningSendMode"] = json!("queue");
     app.product.connected = true;
     app.product.agents = serde_json::from_value(json!([{"id":"codex","name":"Codex","kind":"codex","installed":true,"auth":{"state":"ok","methods":[]},"capabilities":{"imageInput":true,"midTurnInput":true,"resume":true,"listSessions":true}}])).unwrap();
     if let Some(thread) = app.product.thread.as_mut() {

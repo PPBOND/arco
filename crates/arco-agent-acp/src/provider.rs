@@ -21,6 +21,11 @@ impl Agent for AcpAgent {
         let path = spec
             .ok()
             .map(|spec| spec.program.to_string_lossy().into_owned());
+        let steering = self.runtime.try_lock().ok().and_then(|current| {
+            current
+                .as_ref()
+                .map(|runtime| runtime.capabilities.steering || runtime.capabilities.kiro_steering)
+        });
         Some(AgentInfo {
             id: self.id.clone(),
             name: self.name.clone(),
@@ -36,7 +41,15 @@ impl Agent for AcpAgent {
                 endpoint: None,
             },
             capabilities: AgentCapabilities {
-                mid_turn_input: self.steering,
+                mid_turn_input: steering.unwrap_or_else(|| {
+                    self.steering
+                        || (self.id == "antigravity"
+                            && self
+                                .version
+                                .get()
+                                .and_then(|v| v.as_deref())
+                                .is_some_and(crate::runtime::agy_supports_steering))
+                }),
                 history_edit: self.history_edit_capabilities(),
                 ..AgentCapabilities::default()
             },

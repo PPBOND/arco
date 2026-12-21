@@ -162,6 +162,23 @@ impl Conversation {
     fn confirm_action(&mut self, ui: &mut Ui<'_>, method: &'static str, params: serde_json::Value) {
         self.product.dialogs.confirm_shown = None;
         match method {
+            "threads.steerQueued" if params["stopAndSend"] == true => {
+                let mut params = params;
+                if params
+                    .as_object_mut()
+                    .and_then(|obj| obj.remove("confirmationContext"))
+                    == Some(json!([self.generation, self.timeline.last_end]))
+                    && params["threadId"] == self.selected
+                    && self.can_stop_and_send()
+                    && self
+                        .product
+                        .queue
+                        .iter()
+                        .any(|entry| params["queueId"] == entry.id)
+                {
+                    self.action(method, params);
+                }
+            }
             "quit" => {
                 self.request_shutdown();
                 ui.waker().wake();

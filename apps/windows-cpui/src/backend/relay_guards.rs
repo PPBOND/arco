@@ -149,7 +149,9 @@ pub(super) fn guard(method: &str, params: &Value, actions: &RelayActions) -> Opt
     {
         return None;
     }
-    if method == "threads.interrupt" {
+    if method == "threads.interrupt"
+        || (method == "threads.steerQueued" && params["stopAndSend"] == true)
+    {
         let turn = actions.turn_id.as_deref()?;
         if params
             .get("turnId")
@@ -157,9 +159,14 @@ pub(super) fn guard(method: &str, params: &Value, actions: &RelayActions) -> Opt
         {
             return None;
         }
-        return Some(json!({
+        let mut control = json!({
             "threadId": params["threadId"], "incarnation": incarnation, "turnId": turn
-        }));
+        });
+        if method == "threads.steerQueued" {
+            control["stopAndSend"] = json!(true);
+            control["queueId"] = params["queueId"].clone();
+        }
+        return Some(control);
     }
     let request = params["requestId"].as_str()?;
     let action = actions.pending_actions.iter().find(|action| {

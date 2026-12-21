@@ -412,7 +412,7 @@ function derived(prefs: PrefsData): UiPrefs {
     bypassMemoryScope: prefs.bypassMemoryScope === "global" ? "global" : "project",
     composerShowLimits: prefs.composerShowLimits !== false,
     composerShowContext: prefs.composerShowContext !== false,
-    runningSendMode: prefs.runningSendMode === "steer" ? "steer" : "queue",
+    runningSendMode: prefs.runningSendMode === "queue" ? "queue" : "steer",
     usageDisplay: prefs.usageDisplay === "used" ? "used" : "remaining",
     systemDark: media.matches,
   };

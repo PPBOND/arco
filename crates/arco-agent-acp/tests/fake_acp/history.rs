@@ -339,6 +339,7 @@ pub(super) async fn kiro_native_options_and_steering() {
     spec.args = vec!["--agent".into(), "kiro-native-options".into()];
     let agent = AcpAgent::new("kiro", "Kiro", spec);
     assert!(agent.info().await.capabilities.mid_turn_input);
+    assert!(agent.snapshot().unwrap().capabilities.mid_turn_input);
     let desired = BTreeMap::from([("permissionPreset".into(), "allow-all".into())]);
     let cwd = env::current_dir().unwrap();
     let prepared = agent.prepare_options(Some(&cwd), &desired).await.unwrap();
@@ -440,7 +441,8 @@ async fn check_live_options(session: &Arc<dyn arco_agent_api::Session>) {
             .current_value,
         "native-default"
     );
-    assert!(session.can_send_during_turn(&[text(PROMPT)], true));
+    assert!(!session.can_send_during_turn(&[text(PROMPT)], true));
+    assert!(session.can_send_during_turn(&[text(PROMPT)], false));
     assert!(!session.can_send_during_turn(
         &[
             text(PROMPT),
@@ -449,9 +451,13 @@ async fn check_live_options(session: &Arc<dyn arco_agent_api::Session>) {
                 name: None
             }
         ],
-        true
+        false
     ));
-    session.send(vec![text(PROMPT)]).await.unwrap();
+    let turn = session.steerable_turn().expect("Kiro active turn");
+    arco_agent_api::SINGLE_SUBMISSION
+        .scope((), session.steer(&turn, vec![text(PROMPT)]))
+        .await
+        .unwrap();
     let blocked = arco_agent_api::SINGLE_SUBMISSION
         .scope(
             (),

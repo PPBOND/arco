@@ -183,6 +183,7 @@ pub enum Accepted {
 #[derive(Default)]
 pub struct Draft {
     pub(crate) child_model: Option<String>,
+    pub(crate) parent_access: BTreeMap<String, String>,
     target: Option<(String, String, Option<String>, bool)>,
     defaults: BTreeMap<String, String>,
     pub selected: BTreeMap<String, String>,
@@ -414,6 +415,20 @@ impl Draft {
             .map(|option| (option.id.clone(), option.current_value.clone()))
             .collect();
         self.selected.extend(saved(prefs, agent, cwd, options));
+        for option in options {
+            let Some(value) = self.parent_access.get(&option.id) else {
+                continue;
+            };
+            // Never let an unrelated remembered bypass override a more restrictive parent.
+            let remembered = self.selected.remove(&option.id);
+            if arco_agent_api::is_access_option(option)
+                && option.choices.iter().any(|choice| {
+                    choice.value == *value && (!choice.danger || remembered.as_ref() == Some(value))
+                })
+            {
+                self.selected.insert(option.id.clone(), value.clone());
+            }
+        }
         if let Some(value) = &self.child_model
             && let Some(model) = options.iter().find(|o| o.category == ConfigCategory::Model)
         {
@@ -518,8 +533,10 @@ impl Draft {
             .iter()
             .filter_map(|option| {
                 let value = self.selected.get(&option.id)?;
-                (value == &option.current_value && self.defaults.get(&option.id) != Some(value))
-                    .then(|| (option.id.clone(), value.clone()))
+                (value == &option.current_value
+                    && (self.defaults.get(&option.id) != Some(value)
+                        || self.parent_access.contains_key(&option.id)))
+                .then(|| (option.id.clone(), value.clone()))
             })
             .collect()
     }

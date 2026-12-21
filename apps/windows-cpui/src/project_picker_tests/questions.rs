@@ -1,6 +1,167 @@
 use super::*;
 
 #[test]
+fn running_progress_stays_visible_while_opening_streaming_and_queued() {
+    let (mut d, mut rx) = existing_picker(true);
+    let app = &mut d.app.0;
+    let thread = app.product.thread.as_mut().unwrap();
+    thread.status = arco_proto::ThreadStatus::Running;
+    thread.agent_id = "antigravity".into();
+    app.product.agents[0].id = "antigravity".into();
+    app.product.agents[0].name = "Antigravity".into();
+    app.product.agents[0].capabilities.mid_turn_input = true;
+    app.product.queue = vec![arco_proto::QueuedMessage {
+        id: "q-1".into(),
+        content: vec![arco_proto::ContentBlock::Text {
+            text: "Follow-up".into(),
+        }],
+    }];
+    app.drafts.remove(&app.selected);
+    let visible = |d: &Driver<Page>| {
+        d.nodes().iter().any(|(_, n)| {
+            n.value() == Some("处理中") && n.bounds().is_some_and(|r| r.y0 >= 0. && r.y1 <= 760.)
+        })
+    };
+    d.app.0.opening = true;
+    settle(&mut d);
+    assert!(visible(&d));
+    d.app.0.opening = false;
+    for (id, kind) in [("thinking", "reasoning"), ("answer", "agent_message")] {
+        d.app.0.set_item(
+            serde_json::from_value(json!({"type":kind,"id":format!("running-probe-{id}"),
+            "ordinal":if id=="thinking" {998} else {999},"text":"Still working","streaming":true}))
+            .unwrap(),
+        );
+        settle(&mut d);
+        assert!(visible(&d), "{kind}");
+    }
+    save(&mut d, "running-stream-queue");
+    d.click(Role::Button, t("composer.steer"));
+    assert!(
+        rpcs(&mut rx)
+            .iter()
+            .any(|(_, m, p)| *m == "threads.steerQueued" && p["queueId"] == "q-1")
+    );
+    for status in [
+        arco_proto::ThreadStatus::AwaitingInput,
+        arco_proto::ThreadStatus::Idle,
+        arco_proto::ThreadStatus::Error,
+    ] {
+        d.app.0.product.thread.as_mut().unwrap().status = status;
+        settle(&mut d);
+        assert!(!visible(&d));
+    }
+}
+
+#[test]
+fn new_child_uses_only_confirmed_access_from_its_live_parent() {
+    for pending in [false, true] {
+        let (mut d, _rx) = existing_picker(true);
+        let app = &mut d.app.0;
+        let parent = app.selected.clone();
+        let thread = app.product.thread.as_mut().unwrap();
+        thread.agent_id = "codex".into();
+        thread.cwd = Some("C:/fixture".into());
+        thread.live = true;
+        app.product.agent = "claude".into();
+        let options = |value: &str| {
+            json!({"commands":[], "options":[{
+                "id":"permissions","category":"mode","name":"Permissions","currentValue":value,
+                "choices":[{"value":"read-only","name":"Read only"},{"value":"write","name":"Write"}]
+            }]})
+        };
+        app.product.options =
+            serde_json::from_value(options("read-only")["options"].clone()).unwrap();
+        if pending {
+            app.product
+                .option_edits
+                .insert((parent.clone(), "permissions".into()), 123);
+        }
+        app.new_child(&parent, "C:/fixture".into());
+        assert_eq!(app.product.agent, "codex");
+        app.install_options(serde_json::from_value(options("write")).unwrap());
+        assert_eq!(
+            app.product.options[0].current_value,
+            if pending { "write" } else { "read-only" }
+        );
+    }
+}
+
+#[test]
+fn unsupported_agent_stops_only_after_confirmation() {
+    let (mut d, mut rx) = existing_picker(true);
+    let app = &mut d.app.0;
+    let thread = app.product.thread.as_mut().unwrap();
+    thread.status = arco_proto::ThreadStatus::Running;
+    thread.agent_id.clone_from(&app.product.agents[0].id);
+    app.product.agents[0].capabilities.mid_turn_input = false;
+    app.product.queue = vec![arco_proto::QueuedMessage {
+        id: "next".into(),
+        content: vec![arco_proto::ContentBlock::Text {
+            text: "follow up".into(),
+        }],
+    }];
+    for (choice, stale) in [
+        ("common.cancel", false),
+        ("common.confirm", true),
+        ("common.confirm", false),
+    ] {
+        settle(&mut d);
+        d.click(Role::Button, "停止并发送");
+        settle(&mut d);
+        assert!(
+            !rpcs(&mut rx)
+                .iter()
+                .any(|(_, m, _)| *m == "threads.steerQueued")
+        );
+        if stale {
+            d.app.0.generation += 1;
+        }
+        d.click(Role::Button, t(choice));
+        settle(&mut d);
+        let actions = rpcs(&mut rx)
+            .into_iter()
+            .filter(|(_, m, _)| *m == "threads.steerQueued")
+            .collect::<Vec<_>>();
+        if choice == "common.cancel" || stale {
+            assert!(actions.is_empty());
+        } else {
+            assert_eq!(actions.len(), 1);
+            assert_eq!(actions[0].2["stopAndSend"], true);
+            assert_eq!(actions[0].2["queueId"], "next");
+            assert!(actions[0].2.get("confirmationContext").is_none());
+        }
+    }
+}
+
+#[test]
+fn active_followups_use_capability_and_respect_explicit_queue() {
+    for agent in ["codex", "claude", "antigravity", "kiro", "devin", "custom"] {
+        let (mut d, mut rx) = existing_picker(true);
+        let app = &mut d.app.0;
+        let thread = app.product.thread.as_mut().unwrap();
+        thread.status = arco_proto::ThreadStatus::Running;
+        thread.agent_id = agent.into();
+        app.product.agents.truncate(1);
+        app.product.agents[0].id = agent.into();
+        app.product.agents[0].capabilities.mid_turn_input = false;
+        assert_eq!(app.default_send_mode(), "queue");
+        app.product.agents[0].capabilities.mid_turn_input = true;
+        app.product.prefs["runningSendMode"] = json!("queue");
+        assert_eq!(app.default_send_mode(), "queue");
+        app.product.prefs["runningSendMode"] = Value::Null;
+        assert_eq!(app.default_send_mode(), "steer");
+        app.send_draft();
+        let sends = rpcs(&mut rx)
+            .into_iter()
+            .filter(|(_, m, _)| *m == "threads.send")
+            .collect::<Vec<_>>();
+        assert_eq!(sends.len(), 1, "{agent}");
+        assert_eq!(sends[0].2["mode"], "steer", "{agent}");
+    }
+}
+
+#[test]
 fn stop_dispatches_on_release_and_blocks_repeat_until_failure_or_turn_end() {
     let (mut d, mut rx) = existing_picker(true);
     d.app.0.product.thread.as_mut().unwrap().status = arco_proto::ThreadStatus::Running;
@@ -70,6 +231,10 @@ fn codex_async_question_stays_actionable_while_tools_continue() {
     let choice = "备份、替换并重启 Windows 桌面端";
     d.click(Role::RadioButton, choice);
     settle(&mut d);
+    assert!(
+        d.app.0.main_turn_running(),
+        "an async question does not pause tools"
+    );
     save(&mut d, "codex-async-question");
     d.click(Role::Button, t("request.submit"));
     let replies: Vec<_> = rpcs(&mut rx)
