@@ -395,6 +395,9 @@ mod tests {
         let mut held = budget.lease();
         held.reserve(2 * LIMIT - 4096).unwrap();
         let mut page = history_page();
+        // Read the wire field count from the small fixture before adding the oversized message.
+        let schema = serde_json::to_value(&page).unwrap();
+        let fields = u16::try_from(schema.as_object().unwrap().len()).unwrap();
         page.snapshot.items[1].kind = arco_proto::ItemKind::AgentMessage {
             text: "x".repeat(1024 * 1024),
             streaming: false,
@@ -409,7 +412,8 @@ mod tests {
         };
         assert!(write_open(&mut writer, &page, 1).is_err());
         assert_eq!(writer.failure, Some(ErrorCode::Busy));
-        assert!(writer.packet.data.starts_with(&[0xde, 0, 11]));
+        assert_eq!(writer.packet.data[0], 0xde);
+        assert_eq!(&writer.packet.data[1..3], &fields.to_be_bytes());
         assert!(writer.packet.data.capacity() <= 4096);
         drop(writer);
         held.reserve(2 * LIMIT).unwrap();
