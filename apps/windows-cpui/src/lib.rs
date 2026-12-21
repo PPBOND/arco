@@ -302,16 +302,24 @@ fn draw_picture_frame(
     } else {
         ui.window_size().0
     };
+    let scale = ui.scale_factor();
     let factor = if actual {
-        1.
+        scale.recip()
     } else {
         (available.min(max_w.unwrap_or(f32::MAX)) / w as f32)
             .min(max_h / h as f32)
-            .min(1.)
+            .min(scale.recip())
+    };
+    let side = |n: u32| (n as f32 * factor * scale).round().max(1.) / scale;
+    let size = (side(w), side(h));
+    let mut picture = picture.borrow_mut();
+    let display = match &mut *picture {
+        Picture::Preview(_, scaled) => scaled.display(ui, &bitmap, size),
+        _ => &bitmap,
     };
     let target = ui
-        .image(&bitmap)
-        .size(w as f32 * factor, h as f32 * factor)
+        .image(display)
+        .size(size.0, size.1)
         .button(assets::t("native.previewImage"))
         .response();
     image_viewer::image_menu(ui, &target, &bitmap, true) || target.clicked()

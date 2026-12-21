@@ -9,7 +9,7 @@ use std::{
 
 #[path = "image_worker.rs"]
 mod image_worker;
-pub(crate) use image_worker::Thumbnails;
+pub(crate) use image_worker::{Scaled, Thumbnails};
 #[path = "document_outline.rs"]
 mod outline;
 #[path = "document_stream.rs"]
@@ -441,7 +441,8 @@ pub enum Picture {
     History(history_images::HistoryImage),
     Encoded { mime: String, data: String },
     Still(Bitmap),
-    Preview(std::sync::Arc<image_worker::Preview>),
+    Preview(std::sync::Arc<image_worker::Preview>, Box<Scaled>),
+    Original(crate::inline_images::Key, Bitmap),
     Playing(Box<AnimatedGif>, Instant),
     Loading(image_worker::Pending, Option<Bitmap>),
     Invalid,

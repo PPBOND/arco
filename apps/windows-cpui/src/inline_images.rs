@@ -11,7 +11,7 @@ use std::{
 pub(crate) type Key = (String, String);
 
 const WIDTH: f32 = 38.;
-const HEIGHT: f32 = 26.;
+pub(crate) const HEIGHT: f32 = 26.;
 
 pub(crate) fn thumbnail(ui: &mut cpui::Ui<'_>, picture: &RefCell<Picture>, label: &str) -> bool {
     let surface = ui.theme().muted;
@@ -73,6 +73,21 @@ pub(crate) struct Images {
     bytes: usize,
 }
 impl Images {
+    pub(crate) fn original(&self, picture: &Rc<RefCell<Picture>>) -> Option<Picture> {
+        let borrowed = picture.borrow();
+        let Picture::Preview(preview, _) = &*borrowed else {
+            return None;
+        };
+        let bitmap = &preview.bitmap;
+        if !arco_core::workspace::may_be_reduced(bitmap.size()) {
+            return None;
+        }
+        self.cache.iter().find_map(|(key, entry)| {
+            Rc::ptr_eq(entry.picture.as_ref()?, picture)
+                .then(|| Picture::Original(key.clone(), bitmap.clone()))
+        })
+    }
+
     pub(crate) fn begin(&mut self, online: bool) {
         self.observed.clear();
         self.wanted.clear();

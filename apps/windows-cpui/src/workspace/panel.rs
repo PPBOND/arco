@@ -391,6 +391,22 @@ impl Conversation {
     fn file_detail(&mut self, ui: &mut Ui<'_>) {
         self.prefetch_blame(ui);
         if let Some(image) = &self.workspace.image {
+            if self.workspace.actual
+                && self.local_file_manager()
+                && self.workspace.file["sizeBytes"]
+                    .as_u64()
+                    .is_some_and(|n| n > 4 * 1024 * 1024)
+            {
+                let mut picture = image.borrow_mut();
+                if let crate::document::Picture::Preview(preview, _) = &*picture
+                    && arco_core::workspace::may_be_reduced(preview.bitmap.size())
+                {
+                    *picture = crate::document::Picture::Original(
+                        (self.workspace.cwd.clone(), self.workspace.path.clone()),
+                        preview.bitmap.clone(),
+                    );
+                }
+            }
             // Web: centered in `p-4`, `max-h-[75vh] rounded-lg border`.
             let width = (ui.available_width() - 34.).max(1.);
             let height = ui.window_size().1 * 0.75;

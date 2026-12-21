@@ -22,8 +22,10 @@ const GAP: f32 = 8.;
 /// The smallest viewport: a tiny image sits in its middle, and the toolbar fits above it.
 const MIN_VIEW: (f32, f32) = (320., 160.);
 /// The zoom levels the toolbar and the keyboard step through.
-const STEPS: [f32; 11] = [0.25, 0.33, 0.5, 0.67, 0.75, 1., 1.25, 1.5, 2., 3., 4.];
-const MAX_ZOOM: f32 = 4.;
+const STEPS: [f32; 13] = [
+    0.25, 0.33, 0.5, 0.67, 0.75, 1., 1.25, 1.5, 2., 3., 4., 6., 8.,
+];
+const MAX_ZOOM: f32 = 8.;
 /// How far the pointer moves, in logical pixels, before a press on the image pans it rather
 /// than clicks it.
 const DRAG_SLOP: f32 = 3.;
@@ -41,6 +43,7 @@ pub(crate) struct Viewer {
     scroll: Option<(f32, f32)>,
     /// Focus moved into the dialog once it showed.
     focused: bool,
+    scaled: crate::document::Scaled,
 }
 
 #[derive(Clone, Copy)]
@@ -136,11 +139,20 @@ impl Viewer {
         ui.open_dialog(KEY);
     }
 
-    pub(crate) fn show(&mut self, ui: &mut Ui<'_>) {
+    pub(crate) fn show(&mut self, ui: &mut Ui<'_>, local: Option<&crate::inline_images::Images>) {
         self.poll_copy(ui);
+        if !self.focused
+            && ui.is_dialog_open(KEY)
+            && let Some(images) = local
+            && let Some(picture) = &self.picture
+            && let Some(original) = images.original(picture)
+        {
+            self.picture = Some(Rc::new(RefCell::new(original)));
+        }
         let Some(picture) = self.picture.clone().filter(|_| ui.is_dialog_open(KEY)) else {
             if self.picture.is_some() {
                 self.picture = None;
+                self.scaled = Default::default();
             }
             return;
         };
@@ -152,7 +164,8 @@ impl Viewer {
             if let Some(delay) = delay {
                 ui.request_repaint_after(delay);
             }
-            let geometry = measure(window, bitmap.size(), self.zoom);
+            // CPUI's renderer scale already includes the application zoom.
+            let geometry = measure(window, bitmap.size(), self.zoom, ui.scale_factor());
             (bitmap, geometry)
         });
         if let Some(retry) = retry {
@@ -268,6 +281,11 @@ impl Viewer {
         let (image_w, image_h) = geometry.image;
         let (view_w, view_h) = geometry.view;
         let backdrop = ui.theme().muted;
+        let display = if self.picture.as_ref().is_some_and(|p| p.borrow().is_still()) {
+            self.scaled.display(ui, bitmap, geometry.image)
+        } else {
+            bitmap
+        };
         let (image, area) = ui
             .scroll()
             .both_axes()
@@ -279,7 +297,7 @@ impl Viewer {
                     .size(image_w.max(view_w), image_h.max(view_h))
                     .center()
                     .children(|ui| {
-                        ui.image(bitmap)
+                        ui.image(display)
                             .size(image_w, image_h)
                             .button(assets::t("item.image"))
                             .response()
@@ -404,11 +422,11 @@ impl Viewer {
             Action::Fit => (None, None),
         };
         // A zoom that equals the fit is the fit, which follows the window as it is resized.
-        let zoom = zoom.filter(|zoom| (zoom / geometry.fit - 1.).abs() > 0.005);
+        let zoom = zoom.filter(|zoom| *zoom != geometry.fit);
         if zoom == self.zoom {
             return;
         }
-        let after = measure(ui.window_size(), geometry.size, zoom);
+        let after = measure(ui.window_size(), geometry.size, zoom, ui.scale_factor());
         let center = (geometry.view.0 / 2., geometry.view.1 / 2.);
         self.scroll = Some(anchored(geometry, after, offset, at.unwrap_or(center)));
         self.zoom = zoom;
@@ -484,15 +502,15 @@ fn largest_view(window: (f32, f32)) -> (f32, f32) {
     )
 }
 
-/// An image `size` pixels large in `window` at `zoom`, or fitted to it: one pixel per logical
-/// pixel at most, so that a small image is never blown up.
-fn measure(window: (f32, f32), size: (u32, u32), zoom: Option<f32>) -> Geometry {
+/// Zoom is in physical pixels. Convert to layout units only after rounding.
+fn measure(window: (f32, f32), size: (u32, u32), zoom: Option<f32>, scale: f32) -> Geometry {
     let largest = largest_view(window);
     let (width, height) = (size.0.max(1) as f32, size.1.max(1) as f32);
-    let fit = (largest.0 / width).min(largest.1 / height).min(1.);
+    let fit = ((largest.0 * scale).floor().max(1.) / width)
+        .min((largest.1 * scale).floor().max(1.) / height)
+        .min(1.);
     let zoom = zoom.unwrap_or(fit);
-    // Whole pixels; the fit times a side can land a hair under the side it was made from.
-    let whole = |side: f32| (side * zoom + 1e-3).floor().max(1.);
+    let whole = |side: f32| (side * zoom).round().max(1.) / scale;
     let image = (whole(width), whole(height));
     let view = (
         image.0.clamp(MIN_VIEW.0.min(largest.0), largest.0),

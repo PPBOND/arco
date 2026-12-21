@@ -256,7 +256,7 @@ fn paint_inline(
             }
         }
         inline_images::Preview::Picture(picture) => {
-            if draw_picture(ui, &picture, false, 288., None) {
+            if draw_picture(ui, &picture, false, 400., Some(600.)) {
                 return Some(PaintAction::Picture(picture));
             }
         }

@@ -16,6 +16,7 @@ csscolorparser = "0.7.2"
 futures-util = "0.3"
 html5ever = "0.40.1"
 imbl = "=7.0.2"
+image = { version = "=0.25.10", default-features = false }
 latex-rust = { version = "=3.0.3", features = ["png"] }
 linkify = "0.10"
 minisign-verify = "=0.3.0"

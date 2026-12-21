@@ -9,6 +9,89 @@ use std::sync::{
 use crate::work_projection::images::Signature;
 const QUEUED: usize = 4;
 
+/// One target size per static picture. Keep displaying the native bitmap while
+/// the decode worker prepares the higher quality sample.
+#[derive(Default)]
+pub(crate) struct Scaled {
+    size: (u32, u32),
+    pending: Option<Pending>,
+    ready: Option<Bitmap>,
+}
+
+impl Scaled {
+    #[cfg(test)]
+    pub(crate) fn pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    pub(crate) fn bytes(&self) -> usize {
+        self.pending.as_ref().map_or(0, Pending::memory_usage)
+            + self.ready.as_ref().map_or(0, |bitmap| bitmap.rgba().len())
+    }
+
+    pub(crate) fn display<'a>(
+        &'a mut self,
+        ui: &mut cpui::Ui<'_>,
+        source: &'a Bitmap,
+        logical: (f32, f32),
+    ) -> &'a Bitmap {
+        let scale = ui.scale_factor();
+        let size = (
+            (logical.0 * scale).round() as u32,
+            (logical.1 * scale).round() as u32,
+        );
+        if self.size != size {
+            // Compact tool tiles can share a source with a full reply.
+            if logical.1 <= crate::inline_images::HEIGHT {
+                return source;
+            }
+            *self = Self::default();
+            self.size = size;
+            let (w, h) = source.size();
+            // Bound output and the resizer's vertical float pass. At 3× and
+            // above keep the native pixel grid for detail inspection.
+            if size == (w, h)
+                || size.0.min(size.1) < 48
+                || size.0 >= w.saturating_mul(3)
+                || u64::from(w.max(size.0)) * u64::from(size.1) > 4_000_000
+                || u64::from(w) * u64::from(h) > 12_000_000
+            {
+                return source;
+            }
+            match submit(Work::Scale(source.clone(), size), ui.waker()) {
+                Ok(job) => self.pending = Some(job),
+                Err(Rejected::Busy(_)) => {
+                    self.size = (0, 0);
+                    ui.request_repaint_after(std::time::Duration::from_millis(50));
+                    return source;
+                }
+                Err(Rejected::Stopped) => {}
+            }
+        }
+        if let Some(job) = &self.pending
+            && let Poll::Ready(result) = job.take()
+        {
+            self.pending = None;
+            if let Some(Decoded::Still(bitmap)) = result {
+                self.ready = Some(bitmap);
+            }
+        }
+        self.ready.as_ref().unwrap_or(source)
+    }
+}
+
+fn resample(source: &Bitmap, (width, height): (u32, u32)) -> Option<Bitmap> {
+    let (w, h) = source.size();
+    // CPUI's alpha-weighted filter avoids fringes on transparent artwork.
+    if source.rgba().chunks_exact(4).any(|px| px[3] != 255) {
+        return None;
+    }
+    let input = image::ImageBuffer::<image::Rgba<u8>, _>::from_raw(w, h, source.rgba())?;
+    let output =
+        image::imageops::resize(&input, width, height, image::imageops::FilterType::Lanczos3);
+    Bitmap::from_rgba(width, height, output.into_raw())
+}
+
 /// Keep small first frames only for the displayed draft. A text edit never
 /// hashes, decodes or copies the original image. Queue one thumbnail at a time.
 #[derive(Default)]
@@ -70,6 +153,8 @@ impl Thumbnails {
 }
 
 pub(super) enum Work {
+    Original(crate::inline_images::Key, Bitmap),
+    Scale(Bitmap, (u32, u32)),
     History(super::history_images::Source),
     Decode { mime: String, data: String },
     Thumbnail { mime: String, data: String },
@@ -79,7 +164,9 @@ pub(super) enum Work {
 impl Work {
     fn memory_usage(&self) -> usize {
         match self {
-            Self::History(_) => 0, // Source bytes are already charged to the user item.
+            Self::Original(_, bitmap) => bitmap.rgba().len(),
+            Self::Scale(_, _) => 0, // Shared with the displayed bitmap.
+            Self::History(_) => 0,  // Source bytes are already charged to the user item.
             Self::Decode { data, .. } | Self::Thumbnail { data, .. } => data.capacity(),
             Self::Advance(gif) => gif.memory_usage(),
         }
@@ -87,7 +174,7 @@ impl Work {
 }
 
 pub struct Preview {
-    pub(super) bitmap: Bitmap,
+    pub(crate) bitmap: Bitmap,
     pub(super) signature: Arc<Signature>,
 }
 
@@ -268,6 +355,17 @@ pub(super) fn submit(work: Work, waker: Waker) -> Result<Pending, Rejected> {
 
 fn decode(work: Work) -> Option<Decoded> {
     match work {
+        Work::Original((cwd, path), preview) => {
+            let original = arco_core::workspace::original_for_preview(
+                std::path::Path::new(&cwd),
+                &path,
+                preview.size(),
+                preview.rgba(),
+            )
+            .and_then(|img| Bitmap::from_rgba(img.width(), img.height(), img.into_raw()));
+            Some(Decoded::Still(original.unwrap_or(preview)))
+        }
+        Work::Scale(bitmap, size) => resample(&bitmap, size).map(Decoded::Still),
         Work::Thumbnail { mime, data } => {
             let bitmap = match decode_image(&mime, &data)? {
                 Decoded::Preview(p) => p.bitmap.clone(),
@@ -544,6 +642,27 @@ mod tests {
         assert_eq!(delay, Some(Duration::from_millis(20)));
         assert_eq!(picture.memory_usage(), ready_bytes);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn sharp_samples_keep_source_pixels_and_defer_alpha_to_cpui() {
+    let mut rgba = vec![255; 512 * 128 * 4];
+    for px in rgba.chunks_exact_mut(4).step_by(8) {
+        px[..3].fill(0);
+    }
+    let bitmap = Bitmap::from_rgba(512, 128, rgba).unwrap();
+    let filtered = resample(&bitmap, (300, 75)).unwrap();
+    assert_eq!(filtered.size(), (300, 75));
+    assert!(
+        filtered
+            .rgba()
+            .chunks_exact(4)
+            .any(|px| px[0] > 0 && px[0] < 255)
+    );
+    assert_eq!(&bitmap.rgba()[..4], &[0, 0, 0, 255]);
+    let transparent = Bitmap::from_rgba(512, 128, vec![0; 512 * 128 * 4]).unwrap();
+    assert!(resample(&transparent, (300, 75)).is_none());
 }
 
 #[cfg(test)]

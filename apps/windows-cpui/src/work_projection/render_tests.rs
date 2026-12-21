@@ -1136,6 +1136,27 @@ fn generated_images_keep_only_the_delivered_picture_and_recover_on_failure() {
     }
     assert_eq!(count(&d), 1);
     assert!(has(&d, "高清原图"));
+    let delivered = d
+        .app
+        .0
+        .inline_images
+        .get("C:/fixture", "delivery.png")
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while matches!(&*delivered.borrow(), crate::document::Picture::Preview(_, scaled) if scaled.pending())
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "reply image sampling stalled"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        d.frame();
+    }
+    let used = delivered.borrow().memory_usage();
+    for _ in 0..3 {
+        d.frame();
+    }
+    assert_eq!(delivered.borrow().memory_usage(), used);
     crate::render_tests::save(&d.r, "one-delivered-image");
     d.click(Role::Button, crate::assets::t("native.previewImage"));
     d.frame();

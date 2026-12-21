@@ -468,6 +468,7 @@ dependencies = [
  "futures-util",
  "gif",
  "html5ever",
+ "image",
  "imbl",
  "latex-rust",
  "libloading 0.8.9",

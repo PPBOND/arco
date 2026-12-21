@@ -173,7 +173,8 @@ impl Conversation {
     }
 
     pub(super) fn image_dialog(&mut self, ui: &mut Ui<'_>) {
-        self.viewer.show(ui);
+        let local = self.local_file_manager().then_some(&self.inline_images);
+        self.viewer.show(ui, local);
     }
 
     /// Shows a new status as the original does: a toast at the window's edge, which leaves the

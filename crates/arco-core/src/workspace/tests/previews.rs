@@ -29,7 +29,13 @@ fn large_local_tool_and_markdown_images_have_bounded_previews() {
         assert_eq!(mime_type, "image/png");
         let bytes = STANDARD.decode(base64).unwrap();
         assert!(bytes.len() <= IMAGE_LIMIT);
-        assert_eq!(image::load_from_memory(&bytes).unwrap().width(), 2048);
+        let mut preview = image::load_from_memory(&bytes).unwrap().into_rgba8();
+        assert_eq!(preview.width(), 2048);
+        let recovered =
+            original_for_preview(&project, raw, preview.dimensions(), &preview).unwrap();
+        assert_eq!(recovered.dimensions(), (2304, 512));
+        preview.get_pixel_mut(0, 0)[0] = 1;
+        assert!(original_for_preview(&project, raw, preview.dimensions(), &preview).is_none());
     }
     assert_eq!(fs::read(&image).unwrap(), original);
     let private = Private::new(vec![], vec![]);

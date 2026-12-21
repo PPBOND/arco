@@ -125,6 +125,58 @@ fn image_captions_keep_surrounding_format_and_outer_links() {
     assert_eq!(blocks.len(), 1);
 }
 #[test]
+fn opening_a_large_local_preview_recovers_pixels_without_growing_the_timeline_cache() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().to_str().unwrap();
+    let path = temp.path().join("diagram.png");
+    let original = image::RgbaImage::from_pixel(2304, 512, image::Rgba([31, 72, 99, 255]));
+    let thumbnail = image::DynamicImage::ImageRgba8(original.clone()).thumbnail(2048, 512);
+    let mut data = std::io::Cursor::new(Vec::new());
+    thumbnail
+        .write_to(&mut data, image::ImageFormat::Png)
+        .unwrap();
+    original
+        .write_with_encoder(PngEncoder::new_with_quality(
+            std::fs::File::create(&path).unwrap(),
+            CompressionType::Uncompressed,
+            FilterType::NoFilter,
+        ))
+        .unwrap();
+    let mut images = Images::default();
+    images.begin(true);
+    images.get(root, "diagram.png");
+    let key = images.requests().pop().unwrap();
+    images.finish(
+        key,
+        Some(FilePreviewContent::Image {
+            mime_type: "image/png".into(),
+            base64: STANDARD.encode(data.into_inner()),
+        }),
+    );
+    let picture = images.get(root, "diagram.png").unwrap();
+    let frame = |picture: &mut Picture| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some((bitmap, _)) = picture.frame(Instant::now(), cpui::Waker::new(|| {})) {
+                return bitmap;
+            }
+            assert!(picture.loading() && Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    let small = frame(&mut picture.borrow_mut());
+    assert_eq!(small.size().0, 2048);
+    let full = frame(&mut images.original(&picture).unwrap());
+    assert_eq!(full.size(), original.dimensions());
+    assert_eq!(full.rgba(), original.as_raw());
+    assert_eq!(frame(&mut picture.borrow_mut()).size(), small.size());
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(frame(&mut images.original(&picture).unwrap()), small);
+}
+
+#[test]
 fn background_decoded_pixels_are_charged_before_idle_lru_reclaims_them() {
     use base64::{Engine, engine::general_purpose::STANDARD};
     let mut png = Vec::new();

@@ -33,6 +33,13 @@ pub struct HistoryImage {
 }
 
 impl HistoryImage {
+    pub(super) fn is_still(&self) -> bool {
+        self.decoded
+            .borrow()
+            .as_ref()
+            .is_some_and(Picture::is_still)
+    }
+
     pub(super) fn signature(&self) -> Option<Arc<crate::work_projection::images::Signature>> {
         self.decoded.borrow().as_ref()?.signature()
     }

@@ -160,6 +160,7 @@ pub(crate) use preview::read_file;
 pub(crate) use preview::read_inline_image;
 use preview::*;
 pub(crate) use preview::{Private, inside, names_location, read_shared};
+pub use preview::{may_be_reduced, original_for_preview};
 #[path = "workspace/asset.rs"]
 mod asset;
 pub(crate) use asset::{read_asset, read_asset_bytes};

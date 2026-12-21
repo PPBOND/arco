@@ -571,6 +571,7 @@ dependencies = [
  "csscolorparser",
  "futures-util",
  "html5ever",
+ "image",
  "imbl",
  "latex-rust",
  "libloading 0.8.9",

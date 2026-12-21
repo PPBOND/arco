@@ -178,7 +178,8 @@ fn a_large_image_fits_the_window_in_a_frame_as_tight_as_the_image() {
         let run = open(still(3000, 2000), window, dark);
         let image = run.image();
         let dialog = run.dialog().expect("dialog");
-        let (width, height) = window;
+        let scale = run.context.zoom();
+        let (width, height) = (window.0 / scale, window.1 / scale);
         for edge in [image, dialog] {
             assert!(
                 edge.x0 >= MARGIN - 0.5
@@ -191,7 +192,10 @@ fn a_large_image_fits_the_window_in_a_frame_as_tight_as_the_image() {
         let (w, h) = image.size();
         assert!((w / h - 1.5).abs() < 0.01, "{window:?}: {image:?}");
         // Fitted: as large as the window's height allows.
-        assert!(h >= largest_view(window).1 - 1., "{window:?}: {image:?}");
+        assert!(
+            h >= largest_view((width, height)).1 - 1.,
+            "{window:?}: {image:?}"
+        );
         assert!(dialog.size().0 - w <= 2. * PAD + 1., "{dialog:?} {image:?}");
         assert_eq!(run.zoom(), None);
         assert!(
@@ -199,6 +203,63 @@ fn a_large_image_fits_the_window_in_a_frame_as_tight_as_the_image() {
             "the toggle offers full size"
         );
     }
+}
+
+#[test]
+fn fitted_picture_reuses_the_sample_and_copies_the_source() {
+    let bitmap = std::env::var_os("ARCO_TEST_ORIGINAL_PNG")
+        .map(|path| Bitmap::from_png(&std::fs::read(path).unwrap()).unwrap())
+        .unwrap_or_else(|| Bitmap::from_rgba(960, 640, vec![255; 960 * 640 * 4]).unwrap());
+    let mut run = open(
+        Rc::new(RefCell::new(Picture::Still(bitmap.clone()))),
+        (800., 560.),
+        false,
+    );
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while run.page.app.viewer.scaled.pending() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+        run.frame();
+    }
+    let cached = run.page.app.viewer.scaled.bytes();
+    assert!(cached > 0 && cached < bitmap.rgba().len());
+    run.frames(3);
+    assert_eq!(run.page.app.viewer.scaled.bytes(), cached);
+    assert!(!run.page.app.viewer.scaled.pending());
+    run.context.input.shortcuts.push(Shortcut::command('c'));
+    let output = run.context.frame(&mut run.target, &mut run.page);
+    let image = output.clipboard_image.unwrap();
+    assert_eq!(image.size(), bitmap.size());
+    assert_eq!(Bitmap::from_png(image.png()).unwrap().rgba(), bitmap.rgba());
+    run.click("100%");
+    assert_eq!(run.page.app.viewer.scaled.bytes(), 0);
+    crate::render_tests::save(&run.target, "original-pixels");
+}
+
+#[test]
+fn actual_size_preserves_alternating_single_pixel_lines() {
+    let mut pixels = Vec::new();
+    for i in 0..256 * 128 {
+        let value = if i % 2 == 0 { 0 } else { 255 };
+        pixels.extend([value, value, value, 255]);
+    }
+    let picture = Rc::new(RefCell::new(Picture::Still(
+        Bitmap::from_rgba(256, 128, pixels).unwrap(),
+    )));
+    let mut run = open(picture, (900., 610.), false);
+    run.context.input.time = Some(Instant::now() + Duration::from_secs(1));
+    run.frame();
+    crate::render_tests::save(&run.target, "pixel-lines");
+    let snap = run.target.snapshot();
+    let at = (snap.height / 2 * snap.width + snap.width / 2) as usize;
+    let row = &snap.pixels[at - 105..at + 105];
+    assert!(
+        row.windows(2)
+            .all(|pair| (pair[0] & 255).abs_diff(pair[1] & 255) == 255),
+        "{:?} {:x?}",
+        run.image(),
+        &row[..16]
+    );
 }
 
 #[test]
@@ -224,7 +285,8 @@ fn small_images_are_never_blown_up_and_sit_centered() {
         let image = run.image();
         let (w, h) = image.size();
         assert!(
-            (w - side).abs() < 0.5 && (h - side).abs() < 0.5,
+            (w * run.context.zoom() - side).abs() < 0.5
+                && (h * run.context.zoom() - side).abs() < 0.5,
             "{image:?}"
         );
         let dialog = run.dialog().expect("dialog");
@@ -250,7 +312,8 @@ fn full_size_scrolls_and_pans_and_a_drag_is_not_a_click() {
     assert_eq!(run.zoom(), Some(1.));
     let full = run.image();
     assert!(
-        (full.size().0 - 3000.).abs() < 0.5 && (full.size().1 - 2000.).abs() < 0.5,
+        (full.size().0 * run.context.zoom() - 3000.).abs() < 0.5
+            && (full.size().1 * run.context.zoom() - 2000.).abs() < 0.5,
         "{full:?}"
     );
     let dialog = run.dialog().expect("dialog");
@@ -344,18 +407,33 @@ fn zoom_steps_stop_at_the_ends_and_anchor_the_point_under_the_pointer() {
     assert_eq!(step(0.302, 0.302, false), 0.25);
     assert_eq!(step(0.25, 0.302, false), 0.25);
     assert_eq!(step(0.13, 0.13, false), 0.13);
-    assert_eq!(step(4., 1., true), 4.);
-    let small = measure((1152., 720.), (16, 16), None);
+    assert_eq!(step(4., 1., true), 6.);
+    assert_eq!(step(8., 1., true), 8.);
+    let small = measure((1152., 720.), (16, 16), None, 1.);
     assert_eq!(
         (small.fit, small.image, small.view),
         (1., (16., 16.), MIN_VIEW)
     );
-    let before = measure((1152., 720.), (3000, 2000), None);
-    let after = measure((1152., 720.), (3000, 2000), Some(1.));
+    let before = measure((1152., 720.), (3000, 2000), None, 1.);
+    let after = measure((1152., 720.), (3000, 2000), Some(1.), 1.);
     let middle = (before.view.0 / 2., before.view.1 / 2.);
     let (x, y) = anchored(before, after, (0., 0.), middle);
     assert!((x + after.view.0 / 2. - 1500.).abs() < 1., "{x}");
     assert!((y + after.view.1 / 2. - 1000.).abs() < 1., "{y}");
     let corner = anchored(before, after, (0., 0.), (0., 0.));
     assert_eq!(corner, (0., 0.));
+}
+
+#[test]
+fn actual_size_matches_source_pixels_across_display_and_app_scales() {
+    for scale in [0.8, 1., 1.10, 1.25 * 1.10, 1.5 * 1.10, 2.] {
+        let size = (1536, 1024);
+        let window = (1024., 690.);
+        let actual = measure(window, size, Some(1.), scale);
+        assert_eq!((actual.image.0 * scale).round(), size.0 as f32);
+        assert_eq!((actual.image.1 * scale).round(), size.1 as f32);
+        let fit = measure(window, size, None, scale);
+        assert!(fit.image.0 <= largest_view(window).0 + 0.001);
+        assert!(fit.image.1 <= largest_view(window).1 + 0.001);
+    }
 }

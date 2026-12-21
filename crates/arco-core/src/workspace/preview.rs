@@ -190,6 +190,7 @@ pub(super) fn image_content(
 // Large local screenshots are decoded on the blocking reader and reduced
 // before crossing the RPC boundary. Paired clients retain the original limit.
 const LOCAL_IMAGE_LIMIT: usize = 64 * 1024 * 1024;
+const PREVIEW_EDGES: [u32; 3] = [2048, 1280, 640];
 
 fn local_image_content(data: &[u8], size: u64, format: ImageFormat) -> FilePreviewContent {
     if size <= IMAGE_LIMIT as u64 {
@@ -198,27 +199,12 @@ fn local_image_content(data: &[u8], size: u64, format: ImageFormat) -> FilePrevi
     if size > LOCAL_IMAGE_LIMIT as u64 {
         return unsupported("Local image exceeds 64 MiB");
     }
-    let Some(kind) = image::ImageFormat::from_mime_type(format.0) else {
-        return unsupported("Unsupported image format");
+    let decoded = match decode_local(data, format) {
+        Ok(image) => image,
+        Err(reason) => return unsupported(reason),
     };
-    let reader = || image::ImageReader::with_format(io::Cursor::new(data), kind);
-    let Ok((width, height)) = reader().into_dimensions() else {
-        return unsupported("Invalid image header");
-    };
-    if u64::from(width) * u64::from(height) > 64_000_000 || width.max(height) > 32768 {
-        return unsupported("Image dimensions exceed the preview limit");
-    }
-    let mut limits = image::Limits::default();
-    limits.max_alloc = Some(256 * 1024 * 1024);
-    let mut decoder = reader();
-    decoder.limits(limits);
-    let Ok(decoded) = decoder.decode() else {
-        return unsupported("Cannot decode the image");
-    };
-    for edge in [2048, 1280, 640] {
-        let preview = decoded
-            .thumbnail(edge.min(width), edge.min(height))
-            .to_rgba8();
+    for edge in PREVIEW_EDGES {
+        let preview = reduced_image(&decoded, edge);
         let mut bytes = io::Cursor::new(Vec::new());
         if image::DynamicImage::ImageRgba8(preview)
             .write_to(&mut bytes, image::ImageFormat::Png)
@@ -234,7 +220,82 @@ fn local_image_content(data: &[u8], size: u64, format: ImageFormat) -> FilePrevi
     unsupported("Cannot fit the image into a preview")
 }
 
+fn reduced_image(decoded: &image::DynamicImage, edge: u32) -> image::RgbaImage {
+    decoded
+        .thumbnail(edge.min(decoded.width()), edge.min(decoded.height()))
+        .into_rgba8()
+}
+
+fn decode_local(
+    data: &[u8],
+    format: ImageFormat,
+) -> std::result::Result<image::DynamicImage, &'static str> {
+    let kind = image::ImageFormat::from_mime_type(format.0).ok_or("Unsupported image format")?;
+    let reader = || image::ImageReader::with_format(io::Cursor::new(data), kind);
+    let Ok((width, height)) = reader().into_dimensions() else {
+        return Err("Invalid image header");
+    };
+    if u64::from(width) * u64::from(height) > 64_000_000 || width.max(height) > 32768 {
+        return Err("Image dimensions exceed the preview limit");
+    }
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(256 * 1024 * 1024);
+    let mut decoder = reader();
+    decoder.limits(limits);
+    decoder.decode().map_err(|_| "Cannot decode the image")
+}
+
 pub(crate) fn read_inline_image(cwd: &Path, raw: &str) -> Result<FilePreviewContent> {
+    let (file, format, size) = inline_file(cwd, raw)?;
+    if size > LOCAL_IMAGE_LIMIT as u64 {
+        return Ok(unsupported("Local image exceeds 64 MiB"));
+    }
+    let mut data = Vec::new();
+    file.take(LOCAL_IMAGE_LIMIT as u64 + 1)
+        .read_to_end(&mut data)
+        .map_err(internal)?;
+    Ok(local_image_content(&data, data.len() as u64, format))
+}
+
+/// Only these sizes can be downscaled by the local preview reader.
+pub fn may_be_reduced(size: (u32, u32)) -> bool {
+    PREVIEW_EDGES.contains(&size.0.max(size.1))
+}
+
+/// Native viewer only. Keep the preview if the file changed or became inaccessible.
+pub fn original_for_preview(
+    cwd: &Path,
+    raw: &str,
+    size: (u32, u32),
+    rgba: &[u8],
+) -> Option<image::RgbaImage> {
+    let edge = size.0.max(size.1);
+    if !may_be_reduced(size) {
+        return None;
+    }
+    let (file, format, len) = inline_file(cwd, raw).ok()?;
+    if !(IMAGE_LIMIT as u64 + 1..=LOCAL_IMAGE_LIMIT as u64).contains(&len) {
+        return None;
+    }
+    let mut data = Vec::with_capacity(len as usize);
+    file.take(len + 1).read_to_end(&mut data).ok()?;
+    if data.len() as u64 != len {
+        return None;
+    }
+    let decoded = decode_local(&data, format).ok()?;
+    drop(data);
+    if decoded.width().max(decoded.height()) <= edge {
+        return None;
+    }
+    let check = reduced_image(&decoded, edge);
+    if check.dimensions() != size || check.as_raw() != rgba {
+        return None;
+    }
+    drop(check);
+    Some(decoded.into_rgba8())
+}
+
+fn inline_file(cwd: &Path, raw: &str) -> Result<(fs::File, ImageFormat, u64)> {
     // This RPC is desktop-only. Resolve local agent output outside the project
     // without granting general file reads or following a link to another volume.
     if raw.is_empty() || raw.starts_with('\\') || raw.starts_with("//") || raw.contains("://") {
@@ -276,14 +337,7 @@ pub(crate) fn read_inline_image(cwd: &Path, raw: &str) -> Result<FilePreviewCont
     if !metadata.is_file() {
         return Err(bad_request("Expected a regular file"));
     }
-    if metadata.len() > LOCAL_IMAGE_LIMIT as u64 {
-        return Ok(unsupported("Local image exceeds 64 MiB"));
-    }
-    let mut data = Vec::new();
-    file.take(LOCAL_IMAGE_LIMIT as u64 + 1)
-        .read_to_end(&mut data)
-        .map_err(internal)?;
-    Ok(local_image_content(&data, data.len() as u64, format))
+    Ok((file, format, metadata.len()))
 }
 
 #[cfg(windows)]
