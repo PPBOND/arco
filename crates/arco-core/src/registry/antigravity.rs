@@ -19,6 +19,7 @@ use crate::{bad_request, internal};
 
 pub(crate) struct Antigravity {
     acp: AcpAgent,
+    skills: PathBuf,
     roots: [PathBuf; 2],
     acp_records: Mutex<Vec<SessionRecord>>,
 }
@@ -28,6 +29,7 @@ impl Antigravity {
         let gemini = home.join(".gemini");
         Self {
             acp,
+            skills: gemini.join("config/skills"),
             roots: [gemini.join("antigravity"), gemini.join("antigravity-cli")],
             acp_records: Mutex::default(),
         }
@@ -165,14 +167,58 @@ impl Agent for Antigravity {
 
     fn snapshot(&self) -> Option<AgentInfo> {
         let mut info = self.acp.snapshot()?;
+        info.capabilities.mention_targets = true;
         info.capabilities.list_sessions |= self.roots.iter().any(|path| path.is_dir());
         Some(info)
     }
 
     async fn info(&self) -> AgentInfo {
         let mut info = self.acp.info().await;
+        info.capabilities.mention_targets = true;
         info.capabilities.list_sessions |= self.roots.iter().any(|path| path.is_dir());
         info
+    }
+
+    async fn mentions(&self, _cwd: &Path) -> Result<Vec<arco_proto::MentionTarget>> {
+        // agy reports both commands and skills as untyped availableCommands.
+        // Skillshare installs junctions here. Never load a skill body or launch a session.
+        let root = self.skills.clone();
+        arco_agent_api::blocking::run("antigravity.skills", move || {
+            let mut targets = Vec::new();
+            let entries = match std::fs::read_dir(root) {
+                Ok(entries) => entries,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(targets),
+                Err(e) => return Err(internal(e)),
+            };
+            for entry in entries.flatten() {
+                arco_agent_api::blocking::check()?;
+                let Ok(name) = entry.file_name().into_string() else {
+                    continue;
+                };
+                if name.is_empty()
+                    || name.len() > 128
+                    || name.starts_with('.')
+                    || !name
+                        .chars()
+                        .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.'))
+                    || !entry.path().join("SKILL.md").is_file()
+                {
+                    continue;
+                }
+                targets.push(arco_proto::MentionTarget {
+                    kind: arco_proto::MentionKind::Skill,
+                    insert: format!("/{name}"),
+                    name,
+                    description: None,
+                });
+                if targets.len() == 512 {
+                    break;
+                }
+            }
+            targets.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+            Ok(targets)
+        })
+        .await
     }
 
     async fn authenticate(&self, method_id: &str) -> Result<AuthenticateResult> {
@@ -276,6 +322,30 @@ impl Agent for Antigravity {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn agy_slash_skills_need_neither_an_active_agent_nor_a_model_session() {
+        let temp = tempfile::tempdir().unwrap();
+        let acp = AcpAgent::new(
+            "antigravity",
+            "Antigravity",
+            arco_agent_acp::SpawnSpec::new(temp.path().join("missing.exe")),
+        );
+        let agent = Antigravity::new(acp, temp.path().into());
+        assert!(agent.mentions(temp.path()).await.unwrap().is_empty());
+        for name in ["draw-diagram", "not a command", "empty"] {
+            let dir = agent.skills.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            if name != "empty" {
+                std::fs::write(dir.join("SKILL.md"), "private body").unwrap();
+            }
+        }
+        let skills = agent.mentions(temp.path()).await.unwrap();
+        assert_eq!(skills.len(), 1);
+        assert_eq!(skills[0].insert, "/draw-diagram");
+        assert!(skills[0].description.is_none());
+        assert!(!agent.runtime_running());
+    }
 
     #[test]
     fn antigravity_validates_takeover_with_acp_before_starting_a_session() {

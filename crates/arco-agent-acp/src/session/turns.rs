@@ -41,6 +41,10 @@ impl State {
         self.status_after_input(false);
     }
 
+    pub(super) fn accepts_suggestion(&self, end: &str) -> bool {
+        self.turn.is_none() && self.interactions.is_empty() && self.last_end.as_deref() == Some(end)
+    }
+
     pub(super) fn schedule_autonomous_settle(
         &mut self,
         update: Option<&str>,
@@ -243,7 +247,11 @@ impl State {
                 turn.user_item_id = Some(id.clone());
             }
             let draft = self.draft(id, ItemKind::UserMessage { content });
-            self.upsert(draft);
+            if arco_agent_api::SUGGESTED_INPUT.try_with(|_| ()).is_ok() {
+                self.emit(SessionEvent::SuggestedEcho(draft));
+            } else {
+                self.upsert(draft);
+            }
         }
     }
 

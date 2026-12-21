@@ -10,13 +10,34 @@ pub(super) struct CallRows {
     pub(super) sessions: Vec<(String, String)>,
 }
 
-pub(super) fn call_rows(calls: &[Call]) -> Result<CallRows> {
+pub(super) fn call_rows(
+    calls: &[Call],
+    old: &[(String, Option<String>, String)],
+) -> Result<CallRows> {
     let mut rows = CallRows {
         calls: Vec::new(),
         sessions: Vec::new(),
     };
     for call in calls {
         arco_agent_api::blocking::check()?;
+        // A timestamp-free replay can recover the original observation only
+        // for the same provider call, command and workspace.
+        let mut restored;
+        let previous_row = || {
+            let target = call.targets.first().map_or("", String::as_str);
+            let key = format!("{target}:{}", call.id);
+            old.binary_search_by(|row| row.0.cmp(&key))
+        };
+        let call = if (call.start.is_none() || call.processes.is_empty() && call.awaiting_process())
+            && let Ok(at) = previous_row()
+            && let Ok(previous) = serde_json::from_str::<Call>(&old[at].2)
+        {
+            restored = call.clone();
+            restored.restore_launch(previous);
+            &restored
+        } else {
+            call
+        };
         let evidence = json(call)?;
         let targets = call.targets.iter().map(|target| Some(target.as_str()));
         for target in call
@@ -31,7 +52,10 @@ pub(super) fn call_rows(calls: &[Call]) -> Result<CallRows> {
             rows.sessions.extend(
                 call.ids
                     .iter()
-                    .map(|child| (format!("{prefix}:{child}"), key.clone())),
+                    .filter_map(|child| match child.split_once(':') {
+                        Some((agent, _)) => (agent == prefix).then(|| (child.clone(), key.clone())),
+                        None => Some((format!("{prefix}:{child}"), key.clone())),
+                    }),
             );
             rows.calls
                 .push((key, target.map(str::to_owned), evidence.clone()));
@@ -67,14 +91,17 @@ pub(super) fn stored_call_rows(conn: &Connection, parent: &str) -> Result<CallRo
 pub(super) const CALL_DEPENDENTS: &str = "
     SELECT t.id FROM json_each(?2,'$.ids') entry CROSS JOIN threads t
         WHERE ':' || lower(substr(t.id,instr(t.id,':')+1)) = ':' || lower(entry.value)
+           OR t.id=entry.value
     UNION SELECT id FROM threads WHERE hint=?1
     UNION SELECT id FROM threads WHERE agent=?3 AND source IN ('exec','unknown')
-        AND summary->>'createdAt' >= coalesce(?2->>'start', -9223372036854775808)
+        AND summary->>'createdAt' >= coalesce((?2->>'start') - 999, -9223372036854775808)
+        AND (mark GLOB 'seconds:*' OR coalesce(summary->>'createdAt' >= ?2->>'start', 1))
     UNION SELECT id FROM threads WHERE agent=?3 AND source IN ('exec','unknown')
         AND summary->>'createdAt' IS NULL
     UNION SELECT id FROM threads WHERE ?3 IS NULL AND ?2->>'launch'
         AND source IN ('exec','unknown')
-        AND summary->>'createdAt' BETWEEN ?2->>'start' AND (?2->>'start') + ?4";
+        AND summary->>'createdAt' BETWEEN (?2->>'start') - 999 AND (?2->>'start') + ?4
+        AND (mark GLOB 'seconds:*' OR summary->>'createdAt' >= ?2->>'start')";
 
 pub(super) fn patch_calls(
     conn: &Connection,
@@ -82,7 +109,6 @@ pub(super) fn patch_calls(
     delta: &crate::live_index::Delta,
     relinks: &mut Relinks,
 ) -> Result<()> {
-    let new = call_rows(&delta.calls)?;
     let old = if delta.replace {
         stored_call_rows(conn, id)?.calls
     } else {
@@ -104,6 +130,7 @@ pub(super) fn patch_calls(
         rows.sort();
         rows
     };
+    let new = call_rows(&delta.calls, &old)?;
     if old == new.calls {
         return Ok(());
     }
@@ -175,12 +202,13 @@ pub(super) const DEPENDENTS: &str = "SELECT child FROM links WHERE parent=?1 UNI
     SELECT t.id FROM (SELECT target, min(coalesce(evidence->>'start', 0)) AS start
         FROM calls WHERE parent=?1 AND target IS NOT NULL GROUP BY target) c
       JOIN threads t ON t.agent=c.target WHERE t.source IN ('exec','unknown')
-      AND coalesce(t.summary->>'createdAt' >= c.start, 1) UNION
+      AND coalesce(t.summary->>'createdAt' >= c.start - iif(t.mark GLOB 'seconds:*',999,0), 1) UNION
     SELECT t.id FROM calls c CROSS JOIN threads t
       WHERE c.parent=?1 AND c.target IS NULL AND c.evidence->>'launch'
       AND t.source IN ('exec','unknown')
-      AND t.summary->>'createdAt' BETWEEN c.evidence->>'start'
-      AND c.evidence->>'start' + ?2";
+      AND t.summary->>'createdAt' BETWEEN (c.evidence->>'start') - 999
+      AND c.evidence->>'start' + ?2
+      AND (t.mark GLOB 'seconds:*' OR t.summary->>'createdAt' >= c.evidence->>'start')";
 
 /// Calls that may have launched thread `?1`: aimed at its agent (`?2`), at its hinted parent
 /// (`?3`), naming its untyped id (`?4`), or starting at most `?6` ms before it was created
@@ -193,7 +221,7 @@ pub(super) const LINK_CANDIDATES: &str = "SELECT DISTINCT c.parent,c.evidence FR
         JOIN calls c ON c.parent=s.parent AND c.call=s.call
         WHERE s.child=?4 AND c.target IS NULL
       UNION SELECT rowid FROM calls WHERE target IS NULL AND evidence->>'launch'
-        AND evidence->>'start' BETWEEN ?5 - ?6 AND ?5
+        AND evidence->>'start' BETWEEN ?5 - ?6 AND ?5 + 999
     ) m JOIN calls c ON c.rowid=m.rowid JOIN threads p ON p.id=c.parent
     WHERE c.parent<>?1";
 
@@ -213,20 +241,8 @@ pub(super) fn relink(
     let Some(candidate) = read_candidate(tx, id)? else {
         return Ok(());
     };
-    let Candidate {
-        summary,
-        hint,
-        prompt,
-    } = candidate;
     let old = parent(tx, id)?;
-    let matching = find_parent(
-        tx,
-        id,
-        &summary,
-        hint.as_deref(),
-        prompt.as_deref(),
-        workspace_reads,
-    )?;
+    let matching = find_parent(tx, id, &candidate, workspace_reads, old.as_ref())?;
     let matching = match matching {
         Some(link) if creates_cycle(tx, id, &link.thread_id)? => None,
         other => other,
@@ -251,7 +267,7 @@ pub(super) fn relink(
 
 fn read_candidate(tx: &Transaction<'_>, id: &str) -> rusqlite::Result<Option<Candidate>> {
     tx.query_row(
-        "SELECT t.summary,h.id,t.prompt,t.internal FROM threads t
+        "SELECT t.summary,h.id,t.prompt,t.internal,coalesce(t.mark GLOB 'seconds:*',0) FROM threads t
              LEFT JOIN threads h ON h.id=t.hint AND h.id<>t.id WHERE t.id=?1",
         [id],
         |row| {
@@ -261,6 +277,7 @@ fn read_candidate(tx: &Transaction<'_>, id: &str) -> rusqlite::Result<Option<Can
                 summary,
                 hint: row.get(1)?,
                 prompt: row.get(2)?,
+                seconds: row.get(4)?,
             })
         },
     )
@@ -268,6 +285,7 @@ fn read_candidate(tx: &Transaction<'_>, id: &str) -> rusqlite::Result<Option<Can
 }
 
 struct Candidate {
+    seconds: bool,
     summary: ThreadSummary,
     hint: Option<String>,
     prompt: Option<String>,
@@ -276,11 +294,13 @@ struct Candidate {
 fn find_parent(
     tx: &Transaction<'_>,
     id: &str,
-    summary: &ThreadSummary,
-    hint: Option<&str>,
-    prompt: Option<&str>,
+    candidate: &Candidate,
     workspace_reads: bool,
+    previous: Option<&super::ThreadParent>,
 ) -> rusqlite::Result<Option<super::ThreadParent>> {
+    let summary = &candidate.summary;
+    let hint = candidate.hint.as_deref();
+    let prompt = candidate.prompt.as_deref();
     if let Some(parent) = summary.parent.as_ref().filter(|p| p.delegated) {
         let exists: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM threads WHERE id=?1)",
@@ -310,7 +330,25 @@ fn find_parent(
         )?;
         let mut best = links::Matcher::new(summary, hint, prompt);
         for call in calls {
-            let (parent, call) = call?;
+            let (parent, mut call) = call?;
+            // A seconds-only creation is an interval. Intersect its first
+            // second with the launch, without weakening exact timestamps.
+            if candidate.seconds
+                && let (Some(created), Some(start)) = (summary.created_at, call.start)
+                && start > created
+                && start.saturating_sub(created) < 1000
+            {
+                call.start = Some(created);
+            }
+            // Failed post-processing must not orphan the task. Never infer
+            // a new relationship from a script first seen as failed.
+            if call.retained_only
+                && !previous.is_some_and(|link| {
+                    link.thread_id == parent && link.call_id.as_ref() == Some(&call.id)
+                })
+            {
+                continue;
+            }
             best.consider_with_workspace_reads(parent, &call, workspace_reads);
         }
         best.finish()

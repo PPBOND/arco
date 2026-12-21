@@ -115,7 +115,11 @@ pub(super) fn read_state(
             .first()
             .and_then(|path| file_mark(path))
             .unwrap_or_default();
-        let mark = format!("{archived}{}{disk_mark}{stamp}", record_mark(&record));
+        let mark = format!(
+            "{}{archived}{}{disk_mark}{stamp}",
+            creation_precision(row),
+            record_mark(&record)
+        );
         files.insert(
             id,
             NativeFile {
@@ -346,6 +350,15 @@ pub(super) fn column(row: &Row<'_>, name: &str) -> Option<String> {
         .ok()
         .flatten()
         .filter(|value| !value.trim().is_empty())
+}
+
+// Keep the original timestamp in the UI. Only the linker needs its precision.
+pub(super) fn creation_precision(row: &Row<'_>) -> &'static str {
+    if row.get::<_, i64>("created_at_ms").is_err() && row.get::<_, i64>("created_at").is_ok() {
+        "seconds:"
+    } else {
+        ""
+    }
 }
 
 pub(super) fn times(row: &Row<'_>, ms: &str, seconds: &str) -> Option<i64> {

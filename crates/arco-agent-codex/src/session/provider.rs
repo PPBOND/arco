@@ -243,6 +243,10 @@ impl Session for Live {
         self.log.clone()
     }
 
+    fn child_launches(&self) -> Vec<(String, i64)> {
+        self.app.peer.child_launches()
+    }
+
     fn runtime_pid(&self) -> Option<u32> {
         Some(self.app.peer.runtime_pid())
     }

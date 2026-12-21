@@ -1,7 +1,8 @@
 use super::{
     AgentError, Arc, ConfigCategory, ConfigOption, ContentBlock, Core, ErrorCode, Item, ItemDraft,
     ItemKind, NEXT_FAILURE, NoticeLevel, Ordering, QueuedMessage, RETAINED_EVENTS,
-    RequestResolution, Result, ServerEvent, StopReason, ThreadEvent, ThreadStatus, Timeline, now,
+    RequestResolution, Result, ServerEvent, StopReason, ThreadEvent, ThreadStatus, Timeline,
+    ToolStatus, now,
 };
 
 impl Timeline {
@@ -23,15 +24,45 @@ impl Timeline {
         from_history: bool,
         emit: bool,
     ) -> Option<ThreadEvent> {
-        if let ItemKind::ToolCall(call) = &draft.kind
-            && !call.child_thread_ids.is_empty()
-        {
-            self.native_children
-                .insert(call.call_id.clone(), call.child_thread_ids.clone());
+        if let ItemKind::ToolCall(call) = &draft.kind {
+            if call.child_thread_ids.is_empty() {
+                self.native_children.remove(&call.call_id);
+            } else {
+                self.native_children
+                    .insert(call.call_id.clone(), call.child_thread_ids.clone());
+            }
         }
         self.decorate(&mut draft.kind);
         let next = self.items.len();
         let index = *self.by_id.entry(draft.id.clone()).or_insert(next);
+        if from_history
+            && self.items.get(index).is_some_and(|item| {
+                item.kind == draft.kind && item.ts == draft.ts && item.turn_id == draft.turn_id
+            })
+        {
+            return None;
+        }
+        // Some live providers omit timestamps. A later tool patch must not move
+        // the launch past the child it started. Never date a replay at open time.
+        if emit
+            && !from_history
+            && self.session.is_some()
+            && let ItemKind::ToolCall(call) = &draft.kind
+            && matches!(
+                call.kind,
+                arco_proto::ToolKind::Execute | arco_proto::ToolKind::Agent
+            )
+        {
+            if call.status != ToolStatus::Pending {
+                draft.ts = self.items.get(index).and_then(|old| old.ts).or(draft.ts);
+            }
+            if draft.ts.is_none()
+                && !self.native_children.contains_key(&call.call_id)
+                && call.status == ToolStatus::InProgress
+            {
+                draft.ts = Some(now());
+            }
+        }
         let item = Item {
             id: draft.id,
             ordinal: index as u64 + 1,
@@ -211,6 +242,10 @@ impl Timeline {
         resolution: RequestResolution,
     ) -> Option<ThreadEvent> {
         let index = self.pending.remove(id)?;
+        if self.suggested_reply.as_deref() == Some(id) {
+            self.suggested_reply = None;
+            self.suggested_answer = None;
+        }
         if self.status == ThreadStatus::AwaitingInput && !self.blocking_input() {
             self.status = ThreadStatus::Running;
         }
@@ -250,7 +285,7 @@ impl Timeline {
             self.summary.unseen_failure_id = None;
         }
         // Notify while running, but don't keep a completed turn running for an optional reply.
-        self.summary.status = if self.pending.is_empty()
+        self.summary.status = if !self.has_native_requests()
             || (self.status != ThreadStatus::Running && !self.blocking_input())
         {
             self.status

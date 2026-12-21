@@ -36,6 +36,11 @@ struct Subscription {
     thread: Arc<Thread>,
     seq: u64,
 }
+impl Drop for Subscription {
+    fn drop(&mut self) {
+        self.thread.remove_subscriber();
+    }
+}
 
 type MessageKey = (String, String);
 type StartOutcome = Option<Result<String>>;
@@ -136,6 +141,7 @@ impl Connection {
     }
 
     fn subscribe(&mut self, id: String, thread: Arc<Thread>, seq: u64) {
+        thread.add_subscriber();
         self.subscriptions.insert(id, Subscription { thread, seq });
     }
 

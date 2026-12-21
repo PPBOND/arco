@@ -52,6 +52,13 @@ impl Timeline {
             return None;
         };
         tool.status = status;
+        // The timeline is decorated with inferred links. A terminal patch
+        // must not promote those links to provider-confirmed children.
+        tool.child_thread_ids = self
+            .native_children
+            .get(&tool.call_id)
+            .cloned()
+            .unwrap_or_default();
         if let Some(code) = exit_code {
             for block in &mut tool.content {
                 if let ToolContent::Terminal { exit_code, .. } = block {
@@ -80,6 +87,11 @@ impl Timeline {
             last_access: Instant::now(),
             raw_saved_at: None,
             pending: HashMap::new(),
+            suggested_reply: None,
+            suggested_answer: None,
+            suggestion_progress: false,
+            no_suggestion: HashSet::new(),
+            subscribers: 0,
             queue: VecDeque::new(),
             managed: false,
             queue_owners: HashMap::new(),
@@ -149,7 +161,9 @@ impl Timeline {
     }
 
     pub(super) fn blocking_input(&self) -> bool {
-        self.pending.keys().any(|id| !self.async_question(id))
+        self.pending
+            .keys()
+            .any(|id| Some(id) != self.suggested_reply.as_ref() && !self.async_question(id))
     }
 
     pub(super) fn active(&self) -> bool {
@@ -162,7 +176,7 @@ impl Timeline {
     /// A running turn, an open request, queued input or a side question still being answered.
     pub(super) fn has_work(&self) -> bool {
         self.active()
-            || !self.pending.is_empty()
+            || self.has_native_requests()
             || !self.queue.is_empty()
             || self.steering_queue.is_some()
             || self.side_questions > 0
@@ -201,7 +215,7 @@ impl Timeline {
         // A historical request can be unresolved without a runtime that could
         // answer it. Queued prompts and side questions still need protection.
         if self.session.is_some() {
-            if !self.pending.is_empty() || self.status == ThreadStatus::AwaitingInput {
+            if self.has_native_requests() || self.status == ThreadStatus::AwaitingInput {
                 work.push(ExitWork::AwaitingInput(title()));
             } else if self.status == ThreadStatus::Running {
                 work.push(ExitWork::Running(title()));
@@ -216,7 +230,9 @@ impl Timeline {
     }
 
     pub(super) fn can_release_idle(&self, idle: Duration) -> bool {
-        !self.has_work() && self.last_activity.elapsed() >= idle
+        !self.has_work()
+            && (idle.is_zero() || self.suggested_reply.is_none() || self.subscribers == 0)
+            && self.last_activity.elapsed() >= idle
     }
 
     /// State that exists only here: queued prompts, an index or options write still to come, or

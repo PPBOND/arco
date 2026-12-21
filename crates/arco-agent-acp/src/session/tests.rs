@@ -39,9 +39,18 @@ fn autonomous_settle_tracks_tools_and_usage_updates() {
 
     assert_tool_activity(&mut state);
 
-    AcpSession::finish_prompt(&mut state, StopReason::EndTurn);
+    let end = AcpSession::finish_prompt(&mut state, StopReason::EndTurn);
+    assert!(state.accepts_suggestion(&end));
+    assert!(!state.accepts_suggestion("older:end"));
     assert!(state.turn.is_none());
     let drained: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+    assert_eq!(
+        drained
+            .iter()
+            .filter(|e| matches!(e, SessionEvent::AutonomousEnd { .. }))
+            .count(),
+        1
+    );
     assert!(
         !drained
             .iter()
@@ -59,6 +68,10 @@ fn autonomous_settle_tracks_tools_and_usage_updates() {
         drained.last(),
         Some(SessionEvent::Status(ThreadStatus::Idle))
     ));
+    state.start_autonomous_turn();
+    assert!(!state.accepts_suggestion(&end));
+    AcpSession::finish_prompt(&mut state, StopReason::EndTurn);
+    assert!(!state.accepts_suggestion(&end));
 }
 
 fn assert_tool_activity(state: &mut State) {

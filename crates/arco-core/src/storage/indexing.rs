@@ -189,9 +189,10 @@ impl Index {
         };
         let new_calls = projection
             .filter(|(mark, _, _)| mark.is_none() || !chosen.live)
-            .map(|(_, projection, _)| call_rows(&projection.calls))
-            .transpose()?;
-        let calls_changed = Self::calls_changed(&new_calls, tx, thread)?;
+            .map(|(_, projection, _)| Self::changed_calls(&projection.calls, tx, thread))
+            .transpose()?
+            .flatten();
+        let calls_changed = new_calls.is_some();
         if calls_changed
             || old
                 .as_ref()
@@ -211,7 +212,7 @@ impl Index {
             && (mark.is_none() || !chosen.live)
         {
             self.save_projection(tx, thread, projection, mark, usage)?;
-            if let Some(rows) = new_calls.as_ref().filter(|_| calls_changed) {
+            if let Some(rows) = new_calls.as_ref() {
                 Self::save_calls(tx, thread, rows)?;
                 relinks.pending.extend(dependents(tx, &thread.id)?);
             }
@@ -333,20 +334,18 @@ impl Index {
         Ok(())
     }
 
-    fn calls_changed(
-        new_calls: &Option<crate::storage::relationships::CallRows>,
+    fn changed_calls(
+        calls: &[crate::links::Call],
         tx: &Transaction<'_>,
         thread: &ThreadSummary,
-    ) -> Result<bool> {
+    ) -> Result<Option<crate::storage::relationships::CallRows>> {
         // Re-projecting an unchanged transcript leaves every link as it was; skipping the relink
         // keeps bulk reindexing from rescanning all possible children of each parent. A workspace
         // file a call fed to a child is read again when that child relinks itself; rereading it
         // for every parent reindex made the rebuild as slow as before.
-        let calls_changed = match new_calls {
-            Some(rows) => *rows != stored_call_rows(tx, &thread.id)?,
-            None => false,
-        };
-        Ok(calls_changed)
+        let old = stored_call_rows(tx, &thread.id)?;
+        let new = call_rows(calls, &old.calls)?;
+        Ok((old != new).then_some(new))
     }
 
     pub fn remove(&self, ids: Vec<String>) -> Result<Changes> {

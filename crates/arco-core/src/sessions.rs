@@ -118,6 +118,11 @@ struct Timeline {
     raw_saved_at: Option<Instant>,
     status: ThreadStatus,
     pending: HashMap<String, usize>,
+    suggested_reply: Option<String>,
+    suggested_answer: Option<RequestResolution>,
+    suggestion_progress: bool,
+    no_suggestion: HashSet<String>,
+    subscribers: usize,
     queue: VecDeque<QueuedMessage>,
     managed: bool,
     queue_owners: HashMap<String, String>,
@@ -402,6 +407,7 @@ impl Drop for SideQuestion<'_> {
 }
 
 mod attachment;
+mod choices;
 mod controls;
 mod events;
 mod indexing;

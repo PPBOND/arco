@@ -27,6 +27,14 @@ pub type Result<T> = std::result::Result<T, AgentError>;
 
 /// Unlike server RPCs, replies to these requests are ordinary Codex turn input.
 pub const CODEX_ASYNC_QUESTION: &str = "codex:async:";
+/// A non-blocking plain-text reply suggested by Arco after a completed turn.
+pub const SUGGESTED_REPLY: &str = "arco:suggested-reply:";
+
+pub struct SuggestedInput {
+    pub request_id: String,
+    pub source_end: String,
+    pub deferred: std::sync::atomic::AtomicBool,
+}
 pub const MODEL_RESTORE_FAILED: &str =
     "Model or permission restoration failed. Check the live settings before sending.";
 
@@ -37,6 +45,7 @@ tokio::task_local! {
     pub static SUBMISSION_TRACE: std::sync::Arc<SubmissionTrace>;
     pub static REVIEWED_ACCESS: Vec<String>;
     pub static SUBMISSION_REPLY: tokio::sync::mpsc::UnboundedSender<SubmissionReply>;
+    pub static SUGGESTED_INPUT: Arc<SuggestedInput>;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -181,8 +190,21 @@ pub enum SessionEvent {
     },
     /// Upsert by id. The core assigns ordinals.
     Item(ItemDraft),
+    /// A local echo is not proof that a suggestion reached the provider.
+    SuggestedEcho(ItemDraft),
+    SuggestionReceipt {
+        request_id: String,
+        reply: SubmissionReply,
+    },
+    NoSuggestion {
+        item_id: String,
+    },
     /// The native runtime confirmed the end item for a live turn.
     TurnConfirmed {
+        end_item_id: String,
+    },
+    /// An autonomous ACP continuation settled locally, without a native completion receipt.
+    AutonomousEnd {
         end_item_id: String,
     },
     UserMessageAlias {
@@ -608,6 +630,11 @@ pub trait Session: Send + Sync + 'static {
     /// Sessions on a shared runtime report the same process tree.
     fn runtime_pid(&self) -> Option<u32> {
         None
+    }
+    /// Executable basenames and start times (Unix milliseconds) in this agent's
+    /// own process tree. Only called by the blocking index writer.
+    fn child_launches(&self) -> Vec<(String, i64)> {
+        Vec::new()
     }
     /// None means the process list could not be verified.
     fn exit_background_count(&self) -> Option<usize> {

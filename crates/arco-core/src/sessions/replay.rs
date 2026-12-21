@@ -16,6 +16,10 @@ impl Timeline {
         }
         self.by_id.clear();
         self.pending.clear();
+        self.suggested_reply = None;
+        self.suggested_answer = None;
+        self.suggestion_progress = false;
+        self.no_suggestion.clear();
         self.native_children.clear();
         self.native_user_ids.clear();
         self.confirmed_turn_ends.clear();
@@ -110,6 +114,13 @@ impl Timeline {
                         (&mut draft.kind, &existing.kind)
                 {
                     let mut merged = live.clone();
+                    // The live row includes inferred links. Only the provider's IDs
+                    // may become evidence when the merged row is indexed again.
+                    merged.child_thread_ids = self
+                        .native_children
+                        .get(&live.call_id)
+                        .cloned()
+                        .unwrap_or_else(|| std::mem::take(&mut stored.child_thread_ids));
                     if !matches!(
                         live.status,
                         arco_proto::ToolStatus::Completed | arco_proto::ToolStatus::Failed
@@ -142,13 +153,8 @@ impl Timeline {
                     *duration_ms = duration_ms.or(*old_duration);
                 }
             }
-            self.decorate(&mut draft.kind);
-            let unchanged = self.by_id.get(&draft.id).is_some_and(|index| {
-                let item = &self.items[*index];
-                item.kind == draft.kind && item.ts == draft.ts && item.turn_id == draft.turn_id
-            });
-            if !unchanged {
-                events.push(self.apply_item(draft, true, true).unwrap());
+            if let Some(event) = self.apply_item(draft, true, true) {
+                events.push(event);
             }
         }
         events

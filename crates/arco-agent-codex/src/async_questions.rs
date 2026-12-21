@@ -60,6 +60,12 @@ pub(crate) fn request(raw: &Value, turn: Option<&str>) -> Option<ItemDraft> {
     })
 }
 
+pub(crate) fn private_question(raw: &Value) -> bool {
+    raw["questions"]
+        .as_array()
+        .is_some_and(|rows| rows.iter().any(|row| row["isSecret"] == true))
+}
+
 pub fn reply(
     request: &InteractionRequest,
     resolution: &RequestResolution,
@@ -118,6 +124,11 @@ mod tests {
         assert!(request(&item, None).is_none());
         item["delivery"] = json!("async");
         assert!(request(&item, None).is_some());
+        assert!(!private_question(&item));
+        item["text"] = json!("请选择：\n1. 甲\n2. 乙");
+        item["questions"][0]["isSecret"] = json!(true);
+        assert!(private_question(&item));
+        assert!(request(&item, None).is_none());
         for invalid in [
             json!(null),
             json!([]),

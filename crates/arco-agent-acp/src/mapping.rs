@@ -518,16 +518,44 @@ pub fn patch_tool(tool: &mut ToolCall, value: &Value) {
         tool.status = match status {
             "in_progress" => ToolStatus::InProgress,
             "completed" => ToolStatus::Completed,
-            "failed" | "cancelled" => ToolStatus::Failed,
+            "failed" => ToolStatus::Failed,
+            "cancelled" | "canceled" => ToolStatus::Cancelled,
             "pending" => ToolStatus::Pending,
             _ => tool.status,
         };
     }
     if let Some(input) = value.get("rawInput").filter(|value| !value.is_null()) {
-        tool.input = Some(input.clone());
+        if let (Some(current), Some(patch)) = (
+            tool.input.as_mut().and_then(Value::as_object_mut),
+            input.as_object(),
+        ) && matches!(tool.kind, ToolKind::Execute | ToolKind::Agent)
+        {
+            current.extend(patch.clone());
+        } else {
+            tool.input = Some(input.clone());
+        }
     }
     if let Some(output) = value.get("rawOutput").filter(|value| !value.is_null()) {
         tool.output = Some(output.clone());
+    }
+    if let Some(children) = value["childThreadIds"]
+        .as_array()
+        .or_else(|| value["_meta"]["childThreadIds"].as_array())
+        .or_else(|| value["rawOutput"]["childThreadIds"].as_array())
+    {
+        // An explicit replacement supersedes IDs in an earlier raw receipt.
+        if let Some(fields) = tool.output.as_mut().and_then(Value::as_object_mut)
+            && (value["childThreadIds"].is_array() || value["_meta"]["childThreadIds"].is_array())
+        {
+            fields.remove("childThreadIds");
+        }
+        tool.child_thread_ids = children
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|id| !id.is_empty() && id.len() <= 256)
+            .take(128)
+            .map(str::to_owned)
+            .collect();
     }
     if let Some(content) = value["content"].as_array() {
         tool.content = content.iter().filter_map(tool_content).collect();
@@ -545,6 +573,46 @@ pub fn patch_tool(tool: &mut ToolCall, value: &Value) {
             })
             .collect();
     }
+}
+
+#[test]
+fn launch_updates_keep_the_command_and_report_cancellation() {
+    let mut tool = new_tool("task".into());
+    patch_tool(
+        &mut tool,
+        &serde_json::json!({"kind":"execute","status":"in_progress",
+        "rawInput":{"CommandLine":"pwsh -File wrapper.ps1"},"childThreadIds":["codex:one"]}),
+    );
+    patch_tool(
+        &mut tool,
+        &serde_json::json!({"status":"cancelled","rawInput":{"completedAtMs":20}}),
+    );
+    assert_eq!(tool.status, ToolStatus::Cancelled);
+    assert_eq!(
+        tool.input.as_ref().unwrap()["CommandLine"],
+        "pwsh -File wrapper.ps1"
+    );
+    assert_eq!(tool.child_thread_ids, ["codex:one"]);
+    patch_tool(
+        &mut tool,
+        &serde_json::json!({"rawOutput":{"childThreadIds":["team.agent:run.1"]}}),
+    );
+    assert_eq!(tool.child_thread_ids, ["team.agent:run.1"]);
+    patch_tool(&mut tool, &serde_json::json!({"childThreadIds":[]}));
+    assert!(tool.child_thread_ids.is_empty());
+    assert!(
+        tool.output
+            .as_ref()
+            .unwrap()
+            .get("childThreadIds")
+            .is_none()
+    );
+    patch_tool(
+        &mut tool,
+        &serde_json::json!({"rawOutput":{"childThreadIds":["worker"],"exit_code":0}}),
+    );
+    patch_tool(&mut tool, &serde_json::json!({"childThreadIds":[]}));
+    assert_eq!(tool.output, Some(serde_json::json!({"exit_code":0})));
 }
 
 fn tool_content(value: &Value) -> Option<ToolContent> {

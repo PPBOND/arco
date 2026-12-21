@@ -1,11 +1,149 @@
 use super::*;
 
 #[test]
+fn qualified_custom_ids_are_case_sensitive() {
+    let mut target = child("custom");
+    let call: Call = serde_json::from_value(serde_json::json!({
+        "id":"a","targets":["custom"],"ids":["custom:RunA"],"command":"launch","cwd":null,
+        "start":1,"end":null
+    }))
+    .unwrap();
+    for (id, expected) in [("RunA", true), ("runa", false)] {
+        target.native_id = id.into();
+        target.id = format!("custom:{id}");
+        assert_eq!(
+            score(&target, None, None, None, "custom:parent", &call).is_some(),
+            expected
+        );
+    }
+}
+
+#[test]
+fn profile_scoped_spawns_keep_their_account_and_ignore_later_activity() {
+    let mut parent = child("codex-0123456789abcdef");
+    parent.id = format!("{}:root", parent.agent_id);
+    let step = |name: &str| {
+        ItemKind::ToolCall(
+            serde_json::from_value(serde_json::json!({
+                "callId":name,"kind":"agent","title":name,"name":name,"status":"completed",
+                "content":[],"locations":[],"childThreadIds":["codex:worker"]
+            }))
+            .unwrap(),
+        )
+    };
+    let spawn = step("spawnAgent");
+    let completed = step("completed");
+    let calls = Projection::from_items(
+        &parent,
+        [("a", &spawn, None, None), ("b", &completed, None, None)].into_iter(),
+        None,
+    )
+    .calls;
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].targets, [parent.agent_id]);
+    assert_eq!(calls[0].ids, ["codex-0123456789abcdef:worker"]);
+}
+
+#[test]
+fn shared_runtime_cannot_break_a_parallel_launch_tie() {
+    let mut child = child("custom");
+    child.created_at = Some(40_000);
+    let mut wrapper: Call = serde_json::from_value(serde_json::json!({
+        "id":"w", "targets":[], "ids":[], "command":"pwsh -File script.ps1 -PromptFile task.md",
+        "start":39_000,"end":null,"launch":true,"cwd":"/project"
+    }))
+    .unwrap();
+    let other = wrapper.clone();
+    for (agent, birth, expected) in [
+        ("custom", 39_600, true),
+        ("unknown", 39_600, false),
+        ("custom", 41_000, false),
+        ("custom", 10_000, false),
+    ] {
+        wrapper.observe_processes(&[(agent.into(), birth)]);
+        let mut m = Matcher::new(&child, None, None);
+        m.consider("a:parent".into(), &other);
+        m.consider("b:parent".into(), &wrapper);
+        assert!(m.finish().is_none());
+        let mut m = Matcher::new(&child, None, None);
+        m.consider("b:parent".into(), &wrapper);
+        assert_eq!(
+            m.finish().map(|p| p.thread_id),
+            expected.then(|| "b:parent".to_owned())
+        );
+    }
+}
+
+#[test]
+fn parallel_script_launches_follow_the_output_not_the_most_recent_call() {
+    assert!(task_file("curl --output result.png").is_none());
+    for status in ["failed", "cancelled"] {
+        let failed=ItemKind::ToolCall(serde_json::from_value(serde_json::json!({
+            "callId":"not-a-launch","kind":"execute","status":status,
+            "title":"pwsh -File script.ps1 -OutImage result.png","content":[],"locations":[],"childThreadIds":[]
+        })).unwrap());
+        assert!(
+            Projection::from_items(
+                &child("custom"),
+                [("call", &failed, Some(20), None)].into_iter(),
+                None
+            )
+            .calls
+            .iter()
+            .all(|call| call.retained_only)
+        );
+    }
+    assert!(mentions_task_file("Save Fig_32.png.", "Fig_32.png"));
+    assert!(!mentions_task_file("Save Fig_32.png.bak", "Fig_32.png"));
+    #[cfg(windows)]
+    assert!(mentions_task_file("Save fig_32.png.", "Fig_32.png"));
+    let script = |id: &str, name: &str, start| Call {
+        retained_only: false,
+        processes: vec![],
+        id: id.into(),
+        targets: vec![],
+        ids: vec![],
+        command: format!(
+            r#"pwsh.exe -File "C:\a b\run.ps1" -PromptFile task.md -OutImage "C:\out\{name}.png""#
+        ),
+        cwd: Some("/project".into()),
+        start: Some(start),
+        end: None,
+        activity: false,
+        launch: true,
+    };
+    let a = script("first", "fig_1_3_walkthrough", 1000);
+    let b = script("second", "fig_3_2_read", 6000);
+    for agent in ["codex", "claude", "antigravity", "kiro", "devin", "custom"] {
+        let mut child = child(agent);
+        child.created_at = Some(7000);
+        for (prompt, expected) in [
+            ("Save C:/out/fig_1_3_walkthrough.png", Some("first")),
+            ("Write `fig_3_2_read.png`", Some("second")),
+            ("Neither output", None),
+            ("prefixfig_3_2_read.png.bak", None),
+            ("fig_1_3_walkthrough.png vs fig_3_2_read.png", None),
+        ] {
+            let mut matcher = Matcher::new(&child, None, Some(prompt));
+            matcher.consider("custom:parent".into(), &b);
+            matcher.consider("custom:parent".into(), &a);
+            assert_eq!(
+                matcher.finish().and_then(|p| p.call_id).as_deref(),
+                expected,
+                "{agent} {prompt}"
+            );
+        }
+    }
+}
+
+#[test]
 fn explicit_child_uuid_does_not_bypass_the_launch_time_boundary() {
     let mut child = child("codex");
     child.native_id = "01a07c95-7d45-7983-a759-000000000007".into();
     child.id = format!("codex:{}", child.native_id);
     let call = Call {
+        retained_only: false,
+        processes: vec![],
         id: "spawn".into(),
         targets: vec!["codex".into()],
         ids: vec![child.native_id.clone()],
@@ -176,6 +314,8 @@ fn matches_tiers_and_rejects_wrong_evidence() {
         let mut ids = Vec::new();
         text_ids(output, true, &mut ids);
         let call = Call {
+            retained_only: false,
+            processes: vec![],
             id: "call".into(),
             targets: invocations(command),
             ids,
@@ -322,6 +462,8 @@ fn matches_all_agent_directions_and_native_task() {
         for (agent, command) in commands {
             let child = child(agent);
             let call = Call {
+                retained_only: false,
+                processes: vec![],
                 id: "call".into(),
                 targets: invocations(command),
                 ids: Vec::new(),
@@ -354,6 +496,8 @@ fn verify_native_task() {
     let mut ids = Vec::new();
     text_ids("agentId: child-id", true, &mut ids);
     let call = Call {
+        retained_only: false,
+        processes: vec![],
         id: "Task".into(),
         targets: vec!["claude".into()],
         ids,

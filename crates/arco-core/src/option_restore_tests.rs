@@ -817,6 +817,30 @@ async fn exercise_dormant_send(selection: Option<&str>, failure: Option<SwitchFa
     }
     if ordinary {
         let saved = core.home.saved_thread_options(&id);
+        if session.reject_model_restore {
+            let mut state = thread.state.lock().unwrap();
+            state.item(ItemDraft {
+                id: "question".into(),
+                turn_id: Some("q".into()),
+                ts: None,
+                kind: ItemKind::AgentMessage {
+                    text: "请选择：\n1. 全量\n2. 增量".into(),
+                    streaming: false,
+                },
+            });
+            state.item(ItemDraft {
+                id: "end".into(),
+                turn_id: Some("q".into()),
+                ts: None,
+                kind: ItemKind::TurnEnd {
+                    stop_reason: StopReason::EndTurn,
+                    usage: None,
+                    duration_ms: None,
+                },
+            });
+            state.offer_choices(&core, "end");
+            assert!(state.suggested_reply.is_some());
+        }
         let error = thread
             .set_option(ThreadSetOptionParams {
                 thread_id: id.clone(),
@@ -827,6 +851,7 @@ async fn exercise_dormant_send(selection: Option<&str>, failure: Option<SwitchFa
             .unwrap_err();
         let expected = if session.reject_model_restore || session.hide_prior_options {
             assert_eq!(error.message, arco_agent_api::MODEL_RESTORE_FAILED);
+            assert!(thread.snapshot(None).pending_requests.is_empty());
             ("standard-model", "default")
         } else {
             assert_eq!(error.code, ErrorCode::Internal);

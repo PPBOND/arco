@@ -28,26 +28,110 @@ impl<'a> CallLog<'a> {
         }
         let (_, _, timestamp, turn, next, receipts) = entry;
         let (command, working_dir) = Self::command(tool);
-        let (targets, activity) = Self::targets(summary, tool, command);
-        let allow_bare = !targets.is_empty();
+        let (mut targets, activity) = Self::targets(summary, tool, command);
+        // A wait, message or completion reports on an existing agent. It must
+        // not compete with the launch just because it names the same receiver.
+        if tool.kind == ToolKind::Agent
+            && crate::history::is_codex(&summary.agent_id)
+            && !activity
+            && (matches!(
+                tool.name.as_deref(),
+                Some("wait" | "waitAgent" | "sendInput" | "resumeAgent" | "closeAgent")
+            ) || matches!(
+                tool.title.as_str(),
+                "interacted"
+                    | "completed"
+                    | "failed"
+                    | "cancelled"
+                    | "errored"
+                    | "interrupted"
+                    | "running"
+            ))
+        {
+            return;
+        }
+        let children = native_children
+            .and_then(|rows| rows.get(&tool.call_id))
+            .unwrap_or(&tool.child_thread_ids);
         let mut ids = receipts;
-        output_ids(tool, allow_bare, &mut ids);
+        let mut qualified = false;
+        for child in children {
+            if let Some((agent, id)) = child.split_once(':') {
+                if valid_thread_part(agent) && valid_thread_part(id) {
+                    let agent = if agent == "codex"
+                        && tool.kind == ToolKind::Agent
+                        && crate::registry::is_codex_profile(&summary.agent_id)
+                    {
+                        summary.agent_id.as_str()
+                    } else {
+                        agent
+                    };
+                    if !qualified {
+                        targets.clear();
+                    }
+                    qualified = true;
+                    if !targets.iter().any(|a| a == agent) {
+                        targets.push(agent.to_owned());
+                    }
+                    ids.push(format!("{agent}:{id}"));
+                }
+            } else {
+                push_id(child, &mut ids);
+            }
+        }
+        let allow_bare = !targets.is_empty();
+        if !qualified {
+            output_ids(tool, allow_bare, &mut ids);
+        }
         let shell = (tool.kind == ToolKind::Execute)
             .then(|| background_shell(tool))
             .flatten();
-        let (start, end, launch) = Self::timing(
+        let (start, mut end, mut launch) = Self::timing(
             summary,
             tool,
             (timestamp, turn, next),
             shell.is_some(),
             allow_bare,
         );
+        // A second concurrent tool can be the next timestamp, even when
+        // this script continues to run. Keep its assignment for history.
+        let retained_only = !allow_bare
+            && ids.is_empty()
+            && shell.is_none()
+            && matches!(tool.status, ToolStatus::Failed | ToolStatus::Cancelled);
+        if !allow_bare
+            && tool.kind == ToolKind::Execute
+            && tool.status != ToolStatus::Pending
+            && task_file(command).is_some()
+        {
+            launch = true;
+            if !tool
+                .input
+                .as_ref()
+                .is_some_and(|input| input["completedAtMs"].is_i64())
+            {
+                end = None;
+            }
+        }
+        if !allow_bare
+            && start.is_none()
+            && tool.kind == ToolKind::Execute
+            && matches!(tool.status, ToolStatus::InProgress | ToolStatus::Completed)
+            && [".sh", ".ps1", ".py", ".cmd", ".bat", ".js"]
+                .iter()
+                .any(|ext| command.contains(ext))
+        {
+            // Keep a replay candidate for a previously observed live start.
+            // It cannot qualify for a time-based link without the prior row.
+            launch = true;
+        }
         if !allow_bare && ids.is_empty() && shell.is_none() && !launch {
             return;
         }
-        Self::add_children(tool, native_children, allow_bare, &mut ids);
         let cwd = Self::working_dir(summary, working_dir);
         let call = Call {
+            retained_only,
+            processes: Vec::new(),
             id: tool.call_id.clone(),
             targets,
             ids,
@@ -93,23 +177,6 @@ impl<'a> CallLog<'a> {
         })
     }
 
-    fn add_children(
-        tool: &ToolCall,
-        native_children: Option<&HashMap<String, Vec<String>>>,
-        allow_bare: bool,
-        ids: &mut Vec<String>,
-    ) {
-        if allow_bare {
-            for child in native_children
-                .and_then(|children| children.get(&tool.call_id))
-                .unwrap_or(&tool.child_thread_ids)
-            {
-                let native = child.split_once(':').map_or(child.as_str(), |(_, id)| id);
-                push_id(native, ids);
-            }
-        }
-    }
-
     fn targets(summary: &ThreadSummary, tool: &ToolCall, command: &str) -> (Vec<String>, bool) {
         let mut targets = invocations(command);
         let activity = tool.kind == ToolKind::Agent
@@ -121,7 +188,8 @@ impl<'a> CallLog<'a> {
                 .is_some_and(|output| output["agentThreadId"].is_string());
         if tool.kind == ToolKind::Agent
             && (!crate::history::is_codex(&summary.agent_id)
-                || tool.name.as_deref() == Some("spawnAgent")
+                || matches!(tool.name.as_deref(), Some("spawnAgent" | "spawn_agent"))
+                || matches!(tool.title.as_str(), "spawnAgent" | "spawn_agent")
                 || activity)
         {
             targets.push(summary.agent_id.clone());
@@ -152,6 +220,10 @@ impl<'a> CallLog<'a> {
             })
         };
         let launch = tool.kind == ToolKind::Execute
+            && !matches!(
+                tool.status,
+                ToolStatus::Cancelled | ToolStatus::Failed | ToolStatus::Pending
+            )
             && !has_targets
             && start.is_some_and(|start| {
                 background || end.is_none_or(|end| end.saturating_sub(start) >= LAUNCH_MIN_RUN)

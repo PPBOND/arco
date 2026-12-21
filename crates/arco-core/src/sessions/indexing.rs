@@ -48,8 +48,25 @@ impl Thread {
         let wrote_body = body.is_some();
         let title = core.overlay(summary.clone()).title;
         let changes = if let Some(body) = body {
-            core.store
-                .index_live(&summary, &body.project(&summary)?, &title)?
+            let mut delta = body.project(&summary)?;
+            if delta.calls.iter().any(crate::links::Call::awaiting_process)
+                && let Some(session) = self.session()
+            {
+                let registry = core.registry();
+                let mut processes = session.child_launches();
+                processes.retain_mut(|(name, _)| {
+                    match name.as_str() {
+                        "agy" => *name = "antigravity".into(),
+                        "kiro-cli" => *name = "kiro".into(),
+                        _ => {}
+                    }
+                    registry.all().any(|agent| agent.id() == name)
+                });
+                for call in delta.calls.iter_mut().filter(|c| c.awaiting_process()) {
+                    call.observe_processes(&processes);
+                }
+            }
+            core.store.index_live(&summary, &delta, &title)?
         } else {
             if summary_changed {
                 core.store.attached(&summary, &title)?;

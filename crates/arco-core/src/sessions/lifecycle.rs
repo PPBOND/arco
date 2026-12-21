@@ -156,7 +156,7 @@ impl Thread {
         idle: Option<Duration>,
     ) -> Result<Option<ReleasedSession>> {
         let mut state = self.state.lock().unwrap();
-        if !force && !state.pending.is_empty() {
+        if !force && state.has_native_requests() {
             return Err(AgentError::new(
                 ErrorCode::Busy,
                 "Thread has unanswered requests",

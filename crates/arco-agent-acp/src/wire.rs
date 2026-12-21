@@ -84,6 +84,9 @@ impl Connection {
     pub fn runtime_pid(&self) -> u32 {
         self.process.id()
     }
+    pub fn child_launches(&self) -> Vec<(String, i64)> {
+        self.process.child_launches()
+    }
     pub fn exit_background_count(&self) -> Option<usize> {
         self.process.exit_background_count(false)
     }

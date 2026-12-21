@@ -110,6 +110,8 @@ impl AcpSession {
         state.end_message();
         state.clear_steering();
         let turn = state.turn.as_ref().unwrap();
+        let autonomous = turn.autonomous && reason == StopReason::EndTurn;
+        let advances = turn.observed || reason == StopReason::EndTurn || turn.autonomous;
         let end_item_id = format!("{}:end", turn.id);
         let draft = state.draft(
             end_item_id.clone(),
@@ -120,6 +122,14 @@ impl AcpSession {
             },
         );
         state.upsert(draft);
+        if advances {
+            state.last_end = Some(end_item_id.clone());
+        }
+        if autonomous {
+            state.emit(SessionEvent::AutonomousEnd {
+                end_item_id: end_item_id.clone(),
+            });
+        }
         state.turn = None;
         state.ended_messages.clear();
         state.status_after_input(reason == StopReason::Error);

@@ -3,6 +3,199 @@ use crate::links;
 use crate::storage::relationships::{DEPENDENTS, LINK_CANDIDATES};
 
 #[test]
+fn two_parallel_acp_jobs_relink_live_and_after_history_reload() {
+    use arco_proto::{ItemKind, ToolCall};
+    let index = Index::temporary();
+    let mut parent = batch_thread(0);
+    parent.id = "antigravity:main".into();
+    parent.agent_id = "antigravity".into();
+    parent.native_id = "main".into();
+    parent.cwd = Some(
+        crate::files::normalize(std::path::Path::new("/project"))
+            .to_string_lossy()
+            .into_owned(),
+    );
+    let tool = |id: &str, file: &str| {
+        let call: ToolCall = serde_json::from_value(serde_json::json!({
+            "callId":id,"kind":"execute","title":"run_command","status":"completed",
+            "input":{"CommandLine":format!("pwsh -File worker.ps1 -OutImage {file}.png")},
+            "content":[],"locations":[],"childThreadIds":[]
+        }))
+        .unwrap();
+        ItemKind::ToolCall(call)
+    };
+    let a = tool("a", "fig_1_3");
+    let b = tool("b", "fig_3_2");
+    let children = [("fig_1_3", "a"), ("fig_3_2", "b")];
+    for (i, (file, _)) in children.iter().enumerate() {
+        let mut child = batch_thread(i + 1);
+        child.source = ThreadSource::Exec;
+        child.cwd.clone_from(&parent.cwd);
+        child.created_at = Some(1200 + i as i64 * 5000);
+        index
+            .index(
+                &child,
+                None,
+                &Projection {
+                    prompt: Some(format!("Write {file}.png")),
+                    ..Default::default()
+                },
+                "child",
+            )
+            .unwrap();
+    }
+    let project = |a: &ItemKind, b: &ItemKind| {
+        Projection::from_items(
+            &parent,
+            [
+                ("first", a, Some(1000), Some("t")),
+                ("second", b, Some(1000), Some("t")),
+            ]
+            .into_iter(),
+            None,
+        )
+    };
+    index
+        .index(&parent, None, &project(&a, &b), "parent")
+        .unwrap();
+    let linked = index.children(&parent.id).unwrap();
+    assert_eq!(linked.len(), 2);
+    let replay = Projection::from_items(
+        &parent,
+        [
+            ("first", &a, None, Some("t")),
+            ("second", &b, None, Some("t")),
+        ]
+        .into_iter(),
+        None,
+    );
+    index.index(&parent, None, &replay, "parent").unwrap();
+    assert_eq!(index.children(&parent.id).unwrap(), linked);
+    for (i, (_, id)) in children.iter().enumerate() {
+        assert_eq!(linked[i].1.call_id.as_deref(), Some(*id));
+    }
+    for status in [
+        arco_proto::ToolStatus::Failed,
+        arco_proto::ToolStatus::Cancelled,
+    ] {
+        let mut failed = a.clone();
+        let ItemKind::ToolCall(c) = &mut failed else {
+            unreachable!()
+        };
+        c.status = status;
+        let mut update = project(&failed, &b);
+        update
+            .calls
+            .iter_mut()
+            .find(|c| c.id == "b")
+            .unwrap()
+            .processes
+            .push(("codex".into(), 1100));
+        index.index(&parent, None, &update, "parent").unwrap();
+        assert_eq!(index.children(&parent.id).unwrap(), linked);
+    }
+    let other = tool("c", "fig_1_3");
+    let changes = index
+        .index(&parent, None, &project(&other, &b), "parent")
+        .unwrap();
+    assert!(
+        changes
+            .upserted
+            .iter()
+            .any(|s| s.id == parent.id && s.child_count == 2)
+    );
+    assert_eq!(
+        index.children(&parent.id).unwrap()[0].1.call_id.as_deref(),
+        Some("c")
+    );
+}
+
+#[test]
+fn second_precision_launch_window_is_scoped_to_legacy_rows() {
+    let (parent, children, mut projection) = launch_fixture(1650, links::LAUNCH_WINDOW);
+    projection.calls.truncate(1);
+    let mut legacy = children[1].clone();
+    legacy.created_at = Some(1000);
+    for reverse in [true, false] {
+        for (mark, count) in [("seconds:abc", 1), ("precise", 0)] {
+            let index = Index::temporary();
+            if reverse {
+                index.mark(&legacy, None, mark, "name").unwrap();
+            }
+            index.index(&parent, None, &projection, "parent").unwrap();
+            if !reverse {
+                index.mark(&legacy, None, mark, "name").unwrap();
+            }
+            assert_eq!(
+                index.children(&parent.id).unwrap().len(),
+                count,
+                "{mark} reverse={reverse}"
+            );
+        }
+    }
+}
+
+#[test]
+fn direct_cli_replay_reuses_the_same_launch_only() {
+    let index = Index::temporary();
+    let (parent, children, _) = launch_fixture(1000, links::LAUNCH_WINDOW);
+    let child = &children[1];
+    index.mark(child, None, "m", "child").unwrap();
+    let project = |command: &str, ts: Option<i64>| {
+        let item = arco_proto::ItemKind::ToolCall(
+            serde_json::from_value(serde_json::json!({
+                "callId":"run","kind":"execute","title":command,"status":"in_progress",
+                "content":[],"locations":[],"childThreadIds":[]
+            }))
+            .unwrap(),
+        );
+        Projection::from_items(&parent, [("tool", &item, ts, None)].into_iter(), None)
+    };
+    for (cmd, ts, count) in [
+        ("codex exec -", Some(980), 1),
+        ("codex exec -", None, 1),
+        ("codex exec changed", None, 0),
+    ] {
+        index
+            .index(&parent, None, &project(cmd, ts), "parent")
+            .unwrap();
+        assert_eq!(
+            index.children(&parent.id).unwrap().len(),
+            count,
+            "{cmd} {ts:?}"
+        );
+    }
+}
+
+#[test]
+fn qualified_children_preserve_their_provider_even_with_identical_native_ids() {
+    let index = Index::temporary();
+    let parent = batch_thread(0);
+    let mut child = batch_thread(1);
+    child.source = ThreadSource::Exec;
+    child.created_at = Some(2000);
+    let tool = arco_proto::ItemKind::ToolCall(
+        serde_json::from_value(serde_json::json!({
+            "callId":"launch", "kind":"agent", "title":"Launch", "status":"completed",
+            "content":[], "locations":[], "childThreadIds":["claude:batch-1","codex:other"]
+        }))
+        .unwrap(),
+    );
+    let projection = Projection::from_items(
+        &parent,
+        [("tool", &tool, Some(1000), None)].into_iter(),
+        None,
+    );
+    index.index(&parent, None, &projection, "parent").unwrap();
+    index.mark(&child, None, "m", "unrelated").unwrap();
+    assert!(index.children(&parent.id).unwrap().is_empty());
+    child.id = "claude:batch-1".into();
+    child.agent_id = "claude".into();
+    index.mark(&child, None, "m", "matched").unwrap();
+    assert_eq!(index.children(&parent.id).unwrap()[0].0, child.id);
+}
+
+#[test]
 fn launch_windows_and_named_children_link_in_any_write_order_or_batch() {
     let (start, window) = (1_000_000, links::LAUNCH_WINDOW);
     let (parent, children, projection) = launch_fixture(start, window);

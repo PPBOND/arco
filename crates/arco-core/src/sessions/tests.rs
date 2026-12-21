@@ -8,6 +8,58 @@ mod takeover;
 
 use super::*;
 
+#[test]
+fn live_unstamped_tool_keeps_its_start_across_updates_but_replay_does_not_guess() {
+    let mut state = Timeline::new(new_summary("custom", "parent", "Parent".into(), None));
+    let draft = || ItemDraft {
+        id: "tool:launch".into(),
+        turn_id: Some("t".into()),
+        ts: None,
+        kind: ItemKind::ToolCall(
+            serde_json::from_value(serde_json::json!({
+                "callId":"launch", "kind":"execute", "title":"pwsh -File run.ps1",
+                "status":"in_progress", "content":[], "locations":[], "childThreadIds":[]
+            }))
+            .unwrap(),
+        ),
+    };
+    state.load_items(vec![draft()]);
+    assert_eq!(state.items[0].ts, None);
+    let mut state = Timeline::new(new_summary("custom", "live", "Parent".into(), None));
+    state.session = Some(Arc::new(QuietSession));
+    state.item(draft());
+    assert!(state.items[0].ts.is_some());
+    Arc::make_mut(&mut state.items)[0].ts = Some(123);
+    state.item(draft());
+    assert_eq!(state.items[0].ts, Some(123));
+    let mut pending = draft();
+    let ItemKind::ToolCall(call) = &mut pending.kind else {
+        unreachable!()
+    };
+    call.status = ToolStatus::Pending;
+    state.item(pending);
+    assert_eq!(state.items[0].ts, None);
+    state.item(draft());
+    assert!(state.items[0].ts.unwrap() > 123);
+    let mut named = draft();
+    let ItemKind::ToolCall(call) = &mut named.kind else {
+        unreachable!()
+    };
+    call.child_thread_ids.push("team.agent:run.1".into());
+    state.item(named);
+    assert!(state.native_children.contains_key("launch"));
+    state.item(draft());
+    assert!(!state.native_children.contains_key("launch"));
+    state
+        .children
+        .insert("launch".into(), vec!["codex:inferred".into()]);
+    state.item(draft());
+    state
+        .settle_tool("launch", ToolStatus::Completed, Some(0))
+        .unwrap();
+    assert!(!state.native_children.contains_key("launch"));
+}
+
 fn user(id: &str, turn_id: Option<&str>, text: &str) -> ItemDraft {
     ItemDraft {
         id: id.into(),

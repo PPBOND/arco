@@ -299,7 +299,25 @@ impl Builder {
             .and_then(|c| c.text(1))
             .map_or_else(|| format!("step-{idx}"), str::to_owned);
         let name = call.and_then(|c| c.text(2)).unwrap_or("tool").to_owned();
-        let input = parse_args(call, body);
+        let mut input = parse_args(call, body);
+        if matches!(kind_of(&name), ToolKind::Execute | ToolKind::Agent) {
+            // The planner reserves the row before the command actually starts.
+            // The result may contain only a subset of the original arguments.
+            if let Some(&pos) = self.calls.get(&call_id)
+                && let ItemKind::ToolCall(previous) = &mut self.items[pos].kind
+                && let Some(Value::Object(mut args)) = previous.input.take()
+            {
+                if let Some(Value::Object(fields)) = input.take() {
+                    args.extend(fields);
+                }
+                input = Some(Value::Object(args));
+            }
+            if let Some(start) = ts
+                && let Value::Object(args) = input.get_or_insert_with(|| Value::Object(Map::new()))
+            {
+                args.entry("startedAtMs").or_insert(Value::from(start));
+            }
+        }
         let result = body.and_then(|b| b.msg(2)).unwrap_or(Msg(&[]));
         let render = result.msg(3).unwrap_or(Msg(&[]));
         let typed = result.msg(6).and_then(|a| a.msg(2)).unwrap_or(Msg(&[]));

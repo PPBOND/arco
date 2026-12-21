@@ -25,6 +25,483 @@ fn turn(thread: &Thread) -> RelayInterruptParams {
     }
 }
 
+fn finish_choice(thread: &Thread, body: &str, reason: StopReason) {
+    thread.handle(0, SessionEvent::Item(assistant("message", Some("t"), body)));
+    thread.handle(
+        0,
+        SessionEvent::Item(ItemDraft {
+            id: "end".into(),
+            turn_id: Some("t".into()),
+            ts: None,
+            kind: ItemKind::TurnEnd {
+                stop_reason: reason,
+                usage: None,
+                duration_ms: None,
+            },
+        }),
+    );
+    assert!(thread.state.lock().unwrap().suggested_reply.is_none());
+    thread.handle(
+        0,
+        SessionEvent::TurnConfirmed {
+            end_item_id: "end".into(),
+        },
+    );
+}
+
+const CHOICE: &str = "请确认你希望按哪种方式精简文档：\n\n1. **一步到位（推荐）**：\n   - 完整改造。\n2. **分两期开发**：\n   - 分步推进。\n\n你拍板选 1 还是 2，我就直接更新。";
+
+enum ChoiceOutcome {
+    Echo,
+    Busy,
+    Started,
+    Deferred,
+}
+struct RejectedChoice(Weak<Thread>, ChoiceOutcome);
+#[arco_agent_api::async_trait]
+impl Session for RejectedChoice {
+    fn native_id(&self) -> &str {
+        "live"
+    }
+    async fn send(&self, _: Vec<ContentBlock>) -> Result<()> {
+        if matches!(self.1, ChoiceOutcome::Deferred) {
+            arco_agent_api::SUGGESTED_INPUT
+                .with(|input| input.deferred.store(true, Ordering::Release));
+            return Ok(());
+        }
+        if matches!(self.1, ChoiceOutcome::Started) {
+            self.0
+                .upgrade()
+                .unwrap()
+                .handle(0, SessionEvent::Status(ThreadStatus::Running));
+            return Err(AgentError::new(
+                ErrorCode::DeliveryUnknown,
+                "missing receipt",
+            ));
+        }
+        if matches!(self.1, ChoiceOutcome::Echo) {
+            let thread = self.0.upgrade().unwrap();
+            thread.handle(0, SessionEvent::Item(user("echo", Some("t2"), "1. 提交")));
+            thread.handle(0, SessionEvent::Status(ThreadStatus::Running));
+            return Err(AgentError::new(
+                ErrorCode::AgentUnavailable,
+                "fake write failure",
+            ));
+        }
+        Err(AgentError::new(
+            ErrorCode::Busy,
+            "fake rejection before write",
+        ))
+    }
+    async fn interrupt(&self) -> Result<()> {
+        Ok(())
+    }
+    async fn set_option(&self, _: &str, _: &str) -> Result<Vec<ConfigOption>> {
+        Ok(vec![])
+    }
+    async fn respond(&self, _: &str, _: RequestResolution) -> Result<()> {
+        panic!("native request")
+    }
+    async fn detach(&self) {}
+    fn wire_log(&self) -> Arc<arco_agent_api::WireLog> {
+        Arc::new(arco_agent_api::WireLog::default())
+    }
+}
+
+#[tokio::test]
+async fn guarded_choice_failure_after_echo_or_before_write_can_retry() {
+    for echo in [false, true] {
+        let (_root, core, thread) = fixture();
+        thread.state.lock().unwrap().session = Some(Arc::new(RejectedChoice(
+            Arc::downgrade(&thread),
+            if echo {
+                ChoiceOutcome::Echo
+            } else {
+                ChoiceOutcome::Busy
+            },
+        )));
+        finish_choice(&thread, CHOICE, StopReason::EndTurn);
+        let data = thread.relay_actions().unwrap();
+        let guard = Some((
+            data.incarnation.unwrap(),
+            data.pending_actions[0].action_id.clone(),
+        ));
+        let params = ThreadRespondParams {
+            thread_id: "queue-fixture:live".into(),
+            request_id: data.pending_actions[0].request_id.clone(),
+            resolution: RequestResolution::Answered {
+                answers: BTreeMap::from([("reply".into(), vec!["1. 提交".into()])]),
+            },
+        };
+        let lock = thread.operations.lock().await;
+        assert_eq!(
+            thread
+                .respond_guarded(params.clone(), guard.clone(), "phone")
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::Busy
+        );
+        drop(lock);
+        thread.add_subscriber();
+        thread.state.lock().unwrap().last_activity = Instant::now() - Duration::from_secs(1805);
+        thread.maintain(Some(Duration::from_secs(1800))).await;
+        assert!(thread.session().is_some());
+        thread.remove_subscriber();
+        let e = thread
+            .respond_guarded(params.clone(), guard, "phone")
+            .await
+            .unwrap_err();
+        assert_eq!(
+            e.code,
+            if echo {
+                ErrorCode::AgentUnavailable
+            } else {
+                ErrorCode::Busy
+            }
+        );
+        assert_eq!(thread.snapshot(None).pending_requests.len(), 1);
+        assert!(!thread.relay_actions().unwrap().pending_actions[0].uncertain);
+        thread.handle(
+            0,
+            SessionEvent::SuggestedEcho(user("late", Some("t2"), "1. 提交")),
+        );
+        assert_eq!(thread.snapshot(None).pending_requests.len(), 1);
+        thread.state.lock().unwrap().session = Some(Arc::new(QuietSession));
+        thread.respond_guarded(params, None, "local").await.unwrap();
+        assert!(thread.snapshot(None).pending_requests.is_empty());
+        drop(core);
+    }
+}
+
+#[tokio::test]
+async fn confirmed_progress_survives_missing_start_receipt_and_rejections_reopen_actions() {
+    for deferred in [false, true] {
+        let (_root, _core, thread) = fixture();
+        thread.state.lock().unwrap().session = Some(Arc::new(RejectedChoice(
+            Arc::downgrade(&thread),
+            if deferred {
+                ChoiceOutcome::Deferred
+            } else {
+                ChoiceOutcome::Started
+            },
+        )));
+        finish_choice(&thread, CHOICE, StopReason::EndTurn);
+        let data = thread.relay_actions().unwrap();
+        let action = &data.pending_actions[0];
+        let params = ThreadRespondParams {
+            thread_id: "queue-fixture:live".into(),
+            request_id: action.request_id.clone(),
+            resolution: RequestResolution::Answered {
+                answers: BTreeMap::from([("reply".into(), vec!["  原文  ".into()])]),
+            },
+        };
+        let guard = Some((data.incarnation.unwrap(), action.action_id.clone()));
+        let result = thread.respond_guarded(params.clone(), guard, "phone").await;
+        if !deferred {
+            assert_eq!(result.unwrap_err().code, ErrorCode::DeliveryUnknown);
+            assert!(thread.relay_actions().unwrap().turn_id.is_some());
+            assert_eq!(thread.snapshot(None).thread.status, ThreadStatus::Running);
+            continue;
+        }
+        result.unwrap();
+        let seq = thread.snapshot(None).seq;
+        assert_eq!(thread.snapshot(None).pending_requests.len(), 1);
+        thread.handle(
+            0,
+            SessionEvent::SuggestionReceipt {
+                request_id: params.request_id.clone(),
+                reply: arco_agent_api::SubmissionReply::Rejected,
+            },
+        );
+        assert!(thread.snapshot(None).seq > seq);
+        thread.handle(0, SessionEvent::Status(ThreadStatus::Error));
+        assert!(!thread.relay_actions().unwrap().pending_actions[0].uncertain);
+        thread.state.lock().unwrap().session = Some(Arc::new(QuietSession));
+        thread.respond_guarded(params, None, "local").await.unwrap();
+        assert!(thread.snapshot(None).pending_requests.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn sensitive_body_never_offered_and_idle_unobserved_session_releases() {
+    let (_root, _core, thread) = fixture();
+    thread.handle(
+        0,
+        SessionEvent::NoSuggestion {
+            item_id: "message".into(),
+        },
+    );
+    finish_choice(&thread, CHOICE, StopReason::EndTurn);
+    assert!(thread.snapshot(None).pending_requests.is_empty());
+    let (_root, _core, thread) = fixture();
+    finish_choice(&thread, CHOICE, StopReason::EndTurn);
+    thread.state.lock().unwrap().last_activity = Instant::now() - Duration::from_secs(1801);
+    thread.maintain(Some(Duration::from_secs(1800))).await;
+    assert!(thread.session().is_none());
+}
+
+#[tokio::test]
+async fn obsolete_choice_cannot_join_a_new_turn_queue() {
+    let (_root, _core, thread) = fixture();
+    finish_choice(&thread, CHOICE, StopReason::EndTurn);
+    let params = ThreadRespondParams {
+        thread_id: "queue-fixture:live".into(),
+        request_id: thread
+            .state
+            .lock()
+            .unwrap()
+            .suggested_reply
+            .clone()
+            .unwrap(),
+        resolution: RequestResolution::Cancelled,
+    };
+    thread.handle(0, SessionEvent::Status(ThreadStatus::Running));
+    assert!(
+        thread
+            .dispatch_input(
+                vec![ContentBlock::Text {
+                    text: "stale".into()
+                }],
+                super::super::submission::Input::Suggestion(&params),
+                None
+            )
+            .await
+            .is_err()
+    );
+    assert!(thread.snapshot(None).queue.is_empty());
+}
+
+#[tokio::test]
+async fn autonomous_choices_use_only_final_text_and_respect_workflows() {
+    for (agent, turn, workflow, expected) in [
+        ("antigravity", "t", false, 1),
+        ("codex", "foreign", false, 0),
+        ("claude", "message-id", false, 1),
+        ("custom", "t", true, 0),
+    ] {
+        let (_root, _core, thread) = fixture();
+        let wake = Arc::new(tokio::sync::Notify::new());
+        {
+            let mut state = thread.state.lock().unwrap();
+            state.summary.agent_id = agent.into();
+            if workflow {
+                state.workflow_waiter = Arc::downgrade(&wake);
+            }
+        }
+        thread.handle(
+            0,
+            SessionEvent::Item(assistant("part1", Some(turn), "1. 全量\n2. 增量")),
+        );
+        thread.handle(
+            0,
+            SessionEvent::Item(assistant("part2", Some(turn), "你选 1 还是 2？")),
+        );
+        thread.handle(
+            0,
+            SessionEvent::Item(ItemDraft {
+                id: "plan".into(),
+                ts: None,
+                turn_id: Some(turn.into()),
+                kind: ItemKind::Plan {
+                    entries: vec![PlanEntry {
+                        content: "finished".into(),
+                        status: PlanStatus::Completed,
+                    }],
+                },
+            }),
+        );
+        thread.handle(
+            0,
+            SessionEvent::Item(ItemDraft {
+                id: "end".into(),
+                turn_id: Some("t".into()),
+                ts: None,
+                kind: ItemKind::TurnEnd {
+                    stop_reason: StopReason::EndTurn,
+                    usage: None,
+                    duration_ms: None,
+                },
+            }),
+        );
+        thread.handle(
+            0,
+            SessionEvent::AutonomousEnd {
+                end_item_id: "end".into(),
+            },
+        );
+        assert_eq!(
+            thread.snapshot(None).pending_requests.len(),
+            expected,
+            "{agent}"
+        );
+        assert!(thread.state.lock().unwrap().confirmed_turn_ends.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn suggested_reply_is_optional_and_can_be_submitted_only_once() {
+    let (_root, _core, thread) = fixture();
+    finish_choice(&thread, CHOICE, StopReason::EndTurn);
+    let snapshot = thread.snapshot(Some(1));
+    assert_eq!(snapshot.thread.status, ThreadStatus::Idle);
+    assert!(!thread.state.lock().unwrap().has_work());
+    let ItemKind::Request(request) = &snapshot.pending_requests[0].kind else {
+        panic!()
+    };
+    let RequestBody::Questions { questions } = &request.body else {
+        panic!()
+    };
+    assert_eq!(questions[0].choices[0].label, "1. 一步到位（推荐）");
+    assert_eq!(questions[0].choices[1].label, "2. 分两期开发");
+    let actions = thread.relay_actions().unwrap();
+    let guard = (
+        actions.incarnation.unwrap(),
+        actions.pending_actions[0].action_id.clone(),
+    );
+    let params = ThreadRespondParams {
+        thread_id: snapshot.thread.id,
+        request_id: request.request_id.clone(),
+        resolution: RequestResolution::Answered {
+            answers: BTreeMap::from([("reply".into(), vec!["2. 分两期开发".into()])]),
+        },
+    };
+    assert_eq!(
+        super::super::choices::reply(&params.resolution)
+            .unwrap()
+            .as_deref(),
+        Some("2. 分两期开发")
+    );
+    let (a, b) = tokio::join!(
+        thread.respond_guarded(params.clone(), Some(guard), "phone"),
+        thread.respond_guarded(params, None, "local")
+    );
+    assert_ne!(a.is_ok(), b.is_ok(), "{a:?} {b:?}");
+    assert!(thread.snapshot(None).pending_requests.is_empty());
+    assert!(
+        matches!(&thread.snapshot(None).items.last().unwrap().kind, ItemKind::Request(r)
+        if matches!(&r.resolution, Some(RequestResolution::Answered { answers }) if answers["reply"] == ["2. 分两期开发"]))
+    );
+    assert_eq!(thread.state.lock().unwrap().status, ThreadStatus::Running);
+}
+
+#[tokio::test]
+async fn suggested_reply_rejects_invalid_answers_and_keeps_failed_sends_retryable() {
+    let (_root, _core, thread) = fixture();
+    thread.state.lock().unwrap().session = Some(Arc::new(RefusingSession));
+    finish_choice(&thread, CHOICE, StopReason::EndTurn);
+    let request_id = thread
+        .state
+        .lock()
+        .unwrap()
+        .suggested_reply
+        .clone()
+        .unwrap();
+    let mut params = ThreadRespondParams {
+        thread_id: "queue-fixture:live".into(),
+        request_id,
+        resolution: RequestResolution::Answered {
+            answers: BTreeMap::new(),
+        },
+    };
+    assert_eq!(
+        thread
+            .respond_guarded(params.clone(), None, "client")
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::BadRequest
+    );
+    params.resolution = RequestResolution::Answered {
+        answers: BTreeMap::from([("reply".into(), vec!["手工说明".into()])]),
+    };
+    assert!(
+        thread
+            .respond_guarded(params.clone(), None, "client")
+            .await
+            .is_err()
+    );
+    {
+        let mut state = thread.state.lock().unwrap();
+        assert!(state.suggested_answer.is_none());
+        assert_eq!(state.pending.len(), 1);
+        state.session = Some(Arc::new(QuietSession));
+    }
+    thread
+        .respond_guarded(params, None, "client")
+        .await
+        .unwrap();
+    assert!(thread.snapshot(None).pending_requests.is_empty());
+}
+
+#[tokio::test]
+async fn suggested_reply_ignores_history_native_questions_and_unsuccessful_turns() {
+    for reason in [
+        StopReason::Error,
+        StopReason::Cancelled,
+        StopReason::MaxTokens,
+        StopReason::Refusal,
+    ] {
+        let (_root, _core, thread) = fixture();
+        finish_choice(&thread, CHOICE, reason);
+        assert!(thread.snapshot(None).pending_requests.is_empty());
+    }
+    let (_root, _core, thread) = fixture();
+    let mut native = approval_request();
+    let ItemKind::Request(r) = &mut native.kind else {
+        panic!()
+    };
+    r.body = RequestBody::Questions { questions: vec![] };
+    r.resolution = Some(RequestResolution::Cancelled);
+    thread.handle(0, SessionEvent::Item(native));
+    finish_choice(&thread, CHOICE, StopReason::EndTurn);
+    assert!(thread.snapshot(None).pending_requests.is_empty());
+    let mut state = thread.state.lock().unwrap();
+    state.clear_items();
+    state.load_items(vec![assistant("old", None, CHOICE)]);
+    assert!(state.pending_requests().is_empty());
+}
+
+#[tokio::test]
+async fn suggested_reply_dismissal_and_manual_send_leave_no_stale_action() {
+    for cancel in [false, true] {
+        let (_root, _core, thread) = fixture();
+        finish_choice(&thread, CHOICE, StopReason::EndTurn);
+        let request_id = thread
+            .state
+            .lock()
+            .unwrap()
+            .suggested_reply
+            .clone()
+            .unwrap();
+        let params = ThreadRespondParams {
+            thread_id: "queue-fixture:live".into(),
+            request_id,
+            resolution: RequestResolution::Cancelled,
+        };
+        if cancel {
+            thread
+                .respond_guarded(params.clone(), None, "local")
+                .await
+                .unwrap();
+            assert_eq!(thread.state.lock().unwrap().status, ThreadStatus::Idle);
+        } else {
+            thread
+                .send(
+                    vec![ContentBlock::Text {
+                        text: "自己回复".into(),
+                    }],
+                    Some(ThreadSendMode::Queue),
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+        assert!(thread.respond_guarded(params, None, "local").await.is_err());
+        assert!(thread.snapshot(None).pending_requests.is_empty());
+    }
+}
+
 #[tokio::test]
 async fn stop_and_send_prioritizes_only_the_confirmed_queue_entry() {
     for managed in [false, true] {

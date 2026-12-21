@@ -127,6 +127,18 @@ fn live_start(pid: u32) -> io::Result<Option<u64>> {
     ))
 }
 
+pub(super) fn launch(pid: u32, birth: u64) -> Option<(String, i64)> {
+    let path = image_path(pid)?;
+    if live_start(pid).ok()?? != birth {
+        return None;
+    }
+    let ms = (birth / 10_000).checked_sub(11_644_473_600_000)?;
+    Some((
+        path.file_stem()?.to_str()?.to_ascii_lowercase(),
+        ms.try_into().ok()?,
+    ))
+}
+
 fn image_path(pid: u32) -> Option<std::path::PathBuf> {
     let handle = open_process(pid).ok()?;
     let mut path = [0u16; 1024];

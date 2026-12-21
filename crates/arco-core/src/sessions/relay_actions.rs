@@ -50,14 +50,17 @@ impl Guards {
     pub(super) fn matches(&self, id: &str, action: &str) -> bool {
         self.actions.get(id).is_some_and(|a| a.id == action)
     }
-    #[cfg(feature = "codex")]
     pub(super) fn uncertain(&self, id: &str) -> bool {
         self.actions.get(id).is_some_and(|a| a.uncertain)
     }
-    #[cfg(feature = "codex")]
     pub(super) fn mark_uncertain(&mut self, id: &str) {
         if let Some(action) = self.actions.get_mut(id) {
             action.uncertain = true;
+        }
+    }
+    pub(super) fn retryable(&mut self, id: &str) {
+        if let Some(action) = self.actions.get_mut(id) {
+            action.uncertain = false;
         }
     }
     pub(super) fn reject_invalid(&mut self, id: &str, action: &str) {

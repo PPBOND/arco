@@ -78,7 +78,9 @@ impl Core {
                     client_message_id: None,
                     recover_only: None,
                 };
-                let (summary, actor) = self.start(params).await?;
+                let (summary, actor) = self
+                    .start_session_for(params, false, Arc::downgrade(&job.wake))
+                    .await?;
                 Ok((actor, 0, Update::Started(summary.id)))
             }
             Effect::Send { thread, text, .. } => {
@@ -86,7 +88,7 @@ impl Core {
                 if job.cancelled.load(Ordering::Acquire) {
                     return Err(bad_request("Step stopped"));
                 }
-                let first = actor.send_workflow(text, &job.cancelled).await?;
+                let first = actor.send_workflow(text, &job.cancelled, &job.wake).await?;
                 Ok((actor, first, Update::Sent))
             }
         }

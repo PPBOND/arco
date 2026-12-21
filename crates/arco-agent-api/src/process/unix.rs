@@ -15,6 +15,82 @@ mod descendants;
 
 pub(super) struct Tree(Mutex<Option<PipeWriter>>);
 
+#[cfg(target_os = "linux")]
+pub(super) fn launch(pid: u32, birth: u64) -> Option<(String, i64)> {
+    use std::sync::OnceLock;
+    static CLOCK: OnceLock<(u64, u64)> = OnceLock::new();
+    if CLOCK.get().is_none() {
+        let stat = std::fs::read_to_string("/proc/stat").ok()?;
+        let boot = stat
+            .lines()
+            .find_map(|l| l.strip_prefix("btime "))?
+            .parse::<u64>()
+            .ok()?;
+        // SAFETY: sysconf only queries a constant clock rate.
+        let ticks = u64::try_from(unsafe { libc::sysconf(libc::_SC_CLK_TCK) }).ok()?;
+        CLOCK.set((boot, ticks)).ok();
+    }
+    let &(boot, ticks) = CLOCK.get()?;
+    let path = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    if stat
+        .rsplit_once(')')?
+        .1
+        .split_whitespace()
+        .nth(19)?
+        .parse::<u64>()
+        .ok()?
+        != birth
+    {
+        return None;
+    }
+    let ms = boot
+        .checked_mul(1000)?
+        .checked_add(birth.checked_mul(1000)?.checked_div(ticks)?)?;
+    Some((
+        path.file_name()?.to_str()?.to_ascii_lowercase(),
+        ms.try_into().ok()?,
+    ))
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn launch(pid: u32, birth: u64) -> Option<(String, i64)> {
+    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    // SAFETY: proc_pidinfo fills the BSD record only on an exact size match.
+    let info = unsafe {
+        if libc::proc_pidinfo(
+            pid as _,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            size,
+        ) != size
+        {
+            return None;
+        }
+        info.assume_init()
+    };
+    if info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec != birth {
+        return None;
+    }
+    let name: Vec<u8> = info
+        .pbi_name
+        .into_iter()
+        .take_while(|&n| n != 0)
+        .map(|n| n as u8)
+        .collect();
+    Some((
+        String::from_utf8(name).ok()?.to_ascii_lowercase(),
+        (birth / 1000).try_into().ok()?,
+    ))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(super) fn launch(_: u32, _: u64) -> Option<(String, i64)> {
+    None
+}
+
 impl Tree {
     pub(super) fn terminate(&self) -> io::Result<()> {
         self.0.lock().unwrap().take();

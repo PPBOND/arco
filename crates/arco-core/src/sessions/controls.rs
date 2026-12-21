@@ -236,10 +236,14 @@ impl Thread {
                 false
             };
             if persisted.is_err() || !restored {
+                self.state.lock().unwrap().dismiss_choices(&core);
                 core.home
                     .log("Model or permission restoration failed after a settings save");
                 return Err(AgentError::new(ErrorCode::Busy, MODEL_RESTORE_FAILED));
             }
+        }
+        if matches!(&result,Err(error) if error.message==MODEL_RESTORE_FAILED) {
+            self.state.lock().unwrap().dismiss_choices(&core);
         }
         result
     }
@@ -428,28 +432,33 @@ impl Thread {
         _device: &str,
     ) -> Result<()> {
         let core = self.core();
-        #[cfg(feature = "codex")]
-        let submission = if params
+        let suggested = params
             .request_id
-            .starts_with(arco_agent_api::CODEX_ASYNC_QUESTION)
-            && self
-                .state
-                .lock()
-                .unwrap()
-                .async_question(&params.request_id)
+            .starts_with(arco_agent_api::SUGGESTED_REPLY);
+        let submission = if suggested
+            || (cfg!(feature = "codex")
+                && self
+                    .state
+                    .lock()
+                    .unwrap()
+                    .async_question(&params.request_id))
         {
             let gate = self
                 .route_gate
                 .try_read()
                 .map_err(|_| crate::conversation::busy())?;
-            let bound = core.membership_ready(&params.thread_id).await;
-            Some((gate, bound))
+            Some(gate)
         } else {
             None
         };
-        let _operation = self.operations.lock().await;
+        let _operation = if suggested {
+            self.operations
+                .try_lock()
+                .map_err(|_| crate::conversation::busy())?
+        } else {
+            self.operations.lock().await
+        };
         core.check_thread_visible(&params.thread_id)?;
-        #[cfg(feature = "codex")]
         let mut answer = None;
         let (session, generation) = {
             let mut state = self.state.lock().unwrap();
@@ -466,9 +475,27 @@ impl Thread {
             {
                 return Err(not_found("Request is no longer pending"));
             }
-            #[cfg(feature = "codex")]
             if submission.is_some() {
-                answer = arco_agent_codex::async_questions::reply(request, &params.resolution)?;
+                if suggested {
+                    if state.suggested_answer.is_some() {
+                        return Err(crate::conversation::busy());
+                    }
+                    if state.suggested_reply.as_ref() != Some(&params.request_id)
+                        || state.items[index].id != params.request_id
+                    {
+                        return Err(not_found("Suggested reply expired"));
+                    }
+                    answer = super::choices::reply(&params.resolution)?;
+                    if answer.is_some() && (state.active() || !state.queue.is_empty()) {
+                        return Err(crate::conversation::busy());
+                    }
+                } else {
+                    #[cfg(feature = "codex")]
+                    {
+                        answer =
+                            arco_agent_codex::async_questions::reply(request, &params.resolution)?;
+                    }
+                }
                 if answer.is_some() && state.relay.uncertain(&params.request_id) {
                     return Err(AgentError::new(
                         ErrorCode::DeliveryUnknown,
@@ -488,14 +515,20 @@ impl Thread {
             }
             (session, state.generation)
         };
+        let submitting_choice = suggested && answer.is_some();
         let result = async {
-            #[cfg(feature = "codex")]
-            if let Some((_, bound)) = &submission {
+            if submission.is_some() {
                 // Hold the operation lock through resolution so two clients cannot send twice.
                 if let Some(text) = answer {
                     let content = vec![arco_proto::ContentBlock::Text { text }];
-                    let mode = Some(arco_proto::rpc::ThreadSendMode::Steer);
-                    if *bound {
+                    let mode = if suggested {
+                        super::submission::Input::Suggestion(&params)
+                    } else {
+                        super::submission::Input::Message(Some(
+                            arco_proto::rpc::ThreadSendMode::Steer,
+                        ))
+                    };
+                    if core.membership_ready(&params.thread_id).await {
                         let attempt = (_device.to_owned(), crate::home::secret(16)?);
                         self.submit_bound(
                             &core,
@@ -507,7 +540,7 @@ impl Thread {
                         )
                         .await?;
                     } else {
-                        self.dispatch_content(content, mode, None).await?;
+                        self.dispatch_input(content, mode, None).await?;
                     }
                 }
                 return Ok(());
@@ -518,7 +551,25 @@ impl Thread {
         }
         .await;
         if let Err(error) = result {
-            #[cfg(feature = "codex")]
+            if suggested {
+                let mut state = self.state.lock().unwrap();
+                if state.suggested_reply.as_ref() == Some(&params.request_id) {
+                    let started = state.suggested_answer.take().is_some();
+                    let rejected = error.code != ErrorCode::DeliveryUnknown
+                        && (!started
+                            || crate::conversation::proven_rejection(error.code)
+                            || error.code == ErrorCode::AuthRequired);
+                    state.refresh_choice(&core, &params.request_id, rejected);
+                    if started
+                        && state.status == ThreadStatus::Running
+                        && (rejected || !state.suggestion_progress)
+                    {
+                        state.status = ThreadStatus::Error;
+                        state.update_status();
+                        state.changed(&core);
+                    }
+                }
+            }
             if submission.is_some() && error.code == ErrorCode::DeliveryUnknown {
                 let mut state = self.state.lock().unwrap();
                 if state.generation == generation {
@@ -536,6 +587,9 @@ impl Thread {
                 }
             }
             return Err(error);
+        }
+        if submitting_choice {
+            return Ok(());
         }
         {
             let mut state = self.state.lock().unwrap();

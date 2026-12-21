@@ -24,7 +24,7 @@ pub struct EventConsumer(Arc<EventFlow>);
 fn charge(event: &SessionEvent) -> usize {
     let bytes = match event {
         SessionEvent::TextDelta { item_id, delta } => item_id.len() + delta.len(),
-        SessionEvent::Item(item) => match &item.kind {
+        SessionEvent::Item(item) | SessionEvent::SuggestedEcho(item) => match &item.kind {
             ItemKind::AgentMessage { text, .. } | ItemKind::Reasoning { text, .. } => text.len(),
             ItemKind::ToolCall(call) => call
                 .content

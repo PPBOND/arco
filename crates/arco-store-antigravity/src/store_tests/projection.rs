@@ -274,6 +274,9 @@ fn assert_tool_results(items: &[arco_agent_api::ItemDraft]) {
         other => panic!("{other:?}"),
     };
     let run = tool(3);
+    let input = run.input.as_ref().unwrap();
+    assert_eq!(input["startedAtMs"], T0 + 2000);
+    assert_eq!(input["toolSummary"], "run tests");
     assert_eq!(
         items[3].ts,
         Some(T0 + 1000),

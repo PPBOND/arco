@@ -41,6 +41,57 @@ pub(crate) struct Call {
     activity: bool,
     #[serde(default)]
     launch: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) retained_only: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) processes: Vec<(String, i64)>,
+}
+
+impl Call {
+    pub(crate) fn restore_launch(&mut self, earlier: Self) {
+        if (self.start.is_none() || self.start == earlier.start)
+            && self.targets == earlier.targets
+            && (self.launch && earlier.launch || !self.targets.is_empty())
+            && self.id == earlier.id
+            && self.command == earlier.command
+            && self.cwd == earlier.cwd
+        {
+            self.start = earlier.start;
+            if self
+                .end
+                .zip(self.start)
+                .is_some_and(|(end, start)| end < start)
+            {
+                self.end = earlier.end;
+            }
+            if self.processes.is_empty() {
+                self.processes = earlier.processes;
+            }
+        }
+    }
+
+    pub(crate) fn awaiting_process(&self) -> bool {
+        self.launch
+            && !self.retained_only
+            && self.end.is_none()
+            && self.ids.is_empty()
+            && self.start.is_some()
+            && task_file(&self.command).is_some()
+    }
+
+    pub(crate) fn observe_processes(&mut self, processes: &[(String, i64)]) {
+        let Some(start) = self.start else { return };
+        self.processes = processes
+            .iter()
+            .filter(|(_, birth)| {
+                // On Unix the boot epoch can be rounded down to the preceding second.
+                *birth >= start.saturating_sub(1000)
+                    && *birth <= start.saturating_add(LAUNCH_WINDOW)
+            })
+            .take(32)
+            .cloned()
+            .collect();
+    }
 }
 
 type Entry<'a> = (
@@ -154,7 +205,7 @@ pub(crate) struct Matcher<'a> {
     child: &'a ThreadSummary,
     hint: Option<&'a str>,
     prompt: Option<String>,
-    best: Option<(u8, ThreadParent)>,
+    best: Option<(u8, ThreadParent, bool)>,
     ambiguous: bool,
 }
 
@@ -194,9 +245,29 @@ impl<'a> Matcher<'a> {
         } else {
             direct
         };
-        let Some((rank, confidence)) = matched else {
+        let Some((mut rank, confidence)) = matched else {
             return;
         };
+        // Keep native receipts and whole-prompt matches above indirect evidence.
+        rank *= 2;
+        let mut sufficient = true;
+        if confidence == LinkConfidence::Heuristic
+            && let Some(file) = task_file(&call.command)
+        {
+            if prompt.is_some_and(|p| mentions_task_file(p, &file)) {
+                rank += 1;
+            } else if call.targets.is_empty() {
+                // A runtime may serve multiple sessions. Descendants can corroborate
+                // a unique launch, but can never break a tie between commands.
+                sufficient = prompt.is_none()
+                    && self.child.created_at.is_some_and(|created| {
+                        call.processes.iter().any(|(agent, birth)| {
+                            agent == &self.child.agent_id
+                                && (0..=4000).contains(&created.saturating_sub(*birth))
+                        })
+                    });
+            }
+        }
         let candidate = ThreadParent {
             delegated: false,
             thread_id: parent,
@@ -204,17 +275,17 @@ impl<'a> Matcher<'a> {
             confidence,
         };
         match &self.best {
-            Some((best, _)) if *best > rank => {}
-            Some((best, current)) if *best == rank => self.ambiguous |= *current != candidate,
+            Some((best, ..)) if *best > rank => {}
+            Some((best, current, _)) if *best == rank => self.ambiguous |= *current != candidate,
             _ => {
-                self.best = Some((rank, candidate));
+                self.best = Some((rank, candidate, sufficient));
                 self.ambiguous = false;
             }
         }
     }
 
     pub fn finish(self) -> Option<ThreadParent> {
-        if let Some((_, candidate)) = self.best.filter(|_| !self.ambiguous) {
+        if let Some((_, candidate, true)) = self.best.filter(|_| !self.ambiguous) {
             return Some(candidate);
         }
         self.hint.map(|hint| ThreadParent {
@@ -245,17 +316,22 @@ fn score(
         return None;
     }
     let explicit = hint == Some(parent);
-    if call
-        .ids
-        .iter()
-        .any(|id| id.eq_ignore_ascii_case(&child.native_id))
-        && (explicit
-            || matches!(
-                child.source,
-                ThreadSource::Exec | ThreadSource::Cli | ThreadSource::Unknown
-            ) && (!call.targets.is_empty() || child.created_at.zip(call.start).is_some()))
+    if call.ids.iter().any(|id| {
+        if id.contains(':') {
+            id == &child.id
+        } else {
+            id.eq_ignore_ascii_case(&child.native_id)
+        }
+    }) && (explicit
+        || matches!(
+            child.source,
+            ThreadSource::Exec | ThreadSource::Cli | ThreadSource::Unknown
+        ) && (!call.targets.is_empty() || child.created_at.zip(call.start).is_some()))
     {
         return Some((if call.activity { 4 } else { 5 }, LinkConfidence::Exact));
+    }
+    if call.ids.iter().any(|id| id.contains(':')) {
+        return None;
     }
     let cwd_matches = same_workspace(child, call);
     if call.targets.is_empty() {

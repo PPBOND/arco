@@ -200,7 +200,11 @@ async fn workflow_dispatch_and_completion_are_bound_to_the_first_turn() {
     let actor = thread.clone();
     let competing = tokio::spawn(async move {
         actor
-            .send_workflow("step".into(), &std::sync::atomic::AtomicBool::new(false))
+            .send_workflow(
+                "step".into(),
+                &std::sync::atomic::AtomicBool::new(false),
+                &Arc::new(tokio::sync::Notify::new()),
+            )
             .await
     });
     tokio::task::yield_now().await;

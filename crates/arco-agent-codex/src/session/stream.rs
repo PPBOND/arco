@@ -92,6 +92,11 @@ impl Live {
             if state.async_questions.contains(id) {
                 return;
             }
+            if crate::async_questions::private_question(raw) {
+                self.emit(SessionEvent::NoSuggestion {
+                    item_id: id.to_owned(),
+                });
+            }
             if let Some(question) = crate::async_questions::request(raw, turn) {
                 state.items.remove(id);
                 state.async_questions.insert(id.to_owned());

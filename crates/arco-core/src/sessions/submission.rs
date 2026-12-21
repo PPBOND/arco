@@ -3,6 +3,11 @@ use super::{
     ThreadSendMode, ThreadStatus, bad_request, take_ready_reply,
 };
 
+pub(super) enum Input<'a> {
+    Message(Option<ThreadSendMode>),
+    Suggestion(&'a super::ThreadRespondParams),
+}
+
 impl Thread {
     pub(crate) async fn confirm_send(&self, key: &(String, String)) -> bool {
         let _operation = self.operations.lock().await;
@@ -37,6 +42,7 @@ impl Thread {
         self: &Arc<Self>,
         text: String,
         cancelled: &std::sync::atomic::AtomicBool,
+        wake: &Arc<tokio::sync::Notify>,
     ) -> Result<usize> {
         let _gate = self
             .route_gate
@@ -48,7 +54,7 @@ impl Thread {
             Some(ThreadSendMode::Queue),
             None,
             false,
-            Some((&mut first, cancelled)),
+            Some((&mut first, cancelled, wake)),
         )
         .await?;
         Ok(first)
@@ -60,19 +66,24 @@ impl Thread {
         mode: Option<ThreadSendMode>,
         attempt: Option<(String, String)>,
         managed: bool,
-        workflow: Option<(&mut usize, &std::sync::atomic::AtomicBool)>,
+        workflow: Option<(
+            &mut usize,
+            &std::sync::atomic::AtomicBool,
+            &Arc<tokio::sync::Notify>,
+        )>,
     ) -> Result<bool> {
         let core = self.core();
         let id = self.state.lock().unwrap().summary.id.clone();
         let bound = !managed && core.membership_ready(&id).await;
         let operation = self.operations.lock().await;
         core.check_thread_visible(&id)?;
-        if let Some((first, cancelled)) = workflow {
+        if let Some((first, cancelled, wake)) = workflow {
             // Capture the boundary under the same lock as dispatch, after any competing send.
             *first = self.workflow_cursor()?;
             if cancelled.load(std::sync::atomic::Ordering::Acquire) {
                 return Err(bad_request("Step stopped"));
             }
+            self.state.lock().unwrap().workflow_waiter = Arc::downgrade(wake);
         }
         {
             let state = self.state.lock().unwrap();
@@ -95,8 +106,15 @@ impl Thread {
         if !bound {
             return self.dispatch_content(content, mode, attempt).await;
         }
-        self.submit_bound(&core, &id, content, mode, attempt, Some(operation))
-            .await
+        self.submit_bound(
+            &core,
+            &id,
+            content,
+            Input::Message(mode),
+            attempt,
+            Some(operation),
+        )
+        .await
     }
 
     pub(super) async fn submit_bound(
@@ -104,7 +122,7 @@ impl Thread {
         core: &Arc<Core>,
         id: &str,
         content: Vec<ContentBlock>,
-        mode: Option<ThreadSendMode>,
+        mode: Input<'_>,
         attempt: Option<(String, String)>,
         operation: Option<tokio::sync::MutexGuard<'_, ()>>,
     ) -> Result<bool> {
@@ -115,9 +133,9 @@ impl Thread {
             state.queue_seq
         };
         let Some((seq, expected)) = receipt else {
-            return self.dispatch_content(content, mode, attempt).await;
+            return self.dispatch_input(content, mode, attempt).await;
         };
-        if matches!(mode, Some(ThreadSendMode::Steer))
+        if matches!(mode, Input::Message(Some(ThreadSendMode::Steer)))
             && let Some((session, turn)) = self.managed_steer_target(&content)
         {
             let result = self
@@ -159,7 +177,7 @@ impl Thread {
         self: &Arc<Self>,
         trace: Arc<arco_agent_api::SubmissionTrace>,
         content: Vec<ContentBlock>,
-        mode: Option<ThreadSendMode>,
+        mode: Input<'_>,
         attempt: Option<(String, String)>,
     ) -> (
         Result<bool>,
@@ -170,7 +188,7 @@ impl Thread {
             .scope(
                 trace,
                 arco_agent_api::SUBMISSION_REPLY
-                    .scope(tx, self.dispatch_content(content, mode, attempt)),
+                    .scope(tx, self.dispatch_input(content, mode, attempt)),
             )
             .await;
         (result, rx)
@@ -249,6 +267,103 @@ impl Thread {
         if resume {
             self.send_queued().await;
         }
+    }
+
+    pub(super) async fn dispatch_input(
+        self: &Arc<Self>,
+        content: Vec<ContentBlock>,
+        input: Input<'_>,
+        attempt: Option<(String, String)>,
+    ) -> Result<bool> {
+        let params = match input {
+            Input::Message(mode) => return self.dispatch_content(content, mode, attempt).await,
+            Input::Suggestion(params) => params,
+        };
+        // Admission and acquiring the provider lease can both yield to a new autonomous turn.
+        // A choice belongs to one completed turn. It must never fall back to the queue.
+        let core = self.core();
+        let registry = core.registry();
+        let agent = self.state.lock().unwrap().summary.agent_id.clone();
+        let _lease = registry.enter(&agent, true).await?;
+        let session = self
+            .session()
+            .ok_or_else(|| super::not_found("Session replaced"))?;
+        self.verify_destination(&core, session.as_ref())?;
+        let input = {
+            let mut state = self.state.lock().unwrap();
+            if state.suggested_reply.as_ref() != Some(&params.request_id)
+                || !state.pending.contains_key(&params.request_id)
+                || state.active()
+                || !state.queue.is_empty()
+                || state.queue_held
+                || !state
+                    .session
+                    .as_ref()
+                    .is_some_and(|s| Arc::ptr_eq(s, &session))
+            {
+                return Err(crate::conversation::busy());
+            }
+            let index = state.pending[&params.request_id];
+            let source_end = state
+                .items
+                .get(index.wrapping_sub(1))
+                .filter(|i| matches!(i.kind, arco_proto::ItemKind::TurnEnd { .. }))
+                .ok_or_else(crate::conversation::busy)?
+                .id
+                .clone();
+            state.suggested_answer = Some(params.resolution.clone());
+            state.suggestion_progress = false;
+            state.last_activity = Instant::now();
+            state.relay.start();
+            state.status = ThreadStatus::Running;
+            state.update_status();
+            state.changed(&core);
+            Arc::new(arco_agent_api::SuggestedInput {
+                request_id: params.request_id.clone(),
+                source_end,
+                deferred: Default::default(),
+            })
+        };
+        let result = arco_agent_api::SUGGESTED_INPUT
+            .scope(input.clone(), async {
+                if arco_agent_api::SUBMISSION_TRACE.try_with(|_| ()).is_ok() {
+                    core.submit_guarded(&agent, || session.send(content)).await
+                } else {
+                    let trace = Arc::new(arco_agent_api::SubmissionTrace::default());
+                    let result = arco_agent_api::SUBMISSION_TRACE
+                        .scope(
+                            trace.clone(),
+                            arco_agent_api::SINGLE_SUBMISSION.scope((), session.send(content)),
+                        )
+                        .await;
+                    result.map_err(|error| {
+                        if trace.write_attempted()
+                            && !matches!(
+                                error.code,
+                                ErrorCode::BadRequest | ErrorCode::Busy | ErrorCode::NotResumable
+                            )
+                        {
+                            AgentError::new(
+                                ErrorCode::DeliveryUnknown,
+                                "Check native history before retrying",
+                            )
+                        } else {
+                            error
+                        }
+                    })
+                }
+            })
+            .await;
+        if result.is_ok() {
+            let mut state = self.state.lock().unwrap();
+            state.record_send(attempt);
+            if !input.deferred.load(std::sync::atomic::Ordering::Acquire)
+                && state.suggested_reply.as_ref() == Some(&params.request_id)
+            {
+                state.dismiss_choices(&core);
+            }
+        }
+        result.map(|_| true)
     }
 
     pub(super) async fn dispatch_content(
@@ -387,7 +502,7 @@ impl Thread {
         session: Arc<dyn Session>,
         content: Vec<ContentBlock>,
     ) -> Result<()> {
-        let (generation, was_active, agent_id, managed) = {
+        let (generation, was_active, agent_id, managed, suggested_reply) = {
             let mut state = self.state.lock().unwrap();
             state.last_activity = Instant::now();
             let was_active = state.active();
@@ -405,6 +520,7 @@ impl Thread {
                 was_active,
                 state.summary.agent_id.clone(),
                 state.managed,
+                state.suggested_reply.clone(),
             )
         };
         let result = if managed {
@@ -430,6 +546,12 @@ impl Thread {
                 state.summary.agent_id.clone()
             };
             return core.auth_result(&agent_id, Err(error)).await;
+        }
+        if let Some(id) = suggested_reply {
+            let mut state = self.state.lock().unwrap();
+            if state.suggested_reply.as_ref() == Some(&id) {
+                state.dismiss_choices(core);
+            }
         }
         Ok(())
     }

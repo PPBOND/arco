@@ -347,7 +347,7 @@ fn insert(
 }
 
 fn record_mark(record: &SessionRecord) -> String {
-    let mut mark = Fingerprint::new("history.record.v1");
+    let mut mark = Fingerprint::new("history.record.v2");
     serde_json::to_writer(
         &mut mark,
         &(
@@ -420,16 +420,26 @@ impl std::io::Write for Fingerprint {
 }
 
 fn native_mark(raw: &str) -> String {
-    let mut value = Fingerprint::new("history.native.v1");
+    let mut value = Fingerprint::new("history.native.v2");
     value.field(raw.as_bytes());
-    marked_fingerprint(value, raw.contains(":compressed"))
+    let mark = marked_fingerprint(value, raw.contains(":compressed"));
+    if raw.starts_with("seconds:") {
+        format!("seconds:{mark}")
+    } else {
+        mark
+    }
 }
 
 fn combined_mark(record: &str, file: &str) -> String {
     let mut value = Fingerprint::new("history.combined.v1");
     value.field(record.as_bytes());
     value.field(file.as_bytes());
-    marked_fingerprint(value, file.ends_with(":compressed"))
+    let mark = marked_fingerprint(value, file.ends_with(":compressed"));
+    if file.starts_with("seconds:") {
+        format!("seconds:{mark}")
+    } else {
+        mark
+    }
 }
 
 fn marked_fingerprint(value: Fingerprint, compressed: bool) -> String {

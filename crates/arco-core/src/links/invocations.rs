@@ -83,6 +83,9 @@ pub(super) fn collect_ids(value: &Value, keyed: bool, allow_bare: bool, ids: &mu
                             | "agentid"
                             | "receiverthreadids"
                             | "childthreadid"
+                            | "childthreadids"
+                            | "childsessionid"
+                            | "childsessionids"
                             | "agentthreadid"
                             | "spawnedagent"
                     ),
@@ -166,8 +169,12 @@ pub(super) fn id_character(character: char) -> bool {
     character.is_ascii_alphanumeric() || matches!(character, '-' | '_')
 }
 
+pub(super) fn valid_thread_part(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 128 && id.chars().all(|c| id_character(c) || c == '.')
+}
+
 pub(super) fn push_id(candidate: &str, ids: &mut Vec<String>) {
-    if !candidate.is_empty() && candidate.len() <= 128 && candidate.chars().all(id_character) {
+    if valid_thread_part(candidate) {
         ids.push(candidate.to_ascii_lowercase());
     }
 }
@@ -209,6 +216,85 @@ pub(super) fn shell_words(command: &str) -> Vec<(String, bool)> {
     words
 }
 
+// A script may be the only command visible to the parent. Compare explicit
+// task arguments to the indexed prompt without opening files named by the agent.
+pub(super) fn task_file(command: &str) -> Option<String> {
+    if !command.contains('-') || command.len() > 32_768 {
+        return None;
+    }
+    let words = shell_words(command);
+    let program = words
+        .first()?
+        .0
+        .rsplit(['/', '\\'])
+        .next()?
+        .to_ascii_lowercase();
+    let program = program.trim_end_matches(".exe");
+    if !matches!(
+        program,
+        "pwsh"
+            | "powershell"
+            | "bash"
+            | "sh"
+            | "zsh"
+            | "cmd"
+            | "node"
+            | "python"
+            | "python3"
+            | "py"
+    ) && ![".ps1", ".cmd", ".bat", ".sh", ".py", ".js", ".mjs"]
+        .iter()
+        .any(|ext| program.ends_with(ext))
+    {
+        return None;
+    }
+    let mut prompt = None;
+    for (i, (word, _)) in words.iter().enumerate() {
+        if !word.starts_with('-') {
+            continue;
+        }
+        let (flag, inline) = word
+            .split_once('=')
+            .map_or((word.as_str(), None), |(k, v)| (k, Some(v)));
+        let Some(value) = inline.or_else(|| words.get(i + 1).map(|w| w.0.as_str())) else {
+            continue;
+        };
+        let name = value.rsplit(['/', '\\']).next()?;
+        if name.len() < 6
+            || name.len() > 255
+            || !name.contains('.')
+            || name.contains(['$', '*', '?'])
+        {
+            continue;
+        }
+        match flag.trim_start_matches('-').to_ascii_lowercase().as_str() {
+            "outimage" | "out-image" | "output" | "output-file" | "outfile" | "out-file"
+            | "out" => return Some(name.to_owned()),
+            "promptfile" | "prompt-file" | "task-file" | "taskfile" => {
+                prompt = Some(name.to_owned())
+            }
+            _ => {}
+        }
+    }
+    prompt
+}
+
+pub(super) fn mentions_task_file(prompt: &str, name: &str) -> bool {
+    #[cfg(windows)]
+    let (prompt, name) = (prompt.to_lowercase(), name.to_lowercase());
+    #[cfg(windows)]
+    let name = name.as_str();
+    let component = |ch: char| ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.');
+    prompt.match_indices(name).any(|(at, _)| {
+        let suffix = &prompt[at + name.len()..];
+        !prompt[..at].ends_with(component)
+            && !suffix
+                .strip_prefix('.')
+                .unwrap_or(suffix)
+                .starts_with(component)
+    })
+}
+
 pub(super) fn invocations(command: &str) -> Vec<String> {
     let words = shell_words(command);
     let mut agents = Vec::new();
@@ -223,7 +309,7 @@ pub(super) fn invocations(command: &str) -> Vec<String> {
                 && index > 0
                 && matches!(
                     words[index - 1].0.as_str(),
-                    "-c" | "-lc" | "-Command" | "/c"
+                    "-c" | "-lc" | "-Command" | "-command" | "/c" | "/C"
                 )
             {
                 agents.extend(invocations(word));

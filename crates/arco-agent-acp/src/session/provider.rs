@@ -187,6 +187,10 @@ impl Session for AcpSession {
         self.log.clone()
     }
 
+    fn child_launches(&self) -> Vec<(String, i64)> {
+        self.connection.child_launches()
+    }
+
     fn runtime_pid(&self) -> Option<u32> {
         Some(self.connection.runtime_pid())
     }
@@ -306,6 +310,15 @@ impl AcpSession {
         let (turn_id, steering) = {
             let mut state = self.state.lock().unwrap();
             state.ensure_open()?;
+            if arco_agent_api::SUGGESTED_INPUT
+                .try_with(|input| !state.accepts_suggestion(&input.source_end))
+                .unwrap_or(false)
+            {
+                return Err(AgentError::new(
+                    ErrorCode::Busy,
+                    "The question is no longer current",
+                ));
+            }
             let session_running = if let Some(turn) = expected {
                 if !state.interactions.is_empty()
                     || state
@@ -384,7 +397,9 @@ impl AcpSession {
             });
         }
         state.flush_user();
-        state.status_after_input(false);
+        if arco_agent_api::SUGGESTED_INPUT.try_with(|_| ()).is_err() {
+            state.status_after_input(false);
+        }
     }
 
     fn record_prompt(state: &mut State) -> bool {

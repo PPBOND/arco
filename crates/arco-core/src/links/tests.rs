@@ -181,6 +181,8 @@ fn recognizes_noninteractive_kiro_chat_commands() {
 fn strongest_unique_match_wins() {
     let child = child("codex");
     let call = Call {
+        retained_only: false,
+        processes: vec![],
         id: "first".into(),
         targets: vec!["codex".into()],
         ids: Vec::new(),
@@ -386,6 +388,8 @@ fn launch_without_receipt_links_a_unique_recent_session_in_the_same_workspace() 
     let mut candidate = child("codex");
     candidate.created_at = Some(3_000);
     let call = Call {
+        retained_only: false,
+        processes: vec![],
         id: "launch".into(),
         targets: Vec::new(),
         ids: Vec::new(),

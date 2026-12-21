@@ -120,7 +120,7 @@ struct Relinks {
 
 impl Relinks {
     fn finish(self, tx: &Transaction<'_>, workspace_reads: bool) -> Result<Changes> {
-        let mut published: HashSet<String> = self.written.keys().cloned().collect();
+        let mut published = HashSet::new();
         for id in &self.pending {
             arco_agent_api::blocking::check()?;
             relink(tx, id, &mut published, workspace_reads).map_err(internal)?;
@@ -135,11 +135,17 @@ impl Relinks {
             }
         }
         let mut upserted = Vec::new();
-        for id in published {
+        for id in self
+            .written
+            .keys()
+            .filter(|id| !published.contains(*id))
+            .chain(published.iter())
+        {
             arco_agent_api::blocking::check()?;
-            let current = get(tx, &id)?;
-            let unchanged = self.written.get(&id).map(|(old, ..)| old);
-            if unchanged == Some(&current) {
+            let current = get(tx, id)?;
+            let unchanged = self.written.get(id).map(|(old, ..)| old);
+            // Moving a child to a different call can leave the count and summary unchanged.
+            if !published.contains(id) && unchanged == Some(&current) {
                 continue;
             }
             upserted.extend(current);

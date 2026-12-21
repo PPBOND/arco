@@ -239,17 +239,22 @@ impl Core {
         params: AgentMentionsParams,
     ) -> Result<AgentMentionsResult> {
         self.check_agent_enabled(&params.agent_id)?;
-        if !self
-            .agent_info(&params.agent_id)
-            .await?
-            .capabilities
-            .mention_targets
+        if params.agent_id != "antigravity"
+            && !self
+                .agent_info(&params.agent_id)
+                .await?
+                .capabilities
+                .mention_targets
         {
             return Ok(AgentMentionsResult::default());
         }
         let registry = self.registry();
         let agent = registry.get(&params.agent_id)?;
-        let cwd = files::directory(Path::new(&params.cwd))?;
+        let cwd = if params.agent_id == "antigravity" && params.cwd.is_empty() {
+            self.home.scratch_root()?
+        } else {
+            files::directory(Path::new(&params.cwd))?
+        };
         let targets = self
             .user_agent_call_on(&registry, agent.id(), || agent.mentions(&cwd))
             .await?;

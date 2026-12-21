@@ -194,6 +194,17 @@ impl Process {
         self.listed_descendants().unwrap_or_default()
     }
 
+    pub fn child_launches(&self) -> Vec<(String, i64)> {
+        let Some(initial) = self.before_first_prompt.get() else {
+            return Vec::new();
+        };
+        self.descendants()
+            .into_iter()
+            .filter(|id| id.1 != 0 && !initial.contains(id))
+            .filter_map(|(pid, birth)| platform::launch(pid, birth))
+            .collect()
+    }
+
     /// `None` when the process tree cannot be listed right now.
     fn listed_descendants(&self) -> Option<Vec<ProcessIdentity>> {
         if self.has_exited() {

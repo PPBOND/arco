@@ -179,12 +179,24 @@ async fn background_work_spans_turns() {
             .any(|(pid, _)| *pid == task_pid)
     );
     assert_eq!(process.background_processes(), 1);
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    {
+        let launches = process.child_launches();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        assert_eq!(launches.len(), 1);
+        assert!(launches[0].0.starts_with("transport"));
+        assert!((0..60_000).contains(&(now - launches[0].1)));
+    }
     process.begin_user_work();
     assert_eq!(process.background_processes(), 1);
 
     process.send_line("stop").await.unwrap();
     assert_eq!(line(&mut stdout).await, "stopped");
     assert_eq!(process.background_processes(), 0);
+    assert!(process.child_launches().is_empty());
     assert!(process.stop().await.unwrap().success());
 }
 

@@ -17,6 +17,16 @@ impl Core {
         params: ThreadStartParams,
         managed: bool,
     ) -> Result<(ThreadSummary, Arc<Thread>)> {
+        self.start_session_for(params, managed, Default::default())
+            .await
+    }
+
+    pub(crate) async fn start_session_for(
+        self: &Arc<Self>,
+        params: ThreadStartParams,
+        managed: bool,
+        waiter: std::sync::Weak<tokio::sync::Notify>,
+    ) -> Result<(ThreadSummary, Arc<Thread>)> {
         self.check_agent_enabled(&params.agent_id)?;
         let registry = self.registry();
         let agent = registry.get(&params.agent_id)?;
@@ -96,6 +106,7 @@ impl Core {
             .await;
         let mut state = self.new_timeline(summary, session.as_ref());
         state.managed = managed;
+        state.workflow_waiter = waiter;
         self.register_session(state, session, events).await
     }
 
@@ -229,7 +240,7 @@ impl Core {
 
     fn fork_source(source: &Thread) -> Result<(ThreadSummary, Arc<Vec<Item>>, Vec<SlashCommand>)> {
         let state = source.state.lock().unwrap();
-        if state.active() || !state.pending.is_empty() {
+        if state.active() || state.has_native_requests() {
             return Err(AgentError::new(
                 ErrorCode::Busy,
                 "Wait for the current turn to finish before forking",
@@ -278,6 +289,9 @@ impl Core {
 
     fn restore_fork_prefix(state: &mut Timeline, source_items: &[Item], cut: Option<&str>) {
         for item in source_items.iter() {
+            if item.id.starts_with(arco_agent_api::SUGGESTED_REPLY) {
+                continue;
+            }
             let stop = cut.is_some_and(|target| {
                 matches!(item.kind, ItemKind::TurnEnd { .. })
                     && item.turn_id.as_deref() == Some(target)

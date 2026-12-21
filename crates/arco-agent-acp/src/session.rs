@@ -107,6 +107,7 @@ struct State {
     tools: HashMap<String, ItemDraft>,
     interactions: HashMap<String, PendingInteraction>,
     turn: Option<Turn>,
+    last_end: Option<String>,
     timings: SettleTimings,
     usage: ThreadUsage,
 }

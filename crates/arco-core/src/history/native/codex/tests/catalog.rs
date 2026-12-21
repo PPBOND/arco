@@ -1,6 +1,23 @@
 use super::*;
 
 #[test]
+fn old_state_times_retain_precision_even_for_whole_millisecond_seconds() {
+    let db = Connection::open_in_memory().unwrap();
+    for (value, expected) in [("NULL", "seconds:"), ("1000", "")] {
+        db.query_row(
+            &format!("SELECT 1 AS created_at, {value} AS created_at_ms"),
+            [],
+            |row| {
+                assert_eq!(creation_precision(row), expected);
+                assert_eq!(times(row, "created_at_ms", "created_at"), Some(1000));
+                Ok(())
+            },
+        )
+        .unwrap();
+    }
+}
+
+#[test]
 fn imports_only_present_local_coding_catalog_rows() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("catalog.db");

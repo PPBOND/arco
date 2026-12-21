@@ -121,7 +121,13 @@ impl Live {
             state.cancelling = false;
             let user = Self::reserve_local_user(&mut state, content, None)?;
             state.turn_inference = Some(state.inference.turn(&extra, collaboration.as_ref()));
-            self.emit(SessionEvent::Item(user.clone()));
+            self.emit(
+                if arco_agent_api::SUGGESTED_INPUT.try_with(|_| ()).is_ok() {
+                    SessionEvent::SuggestedEcho(user.clone())
+                } else {
+                    SessionEvent::Item(user.clone())
+                },
+            );
             (collaboration, user)
         };
         let mut params = extra;

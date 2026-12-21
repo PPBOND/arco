@@ -302,6 +302,7 @@ impl Thread {
         let (previous, previous_generation) = {
             let mut state = self.state.lock().unwrap();
             let previous_generation = state.generation;
+            state.dismiss_choices(core);
             let previous = state.session.replace(session.clone());
             let running = state.active();
             state.relay.attach(running);

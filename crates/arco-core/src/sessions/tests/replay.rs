@@ -1,6 +1,39 @@
 use super::*;
 
 #[test]
+fn merge_never_promotes_a_display_link_to_a_native_receipt() {
+    for agent in ["antigravity", "deepseek"] {
+        let mut state = Timeline::new(new_summary(agent, "parent", "Parent".into(), None));
+        state
+            .children
+            .insert("run".into(), vec!["codex:child".into()]);
+        let mut tool = ItemDraft {
+            id: "run".into(),
+            ts: Some(10),
+            turn_id: None,
+            kind: ItemKind::ToolCall(
+                serde_json::from_value(serde_json::json!({
+                    "callId":"run","kind":"execute","title":"pwsh -File worker.ps1 -OutImage a.png",
+                    "status":"in_progress","content":[],"locations":[],"childThreadIds":[]
+                }))
+                .unwrap(),
+            ),
+        };
+        state.load_items(vec![tool.clone()]);
+        let ItemKind::ToolCall(c) = &mut tool.kind else {
+            unreachable!()
+        };
+        c.status = ToolStatus::Completed;
+        assert_eq!(state.merge_history(vec![tool]).len(), 1);
+        assert!(state.native_children.is_empty(), "{agent}");
+        let ItemKind::ToolCall(c) = &state.items[0].kind else {
+            unreachable!()
+        };
+        assert_eq!(c.child_thread_ids, ["codex:child"]);
+    }
+}
+
+#[test]
 fn deepseek_history_merge_keeps_live_tool_details_and_image_data() {
     let mut state = Timeline::new(new_summary("deepseek", "dsh", "DSH".into(), None));
     let image = |data| ContentBlock::Image {

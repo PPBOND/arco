@@ -89,6 +89,14 @@ impl AcpSession {
         let session = Arc::downgrade(self);
         arco_agent_api::writing_prompt(Some(&turn_id));
         let sink = arco_agent_api::SUBMISSION_REPLY.try_with(Clone::clone).ok();
+        let suggestion = arco_agent_api::SUGGESTED_INPUT
+            .try_with(|input| {
+                input
+                    .deferred
+                    .store(true, std::sync::atomic::Ordering::Release);
+                input.request_id.clone()
+            })
+            .ok();
         let retry_params = retry.then(|| params.clone());
         self.connection.begin_user_work();
         self.connection
@@ -96,7 +104,7 @@ impl AcpSession {
                 let Some(session) = session.upgrade() else {
                     return;
                 };
-                if let Some(sink) = sink {
+                if sink.is_some() || suggestion.is_some() {
                     let observed = {
                         let state = session.state.lock().unwrap();
                         state
@@ -110,7 +118,20 @@ impl AcpSession {
                         Err(Error::Remote(e)) => Err(Some(e.code)),
                         Err(_) => Err(None),
                     };
-                    let _ = sink.send(classify_submission(code, observed));
+                    let outcome = classify_submission(code, observed);
+                    if let Some(sink) = sink {
+                        let _ = sink.send(outcome);
+                    }
+                    if let Some(request_id) = suggestion {
+                        session
+                            .state
+                            .lock()
+                            .unwrap()
+                            .emit(SessionEvent::SuggestionReceipt {
+                                request_id,
+                                reply: outcome,
+                            });
+                    }
                 }
                 if let (Some(params), Err(Error::Remote(error))) = (retry_params, &reply)
                     && error.code == -32000

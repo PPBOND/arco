@@ -4,6 +4,12 @@ use super::{
 };
 
 impl Thread {
+    pub(crate) fn add_subscriber(&self) {
+        self.state.lock().unwrap().subscribers += 1;
+    }
+    pub(crate) fn remove_subscriber(&self) {
+        self.state.lock().unwrap().subscribers -= 1;
+    }
     pub(crate) fn events_after(&self, seq: u64) -> Option<Vec<Arc<ServerEvent>>> {
         let state = self.state.lock().unwrap();
         let count = state.seq.saturating_sub(seq) as usize;
@@ -68,7 +74,7 @@ impl Thread {
 
     pub(crate) fn workflow_cursor(&self) -> arco_agent_api::Result<usize> {
         let state = self.state.lock().unwrap();
-        if state.active() || !state.pending.is_empty() || !state.queue.is_empty() {
+        if state.active() || state.has_native_requests() || !state.queue.is_empty() {
             return Err(crate::conversation::busy());
         }
         Ok(state.items.len())

@@ -165,7 +165,7 @@ When an agent starts a delegated session, the child runtime stores it separately
 
 1. **Exact**. The agent's store names the parent, or the launch returned the child's session ID. A later read of the same background shell handle can supply this output for the launch.
 2. **Prompt**: the child's first user message is contained in the parent's command line or in a file that command read from stdin.
-3. **Heuristic**. A CLI invocation in the same working directory whose time window contains the child's start. A command Arco cannot interpret (a script, a wrapper) qualifies as a launch when it ran in the background or for at least 10 seconds; a non-interactive child in the same directory that started within 60 seconds of it, and while it was running, links when exactly one launch matches. No wrapper syntax is parsed.
+3. **Heuristic**. Arco compares the working directory and start of a non-interactive session with the parent's commands. Unidentified commands qualify while running, in the background, or after at least 10 seconds of execution. Within a 60-second launch window, explicit script output or task filenames in the child's prompt help disambiguate overlapping jobs. Executable start times from the runtime's own descendants can corroborate a unique candidate. They never break a tie because sessions can share a runtime. No script is executed for discovery. The launch window never determines task completion.
 
 A link sets `ThreadSummary.parent` on the child and adds the child to `ToolCall.childThreadIds` on the parent's tool call. Links are recomputed incrementally as either side changes, so a running child shows up under the running tool call and streams as its file grows.
 

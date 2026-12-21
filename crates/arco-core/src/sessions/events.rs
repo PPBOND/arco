@@ -166,8 +166,13 @@ impl Thread {
             }
             return state.delivery();
         }
+        if let SessionEvent::AutonomousEnd { end_item_id } = event {
+            state.offer_choices(&core, &end_item_id);
+            return state.delivery();
+        }
         if let SessionEvent::TurnConfirmed { end_item_id } = event {
-            if state.confirm_turn_end(end_item_id) {
+            if state.confirm_turn_end(end_item_id.clone()) {
+                state.offer_choices(&core, &end_item_id);
                 if state.summary.parent.as_ref().is_some_and(|p| p.delegated) {
                     state.changed(&core);
                 }
@@ -293,11 +298,28 @@ impl Timeline {
         );
         match event {
             SessionEvent::Item(draft) => Some(self.receive_item(core, draft, effects)),
+            SessionEvent::SuggestedEcho(draft) => Some(self.item(draft)),
+            SessionEvent::NoSuggestion { item_id } => {
+                self.no_suggestion.insert(item_id);
+                None
+            }
+            SessionEvent::SuggestionReceipt { request_id, reply } => {
+                self.choice_receipt(core, &request_id, reply);
+                None
+            }
             SessionEvent::UserMessageAlias { item_id, native_id } => {
                 self.native_user_ids.insert(item_id, native_id);
                 None
             }
             SessionEvent::Status(status) => {
+                if status == ThreadStatus::Running && self.suggested_answer.is_some() {
+                    self.suggestion_progress = true;
+                }
+                if self.suggested_answer.is_none()
+                    && matches!(status, ThreadStatus::Running | ThreadStatus::AwaitingInput)
+                {
+                    self.dismiss_choices(core);
+                }
                 if !self.active()
                     && matches!(status, ThreadStatus::Running | ThreadStatus::AwaitingInput)
                 {
@@ -341,7 +363,9 @@ impl Timeline {
             }
             SessionEvent::AuthRequired | SessionEvent::TurnBreakdown { .. } => None,
             SessionEvent::Closed { error } => self.disconnect(core, error, effects),
-            SessionEvent::TextDelta { .. } | SessionEvent::TurnConfirmed { .. } => {
+            SessionEvent::TextDelta { .. }
+            | SessionEvent::TurnConfirmed { .. }
+            | SessionEvent::AutonomousEnd { .. } => {
                 unreachable!("processed before snapshot")
             }
         }
@@ -359,6 +383,23 @@ impl Timeline {
             effects.diagnostic = Some(format!("native end {stop_reason:?}"));
         }
         self.session_items = true;
+        if self.suggested_answer.is_some()
+            && matches!(
+                draft.kind,
+                ItemKind::AgentMessage { .. } | ItemKind::ToolCall(_) | ItemKind::Request(_)
+            )
+        {
+            self.suggestion_progress = true;
+            self.dismiss_choices(core);
+        }
+        if self.suggested_answer.is_none()
+            && matches!(
+                draft.kind,
+                ItemKind::UserMessage { .. } | ItemKind::Request(_) | ItemKind::AgentMessage { .. }
+            )
+        {
+            self.dismiss_choices(core);
+        }
         if matches!(
             draft.kind,
             ItemKind::TurnEnd {
@@ -381,7 +422,7 @@ impl Timeline {
     ) -> Option<ThreadEvent> {
         let generation = self.generation;
         self.index_pending.request_body();
-        let was_active = self.active() || !self.pending.is_empty() || !self.queue.is_empty();
+        let was_active = self.active() || self.has_native_requests() || !self.queue.is_empty();
         let shutting_down = core.is_shutting_down();
         effects.closed_session = self.session.take();
         self.summary.live = false;

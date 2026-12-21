@@ -51,10 +51,21 @@ impl ClaudeSession {
             let mut events = vec![SessionEvent::Usage(state.usage.clone())];
             state.timeline.user(&id, content, steering, &mut events);
             state.timeline.turn = state.prompts.front().cloned().or(active);
+            let suggested = arco_agent_api::SUGGESTED_INPUT.try_with(|_| ()).is_ok();
             for event in events {
-                self.emit(event);
+                self.emit(match event {
+                    SessionEvent::Item(item)
+                        if suggested
+                            && matches!(item.kind, arco_proto::ItemKind::UserMessage { .. }) =>
+                    {
+                        SessionEvent::SuggestedEcho(item)
+                    }
+                    event => event,
+                });
             }
-            self.emit(SessionEvent::Status(state.status()));
+            if !suggested {
+                self.emit(SessionEvent::Status(state.status()));
+            }
         }
         self.process.begin_user_work();
         arco_agent_api::writing_prompt(Some(expected.unwrap_or(&id)));
@@ -329,6 +340,10 @@ impl Session for ClaudeSession {
 
     fn wire_log(&self) -> Arc<WireLog> {
         self.process.wire_log()
+    }
+
+    fn child_launches(&self) -> Vec<(String, i64)> {
+        self.process.child_launches()
     }
 
     fn runtime_pid(&self) -> Option<u32> {

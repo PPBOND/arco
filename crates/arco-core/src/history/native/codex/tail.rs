@@ -162,7 +162,11 @@ pub(in crate::history) fn read_tail(
             }
             let rec = summary_record(row, src, &thread.native_id, Some(path));
             let archived = row.get::<_, bool>("archived").unwrap_or_default();
-            raw = format!("{archived}{}{raw}{mark}", record_mark(&rec));
+            raw = format!(
+                "{}{archived}{}{raw}{mark}",
+                creation_precision(row),
+                record_mark(&rec)
+            );
             state_record = Some((rec, archived));
         }
     }
