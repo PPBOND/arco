@@ -4,7 +4,7 @@ members = ["crates/*", "apps/desktop"]
 exclude = ["apps/windows-cpui", ".orchestra/cpui-sdk/crates/*"]
 
 [workspace.package]
-version = "1.1.11"
+version = "1.1.12"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/PPBOND/arco"
