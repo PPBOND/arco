@@ -24,6 +24,9 @@ pub mod process;
 pub mod wirelog;
 
 pub type Result<T> = std::result::Result<T, AgentError>;
+
+/// Unlike server RPCs, replies to these requests are ordinary Codex turn input.
+pub const CODEX_ASYNC_QUESTION: &str = "codex:async:";
 pub const MODEL_RESTORE_FAILED: &str =
     "Model or permission restoration failed. Check the live settings before sending.";
 

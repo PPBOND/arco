@@ -118,6 +118,21 @@ fn run_fixture_process() -> bool {
     #[cfg(feature = "codex")]
     let mode = std::env::args().nth(1);
     #[cfg(feature = "codex")]
+    if mode.as_deref() == Some("--codex-questions-fixture") {
+        let root = tempfile::tempdir().unwrap();
+        configure_home(root.path());
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                tokio::time::timeout(Duration::from_secs(30), codex::questions())
+                    .await
+                    .unwrap();
+            });
+        return true;
+    }
+    #[cfg(feature = "codex")]
     if mode.as_deref() == Some("--codex-manager-fixture") {
         tokio::runtime::Builder::new_multi_thread()
             .enable_all()

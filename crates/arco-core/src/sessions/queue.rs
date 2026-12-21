@@ -216,7 +216,7 @@ impl Thread {
                 steer
                     && state.active()
                     && !state.queue_held
-                    && session.can_send_during_turn(&entry.content, !state.pending.is_empty())
+                    && session.can_send_during_turn(&entry.content, state.blocking_input())
             }) else {
                 return Err(AgentError::new(
                     ErrorCode::Busy,

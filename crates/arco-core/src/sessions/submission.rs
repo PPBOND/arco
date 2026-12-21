@@ -95,9 +95,20 @@ impl Thread {
         if !bound {
             return self.dispatch_content(content, mode, attempt).await;
         }
-        let receipt = self
-            .admit_message(&core, &content, attempt.as_ref())
-            .await?;
+        self.submit_bound(&core, &id, content, mode, attempt, Some(operation))
+            .await
+    }
+
+    pub(super) async fn submit_bound(
+        self: &Arc<Self>,
+        core: &Arc<Core>,
+        id: &str,
+        content: Vec<ContentBlock>,
+        mode: Option<ThreadSendMode>,
+        attempt: Option<(String, String)>,
+        operation: Option<tokio::sync::MutexGuard<'_, ()>>,
+    ) -> Result<bool> {
+        let receipt = self.admit_message(core, &content, attempt.as_ref()).await?;
         let previous = {
             let mut state = self.state.lock().unwrap();
             state.managed = receipt.is_some();
@@ -124,18 +135,20 @@ impl Thread {
             .await;
         let mut reply = Some(rx);
         let queued = self.bind_queued_receipt(seq, previous);
-        let immediate = take_ready_reply(&mut reply, &id);
+        let immediate = take_ready_reply(&mut reply, id);
+        // Question replies keep the lock through resolution and drain the queue afterwards.
+        let resume = queued && operation.is_some();
         let settled = core
             .settle_native(
                 seq,
                 &result,
                 queued,
                 trace.turn.get().cloned(),
-                Some((operation, Arc::downgrade(self))),
+                operation.map(|guard| (guard, Arc::downgrade(self))),
                 immediate,
             )
             .await;
-        self.finish_receipt(&core, queued, settled).await;
+        self.finish_receipt(core, resume, settled).await;
         if let Some(rx) = reply {
             core.track_submission(rx, Some(seq), None);
         }
@@ -254,7 +267,7 @@ impl Thread {
                 .mid_turn_input;
         let resume_queue = {
             let mut state = self.state.lock().unwrap();
-            let awaiting_input = !state.pending.is_empty();
+            let awaiting_input = state.blocking_input();
             let active = state.active();
             let can_steer = !state.managed
                 && state.session.as_ref().is_some_and(|session| {
@@ -296,7 +309,7 @@ impl Thread {
         let state = self.state.lock().unwrap();
         let session = state.session.as_ref()?;
         if !state.active()
-            || !state.pending.is_empty()
+            || state.blocking_input()
             || !session.can_send_during_turn(content, false)
         {
             return None;

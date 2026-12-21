@@ -393,20 +393,68 @@ impl Thread {
         self: Arc<Self>,
         params: ThreadRespondParams,
         guard: Option<(String, String)>,
+        device: String,
     ) -> tokio::task::JoinHandle<Result<()>> {
-        tokio::spawn(async move { self.respond_guarded(params, guard).await })
+        tokio::spawn(async move { self.respond_guarded(params, guard, &device).await })
     }
 
     pub(crate) async fn respond_guarded(
         self: &Arc<Self>,
         params: ThreadRespondParams,
         guard: Option<(String, String)>,
+        _device: &str,
     ) -> Result<()> {
+        let core = self.core();
+        #[cfg(feature = "codex")]
+        let submission = if params
+            .request_id
+            .starts_with(arco_agent_api::CODEX_ASYNC_QUESTION)
+            && self
+                .state
+                .lock()
+                .unwrap()
+                .async_question(&params.request_id)
+        {
+            let gate = self
+                .route_gate
+                .try_read()
+                .map_err(|_| crate::conversation::busy())?;
+            let bound = core.membership_ready(&params.thread_id).await;
+            Some((gate, bound))
+        } else {
+            None
+        };
         let _operation = self.operations.lock().await;
+        core.check_thread_visible(&params.thread_id)?;
+        #[cfg(feature = "codex")]
+        let mut answer = None;
         let (session, generation) = {
             let mut state = self.state.lock().unwrap();
-            if !state.pending.contains_key(&params.request_id) {
+            let index = *state
+                .pending
+                .get(&params.request_id)
+                .ok_or_else(|| not_found("Request is no longer pending"))?;
+            let arco_proto::ItemKind::Request(request) = &state.items[index].kind else {
                 return Err(not_found("Request is no longer pending"));
+            };
+            if state.summary.id != params.thread_id
+                || request.request_id != params.request_id
+                || request.resolution.is_some()
+            {
+                return Err(not_found("Request is no longer pending"));
+            }
+            #[cfg(feature = "codex")]
+            if submission.is_some() {
+                answer = arco_agent_codex::async_questions::reply(request, &params.resolution)?;
+                if answer.is_some() && state.relay.uncertain(&params.request_id) {
+                    return Err(AgentError::new(
+                        ErrorCode::DeliveryUnknown,
+                        "Check native history before retrying",
+                    ));
+                }
+                if answer.is_some() && (state.blocking_input() || state.queue_held) {
+                    return Err(crate::conversation::busy());
+                }
             }
             let session = state
                 .session
@@ -417,10 +465,43 @@ impl Thread {
             }
             (session, state.generation)
         };
-        if let Err(error) = session
-            .respond(&params.request_id, params.resolution.clone())
-            .await
-        {
+        let result = async {
+            #[cfg(feature = "codex")]
+            if let Some((_, bound)) = &submission {
+                // Hold the operation lock through resolution so two clients cannot send twice.
+                if let Some(text) = answer {
+                    let content = vec![arco_proto::ContentBlock::Text { text }];
+                    let mode = Some(arco_proto::rpc::ThreadSendMode::Steer);
+                    if *bound {
+                        let attempt = (_device.to_owned(), crate::home::secret(16)?);
+                        self.submit_bound(
+                            &core,
+                            &params.thread_id,
+                            content,
+                            mode,
+                            Some(attempt),
+                            None,
+                        )
+                        .await?;
+                    } else {
+                        self.dispatch_content(content, mode, None).await?;
+                    }
+                }
+                return Ok(());
+            }
+            session
+                .respond(&params.request_id, params.resolution.clone())
+                .await
+        }
+        .await;
+        if let Err(error) = result {
+            #[cfg(feature = "codex")]
+            if submission.is_some() && error.code == ErrorCode::DeliveryUnknown {
+                let mut state = self.state.lock().unwrap();
+                if state.generation == generation {
+                    state.relay.mark_uncertain(&params.request_id);
+                }
+            }
             // Validation fails before the adapter writes. An unknown transport
             // outcome must stay claimed, even if a second client retries.
             if error.code == ErrorCode::BadRequest
@@ -433,7 +514,6 @@ impl Thread {
             }
             return Err(error);
         }
-        let core = self.core();
         {
             let mut state = self.state.lock().unwrap();
             if state.generation == generation

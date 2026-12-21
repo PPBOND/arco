@@ -28,7 +28,37 @@ impl Conversation {
         has_content: bool,
         side_command: bool,
     ) {
-        ui.row()
+        let can_steer = self.can_steer();
+        let running = self.composer_running();
+        if !running {
+            self.product.composer.stopping = None;
+        }
+        let stopping = running && self.stopping();
+        let show_send =
+            !running || has_content || self.product.pending_sends.contains(&frame.selected);
+        let chip = self.model_chip_text(&frame.selected);
+        let available = ui.available_width() - 24.;
+        #[cfg(windows)]
+        let voice_status = available >= 600.;
+        #[cfg(windows)]
+        let voice_width = self.voice_width(ui, voice_status);
+        #[cfg(not(windows))]
+        let voice_width = 28.;
+        let action_buttons = action_width(
+            voice_width,
+            frame.can_cancel,
+            running,
+            show_send,
+            can_steer && !side_command,
+        );
+        let chip_width = chip.as_ref().map_or(0., |chip| {
+            self.model_width(ui, chip, available, action_buttons, frame.switching)
+        });
+        // Reserve the attachment button and the gap before the trailing controls.
+        let left = available - chip_width - action_buttons - 6.;
+        let stacked = left < 28.;
+        let toolbar = if stacked { ui.column() } else { ui.row() };
+        toolbar
             .w_fill()
             .px(12)
             .pt(4)
@@ -36,40 +66,19 @@ impl Conversation {
             .gap(6)
             .items_end()
             .children(|ui| {
-                let can_steer = self.can_steer();
-                let running = self.composer_running();
-                if !running {
-                    self.product.composer.stopping = None;
-                }
-                let stopping = running && self.stopping();
-                let show_send =
-                    !running || has_content || self.product.pending_sends.contains(&frame.selected);
-                let chip = self.model_chip_text(&frame.selected);
-                let available = ui.available_width();
-                #[cfg(windows)]
-                let voice_status = available >= 600.;
-                #[cfg(windows)]
-                let voice_width = self.voice_width(ui, voice_status);
-                #[cfg(not(windows))]
-                let voice_width = 28.;
-                let action_buttons = action_width(
-                    voice_width,
-                    frame.can_cancel,
-                    running,
-                    show_send,
-                    can_steer && !side_command,
-                );
-                let chip_width = chip.as_ref().map_or(0., |chip| {
-                    self.model_width(ui, chip, available, action_buttons, frame.switching)
-                });
-                let available = (available - chip_width - action_buttons - 6.).max(28.);
-                // The send button is 32 pixels and the controls 28, so the 2 below
-                // keeps their middles on one line.
-                self.add_controls(ui, frame, available);
-                ui.row().gap(6).items_center().children(|ui| {
+                // Keep the model beside the attachment controls when actions need their own line.
+                ui.row().w_fill().gap(6).pb(2).items_end().children(|ui| {
+                    let room = if stacked {
+                        available - chip_width
+                    } else {
+                        left
+                    };
+                    self.add_controls(ui, frame, room);
                     if let Some(chip) = &chip {
                         self.model_chip(ui, chip, chip_width - 6.);
                     }
+                });
+                ui.row().gap(6).items_center().children(|ui| {
                     if frame.can_cancel {
                         self.cancel_switch_button(ui, frame);
                     }
@@ -121,9 +130,10 @@ impl Conversation {
         chip.width(ui, self.model_space(available, actions, switching)) + 6.
     }
     fn model_space(&self, available: f32, action_buttons: f32, switching: bool) -> f32 {
-        let mut room = (available * 0.42).clamp(96., 240.);
+        let free = available - action_buttons - 12.;
+        let mut room = (available * 0.42).min(free - 28.).clamp(96., 240.);
         // Keep add, access and planning on one line before expanding the model.
-        let spare = available - action_buttons - 12. - (2. * 30. + composer_style::COMPACT_PLAN);
+        let spare = free - (2. * 30. + composer_style::COMPACT_PLAN);
         if !switching && spare < room && composer_style::plan(&self.product.options).is_some() {
             room = room.min(spare.floor().max(96.));
         }
@@ -133,7 +143,6 @@ impl Conversation {
     fn add_controls(&mut self, ui: &mut Ui<'_>, frame: &mut ComposerFrame, available: f32) {
         ui.row()
             .w_fill()
-            .pb(2)
             .gap_x(2)
             .gap_y(4)
             .flex_wrap()

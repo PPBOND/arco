@@ -86,6 +86,19 @@ impl Live {
         turn: Option<&str>,
         started: bool,
     ) {
+        if raw["type"] == "agentMessage"
+            && let Some(id) = raw["id"].as_str()
+        {
+            if state.async_questions.contains(id) {
+                return;
+            }
+            if let Some(question) = crate::async_questions::request(raw, turn) {
+                state.items.remove(id);
+                state.async_questions.insert(id.to_owned());
+                self.emit(SessionEvent::Item(question));
+                return;
+            }
+        }
         let Some(mut item) = mapping::item(raw, turn, started) else {
             if !started
                 && raw["type"] == "agentMessage"
@@ -143,6 +156,9 @@ impl Live {
         let Some(id) = params["itemId"].as_str() else {
             return;
         };
+        if state.async_questions.contains(id) {
+            return;
+        }
         let Some(delta) = params["delta"].as_str().filter(|delta| !delta.is_empty()) else {
             return;
         };

@@ -45,6 +45,51 @@ fn stop_dispatches_on_release_and_blocks_repeat_until_failure_or_turn_end() {
     assert_eq!(d.app.0.drafts[&d.app.0.selected], "  继续上一步  ");
 }
 
+#[test]
+fn codex_async_question_stays_actionable_while_tools_continue() {
+    let (mut d, mut rx) = existing_picker(true);
+    let thread = d.app.0.selected.clone();
+    d.app.0.product.thread.as_mut().unwrap().status = arco_proto::ThreadStatus::AwaitingInput;
+    let mut item: arco_proto::Item = serde_json::from_value(json!({
+        "id":"call_build","ordinal":999,"type":"request","requestId":"codex:async:call_build",
+        "callId":"call_build","title":"Codex has a question","body":{"type":"questions",
+        "questions":[{"id":"0","text":"是否备份并替换当前运行的 Windows 桌面端？",
+        "multiSelect":false,"allowFreeText":true,
+        "choices":[{"label":"只准备可用的 Windows 程序，保留当前进程"},
+                   {"label":"备份、替换并重启 Windows 桌面端"}]}]}
+    }))
+    .unwrap();
+    d.app.0.set_item(item.clone());
+    d.app.0.set_item(
+        serde_json::from_value(json!({
+            "type":"reasoning","id":"next","ordinal":1000,"text":"Checking build","streaming":true
+        }))
+        .unwrap(),
+    );
+    settle(&mut d);
+    let choice = "备份、替换并重启 Windows 桌面端";
+    d.click(Role::RadioButton, choice);
+    settle(&mut d);
+    save(&mut d, "codex-async-question");
+    d.click(Role::Button, t("request.submit"));
+    let replies: Vec<_> = rpcs(&mut rx)
+        .into_iter()
+        .filter(|(_, m, _)| *m == "threads.respond")
+        .collect();
+    assert_eq!(replies.len(), 1);
+    let params = &replies[0].2;
+    assert_eq!(params["threadId"], thread);
+    assert_eq!(params["requestId"], "codex:async:call_build");
+    assert_eq!(params["resolution"]["answers"]["0"], json!([choice]));
+    if let arco_proto::ItemKind::Request(req) = &mut item.kind {
+        req.resolution = Some(serde_json::from_value(params["resolution"].clone()).unwrap());
+    }
+    d.app.0.set_item(item);
+    settle(&mut d);
+    assert!(!has(&d, Role::RadioButton, choice));
+    assert_eq!(d.app.0.drafts[&thread], "  继续上一步  ");
+}
+
 fn question(id: &str, multiple: bool, free: bool) -> Value {
     json!({"id":id,"header":"检查方式","text":"你希望怎么执行强制检查？","multiSelect":multiple,"allowFreeText":free,
         "choices":[{"label":"提交前检查","description":"每次提交前自动运行检查。"},
@@ -62,6 +107,49 @@ fn form(questions: Value, narrow: bool) -> (Driver<Page>, UnboundedReceiver<Comm
         "body":{"type":"questions","questions":questions}
     })).unwrap());
     (driver(app, if narrow { 392. } else { 1152. }, 720.), rx)
+}
+
+#[test]
+#[ignore = "offscreen question and composer timings"]
+fn question_frame_performance() {
+    for narrow in [false, true] {
+        let (mut d, _rx) = form(json!([question("q", false, true)]), narrow);
+        d.app.0.product.thread.as_mut().unwrap().status = arco_proto::ThreadStatus::AwaitingInput;
+        let key = (d.app.0.selected.clone(), "ask".to_owned());
+        d.click(Role::RadioButton, "提交前检查");
+        let mut alternative = vec!["合并时检查".to_owned()];
+        let mut samples = [0; 120];
+        for frame in 0..samples.len() + 16 {
+            let draft = d
+                .app
+                .0
+                .product
+                .composer
+                .question_drafts
+                .get_mut(&key)
+                .unwrap();
+            let selected = draft.selected.get_mut("q").unwrap();
+            std::mem::swap(selected, &mut alternative);
+            let start = std::time::Instant::now();
+            d.frame();
+            if frame >= 16 {
+                samples[frame - 16] = start.elapsed().as_micros();
+            }
+        }
+        samples.sort_unstable();
+        eprintln!(
+            "question narrow={narrow} p50={}us p95={}us",
+            samples[60], samples[113]
+        );
+        save(
+            &mut d,
+            if narrow {
+                "running-narrow"
+            } else {
+                "running-wide"
+            },
+        );
+    }
 }
 
 fn response(rx: &mut UnboundedReceiver<Command>) -> (u64, Value) {

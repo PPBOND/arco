@@ -233,7 +233,7 @@ fn composer_fixture(captions: &[&str; 4]) -> (crate::Conversation, cpui::FontSet
 #[cfg(windows)]
 #[test]
 fn narrow_composers_shrink_the_first_trigger_and_never_clip_the_send_controls() {
-    let mut cases: Vec<_> = (420..=760)
+    let mut cases: Vec<_> = (360..=760)
         .step_by(20)
         .flat_map(|window| [(window as f32, false, false), (window as f32, true, false)])
         .collect();

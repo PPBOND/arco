@@ -210,13 +210,14 @@ impl Timeline {
         id: &str,
         resolution: RequestResolution,
     ) -> Option<ThreadEvent> {
-        let item = &mut Arc::make_mut(&mut self.items)[self.pending.remove(id)?];
+        let index = self.pending.remove(id)?;
+        if self.status == ThreadStatus::AwaitingInput && !self.blocking_input() {
+            self.status = ThreadStatus::Running;
+        }
+        let item = &mut Arc::make_mut(&mut self.items)[index];
         self.relay.resolve(id);
         if let ItemKind::Request(request) = &mut item.kind {
             request.resolution = Some(resolution);
-        }
-        if self.pending.is_empty() && self.status == ThreadStatus::AwaitingInput {
-            self.status = ThreadStatus::Running;
         }
         Some(ThreadEvent::ItemUpdated { item: item.clone() })
     }
@@ -248,7 +249,10 @@ impl Timeline {
         if self.status != ThreadStatus::Error {
             self.summary.unseen_failure_id = None;
         }
-        self.summary.status = if self.pending.is_empty() {
+        // Notify while running, but don't keep a completed turn running for an optional reply.
+        self.summary.status = if self.pending.is_empty()
+            || (self.status != ThreadStatus::Running && !self.blocking_input())
+        {
             self.status
         } else {
             ThreadStatus::AwaitingInput

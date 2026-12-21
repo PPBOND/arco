@@ -73,11 +73,12 @@ impl Conversation {
         }
         let queue = std::mem::take(&mut self.product.queue);
         let can_steer = self.can_steer()
-            && !self
-                .timeline
-                .requests
-                .values()
-                .any(|r| r.resolution.is_none());
+            && !self.timeline.requests.values().any(|r| {
+                r.resolution.is_none()
+                    && !r
+                        .request_id
+                        .starts_with(arco_agent_api::CODEX_ASYNC_QUESTION)
+            });
         let theme = ui.theme();
         // Use the same column as the editor, including in split and wide conversations.
         ui.column()

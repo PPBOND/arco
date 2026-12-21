@@ -17,11 +17,18 @@ const THREAD_ID: &str = "codex:01a07c95-7d45-7983-a759-ad414c92947e";
 
 pub async fn exercise() {
     manager().await;
-    exercise_thread(false).await;
-    exercise_thread(true).await;
+    exercise_thread(false, false).await;
+    exercise_thread(true, false).await;
+    questions().await;
 }
 
-async fn exercise_thread(managed: bool) {
+pub async fn questions() {
+    for managed in [false, true] {
+        exercise_thread(managed, true).await;
+    }
+}
+
+async fn exercise_thread(managed: bool, questions: bool) {
     let temp = tempfile::tempdir().unwrap();
     let mut spec = SpawnSpec::new(env::current_exe().unwrap());
     spec.env.insert(
@@ -57,6 +64,9 @@ async fn exercise_thread(managed: bool) {
     let mut observer = Client::connect(addr, session, &origin).await;
     client.call("app.hello", hello()).await;
     observer.call("app.hello", hello()).await;
+    if questions {
+        client.call("agents.list", json!({})).await;
+    }
     let thread = json!({"threadId": THREAD_ID});
     let opened = verify_rollback_errors(&mut client, &mut observer, &thread).await;
 
@@ -67,6 +77,14 @@ async fn exercise_thread(managed: bool) {
                 json!({"threadId":THREAD_ID,"limit":10000000,"reset":false}),
             )
             .await;
+    }
+    if questions {
+        exercise_questions(&mut client, &mut observer, &thread).await;
+        drop((client, observer));
+        stop.send(()).unwrap();
+        serving.await.unwrap().unwrap();
+        println!("Codex async questions passed (managed={managed})");
+        return;
     }
     exercise_steering(&mut client, &mut observer, &thread, managed).await;
 
@@ -112,6 +130,60 @@ async fn exercise_thread(managed: bool) {
 
     check_stale_rollout(&temp, registry).await;
     println!("Codex rollback WebSocket fixture passed");
+}
+
+async fn exercise_questions(client: &mut Client, observer: &mut Client, thread: &Value) {
+    client
+        .call(
+            "threads.send",
+            json!({"threadId":THREAD_ID,"clientMessageId":"ask",
+        "content":[{"type":"text","text":"Show async choices"}]}),
+        )
+        .await;
+    for (id, status) in [("call_first", "awaiting_input"), ("call_second", "idle")] {
+        let snapshot = loop {
+            let page = observer.call("threads.open", thread.clone()).await;
+            if page["thread"]["status"] == status
+                && page["items"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|i| i["id"] == id)
+            {
+                break page;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        };
+        let pending: Vec<_> = snapshot["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|i| i["type"] == "request" && i["resolution"].is_null())
+            .collect();
+        assert_eq!(pending.len(), 1);
+        let q = &pending[0]["body"]["questions"][0];
+        assert_eq!(q["text"], "Which build?");
+        assert_eq!(q["choices"][1]["label"], "Restart");
+        assert_eq!(q["allowFreeText"], true);
+        let mut reply = json!({"threadId":THREAD_ID,"requestId":pending[0]["requestId"],
+            "resolution":{"type":"answered","answers":{"0":[""]}}});
+        assert!(client.request("threads.respond", reply.clone()).await["error"].is_object());
+        reply["resolution"]["answers"]["0"][0] = json!("Restart");
+        client.call("threads.respond", reply.clone()).await;
+        assert!(observer.request("threads.respond", reply).await["error"].is_object());
+        wait_for_completion(client).await;
+    }
+    let snapshot = client.call("threads.open", thread.clone()).await;
+    assert_eq!(snapshot["queue"], json!([]));
+    assert_eq!(
+        snapshot["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|i| i["resolution"]["type"] == "answered")
+            .count(),
+        2
+    );
 }
 
 async fn exercise_lost_steer_reply(client: &mut Client, thread: &Value) {
@@ -559,6 +631,31 @@ fn items(params: &Value, remaining: usize) -> Value {
                     "content": [{"type":"text", "text": format!("Message {index}")}]}}]})
 }
 
+fn ask(send: &mut impl FnMut(Value), turn: &str, id: &str) {
+    for method in ["item/started", "item/completed"] {
+        send(
+            json!({"method":method,"params":{"threadId":NATIVE_ID,"turnId":turn,"item":{
+                "type":"agentMessage","id":id,"delivery":"async","phase":"final_answer",
+                "text":"Which build?\n- Prepare\n- Restart",
+                "questions":[{"title":"Which build?","options":["Prepare","Restart"]}]
+            }}}),
+        );
+    }
+}
+
+fn check_answer(input: &str, id: &str) {
+    let body = input
+        .strip_prefix("<send_user_message_question_reply>\n")
+        .unwrap()
+        .strip_suffix("\n</send_user_message_question_reply>")
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(body).unwrap(),
+        json!([{"questionItemId":json!(["request_user_input_async",id,0]).to_string(),
+            "question":"Which build?","answer":"Restart"}])
+    );
+}
+
 fn start_turn(
     params: &Value,
     loaded: bool,
@@ -578,7 +675,14 @@ fn start_turn(
             "type":"userMessage","id":format!("user-{remaining}"),"content":params["input"]
         }}}),
     );
-    if params["input"][0]["text"] == "Hold queue fixture turn" {
+    let input = params["input"][0]["text"].as_str().unwrap_or_default();
+    if input.starts_with("<send_user_message_question_reply>") {
+        check_answer(input, "call_second");
+    }
+    if input == "Show async choices" {
+        ask(send, &turn, "call_first");
+    }
+    if matches!(input, "Hold queue fixture turn" | "Show async choices") {
         *active = Some(turn.clone());
         json!({"turn":{"id":turn,"status":"inProgress"}})
     } else {
@@ -596,6 +700,13 @@ fn steer_turn(
     let params = &message["params"];
     let turn = active.clone().unwrap();
     assert_eq!(params["expectedTurnId"], turn);
+    if let Some(text) = params["input"][0]["text"]
+        .as_str()
+        .filter(|s| s.starts_with("<send_user_message_question_reply>"))
+    {
+        check_answer(text, "call_first");
+        ask(send, &turn, "call_second");
+    }
     if params["input"][0]["text"] == "Reject queued steering" {
         send(json!({"id": message["id"], "error": {"code": -32602, "message": "Steer rejected"}}));
         return None;

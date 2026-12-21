@@ -264,6 +264,14 @@ pub(super) fn raster_icon(key: &IconKey) -> Bitmap {
     let name = name.as_str();
     let source = if matches!(kind, IconKind::Agent | IconKind::SidebarAgent) {
         product()["agents"][name][if dark { "dark" } else { "light" }].as_str()
+    } else if name == "composer-stop" {
+        Some(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><rect x="2" y="2" width="12" height="12" rx="2.5" fill="currentColor"/></svg>"#,
+        )
+    } else if name == "composer-send" {
+        Some(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20"><path d="M10 17V3M3.75 9.25 10 3l6.25 6.25" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"/></svg>"#,
+        )
     } else if name == "device-android" {
         Some(
             r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><path d="M2 17a10 10 0 0 1 20 0z"/><path d="m6 5 2 3.5m10-3.5-2 3.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/><circle cx="7.6" cy="13" r="1.15" fill="white"/><circle cx="16.4" cy="13" r="1.15" fill="white"/></svg>"#,

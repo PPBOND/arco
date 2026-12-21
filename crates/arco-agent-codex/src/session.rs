@@ -62,6 +62,7 @@ struct State {
     items: HashMap<String, ItemDraft>,
     reasoning: HashMap<String, BTreeMap<(bool, u64), String>>,
     pending: HashMap<String, Pending>,
+    async_questions: HashSet<String>,
     pending_users: VecDeque<String>,
     user_aliases: HashMap<String, String>,
 }

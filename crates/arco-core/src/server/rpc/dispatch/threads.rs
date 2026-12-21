@@ -395,7 +395,7 @@ impl RpcCall<'_> {
         };
         let thread = self.state.core.control_thread(&params.thread_id).await?;
         thread
-            .dispatch_response(params, guard)
+            .dispatch_response(params, guard, self.client.device_key().to_owned())
             .await
             .map_err(internal)??;
         empty()

@@ -94,19 +94,23 @@ async fn relay_approval_reuse_and_concurrency() {
     let current = guard();
     assert!(
         thread
-            .respond_guarded(params.clone(), Some((stale.0.clone(), current.1.clone())))
+            .respond_guarded(
+                params.clone(),
+                Some((stale.0.clone(), current.1.clone())),
+                "phone"
+            )
             .await
             .is_err()
     );
     assert!(
         thread
-            .respond_guarded(params.clone(), Some((current.0.clone(), stale.1)))
+            .respond_guarded(params.clone(), Some((current.0.clone(), stale.1)), "phone")
             .await
             .is_err()
     );
     let (a, b) = tokio::join!(
-        thread.respond_guarded(params.clone(), Some(current.clone())),
-        thread.respond_guarded(params, Some(current))
+        thread.respond_guarded(params.clone(), Some(current.clone()), "phone"),
+        thread.respond_guarded(params, Some(current), "phone")
     );
     assert_ne!(a.is_ok(), b.is_ok());
     assert!(thread.relay_actions().unwrap().pending_actions.is_empty());
@@ -128,6 +132,63 @@ fn approval_request() -> ItemDraft {
     }
 }
 
+#[cfg(feature = "codex")]
+#[tokio::test]
+async fn async_question_survives_replay_and_can_only_be_dismissed_once() {
+    let (_root, _core, thread) = fixture();
+    let mut draft = approval_request();
+    let ItemKind::Request(r) = &mut draft.kind else {
+        unreachable!()
+    };
+    r.request_id = "codex:async:call_1".into();
+    r.call_id = Some("call_1".into());
+    r.body = RequestBody::Questions {
+        questions: vec![Question {
+            id: "0".into(),
+            header: None,
+            text: "Which?".into(),
+            choices: vec![],
+            allow_free_text: true,
+            multi_select: false,
+        }],
+    };
+    let request_id = r.request_id.clone();
+    draft.id = "call_1".into();
+    let history = assistant("call_1", None, "Which?");
+    {
+        let mut state = thread.state.lock().unwrap();
+        state.summary = new_summary("codex", "live", "Test".into(), None);
+        state.item(draft);
+        state.update_status();
+        assert_eq!(state.summary.status, ThreadStatus::AwaitingInput);
+        assert!(!state.blocking_input());
+        assert!(state.merge_history(vec![history.clone()]).is_empty());
+        state.status = ThreadStatus::Idle;
+        state.update_status();
+        assert!(!state.active() && state.has_work());
+    }
+    let actions = thread.relay_actions().unwrap();
+    let guard = (
+        actions.incarnation.unwrap(),
+        actions.pending_actions[0].action_id.clone(),
+    );
+    let params = ThreadRespondParams {
+        thread_id: "codex:live".into(),
+        request_id,
+        resolution: RequestResolution::Cancelled,
+    };
+    let (a, b) = tokio::join!(
+        thread.respond_guarded(params.clone(), Some(guard), "phone"),
+        thread.respond_guarded(params, None, "local")
+    );
+    assert_ne!(a.is_ok(), b.is_ok());
+    assert!(thread.relay_actions().unwrap().pending_actions.is_empty());
+    let mut state = thread.state.lock().unwrap();
+    assert!(state.merge_history(vec![history]).is_empty());
+    assert!(!state.has_work());
+    assert_eq!(user_count(&state), 0);
+}
+
 #[tokio::test]
 async fn relay_approval_survives_disconnected_waiter() {
     let (_root, _core, thread) = fixture();
@@ -143,7 +204,9 @@ async fn relay_approval_survives_disconnected_waiter() {
         actions.pending_actions[0].action_id.clone(),
     ));
     let lock = thread.operations.lock().await;
-    let waiter = thread.clone().dispatch_response(params, guard);
+    let waiter = thread
+        .clone()
+        .dispatch_response(params, guard, "phone".into());
     drop(waiter);
     drop(lock);
     tokio::time::timeout(Duration::from_secs(2), async {

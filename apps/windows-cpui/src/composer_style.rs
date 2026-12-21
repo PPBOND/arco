@@ -304,42 +304,46 @@ pub(crate) fn busy(ui: &mut Ui<'_>, label: &str) {
 }
 
 fn send_button(ui: &mut Ui<'_>, label: &str, enabled: bool, stop: bool, loading: bool) -> bool {
-    let palette = assets::current_palette();
     let mut theme = ui.theme();
     theme.control_height = 32.;
     theme.radius = 16.;
     theme.disabled_opacity = 1.;
-    theme.accent = if !enabled {
-        theme.foreground.alpha(0.12)
+    if !enabled {
+        theme.accent = theme.surface.mix(theme.foreground, 0.08);
+        theme.accent_hover = theme.accent;
+        theme.accent_active = theme.accent;
+        theme.accent_foreground = theme.muted_foreground;
     } else if stop {
-        theme.danger.alpha(0.9)
+        theme.accent = theme
+            .surface
+            .mix(theme.danger, if theme.is_dark() { 0.18 } else { 0.10 });
+        theme.accent_hover = theme.accent.mix(theme.danger, 0.10);
+        theme.accent_active = theme.accent.mix(theme.danger, 0.17);
+        theme.accent_foreground = theme
+            .danger
+            .mix(theme.foreground, if theme.is_dark() { 0.32 } else { 0.12 });
     } else {
-        assets::color(&palette["messageAction"])
-    };
-    theme.accent_hover = if stop {
-        theme.danger
+        let palette = assets::current_palette();
+        theme.accent = assets::color(&palette["messageAction"]);
+        theme.accent_hover = assets::color(&palette["messageActionHover"]);
+        theme.accent_active = theme.accent.mix(theme.foreground, 0.14);
+        theme.accent_foreground = assets::color(&palette["messageActionForeground"]);
+    }
+    let (name, size) = if stop {
+        ("composer-stop", 16.)
     } else {
-        assets::color(&palette["messageActionHover"])
+        ("composer-send", 18.)
     };
-    theme.accent_active = theme.accent_hover;
-    theme.accent_foreground = if !enabled {
-        theme.muted_foreground
-    } else if stop {
-        theme.danger_foreground
-    } else {
-        assets::color(&palette["messageActionForeground"])
-    };
-    let icon = assets::icon_color_at(
-        ui,
-        if stop { "square" } else { "arrow-up" },
-        false,
-        theme.accent_foreground,
-        16.,
-    );
+    let icon =
+        (!loading).then(|| assets::icon_color_at(ui, name, false, theme.accent_foreground, size));
     ui.with_theme(theme, |ui| {
-        ui.button(label)
-            .icon(&icon)
-            .icon_size(if stop { 12. } else { 16. })
+        let button = ui.button(label);
+        let button = match icon {
+            Some(icon) => button.icon(&icon),
+            None => button,
+        };
+        button
+            .icon_size(if loading { 16. } else { size })
             .icon_only()
             .primary()
             .tooltip(label)

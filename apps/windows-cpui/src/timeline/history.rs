@@ -324,6 +324,15 @@ impl Timeline {
                     block: Block::Request(item.id),
                 });
             }
+            // The echoed user message already renders the full question and answer.
+            ItemKind::Request(request)
+                if request
+                    .request_id
+                    .starts_with(arco_agent_api::CODEX_ASYNC_QUESTION)
+                    && matches!(
+                        request.resolution,
+                        Some(arco_proto::RequestResolution::Answered { .. })
+                    ) => {}
             // Localized here, on the window's thread: history pages are prepared elsewhere.
             ItemKind::Request(request) if request.resolution.is_some() => {
                 self.rows.push_back(Row {

@@ -1,3 +1,4 @@
+pub mod async_questions;
 mod binary;
 mod catalog;
 mod interaction;

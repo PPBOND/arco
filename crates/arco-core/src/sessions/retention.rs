@@ -135,16 +135,26 @@ impl Timeline {
         }
     }
 
+    pub(super) fn async_question(&self, id: &str) -> bool {
+        id.starts_with(arco_agent_api::CODEX_ASYNC_QUESTION)
+            && crate::history::is_codex(&self.summary.agent_id)
+    }
+
+    pub(super) fn blocking_input(&self) -> bool {
+        self.pending.keys().any(|id| !self.async_question(id))
+    }
+
     pub(super) fn active(&self) -> bool {
         matches!(
             self.status,
             ThreadStatus::Running | ThreadStatus::AwaitingInput
-        ) || !self.pending.is_empty()
+        ) || self.blocking_input()
     }
 
     /// A running turn, an open request, queued input or a side question still being answered.
     pub(super) fn has_work(&self) -> bool {
         self.active()
+            || !self.pending.is_empty()
             || !self.queue.is_empty()
             || self.steering_queue.is_some()
             || self.side_questions > 0

@@ -98,6 +98,12 @@ impl Timeline {
         let mut events = Vec::new();
         for mut draft in drafts {
             if let Some(existing) = self.by_id.get(&draft.id).map(|&index| &self.items[index]) {
+                // Native history flattens an async question to Markdown, including after an answer.
+                if matches!(&existing.kind, ItemKind::Request(r) if self.async_question(&r.request_id))
+                    && matches!(draft.kind, ItemKind::AgentMessage { .. })
+                {
+                    continue;
+                }
                 draft.ts = draft.ts.or(existing.ts);
                 if self.summary.agent_id == "deepseek"
                     && let (ItemKind::ToolCall(stored), ItemKind::ToolCall(live)) =
