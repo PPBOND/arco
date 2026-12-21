@@ -275,6 +275,9 @@ export const fr: Record<MessageKey, string> = {
   "item.raw": "Brut",
 
   "request.waiting": "En attente de réponse",
+  "request.cancelSwitch": "Annulez le changement de modèle pour répondre à l’agent initial.",
+  "request.suggested": "Réponses suggérées d’après le message",
+  "request.sendReply": "Envoyer la réponse",
   "request.chosen": "Choisi : {label}",
   "request.answered": "Répondu",
   "request.cancelled": "Annulé",

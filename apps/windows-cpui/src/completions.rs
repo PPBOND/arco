@@ -150,6 +150,14 @@ pub(crate) struct State {
     reveal: bool,
 }
 impl State {
+    pub(crate) fn accepts_cached_targets(&self) -> bool {
+        !self.targets_loaded
+            || !self
+                .owner
+                .as_ref()
+                .is_some_and(|owner| owner.agent == "antigravity")
+    }
+
     pub(crate) fn completing(&self) -> bool {
         self.trigger.is_some()
     }

@@ -307,6 +307,19 @@ export class MockTransport implements Transport {
       this.drainQueue(thread);
     };
 
+    if (prompt === "mock:reply-choices") {
+      const text = "你希望采用哪种方式？";
+      const choices = [{ label: "1. 一次完成（推荐）", description: null }, { label: "2. 保留分期开发", description: null }];
+      this.addItem(thread, { ...this.base(thread, turnId), type: "agent_message", text: [text, ...choices.map(c => c.label)].join("\n"), streaming: false });
+      finish("end_turn");
+      this.addItem(thread, {
+        ...this.base(thread, turnId), type: "request", requestId: `arco:suggested-reply:${turnId}`, callId: null, title: text,
+        detail: null, resolution: null, body: {type: "questions", questions: [
+          {id: "reply", header: null, text, choices, multiSelect: false, allowFreeText: true, optional: false},
+        ]},
+      });
+      return;
+    }
     await sleep(300);
     const reasoning = this.addItem(thread, { ...this.base(thread, turnId), type: "reasoning", text: "", streaming: true });
     await this.stream(thread, reasoning, "The user wants a quick check. I'll look at the working tree first, then answer briefly.", run);
@@ -536,6 +549,13 @@ export class MockTransport implements Transport {
       return {};
     }
     this.updateItem(thread, { ...request, resolution: params.resolution });
+    if (request.requestId.startsWith("arco:suggested-reply:")) {
+      if (params.resolution.type === "answered") {
+        const text = params.resolution.answers.reply?.[0];
+        if (text) this.addItem(thread, { ...this.base(thread, `turn-${++this.counter}`), type: "user_message", content: [{ type: "text", text }] });
+      }
+      return {};
+    }
     const turnId = request.turnId ?? "t";
     const resolution = params.resolution;
     const rejected = resolution.type === "cancelled" || (resolution.type === "selected" && resolution.optionId.startsWith("reject"));
@@ -671,6 +691,9 @@ export class MockTransport implements Transport {
     "agents.mentions": (params) => {
       const agent = this.agents.find((entry) => entry.id === params.agentId);
       if (!agent?.capabilities.mentionTargets) return { targets: [] };
+      if (agent.id === "antigravity") {
+        return { targets: [{ kind: "skill", name: "draw-diagram", description: null, insert: "/draw-diagram" }] };
+      }
       return {
         targets: [
           { kind: "skill", name: "review-agent", description: "Find actionable bugs in code changes", insert: "$review-agent" },

@@ -199,6 +199,10 @@ pub enum ToolLoad {
 
 #[derive(Default)]
 pub struct AnswerDraft {
+    pub error: Option<String>,
+    pub focus_free: bool,
+    /// CPUI groups radio controls by the address of their shared value.
+    pub radio: bool,
     pub expanded: bool,
     pub page: usize,
     pub selected: BTreeMap<String, Vec<String>>,

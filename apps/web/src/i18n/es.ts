@@ -275,6 +275,9 @@ export const es: Record<MessageKey, string> = {
   "item.raw": "Sin procesar",
 
   "request.waiting": "Esperando tu respuesta",
+  "request.cancelSwitch": "Cancela el cambio de modelo para responder al agente original.",
+  "request.suggested": "Respuestas sugeridas a partir del mensaje",
+  "request.sendReply": "Enviar respuesta",
   "request.chosen": "Elegiste: {label}",
   "request.answered": "Respondido",
   "request.cancelled": "Cancelado",

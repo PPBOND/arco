@@ -56,6 +56,7 @@ impl Conversation {
             epoch,
             id: self.child.id.clone(),
             from_parent: self.child.from_parent.clone(),
+            nested: self.child.nested.take(),
             opening: true,
             restore: bookmark,
             bookmark,

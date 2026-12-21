@@ -22,6 +22,28 @@ impl Conversation {
             self.show_failure(message);
             return;
         };
+        if let Pending::Action {
+            method: "threads.respond",
+            params,
+            generation,
+        } = &pending
+        {
+            if let (Some(owner), Some(request)) =
+                (params["threadId"].as_str(), params["requestId"].as_str())
+                && request.starts_with(arco_agent_api::SUGGESTED_REPLY)
+                && let Some(draft) = self
+                    .product
+                    .composer
+                    .question_drafts
+                    .get_mut(&(owner.to_owned(), request.to_owned()))
+            {
+                draft.error = Some(message);
+                return;
+            }
+            if *generation != self.generation || params["threadId"] != self.selected {
+                return;
+            }
+        }
         if let Pending::RoutePreview(thread, params, super::PreviewStep::Initial) = &pending
             && message == "Refresh the model catalogue"
             && self.refresh_route_model(thread, params)

@@ -5,46 +5,78 @@ use arco_proto::InteractionRequest;
 pub(super) fn card(
     ui: &mut Ui<'_>,
     request: &InteractionRequest,
+    agent: Option<&str>,
     questions: &[Question],
     draft: &mut AnswerDraft,
     disabled: bool,
 ) -> Option<RequestResolution> {
     let zh = assets::current_language().starts_with("zh");
     let tr = |cn: &'static str, en: &'static str| if zh { cn } else { en };
-    let theme = ui.theme();
+    let theme = super::composer_style::action_theme(ui.theme(), true);
     draft.page = draft.page.min(questions.len().saturating_sub(1));
     let current = questions.get(draft.page);
+    let suggested = request
+        .request_id
+        .starts_with(arco_agent_api::SUGGESTED_REPLY);
     let mut result = None;
     ui.column()
         .w_fill()
         .px(14)
-        .py(12)
-        .gap(8)
-        .rounded(16)
+        .pt(8)
+        .pb(10)
+        .gap(7)
+        .rounded(14)
         .bg(theme.surface)
         .border(1, theme.border_strong)
         .disabled(disabled)
         .children(|ui| {
-            ui.row().w_fill().items_center().gap(6).children(|ui| {
-                let icon =
-                    assets::icon_color_at(ui, "message-square-text", false, theme.accent, 16.);
-                ui.image(&icon).size(16, 16);
-                let title = current
-                    .and_then(|q| q.header.as_deref())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(assets::t("request.waiting"));
-                ui.text(title)
-                    .text_size(12.)
-                    .muted()
-                    .font_medium()
-                    .w_fill()
-                    .truncate()
-                    .tooltip(title);
-                if questions.len() > 1 {
-                    ui.text(format_args!("{} / {}", draft.page + 1, questions.len()))
+            let compact = ui.window_size().0 < 480. * theme.text_scale
+                || ui.available_width() < 480. * theme.text_scale;
+            let inline = current.filter(|q| {
+                suggested
+                    && !compact
+                    && q.text.chars().nth(28).is_none()
+                    && !q.text.contains(['\r', '\n'])
+            });
+            let topic = current
+                .and_then(|q| q.header.as_deref())
+                .filter(|h| !h.is_empty());
+            let caption = topic.unwrap_or_else(|| {
+                assets::t(if suggested {
+                    "request.suggested"
+                } else {
+                    "request.waiting"
+                })
+            });
+            ui.row().w_fill().gap(7).items_center().children(|ui| {
+                let mark = if let Some(id) = agent {
+                    assets::icon_color_at(ui, id, true, theme.foreground, 16.)
+                } else {
+                    assets::icon_color_at(ui, "message-square-text", false, theme.accent, 16.)
+                };
+                ui.image(&mark).size(16, 16);
+                if let Some(q) = inline {
+                    ui.text(&q.text)
+                        .w_fill()
+                        .font_semibold()
+                        .text_size(15.)
+                        .selectable();
+                    ui.row()
+                        .px(8)
+                        .py(3)
+                        .rounded(7)
+                        .bg(theme.muted)
+                        .children(|ui| {
+                            ui.text(caption).text_size(11.).muted();
+                        });
+                } else {
+                    ui.text(caption)
+                        .muted()
+                        .font_medium()
                         .text_size(12.)
-                        .tabular_nums(true)
-                        .muted();
+                        .w_fill()
+                        .truncate()
+                        .tooltip(caption);
                 }
                 if let Some(q) = current {
                     if q.optional {
@@ -61,27 +93,40 @@ pub(super) fn card(
                             draft.free.remove(&q.id);
                         }
                     }
-                    let kind = if q.choices.is_empty() {
-                        tr("自填", "Text")
-                    } else if q.multi_select {
-                        tr("多选", "Multiple")
-                    } else {
-                        tr("单选", "Single")
-                    };
-                    ui.row()
-                        .px(7)
-                        .py(2)
-                        .rounded(10)
-                        .bg(theme.surface.mix(theme.foreground, 0.055))
-                        .children(|ui| {
-                            ui.text(kind)
-                                .text_size(11.)
-                                .text_color(theme.muted_foreground.mix(theme.foreground, 0.18));
-                        });
+                    if q.multi_select {
+                        ui.text(tr("可多选", "Multiple")).text_size(12.).muted();
+                    }
+                }
+                if questions.len() > 1 {
+                    ui.text(format_args!("{} / {}", draft.page + 1, questions.len()))
+                        .text_size(12.)
+                        .tabular_nums(true)
+                        .muted();
+                }
+                let label = assets::t("common.cancel");
+                let x = assets::icon_color_at(ui, "x", false, theme.muted_foreground, 14.);
+                if ui
+                    .button(label)
+                    .ghost()
+                    .small()
+                    .icon(&x)
+                    .icon_size(14.)
+                    .icon_only()
+                    .tooltip(label)
+                    .clicked()
+                {
+                    result = Some(RequestResolution::Cancelled);
                 }
             });
             ui.key(("question", draft.page), |ui| {
-                ui.scroll().max_h(238).w_fill().gap(4).children(|ui| {
+                ui.scroll().max_h(238).w_fill().gap(9).children(|ui| {
+                    if let Some(error) = draft.error.as_deref() {
+                        ui.text(error)
+                            .w_fill()
+                            .text_sm()
+                            .text_color(theme.danger)
+                            .selectable();
+                    }
                     if let Some(q) = current
                         && !matches!(
                             request.title.as_str(),
@@ -102,11 +147,13 @@ pub(super) fn card(
                         ui.text(text).w_fill().text_sm().muted().selectable();
                     }
                     if let Some(q) = current {
-                        ui.text(&q.text)
-                            .w_fill()
-                            .font_semibold()
-                            .text_size(15.)
-                            .selectable();
+                        if inline.is_none() {
+                            ui.text(&q.text)
+                                .w_fill()
+                                .font_semibold()
+                                .text_size(15.)
+                                .selectable();
+                        }
                         let mut controls = theme;
                         controls.border_strong = theme.surface.mix(theme.foreground, 0.46);
                         ui.with_theme(controls, |ui| choices(ui, q, draft, disabled));
@@ -132,64 +179,91 @@ pub(super) fn card(
                         Some(input) => input,
                         None => draft.free.entry(q.id.clone()).or_default(),
                     };
-                    ui.text_input(input)
-                        .w_fill()
-                        .multiline(1)
-                        .max_rows(3)
-                        .placeholder(name)
-                        .aria_label(name)
-                        .response();
-                }
-            });
-            ui.row().w_fill().h(1).bg(theme.border).children(|_| {});
-            ui.row().w_fill().items_center().gap(6).children(|ui| {
-                ui.spacer();
-                if ui
-                    .button(assets::t("common.cancel"))
-                    .ghost()
-                    .small()
-                    .clicked()
-                {
-                    result = Some(RequestResolution::Cancelled);
-                }
-                if draft.page > 0 && ui.button(tr("上一题", "Back")).small().outline().clicked()
-                {
-                    draft.page -= 1;
-                    return;
-                }
-                if draft.page + 1 < questions.len() {
-                    let missing = !answered(&questions[draft.page], draft);
-                    if ui
-                        .button(tr("下一题", "Next"))
-                        .icon_end(cpui::IconName::ChevronRight)
-                        .icon_end_size(14.)
-                        .primary()
-                        .small()
-                        .disabled(missing)
-                        .clicked()
-                    {
-                        draft.page += 1;
-                    }
-                } else {
-                    let ready =
-                        !questions.is_empty() && questions.iter().all(|q| answered(q, draft));
-                    if ui
-                        .button(assets::t("request.submit"))
-                        .icon(cpui::IconName::Check)
-                        .icon_size(14.)
-                        .small()
-                        .primary()
-                        .disabled(!ready)
-                        .clicked()
-                        && let Some(answers) =
-                            question_answers(questions, &draft.selected, &draft.free)
-                    {
-                        result = Some(RequestResolution::Answered { answers });
+                    let mut field = theme;
+                    field.ring = theme.foreground.alpha(0.14);
+                    let response = ui.with_theme(field, |ui| {
+                        ui.text_input(input)
+                            .w_fill()
+                            .multiline(1)
+                            .max_rows(3)
+                            .placeholder(name)
+                            .aria_label(name)
+                            .response()
+                    });
+                    if std::mem::take(&mut draft.focus_free) && !disabled {
+                        ui.focus(&response);
                     }
                 }
             });
+            ui.row()
+                .w_fill()
+                .pl(8)
+                .items_center()
+                .gap(6)
+                .children(|ui| {
+                    if let Some(q) = current
+                        .filter(|q| q.allow_free_text && !q.multi_select && !q.choices.is_empty())
+                    {
+                        ui.with_theme(theme, |ui| own_answer(ui, q, draft, disabled));
+                    }
+                    ui.spacer();
+                    if draft.page > 0 {
+                        let name = tr("上一题", "Back");
+                        let back = ui.button(name).small().outline();
+                        let clicked = if compact {
+                            back.icon(cpui::IconName::ChevronLeft)
+                                .icon_only()
+                                .tooltip(name)
+                                .clicked()
+                        } else {
+                            back.clicked()
+                        };
+                        if clicked {
+                            draft.page -= 1;
+                            return;
+                        }
+                    }
+                    if draft.page + 1 < questions.len() {
+                        let missing = !answered(&questions[draft.page], draft);
+                        if action_button(ui, tr("下一题", "Next"), !disabled && !missing) {
+                            draft.page += 1;
+                        }
+                    } else {
+                        let ready =
+                            !questions.is_empty() && questions.iter().all(|q| answered(q, draft));
+                        let label = assets::t(if suggested {
+                            "request.sendReply"
+                        } else {
+                            "request.submit"
+                        });
+                        if action_button(ui, label, ready && !disabled)
+                            && let Some(answers) =
+                                question_answers(questions, &draft.selected, &draft.free, suggested)
+                        {
+                            result = Some(RequestResolution::Answered { answers });
+                        }
+                    }
+                });
         });
+    if result.is_some() {
+        draft.error = None;
+    }
     result
+}
+
+fn action_button(ui: &mut Ui<'_>, label: &str, ready: bool) -> bool {
+    let mut look = super::composer_style::action_theme(ui.theme(), ready);
+    look.radius = look.control_height_sm / 2.;
+    let font = cpui::Font::ui(look.font_size_sm).weight(cpui::FontWeight::MEDIUM);
+    let width = (ui.font_system().measure(font, label).ceil() + 28.).max(62.);
+    ui.with_theme(look, |ui| {
+        ui.button(label)
+            .w(width)
+            .small()
+            .primary()
+            .disabled(!ready)
+            .clicked()
+    })
 }
 
 // Keep layout allocation-free for the answers. Build the wire map only on Submit.
@@ -209,91 +283,108 @@ fn answered(q: &Question, draft: &AnswerDraft) -> bool {
 fn choices(ui: &mut Ui<'_>, q: &Question, draft: &mut AnswerDraft, disabled: bool) {
     let theme = ui.theme();
     let chosen = draft.selected.get(&q.id).map_or(&[][..], Vec::as_slice);
-    let own = q.allow_free_text && !q.multi_select && !q.choices.is_empty();
-    let custom = if assets::current_language().starts_with("zh") {
-        "自己填写"
-    } else {
-        "Write my own answer"
-    };
-    let highlight = theme
-        .surface
-        .mix(theme.accent, if theme.is_dark() { 0.21 } else { 0.09 });
-    let hover = theme.surface.mix(theme.foreground, 0.055);
     let mut picked = None;
-    for index in 0..q.choices.len() + usize::from(own) {
-        let choice = q.choices.get(index);
-        let label = choice.map_or(custom, |c| c.label.as_str());
-        let selected = match choice {
-            Some(c) => chosen.contains(&c.label),
-            None => chosen.is_empty() && draft.free.contains_key(&q.id),
-        };
-        let clicked = ui.key(index, |ui| {
-            let bg = if selected {
-                highlight
-            } else {
-                theme.surface.alpha(0.)
-            };
-            let (changed, row) = ui
-                .row()
-                .w_fill()
-                .items_start()
-                .gap(3)
-                .px(10)
-                .py(8)
-                .rounded(9)
-                .bg(bg)
-                .hover(|s| s.bg(if disabled || selected { bg } else { hover }))
-                .children_with_response(|ui| {
-                    let changed = if q.multi_select {
-                        let mut value = selected;
-                        ui.checkbox(&mut value, "").aria_label(label).changed()
-                    } else {
-                        let mut state = selected;
-                        ui.radio(&mut state, true, "").aria_label(label).changed()
-                    };
-                    ui.column().w_fill().gap(2).children(|ui| {
-                        let ink = if choice.is_none() && !selected {
-                            theme.muted_foreground
-                        } else {
-                            theme.foreground
-                        };
-                        ui.text(label)
-                            .w_fill()
-                            .text_size(13.)
-                            .text_color(ink)
-                            .font_medium();
-                        if let Some(description) = choice
-                            .and_then(|c| c.description.as_deref())
-                            .filter(|s| !s.is_empty())
-                        {
-                            ui.text(description).w_fill().text_size(12.).muted();
-                        }
-                    });
-                    changed
-                });
-            if row.hovered() && !disabled {
-                ui.set_cursor(cpui::CursorIcon::Pointer);
-            }
-            changed || row.clicked()
-        });
-        if clicked && !disabled {
-            picked = Some((choice, selected));
-        }
+    let active = theme.surface.mix(
+        theme.foreground,
+        if theme.is_dark() { 0.105 } else { 0.058 },
+    );
+    let hover = theme.surface.mix(
+        theme.foreground,
+        if theme.is_dark() { 0.055 } else { 0.032 },
+    );
+    if q.choices.is_empty() {
+        return;
     }
+    ui.column().w_fill().gap(2).children(|ui| {
+        for (index, choice) in q.choices.iter().enumerate() {
+            let label = &choice.label;
+            let selected = chosen.contains(label);
+            let fill = if selected { active } else { theme.surface };
+            let clicked = ui.key(index, |ui| {
+                let (changed, row) = ui
+                    .row()
+                    .w_fill()
+                    .items_start()
+                    .gap(1)
+                    .px(8)
+                    .py(7)
+                    .rounded(8)
+                    .bg(fill)
+                    .hover(|s| if disabled || selected { s } else { s.bg(hover) })
+                    .children_with_response(|ui| {
+                        let changed = if q.multi_select {
+                            let mut value = selected;
+                            ui.checkbox(&mut value, "").aria_label(label).changed()
+                        } else {
+                            draft.radio = selected;
+                            ui.radio(&mut draft.radio, true, "")
+                                .aria_label(label)
+                                .changed()
+                        };
+                        ui.column().w_fill().gap(3).children(|ui| {
+                            ui.text(label)
+                                .w_fill()
+                                .font_medium()
+                                .text_size(13.)
+                                .text_color(theme.foreground);
+                            if let Some(text) =
+                                choice.description.as_deref().filter(|s| !s.is_empty())
+                            {
+                                ui.text(text).w_fill().text_size(12.).muted();
+                            }
+                        });
+                        changed
+                    });
+                if row.hovered() && !disabled {
+                    ui.set_cursor(cpui::CursorIcon::Pointer);
+                }
+                changed || row.clicked()
+            });
+            if clicked && !disabled {
+                picked = Some((choice, selected));
+            }
+        }
+    });
     if let Some((choice, selected)) = picked {
         let chosen = draft.selected.entry(q.id.clone()).or_default();
-        match choice {
-            None => {
+        if q.multi_select && selected {
+            chosen.retain(|s| s != &choice.label);
+        } else {
+            if !q.multi_select {
                 chosen.clear();
-                draft.free.entry(q.id.clone()).or_default();
             }
-            Some(c) if q.multi_select && selected => chosen.retain(|s| s != &c.label),
-            Some(c) => {
-                if !q.multi_select {
-                    chosen.clear();
-                }
-                chosen.push(c.label.clone());
-            }
+            chosen.push(choice.label.clone());
         }
+    }
+}
+
+fn own_answer(ui: &mut Ui<'_>, q: &Question, draft: &mut AnswerDraft, disabled: bool) {
+    let theme = ui.theme();
+    let label = if assets::current_language().starts_with("zh") {
+        "自己填写"
+    } else {
+        "Custom reply"
+    };
+    let own = draft.free.contains_key(&q.id) && draft.selected.get(&q.id).is_none_or(Vec::is_empty);
+    let ink = if own {
+        theme.accent
+    } else {
+        theme.muted_foreground
+    };
+    draft.radio = own;
+    let mut controls = theme;
+    controls.border_strong = theme.surface.mix(theme.foreground, 0.46);
+    controls.foreground = ink;
+    controls.font_size = theme.text_size(13.);
+    let response = ui.with_theme(controls, |ui| {
+        ui.radio(&mut draft.radio, true, label)
+            .aria_label(label)
+            .response()
+    });
+    if !disabled && (response.changed() || response.clicked()) {
+        draft.selected.remove(&q.id);
+        draft.free.entry(q.id.clone()).or_default();
+        draft.focus_free = true;
+        ui.request_repaint_after(std::time::Duration::ZERO);
     }
 }

@@ -275,6 +275,9 @@ export const ko: Record<MessageKey, string> = {
   "item.raw": "원본",
 
   "request.waiting": "응답 대기 중",
+  "request.cancelSwitch": "기존 에이전트에 답하려면 모델 전환을 취소하세요.",
+  "request.suggested": "본문의 답변 제안",
+  "request.sendReply": "답변 보내기",
   "request.chosen": "선택됨: {label}",
   "request.answered": "응답 완료",
   "request.cancelled": "취소됨",

@@ -2,8 +2,17 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { scrollAnchorDelta } from "../src/components/chat/timelineScroll.ts";
 import { lowerBound } from "../src/lib/lowerBound.ts";
+import { turnRunning } from "../src/lib/turnRunning.ts";
 import { prependHistory, readOlderBatch, THREAD_PAGE_SIZE } from "../src/state/threadHistory.ts";
 import { emitLiveText, resetThreadEvents, subscribeThreadText, threadEvents } from "../src/state/liveText.ts";
+
+test("an optional reply awaiting acknowledgement keeps the working indicator and Stop", () => {
+  const pending = [{ type: "request", requestId: "arco:suggested-reply:1", resolution: null }];
+  assert.equal(turnRunning("running", pending), true);
+  assert.equal(turnRunning("idle", pending), false);
+  assert.equal(turnRunning("awaiting_input", pending), false);
+  assert.equal(turnRunning("running", [...pending, {type:"request",requestId:"permission"}]), false);
+});
 
 test("loading 30,000 messages copies a linear number of items and keeps their order", async () => {
   const total = 30_000;
@@ -119,7 +128,44 @@ test("streaming keeps the latest text synchronously and notifies once per frame"
 
 import { foldedPreambleIds } from "../src/components/chat/foldedPreambles.ts";
 import { ProjectPages, readThreadPages } from "../src/state/projectPages.ts";
-import { childActivity } from "../src/components/chat/childActivity.ts";
+import { backgroundReceipt, childActivity, childDuration, childResult, childTaskTitle } from "../src/components/chat/childActivity.ts";
+
+test("child outcomes use confirmed exits, execution time and qualified agent ids", () => {
+  const call = { type:"tool_call", ts:1000, kind:"execute", status:"completed", childThreadIds:["codex:a"], content:[],
+    input:{startedAtMs:31000,completedAtMs:41000} };
+  assert.equal(childDuration(call), 10000);
+  assert.equal(childDuration({...call,childThreadIds:["codex:a","custom:a"]}),0);
+  for (const code of [0,1]) {
+    const expected = code ? "failed" : "completed";
+    assert.equal(childResult(undefined,{...call,content:[{type:"terminal",exitCode:code}]},false),expected);
+    assert.equal(childResult(undefined,{...call,output:{rawOutput:{exit_code:code}}},false),expected);
+  }
+  const text = "Command running in background with ID: job-1";
+  assert.equal(childResult(undefined,{...call,output:text},false),undefined);
+  assert.equal(childResult(undefined,{...call,content:[{type:"text",text}]},false),undefined);
+  const step = {...call,kind:"agent",title:"completed",output:{agentThreadId:"a"}};
+  assert.equal(childActivity([step],"codex:a",undefined,"custom:parent"),"completed");
+  assert.equal(childActivity([step],"custom:a",undefined,"custom:parent"),undefined);
+  assert.equal(childActivity([{...step,childThreadIds:["custom:a","codex:a"]}],"custom:a",undefined,"custom:parent"),undefined);
+  const spawn = {...step,title:"spawnAgent",input:"\n核对章节。更多要求"};
+  assert.equal(childTaskTitle({title:"Codex thread"},spawn),"核对章节。");
+  assert.equal(childTaskTitle({title:"图".repeat(80)},spawn),"图".repeat(80));
+  assert.equal(childDuration({...spawn,input:{durationMs:5}}),0);
+});
+
+test("script child labels describe one task and background receipts are not completions", () => {
+  const task = { childThreadIds: ["custom:a"], input: { toolSummary: "Generate diagram 3.2" }, output: { backgroundTaskId: "job" } };
+  assert.equal(childTaskTitle({ title: "Codex thread" }, task), "Generate diagram 3.2");
+  assert.equal(childTaskTitle({ title: "User name" }, task), "User name");
+  assert.equal(childTaskTitle(undefined, { ...task, childThreadIds: ["a", "b"] }), "");
+  assert.equal(backgroundReceipt(task), true);
+  assert.equal(backgroundReceipt({output: {exit_code: 0}}), false);
+  const finished = { ...task, status: "completed", content: [] };
+  assert.equal(childResult(undefined, finished, false), undefined);
+  finished.content.push({ type: "terminal", exitCode: 0 });
+  assert.equal(childResult(undefined, finished, false), "completed");
+  assert.equal(childResult({status: "running"}, finished, false), "running");
+});
 
 test("child launch completion spins until the child reports its own outcome", () => {
   const step = (title, agentThreadId) => ({ type: "tool_call", kind: "agent", title, status: "completed", output: { agentThreadId } });
@@ -132,6 +178,9 @@ test("child launch completion spins until the child reports its own outcome", ()
   const resume = { ...started, name: "resumeAgent", output: { a: { status: "running" } } };
   assert.equal(childActivity([...items, resume], "codex:a"), "running");
   assert.equal(childActivity([{ ...started, status: "failed", output: null, childThreadIds: ["codex:a"] }], "codex:a"), "failed");
+  const failed = [{ ...started, status: "failed", output: null, childThreadIds: ["codex:a"] }];
+  assert.equal(childActivity(failed, "custom:a", undefined, "custom:parent"), undefined);
+  assert.equal(childActivity(items, "custom:a", undefined, "codex:parent"), undefined);
 });
 
 test("resync follows the new cursor to the previous depth and children reach the last page", async () => {

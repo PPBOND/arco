@@ -273,6 +273,9 @@ export const en = {
   "item.raw": "Raw",
 
   "request.waiting": "Waiting for you",
+  "request.cancelSwitch": "Cancel the model switch to reply to the original agent.",
+  "request.suggested": "Suggested replies from the message",
+  "request.sendReply": "Send reply",
   "request.chosen": "You chose: {label}",
   "request.answered": "Answered",
   "request.cancelled": "Cancelled",

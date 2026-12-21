@@ -175,18 +175,54 @@ fn unnamed_raw_toggle_uses_the_protocol_kind_instead_of_an_icon_identifier() {
 }
 #[test]
 fn child_sessions_remain_visible_without_tool_expansion() {
-    let mut c = call();
-    c.child_thread_ids.push("child".into());
-    let mut d = crate::test_driver::Driver::with_size(fixture(c), 1000., 720.);
-    assert_eq!(pending(&d.app.0), 0);
-    let caption = format!(
-        "{} · Child fixture · {}",
-        assets::t("item.delegatedTo").replace("{agent}", "codex"),
-        assets::t("item.inspect")
-    );
-    d.click(Role::Button, &caption);
-    assert_eq!(d.app.0.selected, "parent");
-    assert_eq!(d.app.0.child.id, "child");
+    for running in [true, false] {
+        let mut c = call();
+        c.child_thread_ids.push("child".into());
+        c.status = if running {
+            ToolStatus::InProgress
+        } else {
+            ToolStatus::Completed
+        };
+        c.input =
+            Some(json!({"durationMs":44000,"toolSummary":"绘制从推理请求到 EC 追加文件的数据流"}));
+        let mut f = fixture(c);
+        let mut child = summary("child", "图 1.3 · WQS 整体架构");
+        child.parent = Some(arco_proto::ThreadParent {
+            thread_id: "parent".into(),
+            call_id: Some("call".into()),
+            confidence: arco_proto::LinkConfidence::Exact,
+            delegated: false,
+        });
+        f.0.upsert(vec![child]);
+        f.0.product.thread.as_mut().unwrap().child_count = 1;
+        let mut d = crate::test_driver::Driver::with_size(f, 1000., 720.);
+        assert_eq!(pending(&d.app.0), 0);
+        let caption = format!(
+            "图 1.3 · WQS 整体架构 · codex{} · {}",
+            if running { "" } else { " · 44.0s" },
+            assets::t("drawer.openFull")
+        );
+        crate::render_tests::save(
+            &d.r,
+            if running {
+                "child-running"
+            } else {
+                "child-result"
+            },
+        );
+        if running {
+            d.click(Role::Button, assets::t("item.inspect"));
+            assert_eq!(d.app.0.selected, "parent");
+            assert_eq!(d.app.0.child.id, "child");
+            d.app.0.close_child();
+            d.frame();
+        }
+        d.click(Role::Button, &caption);
+        assert_eq!(d.app.0.selected, "child");
+        assert!(d.app.0.child.id.is_empty());
+        d.click(Role::Button, assets::t("thread.openParent"));
+        assert_eq!(d.app.0.selected, "parent");
+    }
 }
 #[test]
 fn native_diff_editor_button_uses_the_existing_backend_contract() {

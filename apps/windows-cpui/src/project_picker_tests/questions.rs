@@ -207,6 +207,100 @@ fn stop_dispatches_on_release_and_blocks_repeat_until_failure_or_turn_end() {
 }
 
 #[test]
+fn suggested_reply_needs_explicit_send_and_preserves_the_main_draft() {
+    let (mut d, mut rx) = existing_picker(true);
+    let thread = d.app.0.selected.clone();
+    d.app.0.product.thread.as_mut().unwrap().status = arco_proto::ThreadStatus::Idle;
+    let choice = "2. 保留分期开发";
+    let mut item:arco_proto::Item=serde_json::from_value(json!({
+        "id":"arco:suggested-reply:test","ordinal":998,"type":"request","requestId":"arco:suggested-reply:test",
+        "title":"你希望采用哪种方式？","body":{"type":"questions",
+        "questions":[{"id":"reply","text":"你希望采用哪种方式？","multiSelect":false,"allowFreeText":true,
+        "choices":[{"label":"1. 一次完成（推荐）"},{"label":choice}]}]}
+    })).unwrap();
+    d.app.0.set_item(item.clone());
+    settle(&mut d);
+    assert!(!d.app.0.main_turn_running());
+    let left = d
+        .node(Role::RadioButton, "1. 一次完成（推荐）")
+        .bounds()
+        .unwrap();
+    let right = d.node(Role::RadioButton, choice).bounds().unwrap();
+    assert!(left.y1 < right.y0 && (left.x0 - right.x0).abs() < 2.);
+    assert!(d.node(Role::Button, t("request.sendReply")).is_disabled());
+    d.click(Role::RadioButton, choice);
+    settle(&mut d);
+    assert!(!rpcs(&mut rx).iter().any(|(_, m, _)| matches!(
+        *m,
+        "threads.respond" | "threads.send" | "conversations.submit"
+    )));
+    save(&mut d, "suggested-reply");
+    d.app.0.product.thread.as_mut().unwrap().status = arco_proto::ThreadStatus::Running;
+    settle(&mut d);
+    assert!(d.app.0.main_turn_running());
+    assert!(has(&d, Role::Button, t("composer.stop")));
+    assert!(d.node(Role::Button, t("request.sendReply")).is_disabled());
+    d.app.0.product.thread.as_mut().unwrap().status = arco_proto::ThreadStatus::Idle;
+    settle(&mut d);
+    assert!(!d.node(Role::Button, t("request.sendReply")).is_disabled());
+    let own = d.node(Role::RadioButton, "自己填写").bounds().unwrap();
+    assert!((own.x0 - left.x0).abs() < 2. && own.y0 > right.y1);
+    let send = d
+        .node(Role::Button, t("request.sendReply"))
+        .bounds()
+        .unwrap();
+    d.click_at((
+        ((own.x1 + send.x0) * 0.5) as f32,
+        ((own.y0 + own.y1) * 0.5) as f32,
+    ));
+    settle(&mut d);
+    assert!(!has(&d, Role::MultilineTextInput, "或自行回答"));
+    let key = (thread.clone(), "sandbox".to_owned());
+    d.app.0.product.option_edits.insert(key.clone(), 100);
+    settle(&mut d);
+    assert!(d.node(Role::Button, t("request.sendReply")).is_disabled());
+    d.app.0.product.option_edits.remove(&key);
+    let target=serde_json::from_value(json!({"agentId":"antigravity","optionId":"model","model":"neon","label":"Neon","version":"fixture"})).unwrap();
+    d.app.0.product.continuity.routes.insert(
+        thread.clone(),
+        crate::completions::Selection::new(target, 0, String::new()),
+    );
+    settle(&mut d);
+    assert!(d.node(Role::Button, t("request.sendReply")).is_disabled());
+    d.app.0.product.continuity.routes.remove(&thread);
+    settle(&mut d);
+    assert!(!d.node(Role::Button, t("request.sendReply")).is_disabled());
+    d.click(Role::Button, t("request.sendReply"));
+    let replies: Vec<_> = rpcs(&mut rx)
+        .into_iter()
+        .filter(|(_, m, _)| *m == "threads.respond")
+        .collect();
+    assert_eq!(replies.len(), 1);
+    let params = &replies[0].2;
+    assert_eq!(params["threadId"], thread);
+    assert_eq!(params["resolution"]["answers"], json!({"reply":[choice]}));
+    d.app.0.generation += 1;
+    d.app.0.status = "new view".into();
+    d.app
+        .0
+        .reject_reply(replies[0].0, "busy".into(), "old view".into());
+    assert_eq!(d.app.0.status, "new view");
+    assert_eq!(
+        d.app.0.product.composer.question_drafts[&(thread.clone(), item.id.clone())]
+            .error
+            .as_deref(),
+        Some("old view")
+    );
+    if let arco_proto::ItemKind::Request(req) = &mut item.kind {
+        req.resolution = Some(serde_json::from_value(params["resolution"].clone()).unwrap());
+    }
+    d.app.0.set_item(item);
+    settle(&mut d);
+    assert!(!has(&d, Role::RadioButton, choice));
+    assert_eq!(d.app.0.drafts[&thread], "  继续上一步  ");
+}
+
+#[test]
 fn codex_async_question_stays_actionable_while_tools_continue() {
     let (mut d, mut rx) = existing_picker(true);
     let thread = d.app.0.selected.clone();
@@ -328,10 +422,30 @@ fn response(rx: &mut UnboundedReceiver<Command>) -> (u64, Value) {
 }
 
 #[test]
+fn long_options_keep_full_width_even_in_a_wide_window() {
+    let long = "第一种方式会同时调整这两个项目中的配置，并在完成之后运行完整的本地验证。";
+    let (mut d, _rx) = form(
+        json!([{"id":"wide","text":"请选择处理方式","multiSelect":false,"allowFreeText":false,
+        "choices":[{"label":long},{"label":"先查看差异"}]}]),
+        false,
+    );
+    let first = d.node(Role::RadioButton, long).bounds().unwrap();
+    let second = d.node(Role::RadioButton, "先查看差异").bounds().unwrap();
+    assert!(first.y1 < second.y0);
+    d.click(Role::RadioButton, "先查看差异");
+    settle(&mut d);
+    assert!(!d.node(Role::Button, t("request.submit")).is_disabled());
+    save(&mut d, "questions-long");
+}
+
+#[test]
 fn single_choice_and_custom_answer_are_exclusive_and_retryable() {
     for narrow in [false, true] {
         let (mut d, mut rx) = form(json!([question("q", false, true)]), narrow);
         let submit = t("request.submit");
+        let left = d.node(Role::RadioButton, "提交前检查").bounds().unwrap();
+        let right = d.node(Role::RadioButton, "合并时检查").bounds().unwrap();
+        assert!(left.y1 < right.y0 && (left.x0 - right.x0).abs() < 2.);
         assert!(d.node(Role::Button, submit).is_disabled());
         d.click(Role::RadioButton, "提交前检查");
         settle(&mut d);
@@ -510,11 +624,11 @@ fn custom_answer_enter_keeps_the_main_draft_and_does_not_send_it() {
     assert!(!has(&d, Role::MultilineTextInput, "或自行回答"));
     d.click(Role::RadioButton, "自己填写");
     settle(&mut d);
-    d.click(Role::MultilineTextInput, "或自行回答");
     d.type_text("先检查");
     d.key(Key::Enter);
     d.type_text("再提交");
     settle(&mut d);
+    save(&mut d, "questions-custom");
     assert!(!rpcs(&mut rx).iter().any(|(_, method, _)| matches!(
         *method,
         "threads.respond" | "threads.send" | "conversations.submit"

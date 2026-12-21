@@ -275,6 +275,9 @@ export const zhHant: Record<MessageKey, string> = {
   "item.raw": "原始資料",
 
   "request.waiting": "等待你的回應",
+  "request.cancelSwitch": "請先取消模型切換，再回覆原智慧體。",
+  "request.suggested": "從內文辨識 · 可選回覆",
+  "request.sendReply": "傳送回覆",
   "request.chosen": "你選擇了：{label}",
   "request.answered": "已回答",
   "request.cancelled": "已取消",

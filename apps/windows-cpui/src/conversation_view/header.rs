@@ -16,6 +16,19 @@ impl Conversation {
             .drag_window()
             .children(|ui| {
                 if room >= 136. {
+                    if let Some(parent) = self
+                        .product
+                        .thread
+                        .as_ref()
+                        .and_then(|t| t.parent.as_ref())
+                        .filter(|p| {
+                            !p.thread_id.starts_with("workflow:") && p.thread_id != self.selected
+                        })
+                        && header_button(ui, "arrow-left", assets::t("thread.openParent"))
+                    {
+                        self.open(parent.thread_id.clone());
+                        return;
+                    }
                     if let Some((agent, project)) = self.header_place() {
                         Self::breadcrumb(ui, &agent, project.as_deref(), room >= 380.);
                     }
@@ -26,6 +39,27 @@ impl Conversation {
                     Self::conversation_title(ui, &title);
                 } else {
                     ui.spacer();
+                }
+                if room >= 345.
+                    && let Some(count) = self
+                        .product
+                        .thread
+                        .as_ref()
+                        .map(|t| t.child_count)
+                        .filter(|n| *n > 0)
+                {
+                    let icon = assets::icon(ui, "layers", false);
+                    let label = assets::t("thread.subSessions").replace("{n}", &count.to_string());
+                    if ui
+                        .button(count.to_string())
+                        .small()
+                        .icon(&icon)
+                        .ghost()
+                        .tooltip(label)
+                        .clicked()
+                    {
+                        self.open_children(self.selected.clone());
+                    }
                 }
                 self.header_controls(ui, compact);
             });

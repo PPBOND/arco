@@ -17,7 +17,7 @@ struct FrameActions {
     message_action: Option<history_actions::Action>,
     group_toggle: Option<u64>,
     tool_requests: Vec<(String, u64, u64)>,
-    child_navigation: Option<String>,
+    child_navigation: Option<crate::child::Navigation>,
     responses: Vec<(String, arco_proto::RequestResolution)>,
 }
 
@@ -139,11 +139,11 @@ impl Conversation {
             _ if child.preview.is_some() => "workflow.status.done",
             _ => "drawer.child",
         };
-        let label = child
-            .preview
-            .as_deref()
-            .filter(|_| child.status == arco_proto::ThreadStatus::Idle)
-            .unwrap_or(&child.title);
+        let report = child.preview.as_deref().filter(|text| {
+            child.status == arco_proto::ThreadStatus::Idle
+                && !text.is_empty()
+                && *text != child.title
+        });
         let theme = ui.theme();
         let mut clicked = false;
         ui.column().w_fill().px(inset).pb(6).children(|ui| {
@@ -162,14 +162,53 @@ impl Conversation {
                             theme.accent.alpha(0.065)
                         })
                         .children(|ui| {
-                            let icon =
-                                assets::icon_color_at(ui, "layers", false, theme.accent, 15.);
-                            ui.image(&icon).size(15, 15);
-                            ui.text(assets::t(key))
-                                .text_color(theme.accent)
-                                .text_size(12.);
-                            ui.text(label).w_fill().truncate().text_size(13.);
-                            ui.text("›").muted();
+                            let icon = assets::icon_color_at(
+                                ui,
+                                &child.agent_id,
+                                true,
+                                theme.muted_foreground,
+                                16.,
+                            );
+                            ui.image(&icon).size(16, 16);
+                            if matches!(
+                                child.status,
+                                arco_proto::ThreadStatus::Running
+                                    | arco_proto::ThreadStatus::AwaitingInput
+                            ) {
+                                ui.spinner().size(14.).aria_label(assets::t(key));
+                            } else if child.status == arco_proto::ThreadStatus::Error
+                                || child.preview.is_some()
+                            {
+                                let failed = child.status == arco_proto::ThreadStatus::Error;
+                                let icon = assets::icon_color_at(
+                                    ui,
+                                    if failed {
+                                        "circle-alert"
+                                    } else {
+                                        "circle-check"
+                                    },
+                                    false,
+                                    crate::work_header::token(if failed {
+                                        "error"
+                                    } else {
+                                        "success"
+                                    }),
+                                    14.,
+                                );
+                                ui.image(&icon).size(14, 14).aria_label(assets::t(key));
+                            }
+                            ui.column().w_fill().gap(2).children(|ui| {
+                                ui.text(&child.title)
+                                    .text_color(crate::work_header::token("infoForeground"))
+                                    .font_medium()
+                                    .w_fill()
+                                    .truncate()
+                                    .text_size(14.);
+                                if let Some(label) = report {
+                                    ui.text(label).muted().w_fill().truncate().text_size(12.);
+                                }
+                            });
+                            ui.text("↗").muted();
                         });
                 })
                 .clicked();
@@ -273,7 +312,13 @@ impl Conversation {
             );
         }
         if let Some(child) = child_navigation {
-            self.open_child(child, None);
+            match child {
+                crate::child::Navigation::Open(id) => {
+                    self.open(id);
+                    return;
+                }
+                crate::child::Navigation::Preview(id) => self.open_child(id, None),
+            }
         }
         if let Some(link) = clicked_link
             && !self.web_link(ui, &link)

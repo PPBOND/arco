@@ -6,6 +6,8 @@ import {
   CircleDashedIcon,
   CircleDotIcon,
   CopyIcon,
+  ExternalLinkIcon,
+  EyeIcon,
   FileIcon,
   FilePenIcon,
   FileTextIcon,
@@ -16,6 +18,7 @@ import {
   InfoIcon,
   LightbulbIcon,
   ListTodoIcon,
+  MessageSquareTextIcon,
   PencilIcon,
   PlugIcon,
   SearchIcon,
@@ -40,7 +43,8 @@ import { Tip } from "../ui/overlay";
 import { Kbd, Spinner } from "../ui/primitives";
 import { ImageResult, isImageResult } from "./ImageResult";
 import { ZoomableImage } from "../ui/ZoomableImage";
-import { ChildOutcome, exitCodeOf } from "./ChildOutcome";
+import { ChildResultIcon } from "./ChildOutcome";
+import { childActivity, childDuration, childResult, childTaskDescription, childTaskTitle, exitCodeOf } from "./childActivity";
 import { Markdown, StreamingMarkdown } from "./Markdown";
 import { useUnobservedBefore } from "./threadContext";
 import { useFindReveal } from "./threadFind";
@@ -469,23 +473,45 @@ function ChildSessionCapsule({ parentId, threadId, call, callRunning }: { parent
   const agentId = summary?.agentId ?? threadId.split(":")[0]!;
   const agent = useStore((s) => s.agents.find((a) => a.id === agentId));
   const active = useStore((s) => s.rightDrawer?.kind === "child" && s.rightDrawer.threadId === threadId);
+  const activity = useStore((s) => childActivity(s.open[parentId]?.items, threadId, call, parentId));
+  const result = childResult(summary, call, callRunning, activity);
+  const name = agent?.name ?? agentId;
+  const title = childTaskTitle(summary, call) || t("drawer.child");
+  const description = childTaskDescription(call);
+  const label = result === "completed" ? t("notify.finished") : result === "failed" ? t("item.failed")
+    : result === "cancelled" ? t("item.stop.cancelled") : result === "running" ? t("status.running") : null;
+  const duration = childDuration(call);
+  const elapsed = result !== "completed" ? null :
+    duration > 0 ? formatDuration(duration) :
+    summary?.source === "exec" && summary.createdAt && summary.updatedAt > summary.createdAt
+      ? `≈${formatDuration(summary.updatedAt - summary.createdAt)}` : null;
   return (
-    <button
-      type="button"
-      data-child-capsule={threadId}
-      aria-pressed={active}
-      onClick={() => actions.openChildDrawer(threadId)}
-      className={cn(
-        "group/capsule my-1 ms-7 flex w-[calc(100%-1.75rem)] min-w-0 cursor-pointer items-center gap-2 rounded-lg border bg-card/60 px-2.5 py-1.5 text-left text-sm transition-colors hover:bg-accent/60 dark:bg-white/[0.015]",
-        active && "border-ring/50 bg-accent/70 ring-1 ring-ring/25",
-      )}
-    >
-      <AgentIcon agentId={agentId} className="size-4 shrink-0" />
-      <span className="shrink-0 font-medium">{t("item.delegatedTo", { agent: agent?.name ?? agentId })}</span>
-      <span className="min-w-0 flex-1 truncate text-muted-foreground">{summary?.title}</span>
-      <ChildOutcome parentId={parentId} childId={threadId} child={summary} call={call} callRunning={callRunning} />
-      <span className="shrink-0 text-xs text-muted-foreground group-hover/capsule:text-foreground">{t("item.inspect")}</span>
-    </button>
+    <div className="my-1 ms-5 flex min-w-0 items-center gap-1">
+      <button
+        type="button"
+        data-child-capsule={threadId}
+        aria-label={`${title} · ${name}${label ? ` · ${label}` : ""}${elapsed ? ` · ${elapsed}` : ""} · ${t("drawer.openFull")}`}
+        title={[title, name, label].filter(Boolean).join(" · ")}
+        onClick={() => actions.navigate({ view: "thread", threadId })}
+        className={cn(
+          "group/capsule flex min-w-0 flex-1 cursor-pointer items-center gap-2 rounded-lg border bg-card/60 px-2.5 py-1.5 text-left text-sm transition-colors hover:bg-accent/60 dark:bg-white/[0.015]",
+          active && "border-ring/50 bg-accent/70 ring-1 ring-ring/25",
+        )}
+      >
+        <ChildResultIcon activity={result} call={call} />
+        <AgentIcon agentId={agentId} className="size-4 shrink-0" />
+        <span className="flex min-w-0 flex-1 flex-col">
+          <span className="truncate font-medium text-info-foreground group-hover/capsule:underline">{title}</span>
+          {description && description !== title && <span className="truncate text-xs text-muted-foreground">{description}</span>}
+        </span>
+        <ExternalLinkIcon className="size-3.5 shrink-0 text-muted-foreground" />
+        {elapsed && <span className="shrink-0 text-xs tabular-nums text-muted-foreground">{elapsed}</span>}
+      </button>
+      <button type="button" aria-pressed={active} title={t("item.inspect")} aria-label={`${t("item.inspect")} · ${title}`}
+        onClick={() => actions.openChildDrawer(threadId, undefined, parentId)} className="cursor-pointer rounded-lg p-2 text-muted-foreground hover:bg-accent hover:text-foreground">
+        <EyeIcon className="size-4" />
+      </button>
+    </div>
   );
 }
 
@@ -533,7 +559,9 @@ function resolutionLabel(item: ItemOf<"request">, t: Translate) {
 
 export const RequestItem = memo(function RequestItem({ item, threadId, shortcuts }: { item: ItemOf<"request">; threadId: string; shortcuts?: boolean }) {
   const t = useT();
+  const suggested = item.requestId.startsWith("arco:suggested-reply:") && item.body.type === "questions";
   if (item.resolution) {
+    if (suggested) return null;
     const rejected =
       item.resolution.type === "cancelled" ||
       (item.resolution.type === "selected" &&
@@ -553,12 +581,14 @@ export const RequestItem = memo(function RequestItem({ item, threadId, shortcuts
     );
   }
   return (
-    <div className="overflow-hidden rounded-xl border border-warning/40 bg-warning-surface/60 shadow-composer">
+    <div className={cn("overflow-hidden rounded-xl border shadow-composer", suggested ? "border-border bg-card" : "border-warning/40 bg-warning-surface/60")}>
       <div className="flex items-start gap-2.5 px-3.5 pt-3">
-        <HandIcon className="mt-0.5 size-4 shrink-0 text-warning-foreground" />
+        {suggested ? <MessageSquareTextIcon className="size-4 shrink-0 text-primary" /> : <HandIcon className="mt-0.5 size-4 shrink-0 text-warning-foreground" />}
         <div className="min-w-0 flex-1">
-          <div className="text-xs font-medium text-warning-foreground">{t("request.waiting")}</div>
-          <div className="mt-0.5 text-sm font-medium text-foreground">{item.title}</div>
+          <div className={cn("text-xs font-medium", suggested ? "text-muted-foreground" : "text-warning-foreground")}>
+            {t(suggested ? "request.suggested" : "request.waiting")}
+          </div>
+          {!suggested && <div className="mt-0.5 text-sm font-medium text-foreground">{item.title}</div>}
           {item.detail ? (
             <pre className="mt-2 max-h-40 overflow-auto whitespace-pre-wrap break-words rounded-lg border bg-background/70 px-2.5 py-1.5 font-mono text-xs text-foreground/90">
               {item.detail}
@@ -583,14 +613,17 @@ export const RequestItem = memo(function RequestItem({ item, threadId, shortcuts
           ))}
         </div>
       ) : (
-        <QuestionsForm item={item} questions={item.body.questions} threadId={threadId} />
+        <QuestionsForm item={item} questions={item.body.questions} threadId={threadId} suggested={suggested} />
       )}
     </div>
   );
 });
 
-function QuestionsForm({ item, questions, threadId }: { item: ItemOf<"request">; questions: Question[]; threadId: string }) {
+function QuestionsForm({ item, questions, threadId, suggested }: { item: ItemOf<"request">; questions: Question[]; threadId: string; suggested: boolean }) {
   const t = useT();
+  const [sending, setSending] = useState(false);
+  const changing = useStore((s) => suggested && (!!s.changingOptions[threadId] ||
+    (s.threads[threadId] ?? s.open[threadId]?.summary)?.status === "running"));
   const stored = useStore((s) => s.questionDrafts[threadId]?.[item.id]);
   const draft = stored?.requestId === item.requestId ? stored : undefined;
   const answers = draft?.answers ?? {};
@@ -611,24 +644,27 @@ function QuestionsForm({ item, questions, threadId }: { item: ItemOf<"request">;
       className="flex flex-col gap-4 px-3.5 pt-3 pb-3 ps-10"
       onSubmit={(event) => {
         event.preventDefault();
-        if (!complete) return;
+        if (!complete || sending || changing) return;
         const result: Record<string, string[]> = {};
         for (const question of questions) {
-          const text = writing(question) ? (free[question.id] ?? "").trim() : "";
+          const raw = writing(question) ? free[question.id] ?? "" : "";
+          const trimmed = raw.trim();
+          const text = suggested && trimmed ? raw : trimmed;
           const values = [...(answers[question.id] ?? []), ...(text ? [text] : [])];
           if (values.length) result[question.id] = values;
         }
-        void actions.respond(threadId, item.requestId, { type: "answered", answers: result });
+        setSending(true);
+        void actions.respond(threadId, item.requestId, { type: "answered", answers: result }).finally(() => setSending(false));
       }}
     >
       {questions.map((question) => (
-        <fieldset key={question.id} className="flex flex-col gap-1.5">
+        <fieldset key={question.id} disabled={sending} className="flex min-w-0 flex-col gap-1.5">
           <legend className="mb-1.5 text-sm">
             {question.header ? <span className="me-1.5 text-xs font-medium uppercase tracking-wide text-muted-foreground">{question.header}</span> : null}
             <span className="text-foreground">{question.text}</span>
             {question.optional && <span className="ms-2 text-xs text-muted-foreground">{t("request.optional")}</span>}
           </legend>
-          <div className="flex flex-wrap gap-1.5">
+          <div className={cn("flex gap-1.5", suggested ? "flex-col" : "flex-wrap")}>
             {question.choices.map((choice) => {
               const selected = answers[question.id]?.includes(choice.label) ?? false;
               return (
@@ -642,7 +678,8 @@ function QuestionsForm({ item, questions, threadId }: { item: ItemOf<"request">;
                     selected ? "border-primary/60 bg-primary/8 text-foreground ring-1 ring-primary/30" : "border-input bg-background/70 hover:bg-accent",
                   )}
                 >
-                  <span className="flex items-center gap-1.5 font-medium">
+                  <span className="flex items-center gap-1.5 font-medium [overflow-wrap:anywhere]">
+                    {suggested && (selected ? <CircleDotIcon className="size-4 shrink-0 text-primary" /> : <CircleDashedIcon className="size-4 shrink-0 text-muted-foreground" />)}
                     {question.multiSelect ? (
                       <span className={cn("flex size-3.5 items-center justify-center rounded-[3px] border", selected && "border-primary bg-primary text-primary-foreground")}>
                         {selected ? <CheckIcon className="size-2.5" /> : null}
@@ -679,10 +716,10 @@ function QuestionsForm({ item, questions, threadId }: { item: ItemOf<"request">;
         </fieldset>
       ))}
       <div className="flex gap-2">
-        <Button size="sm" type="submit" disabled={!complete}>
-          {t("request.submit")}
+        <Button size="sm" type="submit" disabled={!complete || sending || changing}>
+          {t(suggested ? "request.sendReply" : "request.submit")}
         </Button>
-        <Button size="sm" type="button" variant="ghost-muted" onClick={() => void actions.respond(threadId, item.requestId, { type: "cancelled" })}>
+        <Button size="sm" type="button" disabled={sending || changing} variant="ghost-muted" onClick={() => void actions.respond(threadId, item.requestId, { type: "cancelled" })}>
           {t("request.dismiss")}
         </Button>
       </div>

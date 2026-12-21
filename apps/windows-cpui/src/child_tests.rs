@@ -40,6 +40,24 @@ fn tool(status: ToolStatus) -> ToolCall {
 }
 
 #[test]
+fn script_child_uses_the_task_and_background_receipts_do_not_mean_done() {
+    let mut c = tool(ToolStatus::Completed);
+    c.kind = arco_proto::ToolKind::Execute;
+    c.input = Some(json!({"toolSummary":"Generate figure 3.2"}));
+    c.output = Some(json!({"backgroundTaskId":"job"}));
+    let mut child = summary("child", Some("parent"));
+    child.title = "Codex thread".into();
+    assert_eq!(task_title(Some(&child), Some(&c)), "Generate figure 3.2");
+    child.title = "User title".into();
+    assert_eq!(task_title(Some(&child), Some(&c)), "User title");
+    assert_eq!(outcome(Some(ThreadStatus::Idle), Some(&c), false), None);
+    assert_eq!(
+        outcome(Some(ThreadStatus::Running), Some(&c), false),
+        Some(Outcome::Running)
+    );
+}
+
+#[test]
 fn cold_parent_links_load_missing_child_titles_once_and_follow_the_cursor() {
     let mut app = app();
     app.product.connected = true;
@@ -82,13 +100,13 @@ fn child_outcomes_follow_replacements_and_resume_results() {
             Some(ThreadStatus::Idle),
             Some(&call),
             false,
-            events.latest_child_outcome("child")
+            events.latest_child_outcome("child", "parent")
         ),
         Some(Outcome::Failed)
     );
     events.observe_child_activity(3, &call);
     assert_eq!(
-        events.latest_child_outcome("child"),
+        events.latest_child_outcome("child", "parent"),
         Some(Outcome::ChildError)
     );
     assert_eq!(
@@ -104,7 +122,10 @@ fn child_outcomes_follow_replacements_and_resume_results() {
     call.name = Some("resumeAgent".into());
     call.output = Some(json!({"child":{"status":"running"}}));
     events.observe_child_activity(4, &call);
-    assert_eq!(events.latest_child_outcome("child"), Some(Outcome::Running));
+    assert_eq!(
+        events.latest_child_outcome("child", "parent"),
+        Some(Outcome::Running)
+    );
 }
 
 #[test]
@@ -126,7 +147,7 @@ fn outcome_precedence_never_infers_completion_from_idle() {
         );
         events.observe_child_activity(3, &spawn);
         assert_eq!(
-            events.latest_child_outcome("codex:child"),
+            events.latest_child_outcome("codex:child", "codex:parent"),
             Some(Outcome::Running)
         );
     }
@@ -135,7 +156,7 @@ fn outcome_precedence_never_infers_completion_from_idle() {
     spawn.title = "started".into();
     events.observe_child_activity(1, &spawn);
     assert_eq!(
-        events.latest_child_outcome("codex:child"),
+        events.latest_child_outcome("codex:child", "codex:parent"),
         Some(Outcome::Completed)
     );
     spawn.title = "completed".into();
@@ -193,6 +214,103 @@ fn outcome_precedence_never_infers_completion_from_idle() {
         Some(Outcome::Completed)
     );
 }
+#[test]
+fn qualified_activity_and_actual_execution_time_are_child_specific() {
+    let mut c = tool(ToolStatus::Completed);
+    c.child_thread_ids = vec!["codex:a".into()];
+    c.title = "spawnAgent".into();
+    c.input = Some(json!("\n核对章节。更多要求"));
+    assert_eq!(task_description(&c), Some("核对章节。"));
+    c.input = Some(json!({"prompt":"核对章节\n更多要求"}));
+    assert_eq!(task_description(&c), Some("核对章节"));
+    c.title = "completed".into();
+    c.output = Some(json!({"agentThreadId":"a"}));
+    let mut events = crate::work_projection::Projection::default();
+    events.observe_child_activity(1, &c);
+    assert_eq!(
+        events.latest_child_outcome("codex:a", "custom:p"),
+        Some(Outcome::Completed)
+    );
+    assert_eq!(events.latest_child_outcome("custom:a", "custom:p"), None);
+    c.child_thread_ids.push("custom:a".into());
+    c.title = "failed".into();
+    events.observe_child_activity(2, &c);
+    assert_eq!(events.latest_child_outcome("custom:a", "custom:p"), None);
+    c.kind = arco_proto::ToolKind::Execute;
+    c.input = Some(json!({"startedAtMs":31000,"completedAtMs":41000}));
+    assert_eq!(
+        crate::tool_terminal::duration(&c, Some(1000)).as_deref(),
+        Some("10.0s")
+    );
+    c.output = Some(json!("Command running in background with ID: job-1"));
+    assert_eq!(outcome(None, Some(&c), false), None);
+    c.output = Some(json!({"rawOutput":{"exit_code":1}}));
+    assert_eq!(outcome(None, Some(&c), false), Some(Outcome::ChildError));
+    c.output = None;
+    for (code, result) in [(0, Outcome::Completed), (1, Outcome::ChildError)] {
+        c.content = vec![arco_proto::ToolContent::Terminal {
+            command: None,
+            cwd: None,
+            output: String::new(),
+            output_deferred: None,
+            exit_code: Some(code),
+        }];
+        assert_eq!(outcome(None, Some(&c), false), Some(result));
+    }
+}
+
+#[test]
+fn provider_qualified_failures_and_confirmed_exit_codes_are_independent() {
+    let mut events = crate::work_projection::Projection::default();
+    let mut c = tool(ToolStatus::Failed);
+    c.child_thread_ids = vec!["codex:abc".into()];
+    events.observe_child_activity(5, &c);
+    assert_eq!(
+        events.latest_child_outcome("codex:abc", "agy:p"),
+        Some(Outcome::ChildError)
+    );
+    assert_eq!(events.latest_child_outcome("custom:abc", "agy:p"), None);
+    c.kind = arco_proto::ToolKind::Execute;
+    c.status = ToolStatus::Completed;
+    c.output = Some(json!({"backgroundTaskId":"job"}));
+    c.content = vec![arco_proto::ToolContent::Terminal {
+        command: None,
+        cwd: None,
+        output: String::new(),
+        output_deferred: None,
+        exit_code: Some(0),
+    }];
+    assert_eq!(outcome(None, Some(&c), false), Some(Outcome::Completed));
+}
+
+#[test]
+fn nested_preview_keeps_its_direct_parent_across_reload() {
+    let mut app = app();
+    app.open_child("b".into(), None);
+    let mut call = tool(ToolStatus::Completed);
+    call.child_thread_ids = vec!["c".into()];
+    call.input = Some(json!({"description":"Check diagram"}));
+    let launch = Item {
+        kind: ItemKind::ToolCall(call),
+        ..answer("launch", 1, "")
+    };
+    app.receive_reply(app.product.next, opened("b", 1, json!([launch]), false));
+    app.finish_history_for_test();
+    app.preview_from_drawer("c".into());
+    app.reload_child();
+    let mut child = summary("c", Some("b"));
+    child.title = "Codex thread".into();
+    assert_eq!(app.drawer_title(Some(&child)), "Check diagram");
+    assert_eq!(
+        app.child.nested.as_ref().unwrap().outcome,
+        Some(Outcome::Completed)
+    );
+    assert_eq!(app.selected, "parent");
+    assert_eq!(app.child.id, "c");
+    app.close_child();
+    assert!(app.child.nested.is_none());
+}
+
 #[test]
 fn stale_peeks_and_gapped_streams_preserve_the_primary_conversation() {
     let mut app = app();

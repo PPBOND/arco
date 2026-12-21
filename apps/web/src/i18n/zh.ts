@@ -275,6 +275,9 @@ export const zh: Record<MessageKey, string> = {
   "item.raw": "原始数据",
 
   "request.waiting": "等待你的回应",
+  "request.cancelSwitch": "请先取消模型切换，再回复原智能体。",
+  "request.suggested": "从正文识别 · 可选回复",
+  "request.sendReply": "发送回复",
   "request.chosen": "你选择了：{label}",
   "request.answered": "已回答",
   "request.cancelled": "已取消",

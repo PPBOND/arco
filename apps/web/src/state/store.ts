@@ -130,7 +130,7 @@ export type RightDrawer =
   | { kind: "raw" }
   | { kind: "changes"; turnId?: string; path?: string }
   | { kind: "children"; parentId: string }
-  | { kind: "child"; threadId: string; fromParentId?: string }
+  | { kind: "child"; threadId: string; fromParentId?: string; launchParentId?: string }
   | { kind: "preview"; cwd: string; path: string; line?: number }
   | { kind: "files"; cwd: string; focus: number; file?: { path: string; line?: number } }
   | { kind: "side" };
@@ -178,6 +178,7 @@ interface State {
   sideQuestions: Record<string, SideQuestion[]>;
   sideDrafts: Record<string, string>;
   questionDrafts: Record<string, Record<string, QuestionDraft>>;
+  changingOptions: Record<string, boolean>;
   authLost: boolean;
   /** Cursor of the newest-first list; null when everything is loaded. */
   threadsCursor: string | null;
@@ -295,6 +296,7 @@ export const useStore = create<State>(() => ({
   sideQuestions: {},
   sideDrafts: {},
   questionDrafts: {},
+  changingOptions: {},
   authLost: false,
   threadsCursor: null,
   projectCursors: {},
@@ -1383,8 +1385,8 @@ export const actions = {
     void loadChildren(parentId).catch(() => undefined);
   },
 
-  openChildDrawer(threadId: string, fromParentId?: string) {
-    set({ rightDrawer: fromParentId ? { kind: "child", threadId, fromParentId } : { kind: "child", threadId } });
+  openChildDrawer(threadId: string, fromParentId?: string, launchParentId?: string) {
+    set({ rightDrawer: { kind: "child", threadId, fromParentId, launchParentId } });
   },
 
   /** Every session linked to a parent, including ones no tool call points at. */
@@ -1645,12 +1647,15 @@ export const actions = {
   },
 
   async respond(threadId: string, requestId: string, resolution: RequestResolution) {
+    if (requestId.startsWith("arco:suggested-reply:") && resolution.type === "answered" && get().changingOptions[threadId]) return;
     await client()
       .request("threads.respond", { threadId, requestId, resolution })
       .catch((error) => toast.error(errorMessage(error)));
   },
 
   async setOption(threadId: string, optionId: string, value: string) {
+    if (get().changingOptions[threadId]) return false;
+    set({ changingOptions: { ...get().changingOptions, [threadId]: true } });
     try {
       const { options } = await client().request("threads.setOption", { threadId, optionId, value });
       patchOpen(threadId, () => ({ options }));
@@ -1659,6 +1664,10 @@ export const actions = {
       toast.error(errorMessage(error));
       void actions.openThread(threadId, true);
       return false;
+    } finally {
+      const changingOptions = { ...get().changingOptions };
+      delete changingOptions[threadId];
+      set({ changingOptions });
     }
   },
 

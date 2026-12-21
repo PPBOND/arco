@@ -18,6 +18,7 @@ pub(crate) struct State {
     pub epoch: u64,
     pub id: String,
     pub from_parent: Option<String>,
+    nested: Option<NestedLaunch>,
     pub list: Option<String>,
     pub sheet_opened: bool,
     pub(crate) queued: usize,
@@ -47,6 +48,11 @@ pub(crate) struct State {
     responding: HashSet<String>,
     error: String,
     error_kind: Option<ErrorKind>,
+}
+struct NestedLaunch {
+    parent: String,
+    description: Option<String>,
+    outcome: Option<Outcome>,
 }
 #[derive(PartialEq, Eq)]
 enum ErrorKind {
@@ -117,6 +123,11 @@ impl State {
     }
 }
 
+pub(crate) enum Navigation {
+    Open(String),
+    Preview(String),
+}
+
 pub(crate) enum Read {
     Respond {
         id: String,
@@ -138,6 +149,7 @@ struct Directory {
     members: HashSet<String>,
     children: Vec<String>,
     calls: HashMap<String, (u64, String)>,
+    call_revision: Option<(u64, u64)>,
     revision: Option<(u64, u64, u64)>,
 }
 impl Directory {
@@ -164,6 +176,15 @@ impl Directory {
             .collect();
         children.sort_by_key(|t| t.created_at.unwrap_or(t.updated_at));
         self.children = children.into_iter().map(|t| t.id.clone()).collect();
+        self.refresh_calls(timeline, generation);
+        self.revision = Some(revision);
+    }
+
+    fn refresh_calls(&mut self, timeline: &Timeline, generation: u64) {
+        let revision = (generation, timeline.tool_revision);
+        if self.call_revision == Some(revision) {
+            return;
+        }
         self.calls.clear();
         for (ordinal, id) in timeline.tool_rows.iter().rev() {
             if let Some(tool) = timeline.tools.get(id) {
@@ -174,8 +195,91 @@ impl Directory {
                 }
             }
         }
-        self.revision = Some(revision);
+        self.call_revision = Some(revision);
     }
+}
+
+pub(crate) fn task_title<'a>(
+    summary: Option<&'a arco_proto::ThreadSummary>,
+    call: Option<&'a ToolCall>,
+) -> &'a str {
+    task_title_with_description(summary, call.and_then(task_description))
+}
+
+fn task_title_with_description<'a>(
+    summary: Option<&'a arco_proto::ThreadSummary>,
+    description: Option<&'a str>,
+) -> &'a str {
+    let title = summary.map_or("", |s| s.title.trim());
+    if !title.is_empty()
+        && title.chars().nth(180).is_none()
+        && !title.contains(['\n', '\r'])
+        && !title.eq_ignore_ascii_case("Codex thread")
+        && !summary.is_some_and(|s| title == s.native_id || title == s.id)
+    {
+        return title;
+    }
+    if let Some(text) = description {
+        return text;
+    }
+    title
+        .lines()
+        .find(|s| !s.trim().is_empty())
+        .unwrap_or(title)
+}
+
+pub(crate) fn task_description(call: &ToolCall) -> Option<&str> {
+    if call.child_thread_ids.len() == 1
+        && let Some(input) = call.input.as_ref()
+    {
+        for key in [
+            "toolSummary",
+            "description",
+            "taskName",
+            "task_name",
+            "summary",
+        ] {
+            if let Some(text) = input[key].as_str().map(str::trim)
+                && !text.is_empty()
+                && text.chars().nth(300).is_none()
+                && !text.contains(['\r', '\n'])
+            {
+                return Some(text);
+            }
+        }
+        if is_spawn(call) {
+            let prompt = input.as_str().or_else(|| input["prompt"].as_str())?;
+            let line = prompt.trim_start().lines().next()?.trim();
+            return line
+                .split_inclusive(['。', '！', '？', '!', '?'])
+                .next()
+                .filter(|s| !s.is_empty() && s.chars().nth(180).is_none());
+        }
+    }
+    None
+}
+
+pub(crate) fn is_spawn(call: &ToolCall) -> bool {
+    call.kind == arco_proto::ToolKind::Agent
+        && (matches!(call.name.as_deref(), Some("spawnAgent" | "spawn_agent"))
+            || matches!(call.title.as_str(), "spawnAgent" | "spawn_agent"))
+}
+
+fn background_receipt(call: &ToolCall) -> bool {
+    let receipt = |text: &str| {
+        text.trim_start()
+            .starts_with("Command running in background with ID: ")
+    };
+    call.output.as_ref().is_some_and(|out| {
+        out.as_str().is_some_and(receipt)
+            || ["backgroundTaskId", "shell_id", "shellId"]
+                .iter()
+                .any(|key| out[*key].as_str().is_some_and(|id| !id.is_empty()))
+    }) || call.content.iter().any(|block| match block {
+        arco_proto::ToolContent::Text { text }
+        | arco_proto::ToolContent::Terminal { output: text, .. } => receipt(text),
+        _ => false,
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -204,19 +308,27 @@ fn outcome(
         )
     {
         Some(Outcome::Running)
+    } else if call.is_some_and(|c| {
+        c.status == ToolStatus::Completed
+            && crate::tool_terminal::exit_code(c).is_some_and(|code| code != 0)
+    }) {
+        Some(Outcome::ChildError)
     } else if let Some(c) = call.filter(|c| {
         c.kind == arco_proto::ToolKind::Agent
             && (matches!(c.name.as_deref(), Some("spawnAgent" | "spawn_agent"))
                 || matches!(
                     c.title.as_str(),
-                    "spawnAgent" | "spawn_agent" | "started" | "interacted"
+                    "spawnAgent" | "spawn_agent" | "started" | "interacted" | "running"
                 )
                 || c.output
                     .as_ref()
                     .is_some_and(|out| out["agentThreadId"].is_string()))
     }) {
         activity(&c.title).or_else(|| c.name.as_deref().and_then(activity))
-    } else if call.is_some_and(|c| c.status == ToolStatus::Completed) {
+    } else if call.is_some_and(|c| {
+        c.status == ToolStatus::Completed
+            && (!background_receipt(c) || crate::tool_terminal::exit_code(c) == Some(0))
+    }) {
         Some(Outcome::Completed)
     } else {
         None
@@ -240,6 +352,17 @@ impl crate::work_projection::Projection {
             return;
         }
         let mut record = |native: &str, kind: &str| {
+            let mut matches = call.child_thread_ids.iter().filter(|id| {
+                id.as_str() == native
+                    || id
+                        .split_once(':')
+                        .is_some_and(|(_, suffix)| suffix == native)
+            });
+            let native = match (matches.next(), matches.next()) {
+                (Some(id), None) => id.as_str(),
+                (None, None) if call.child_thread_ids.is_empty() => native,
+                _ => return,
+            };
             if let Some(value) = activity(kind)
                 && self
                     .child_activity
@@ -252,11 +375,8 @@ impl crate::work_projection::Projection {
         };
         if matches!(call.status, ToolStatus::Failed | ToolStatus::Cancelled) {
             for child in &call.child_thread_ids {
-                let native = child
-                    .split_once(':')
-                    .map_or(child.as_str(), |(_, native)| native);
                 record(
-                    native,
+                    child,
                     if call.status == ToolStatus::Failed {
                         "failed"
                     } else {
@@ -278,12 +398,20 @@ impl crate::work_projection::Projection {
         }
     }
 
-    pub(crate) fn latest_child_outcome(&self, id: &str) -> Option<Outcome> {
-        let native = id.split_once(':').map_or(id, |(_, native)| native);
-        self.child_activity.get(native).map(|(_, value)| *value)
+    pub(crate) fn latest_child_outcome(&self, id: &str, parent: &str) -> Option<Outcome> {
+        let local = id
+            .split_once(':')
+            .filter(|(agent, _)| parent.split_once(':').is_some_and(|(p, _)| p == *agent))
+            .and_then(|(_, native)| self.child_activity.get(native));
+        self.child_activity
+            .get(id)
+            .into_iter()
+            .chain(local)
+            .max_by_key(|(ordinal, _)| *ordinal)
+            .map(|(_, value)| *value)
     }
 }
-fn resolved_outcome(
+pub(crate) fn resolved_outcome(
     status: Option<ThreadStatus>,
     call: Option<&ToolCall>,
     running: bool,
@@ -292,7 +420,10 @@ fn resolved_outcome(
     let current = outcome(status, call, running);
     if !matches!(status, None | Some(ThreadStatus::Idle))
         || running
-        || matches!(current, Some(Outcome::Failed | Outcome::Cancelled))
+        || matches!(
+            current,
+            Some(Outcome::Failed | Outcome::Cancelled | Outcome::ChildError)
+        )
     {
         current
     } else {
@@ -306,7 +437,14 @@ pub(crate) fn outcome_icon(
     running: bool,
     activity: Option<Outcome>,
 ) -> Option<&'static str> {
-    let outcome = resolved_outcome(status, call, running, activity)?;
+    draw_outcome(ui, resolved_outcome(status, call, running, activity)?, call)
+}
+
+pub(crate) fn draw_outcome(
+    ui: &mut Ui<'_>,
+    outcome: Outcome,
+    call: Option<&ToolCall>,
+) -> Option<&'static str> {
     if outcome == Outcome::Running {
         let mut theme = ui.theme();
         theme.muted_foreground = crate::work_header::token("infoForeground");
@@ -326,13 +464,8 @@ pub(crate) fn outcome_icon(
     };
     let description = label;
     let mut label = label.to_owned();
-    if outcome == Outcome::Failed
-        && let Some(code) = call.and_then(|c| {
-            c.content.iter().find_map(|c| match c {
-                arco_proto::ToolContent::Terminal { exit_code, .. } => *exit_code,
-                _ => None,
-            })
-        })
+    if matches!(outcome, Outcome::Failed | Outcome::ChildError)
+        && let Some(code) = call.and_then(crate::tool_terminal::exit_code)
     {
         label.push_str(" · ");
         label.push_str(&assets::t("item.exitCode").replace("{code}", &code.to_string()));

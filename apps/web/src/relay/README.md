@@ -26,7 +26,8 @@ UI inspection. A production relay requires an exact HTTPS Origin for WebSocket
 upgrades. The ordinary Web build uses its existing bootstrap and auth transport.
 
 For design review, open `/relay.html?demo=chat&lang=zh-CN` for a synthetic
-approval, or `/relay.html?demo=home&lang=en` for a saved computer. These fixtures
+approval, `/relay.html?demo=suggestion&lang=zh-CN` for optional replies, or
+`/relay.html?demo=home&lang=en` for a saved computer. These fixtures
 are loaded only by the development server and do not open a relay connection.
 Without a language override the interface follows the browser locale.
 The optional interaction test uses jsdom 27.4.0 from a separate development

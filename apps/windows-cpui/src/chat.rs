@@ -231,6 +231,7 @@ fn question_answers(
     questions: &[Question],
     selected: &std::collections::BTreeMap<String, Vec<String>>,
     free: &std::collections::HashMap<String, String>,
+    preserve_text: bool,
 ) -> Option<std::collections::BTreeMap<String, Vec<String>>> {
     if questions.is_empty() {
         return None;
@@ -253,10 +254,13 @@ fn question_answers(
                 && (question.multi_select || answer.is_empty())
                 && let Some(text) = free
                     .get(&question.id)
-                    .map(|text| text.trim())
-                    .filter(|text| !text.is_empty())
+                    .filter(|text| !text.trim().is_empty())
             {
-                answer.push(text.into());
+                answer.push(if preserve_text {
+                    text.clone()
+                } else {
+                    text.trim().into()
+                });
             }
             (!answer.is_empty() && (question.multi_select || answer.len() == 1))
                 .then(|| (question.id.clone(), answer))
@@ -290,7 +294,8 @@ pub(crate) fn request_form(
         }
         if let RequestBody::Questions { questions } = &request.body {
             let draft = forms.entry(key.clone()).or_default();
-            resolution = questions::card(ui, request, questions, draft, disabled);
+            let agent = key.0.split_once(':').map(|(agent, _)| agent);
+            resolution = questions::card(ui, request, agent, questions, draft, disabled);
         }
     });
     resolution

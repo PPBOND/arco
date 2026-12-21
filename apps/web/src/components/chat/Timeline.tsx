@@ -253,6 +253,7 @@ const rowModels = new WeakMap<Item[], Map<number, RowModel>>();
 
 function buildPart(items: Item[], running: boolean, dockRequests: boolean, turnIds?: Set<string>): RowPart {
   const visibleItems = items.filter((item) => {
+    if (item.type === "request" && item.resolution && item.requestId.startsWith("arco:suggested-reply:")) return false;
     if (turnIds && item.turnId) turnIds.add(item.turnId);
     return (
       (item.type !== "agent_message" || item.streaming || item.text.trim() !== "") &&
@@ -308,7 +309,8 @@ function buildRows(items: Item[], running: boolean, dockRequests: boolean): RowM
   }
   let tail = closed ? items.slice(end) : items;
   // Edits can arrive late from a completed turn. Preserve whole-history grouping in that case.
-  if (closed && tail.some((item) => item.turnId && closed!.turnIds.has(item.turnId))) {
+  if (closed && tail.some((item) => item.turnId && closed!.turnIds.has(item.turnId) &&
+    !(item.type === "request" && item.requestId.startsWith("arco:suggested-reply:")))) {
     closed = undefined;
     tail = items;
   }

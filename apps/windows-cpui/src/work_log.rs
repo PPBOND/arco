@@ -79,7 +79,7 @@ pub(crate) struct Tools<'a> {
     pub open_file: &'a mut Option<String>,
     pub catalog: &'a [ThreadSummary],
     pub catalog_ids: &'a HashMap<String, usize>,
-    pub navigate: &'a mut Option<String>,
+    pub navigate: &'a mut Option<crate::child::Navigation>,
     pub active_child: Option<&'a str>,
     pub agents: &'a [arco_proto::AgentInfo],
     pub unobserved_before: Option<u64>,
@@ -158,6 +158,7 @@ impl Tools<'_> {
             tool,
             running,
             children::Links {
+                parent: self.selected,
                 projection,
                 catalog: self.catalog,
                 catalog_ids: self.catalog_ids,

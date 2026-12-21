@@ -25,7 +25,15 @@ export function demoClient(mode: string): Client {
       status: "running",
     },
   ];
-  const actions = mode === "questions" ? [{
+  const title = t("采用哪种搜索范围？", "Which search scope?");
+  const actions = mode === "suggestion" ? [{
+    actionId: "suggestion",
+    requestId: "arco:suggested-reply:demo",
+    uncertain: false,
+    request: { title, body: { type: "questions", questions: [
+      { id: "reply", text: title, choices: [{ label: "1. src/**" }, { label: "2. *.rs" }], multiSelect: false, allowFreeText: true, optional: false },
+    ] } },
+  }] : mode === "questions" ? [{
     actionId: "choose",
     requestId: "questions",
     uncertain: false,
@@ -97,7 +105,7 @@ export function demoClient(mode: string): Client {
     start() {
       this.notify("ready", null);
       this.notify("hosts", cards);
-      if (mode === "chat" || mode === "questions") this.switch("open");
+      if (mode === "chat" || mode === "questions" || mode === "suggestion") this.switch("open");
     },
     rename(_: string, name: string) {
       cards[0]!.name = name;

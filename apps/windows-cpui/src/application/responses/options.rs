@@ -29,7 +29,7 @@ impl Conversation {
         let state = &mut self.product.completions;
         if state.epoch == epoch {
             state.fetching_commands = false;
-            if value["targets"].is_array() {
+            if value["targets"].is_array() && state.accepts_cached_targets() {
                 state.targets = serde_json::from_value(value["targets"].take()).unwrap_or_default();
                 state.targets_loaded = true;
             }

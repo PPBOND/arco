@@ -206,6 +206,79 @@ fn blank_space_in_editor_focuses_the_draft() {
 }
 
 #[test]
+fn slash_shows_agy_skills_after_switch_even_without_cached_commands() {
+    for cache_first in [true, false] {
+        let (mut d, mut rx) = existing_picker(true);
+        let app = &mut d.app.0;
+        app.drafts.clear();
+        let owner = app.selected.clone();
+        let mut agent = app.product.agents[0].clone();
+        agent.id = "antigravity".into();
+        agent.name = "Antigravity".into();
+        agent.installed = true;
+        agent.capabilities.mention_targets = true;
+        app.product.agents.push(agent);
+        app.product.commands = serde_json::from_value(json!([{"name":"old-codex"}])).unwrap();
+        let target = serde_json::from_value(json!({"agentId":"antigravity","optionId":"model","model":"neon","label":"Neon","version":"fixture"})).unwrap();
+        app.product.continuity.routes.insert(
+            owner.clone(),
+            crate::completions::Selection::new(target, 0, String::new()),
+        );
+        app.product.composer.request_focus = true;
+        settle(&mut d);
+        d.type_text("/");
+        settle(&mut d);
+        let calls = rpcs(&mut rx);
+        let request = |method: &str| {
+            let (id, _, params) = calls.iter().find(|(_, m, _)| *m == method).unwrap();
+            assert_eq!(params["agentId"], "antigravity");
+            *id
+        };
+        let cache = request("conversations.cachedCommands");
+        let skills = request("agents.mentions");
+        assert!(!calls.iter().any(|(_, m, _)| matches!(
+            *m,
+            "agents.options" | "threads.start" | "threads.send" | "conversations.submit"
+        )));
+        let mut replies = [
+            (
+                cache,
+                json!({"targets":[],"commands":if cache_first {json!([])} else {json!([{"name":"draw-diagram","description":"绘制图表"},{"name":"draw-diagram"},{"name":"help"}])}}),
+            ),
+            (
+                skills,
+                json!({"targets":[{"kind":"skill","name":"draw-diagram","insert":"/draw-diagram"}]}),
+            ),
+        ];
+        if !cache_first {
+            replies.reverse();
+        }
+        for (id, reply) in replies {
+            d.app.0.receive_reply(id, reply);
+            settle(&mut d);
+        }
+        assert!(!has(&d, Role::Button, "/old-codex"));
+        d.click(Role::Button, "技能");
+        settle(&mut d);
+        assert!(!has(&d, Role::Button, "/help"));
+        if !cache_first {
+            save(&mut d, "agy-slash-skills");
+        }
+        d.click(Role::Button, "/draw-diagram");
+        settle(&mut d);
+        assert_eq!(d.app.0.drafts[&owner], "/draw-diagram ");
+        assert!(!rpcs(&mut rx).iter().any(|(_, m, _)| matches!(
+            *m,
+            "agents.mentions"
+                | "agents.options"
+                | "threads.start"
+                | "threads.send"
+                | "conversations.submit"
+        )));
+    }
+}
+
+#[test]
 fn slash_discovers_native_skills_and_inserts_the_provider_spelling() {
     let (mut d, mut rx) = existing_picker(true);
     let app = &mut d.app.0;

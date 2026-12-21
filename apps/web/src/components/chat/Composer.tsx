@@ -232,48 +232,51 @@ export function Composer(props: ComposerProps) {
 
   const agentId = props.agent?.id ?? null;
   const codexDraft = agentId === "codex" && props.agent?.installed === true;
-  const canTarget = !!agentId && !!props.agent?.capabilities.mentionTargets && !!props.cwd && !props.readOnly;
-  const targetKey = canTarget ? `${agentId}\n${props.cwd}` : "";
-  const targetsOpen = canTarget && trigger !== null;
+  const canTarget = !!agentId && !!props.agent?.capabilities.mentionTargets && (!!props.cwd || agentId === "antigravity") && !props.readOnly;
+  const targetKey = canTarget ? `${agentId}\n${props.cwd ?? ""}` : "";
+  const targetsOpen = canTarget && trigger !== null && (agentId !== "antigravity" || trigger.kind === "command");
   const targetError = targetsOpen && targets.key === targetKey ? targets.error : undefined;
   useEffect(() => {
-    if (!targetsOpen || !agentId || !props.cwd) return;
+    if (!targetsOpen || !agentId) return;
     let current = true;
-    const key = `${agentId}\n${props.cwd}`;
-    void mentionTargets(agentId, props.cwd).then(
+    const key = targetKey;
+    void mentionTargets(agentId, props.cwd ?? "").then(
       (list) => { if (current) setTargets({ key, list }); },
       (error: unknown) => { if (current) setTargets({ key, list: [], error }); },
     );
     return () => {
       current = false;
     };
-  }, [targetsOpen, agentId, props.cwd]);
+  }, [targetsOpen, agentId, props.cwd, targetKey]);
 
   const suggestions = useMemo((): Suggestion[] => {
     if (!trigger) return [];
     const query = trigger.query.toLowerCase();
-    const available = targets.key === targetKey ? targets.list : [];
+    const available = targets.key === targetKey && targetsOpen ? targets.list : [];
     const candidates = trigger.kind === "command" ? available.filter((target) => target.kind === "skill") : available;
-    const agentSuggestions = rankTargets(candidates, query, query ? 30 : 6).map(
+    const slash = agentId === "antigravity" && trigger.kind === "command";
+    const native = slash ? new Map(props.commands.map((command) => [command.name.replace(/^\//, ""), command])) : null;
+    const agentSuggestions = rankTargets(candidates, query, slash ? candidates.length : query ? 30 : 6).map(
       (target): Suggestion => ({
         key: `${target.kind}:${target.insert}`,
         kind: target.kind,
-        label: target.name,
-        detail: target.description ?? "",
+        label: slash ? target.insert : target.name,
+        detail: target.description ?? native?.get(target.name)?.description ?? "",
         insert: `${target.insert} `,
       }),
     );
     if (trigger.kind === "command") {
-      const commands = props.commands
+      if (native) for (const target of candidates) native.delete(target.name);
+      const commands = (native ? [...native.values()] : props.commands)
         .filter((command) => command.name.toLowerCase().includes(query))
         .map((command): Suggestion => ({
           key: `command:${command.name}`,
           kind: "command",
-          label: `/${command.name}`,
+          label: `/${command.name.replace(/^\//, "")}`,
           detail: command.description ?? command.inputHint ?? "",
-          insert: `/${command.name} `,
+          insert: `/${command.name.replace(/^\//, "")} `,
         }));
-      return [...commands, ...agentSuggestions];
+      return slash ? [...agentSuggestions, ...commands] : [...commands, ...agentSuggestions];
     }
     return [
       ...agentSuggestions,
@@ -281,7 +284,7 @@ export function Composer(props: ComposerProps) {
         (path): Suggestion => ({ key: `file:${path}`, kind: "file", label: basename(path), detail: path, insert: `@${path} `, path }),
       ),
     ];
-  }, [trigger, props.commands, files, props.cwd, targets, targetKey]);
+  }, [trigger, props.commands, files, props.cwd, targets, targetKey, targetsOpen, agentId]);
   const highlight = Math.max(0, suggestions.findIndex((suggestion) => suggestion.key === highlightKey));
 
   const listRef = useRef<HTMLDivElement>(null);

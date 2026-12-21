@@ -155,7 +155,7 @@ function Computers() {
         client={client}
         stream={stream}
         leave={reset}
-        demo={demo === "chat" || demo === "questions"}
+        demo={demo === "chat" || demo === "questions" || demo === "suggestion"}
       />
     );
 

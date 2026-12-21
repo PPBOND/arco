@@ -19,7 +19,7 @@ struct DrawerAction {
     full: bool,
     retry: bool,
     older: bool,
-    navigate: Option<String>,
+    navigate: Option<Navigation>,
     editor: Option<String>,
     link: Option<String>,
     toggle: Option<u64>,
@@ -42,6 +42,10 @@ impl Conversation {
                 &self.catalog,
                 &self.timeline,
             );
+        } else if self.child.nested.is_none() {
+            self.child
+                .directory
+                .refresh_calls(&self.timeline, self.generation);
         }
         ui.column().fill().gap(0).children(|ui| {
             if !self.workflows_open() {
@@ -105,8 +109,19 @@ impl Conversation {
                     .truncate()
                     .font_medium()
                     .text_size(14.);
-                if summary.is_some_and(|t| t.status == ThreadStatus::Running) {
-                    ui.spinner().size(14.);
+                if let Some(launch) = self.nested_launch(summary) {
+                    outcome_icon(ui, summary.map(|t| t.status), None, false, launch.outcome);
+                } else if self.child.list.is_none() && self.child.nested.is_none() {
+                    let (call, running) = self.child_launch(id);
+                    outcome_icon(
+                        ui,
+                        summary.map(|t| t.status),
+                        call,
+                        running,
+                        self.timeline
+                            .projection
+                            .latest_child_outcome(id, &self.selected),
+                    );
                 }
                 if self.child.list.is_none() {
                     action.full = Self::open_full_button(ui);
@@ -114,7 +129,15 @@ impl Conversation {
                 action.close = assets::button(ui, "x", assets::t("common.close"));
             });
     }
-    fn drawer_title(&self, summary: Option<&arco_proto::ThreadSummary>) -> String {
+    fn nested_launch(&self, summary: Option<&arco_proto::ThreadSummary>) -> Option<&NestedLaunch> {
+        self.child.nested.as_ref().filter(|launch| {
+            summary
+                .and_then(|s| s.parent.as_ref())
+                .is_none_or(|p| p.thread_id == launch.parent)
+        })
+    }
+
+    pub(super) fn drawer_title(&self, summary: Option<&arco_proto::ThreadSummary>) -> String {
         self.child
             .list
             .as_ref()
@@ -138,9 +161,20 @@ impl Conversation {
                 )
             })
             .unwrap_or_else(|| {
-                summary
-                    .map(|t| crate::single_line(&t.title))
-                    .unwrap_or_else(|| assets::t("drawer.child").into())
+                let title = if self.child.nested.is_some() {
+                    task_title_with_description(
+                        summary,
+                        self.nested_launch(summary)
+                            .and_then(|launch| launch.description.as_deref()),
+                    )
+                } else {
+                    task_title(summary, self.child_launch(&self.child.id).0)
+                };
+                if title.is_empty() {
+                    assets::t("drawer.child").into()
+                } else {
+                    crate::single_line(title)
+                }
             })
     }
     fn open_full_button(ui: &mut Ui<'_>) -> bool {
@@ -213,12 +247,12 @@ impl Conversation {
                 });
             });
     }
-    fn directory_entry(&self, ui: &mut Ui<'_>, at: usize, now: i64, action: &mut DrawerAction) {
-        let directory = &self.child.directory;
-        let child = &self.catalog[self.product.catalogue.ids[&directory.children[at]]];
-        let call = directory
+    fn child_launch(&self, id: &str) -> (Option<&ToolCall>, bool) {
+        let call = self
+            .child
+            .directory
             .calls
-            .get(&child.id)
+            .get(id)
             .and_then(|(ordinal, id)| self.timeline.tools.get(id).map(|tool| (*ordinal, tool)));
         let running = call.is_some_and(|(ordinal, tool)| {
             work_log::is_running(
@@ -227,8 +261,17 @@ impl Conversation {
                 work_log::cutoff(self.product.thread.as_ref(), self.timeline.last_end),
             )
         });
+        (call.map(|(_, tool)| &tool.call), running)
+    }
+    fn directory_entry(&self, ui: &mut Ui<'_>, at: usize, now: i64, action: &mut DrawerAction) {
+        let id = &self.child.directory.children[at];
+        let Some(child) = summary_for(&self.product, &self.catalog, id) else {
+            return;
+        };
+        let (call, running) = self.child_launch(id);
+        let title = task_title(Some(child), call);
         let mut state = None;
-        let row = ui.action_row(&child.title, None, |ui, response| {
+        let row = ui.action_row(title, None, |ui, response| {
             let theme = ui.theme();
             ui.row()
                 .w_fill()
@@ -243,13 +286,15 @@ impl Conversation {
                     theme.background
                 })
                 .children(|ui| {
-                    Self::child_label(ui, child);
+                    Self::child_label(ui, child, title);
                     state = outcome_icon(
                         ui,
                         Some(child.status),
-                        call.map(|(_, tool)| &tool.call),
+                        call,
                         running,
-                        self.timeline.projection.latest_child_outcome(&child.id),
+                        self.timeline
+                            .projection
+                            .latest_child_outcome(&child.id, &self.selected),
                     );
                     ui.text(relative_time(child.updated_at, now, &self.product.prefs))
                         .w(32.)
@@ -262,15 +307,19 @@ impl Conversation {
             ui.aria_description(&row, label);
         }
         if row.clicked() {
-            action.navigate = Some(child.id.clone());
+            action.navigate = Some(Navigation::Preview(child.id.clone()));
         }
     }
-    fn child_label(ui: &mut Ui<'_>, child: &arco_proto::ThreadSummary) {
+    fn child_label(ui: &mut Ui<'_>, child: &arco_proto::ThreadSummary, title: &str) {
         let theme = ui.theme();
         let image =
             assets::icon_color_at(ui, &child.agent_id, true, ui.theme().muted_foreground, 16.);
         ui.image(&image).size(16, 16);
-        ui.text(&child.title).text_size(14.).w_fill().truncate();
+        ui.text(title)
+            .text_size(14.)
+            .w_fill()
+            .truncate()
+            .tooltip(title);
         if let Some(link) = &child.parent
             && link.call_id.is_none()
         {
@@ -287,6 +336,47 @@ impl Conversation {
             .text_color(theme.muted_foreground.alpha(0.8));
         }
     }
+    pub(super) fn preview_from_drawer(&mut self, id: String) {
+        if id == self.selected || id == self.child.id {
+            return;
+        }
+        if let Some(parent) = self.child.list.clone() {
+            self.open_child(id, Some(parent));
+            return;
+        }
+        // Keep only the direct parent's presentation data when replacing its timeline.
+        let parent = self.child.id.clone();
+        let timeline = &self.child.timeline;
+        let launch = timeline.tool_rows.iter().rev().find_map(|(at, key)| {
+            let call = &timeline.tools.get(key)?.call;
+            call.child_thread_ids.contains(&id).then_some((*at, call))
+        });
+        let running = launch.is_some_and(|(at, call)| {
+            work_log::is_running(
+                call.status,
+                at,
+                work_log::cutoff(
+                    summary_for(&self.product, &self.catalog, &parent),
+                    timeline.last_end,
+                ),
+            )
+        });
+        let call = launch.map(|(_, call)| call);
+        let outcome = resolved_outcome(
+            None,
+            call,
+            running,
+            timeline.projection.latest_child_outcome(&id, &parent),
+        );
+        let description = call.and_then(task_description).map(str::to_owned);
+        self.open_child(id, None);
+        self.child.nested = Some(NestedLaunch {
+            parent,
+            description,
+            outcome,
+        });
+    }
+
     fn apply_drawer_action(&mut self, ui: &mut Ui<'_>, action: DrawerAction) {
         let DrawerAction {
             close,
@@ -316,8 +406,10 @@ impl Conversation {
             return;
         }
         if let Some(next) = navigate {
-            let parent = self.child.list.clone();
-            self.open_child(next, parent);
+            match next {
+                Navigation::Open(id) => self.open(id),
+                Navigation::Preview(id) => self.preview_from_drawer(id),
+            }
             return;
         }
         if retry {

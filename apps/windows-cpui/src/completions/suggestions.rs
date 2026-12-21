@@ -107,12 +107,14 @@ impl Conversation {
                 crate::application::Pending::Suggestions(SuggestionsRequest::Models(state.epoch)),
             );
         }
-        let can_target = self
-            .product
-            .agents
-            .iter()
-            .any(|agent| agent.id == owner.agent && agent.capabilities.mention_targets)
-            && !owner.cwd.is_empty();
+        let agy = owner.agent == "antigravity";
+        let can_target = (!agy || trigger.command)
+            && self
+                .product
+                .agents
+                .iter()
+                .any(|agent| agent.id == owner.agent && agent.capabilities.mention_targets)
+            && (!owner.cwd.is_empty() || agy);
         let changing = self.product.continuity.routes.get(self.draft_owner());
         let use_native = changing.is_none() && !self.product.commands.is_empty();
         if (trigger.command || can_target)
@@ -132,6 +134,18 @@ impl Conversation {
                 crate::application::Pending::Suggestions(SuggestionsRequest::SlashCatalog(
                     state.epoch,
                 )),
+            );
+        }
+        if agy && trigger.command && can_target && !state.targets_pending && !state.targets_loaded {
+            state.targets_pending = true;
+            self.rpc(
+                "agents.mentions",
+                json!({"agentId":owner.agent,"cwd":owner.cwd}),
+                crate::application::Pending::Suggestions(SuggestionsRequest::Completion {
+                    epoch: state.epoch,
+                    request: 0,
+                    files: false,
+                }),
             );
         }
         self.fetch_file_matches(ui, state, owner, trigger);
@@ -184,7 +198,7 @@ impl Conversation {
                 }),
             );
         }
-        if !can_target || state.tab == 4 {
+        if !can_target || state.tab == 4 || (owner.agent == "antigravity" && state.tab == 0) {
             state.fetching_commands = true;
             let mut params = json!({"agentId":owner.agent,"cwd":owner.cwd,"prepare":true});
             if let Some(route) = self.product.continuity.routes.get(self.draft_owner()) {

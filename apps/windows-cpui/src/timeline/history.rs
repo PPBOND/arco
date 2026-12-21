@@ -324,6 +324,11 @@ impl Timeline {
                     block: Block::Request(item.id),
                 });
             }
+            // The original message and any sent reply are already visible.
+            ItemKind::Request(request)
+                if request
+                    .request_id
+                    .starts_with(arco_agent_api::SUGGESTED_REPLY) => {}
             // The echoed user message already renders the full question and answer.
             ItemKind::Request(request)
                 if request

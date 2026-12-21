@@ -65,7 +65,11 @@ fn render(
     } else {
         tool.caption()
     };
-    let exit = if failed { exit_code(tool) } else { None };
+    let exit = if failed {
+        crate::tool_terminal::exit_code(&tool.call)
+    } else {
+        None
+    };
     let hint = description(
         tool,
         if command { caption } else { &tool.call.title },
@@ -134,15 +138,6 @@ fn caption_label(ui: &mut Ui<'_>, caption: &str, failed: bool) {
         })
         .w_fill()
         .truncate();
-}
-fn exit_code(tool: &Tool) -> Option<i32> {
-    tool.call.content.iter().find_map(|c| {
-        if let ToolContent::Terminal { exit_code, .. } = c {
-            *exit_code
-        } else {
-            None
-        }
-    })
 }
 fn description<'a>(
     tool: &Tool,

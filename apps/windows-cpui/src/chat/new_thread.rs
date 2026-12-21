@@ -9,6 +9,7 @@ impl Conversation {
                         && !self.timeline.requests.is_empty()))
                 && self.timeline.requests.values().all(|r| {
                     r.resolution.is_some()
+                        || r.request_id.starts_with(arco_agent_api::SUGGESTED_REPLY)
                         || r.request_id
                             .starts_with(arco_agent_api::CODEX_ASYNC_QUESTION)
                 })

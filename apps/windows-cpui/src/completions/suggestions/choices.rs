@@ -15,10 +15,32 @@ impl Conversation {
             ..
         } = *menu;
         state.choices.clear();
+        let mut slash_skills = std::collections::HashSet::new();
         if trigger.command {
-            self.command_choices(state, trigger, use_native, agent_name);
+            let commands = if use_native {
+                &self.product.commands[..]
+            } else {
+                state.commands.as_deref().unwrap_or_default()
+            };
+            for target in &state.targets {
+                if target.insert.starts_with('/') {
+                    slash_skills.insert(target.name.as_str());
+                }
+            }
+            self.command_choices(
+                &mut state.choices,
+                commands,
+                trigger,
+                agent_name,
+                &mut slash_skills,
+            );
         }
         for target in &state.targets {
+            if target.insert.starts_with('/')
+                && (!trigger.command || !slash_skills.contains(target.name.as_str()))
+            {
+                continue;
+            }
             if trigger.command && crate::side_questions::reserved(&target.name) {
                 continue;
             }
@@ -57,23 +79,21 @@ impl Conversation {
     }
     fn command_choices(
         &self,
-        state: &mut State,
+        choices: &mut Vec<Choice>,
+        commands: &[arco_proto::SlashCommand],
         trigger: &Trigger,
-        use_native: bool,
         agent_name: &str,
+        slash_skills: &mut std::collections::HashSet<&str>,
     ) {
-        let commands = if use_native {
-            &self.product.commands[..]
-        } else {
-            state.commands.as_deref().unwrap_or_default()
-        };
+        let mut seen = std::collections::HashSet::new();
         for cmd in commands {
             let name = cmd.name.trim_start_matches('/');
             if !name.is_empty()
                 && !crate::side_questions::reserved(name)
                 && name.to_lowercase().contains(&trigger.query)
+                && seen.insert(name)
             {
-                state.choices.push(Choice {
+                choices.push(Choice {
                     label: format!("/{name}"),
                     detail: cmd
                         .description
@@ -81,12 +101,16 @@ impl Conversation {
                         .or_else(|| cmd.input_hint.clone())
                         .unwrap_or_else(|| agent_name.to_owned()),
                     insert: format!("/{name} "),
-                    kind: Entry::Command,
+                    kind: if slash_skills.remove(name) {
+                        Entry::Skill
+                    } else {
+                        Entry::Command
+                    },
                 });
             }
         }
         if self.builtin_side_question() && "btw".contains(&trigger.query) {
-            state.choices.push(Choice {
+            choices.push(Choice {
                 label: "/btw".into(),
                 detail: assets::t("side.command").into(),
                 insert: "/btw ".into(),

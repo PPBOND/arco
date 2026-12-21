@@ -36,15 +36,33 @@ impl Conversation {
         requests.sort_unstable_by_key(|(id, _)| self.timeline.ordinal(id));
         let owner = self.selected.clone();
         let responding = self.responding(&owner);
+        let switching = self.product.continuity.routes.contains_key(&owner);
+        let running = self.main_turn_running();
+        let changing = self
+            .product
+            .option_edits
+            .keys()
+            .any(|(thread, _)| thread == &owner);
         let mut replies = Vec::new();
         let mut draw = |ui: &mut Ui<'_>| {
             for (item_id, request) in &requests {
+                let suggested = request
+                    .request_id
+                    .starts_with(arco_agent_api::SUGGESTED_REPLY);
+                if suggested && switching {
+                    ui.text(assets::t("request.cancelSwitch"))
+                        .text_sm()
+                        .muted()
+                        .w_fill();
+                }
                 if let Some(resolution) = request_form(
                     ui,
                     (owner.clone(), (*item_id).clone()),
                     request,
                     &mut self.product.composer.question_drafts,
-                    !self.product.connected || responding.contains(&request.request_id),
+                    !self.product.connected
+                        || responding.contains(&request.request_id)
+                        || suggested && (switching || changing || running),
                 ) {
                     replies.push((request.request_id.clone(), resolution));
                 }

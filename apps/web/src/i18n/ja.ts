@@ -275,6 +275,9 @@ export const ja: Record<MessageKey, string> = {
   "item.raw": "生データ",
 
   "request.waiting": "応答待ち",
+  "request.cancelSwitch": "元のエージェントに返信するには、モデルの切り替えをキャンセルしてください。",
+  "request.suggested": "本文からの返信候補",
+  "request.sendReply": "返信を送信",
   "request.chosen": "選択: {label}",
   "request.answered": "回答済み",
   "request.cancelled": "キャンセル済み",

@@ -3,6 +3,8 @@ import {
   ArchiveRestoreIcon,
   BracesIcon,
   ChevronRightIcon,
+  CircleAlertIcon,
+  CircleCheckIcon,
   CodeIcon,
   CopyIcon,
   CornerDownRightIcon,
@@ -248,10 +250,13 @@ function SubSessionsPill({ summary }: { summary: ThreadSummary }) {
       <button type="button" className="flex max-w-[min(30vw,280px)] min-w-0 cursor-pointer items-center gap-1.5 rounded-xl bg-primary/8 px-2.5 py-1.5 text-xs text-primary hover:bg-primary/15"
         title={latest.preview || latest.title}
         onClick={() => actions.navigate({ view: "thread", threadId: latest.id })}>
-        <span className="shrink-0">{t(latest.status === "running" ? "workflow.status.running"
-          : latest.status === "awaiting_input" ? "workflow.status.awaiting_input" : latest.status === "error"
-          ? "workflow.status.needs_attention" : latest.preview ? "workflow.status.done" : "drawer.child")}</span>
-        <span className="truncate">{latest.status === "idle" && latest.preview || latest.title}</span>
+        <AgentIcon agentId={latest.agentId} className="size-4 shrink-0" />
+        {latest.status === "running" || latest.status === "awaiting_input" ?
+          <Spinner aria-label={t(latest.status === "running" ? "status.running" : "status.awaiting_input")} className="size-3.5 shrink-0" /> :
+          latest.status === "error" ? <CircleAlertIcon aria-label={t("item.failed")} className="size-3.5 shrink-0 text-error" /> :
+          latest.preview ? <CircleCheckIcon aria-label={t("notify.finished")} className="size-3.5 shrink-0 text-success" /> : null}
+        <span className="truncate">{latest.title}</span>
+        <SquareArrowOutUpRightIcon className="size-3 shrink-0" />
       </button>
     )}
     <Tip label={t("thread.subSessions", { n: count })}>
@@ -557,7 +562,7 @@ function ThreadComposer({ thread }: { thread: OpenThread }) {
   const running = summary.status === "running" || summary.status === "awaiting_input";
   const working = turnRunning(summary.status, thread.pendingRequests);
   const [signIn, setSignIn] = useState(false);
-  const [changingThread, setChangingThread] = useState<string | null>(null);
+  const changing = useStore((s) => !!s.changingOptions[summary.id]);
   const sideQuestion = !!agent?.capabilities.sideQuestion && summary.resumable && !thread.commands.some((command) => command.name === "btw");
   const commands = useMemo(
     () => (sideQuestion ? [...thread.commands, { name: "btw", description: t("side.command"), inputHint: null }] : thread.commands),
@@ -579,8 +584,8 @@ function ThreadComposer({ thread }: { thread: OpenThread }) {
       cwd={summary.cwd}
       leading={leading}
       options={options}
-      changingOption={changingThread === summary.id}
-      sendBlocked={changingThread === summary.id ? t("common.loading") : null}
+      changingOption={changing}
+      sendBlocked={changing ? t("common.loading") : null}
       commands={commands}
       queue={thread.queue}
       onCancelQueued={(queueId) => void actions.cancelQueued(summary.id, queueId)}
@@ -589,13 +594,12 @@ function ThreadComposer({ thread }: { thread: OpenThread }) {
         ? (queueId, stopAndSend) => actions.steerQueued(summary.id, queueId, stopAndSend) : undefined}
       onOptionChange={(optionId, value) => {
         const option = options.find((entry) => entry.id === optionId);
-        setChangingThread(summary.id);
         void actions.setOption(summary.id, optionId, value).then((applied) => {
           if (!option || !applied || option.category === "mode") return;
           const activeModel =
             option.category === "model" ? value : options.find((entry) => entry.category === "model")?.currentValue;
           rememberAgentOption(summary.agentId, realProjectCwd, option, value, undefined, activeModel, bypassMemoryScope);
-        }).finally(() => setChangingThread((id) => id === summary.id ? null : id));
+        });
       }}
       onSubmit={async (content, mode) => {
         const question = sideQuestion ? sideQuestionOf(content) : null;

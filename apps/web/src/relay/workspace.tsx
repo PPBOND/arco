@@ -733,6 +733,7 @@ function Message({ item }: { item: Item }) {
         </ol>
       );
     case "request":
+      if (item.requestId.startsWith("arco:suggested-reply:")) return null;
       return item.resolution ? (
         <p className="trace">
           <Check />
@@ -784,14 +785,15 @@ function Decision({
   respond(r: RequestResolution): void;
 }) {
   const { title, detail, body } = action.request;
+  const suggested = action.requestId.startsWith("arco:suggested-reply:") && body.type === "questions";
   return (
     <section className="decision">
       <div className="caption">
-        <ShieldAlert />
-        {t("等待确认", "Needs review")}
+        {suggested ? <MessageSquare /> : <ShieldAlert />}
+        {suggested ? t("从正文识别 · 可选回复", "Suggested replies") : t("等待确认", "Needs review")}
         <small>{host}</small>
       </div>
-      <h3>{title}</h3>
+      {!suggested && <h3>{title}</h3>}
       {detail && <pre>{detail}</pre>}
       {action.uncertain ? (
         <p>{t("结果待确认，请在电脑上查看。", "Check the result on your computer.")}</p>
@@ -845,7 +847,8 @@ function Decision({
           {body.questions.map((q, i) => (
             <QuestionField key={q.id} question={q} name={String(i)} />
           ))}
-          <button className="primary">{t("提交回答", "Submit answers")}</button>
+          <button className="primary">{suggested ? t("发送回复", "Send reply") : t("提交回答", "Submit answers")}</button>
+          {suggested && <button type="button" onClick={() => respond({ type: "cancelled" })}>{t("忽略", "Dismiss")}</button>}
         </form>
       ) : (
         t("请在电脑上处理", "Review on your computer")

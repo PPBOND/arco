@@ -303,17 +303,27 @@ pub(crate) fn busy(ui: &mut Ui<'_>, label: &str) {
     send_button(ui, label, false, false, true);
 }
 
-fn send_button(ui: &mut Ui<'_>, label: &str, enabled: bool, stop: bool, loading: bool) -> bool {
-    let mut theme = ui.theme();
-    theme.control_height = 32.;
-    theme.radius = 16.;
+pub(crate) fn action_theme(mut theme: cpui::Theme, enabled: bool) -> cpui::Theme {
     theme.disabled_opacity = 1.;
-    if !enabled {
+    if enabled {
+        theme.accent = theme.foreground.mix(theme.surface, 0.04);
+        theme.accent_hover = theme.foreground.mix(theme.surface, 0.16);
+        theme.accent_active = theme.foreground.mix(theme.surface, 0.25);
+        theme.accent_foreground = theme.surface;
+    } else {
         theme.accent = theme.surface.mix(theme.foreground, 0.08);
         theme.accent_hover = theme.accent;
         theme.accent_active = theme.accent;
         theme.accent_foreground = theme.muted_foreground;
-    } else if stop {
+    }
+    theme
+}
+
+fn send_button(ui: &mut Ui<'_>, label: &str, enabled: bool, stop: bool, loading: bool) -> bool {
+    let mut theme = action_theme(ui.theme(), enabled);
+    theme.control_height = 32.;
+    theme.radius = 16.;
+    if enabled && stop {
         theme.accent = theme
             .surface
             .mix(theme.danger, if theme.is_dark() { 0.18 } else { 0.10 });
@@ -322,12 +332,6 @@ fn send_button(ui: &mut Ui<'_>, label: &str, enabled: bool, stop: bool, loading:
         theme.accent_foreground = theme
             .danger
             .mix(theme.foreground, if theme.is_dark() { 0.32 } else { 0.12 });
-    } else {
-        let palette = assets::current_palette();
-        theme.accent = assets::color(&palette["messageAction"]);
-        theme.accent_hover = assets::color(&palette["messageActionHover"]);
-        theme.accent_active = theme.accent.mix(theme.foreground, 0.14);
-        theme.accent_foreground = assets::color(&palette["messageActionForeground"]);
     }
     let (name, size) = if stop {
         ("composer-stop", 16.)

@@ -418,25 +418,29 @@ fn questions_merge_current_choices_and_free_text_and_require_every_answer() {
         std::collections::BTreeMap::from([("q".into(), vec!["A".into(), "B".into()])]);
     let mut free = std::collections::HashMap::from([("q".into(), "  extra  ".into())]);
     assert_eq!(
-        question_answers(&questions, &selected, &free).unwrap()["q"],
+        question_answers(&questions, &selected, &free, false).unwrap()["q"],
         ["A", "B", "extra"]
     );
     free.insert("q".into(), String::new());
     assert_eq!(
-        question_answers(&questions, &selected, &free).unwrap()["q"],
+        question_answers(&questions, &selected, &free, false).unwrap()["q"],
         ["A", "B"]
     );
     selected.clear();
-    assert!(question_answers(&questions, &selected, &free).is_none());
+    assert!(question_answers(&questions, &selected, &free, false).is_none());
     questions[0].optional = true;
     assert!(
-        question_answers(&questions, &selected, &free)
+        question_answers(&questions, &selected, &free, false)
             .unwrap()
             .is_empty()
     );
     free.insert("q".into(), " notes ".into());
     assert_eq!(
-        question_answers(&questions, &selected, &free).unwrap()["q"],
+        question_answers(&questions, &selected, &free, true).unwrap()["q"],
+        [" notes "]
+    );
+    assert_eq!(
+        question_answers(&questions, &selected, &free, false).unwrap()["q"],
         ["notes"]
     );
 }

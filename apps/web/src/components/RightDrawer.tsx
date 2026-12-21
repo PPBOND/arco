@@ -9,6 +9,7 @@ import { errorMessage } from "~/state/toast";
 import { AgentIcon } from "./AgentIcon";
 import { PaneResizeHandle } from "./PaneResizeHandle";
 import { ChildOutcome, callOfChild } from "./chat/ChildOutcome";
+import { childTaskTitle } from "./chat/childActivity";
 import { Timeline } from "./chat/Timeline";
 import { ChangesPanel } from "./drawer/ChangesPanel";
 import { FilesPanel } from "./drawer/FilesPanel";
@@ -90,7 +91,7 @@ export function RightDrawer({ threadId, gitCwd, gitOpen }: { threadId: string; g
         ) : drawer.kind === "side" ? (
           <SidePanel key={threadId} threadId={threadId} />
         ) : (
-          <ChildSessionPeek key={drawer.threadId} threadId={drawer.threadId} fromParentId={drawer.fromParentId} />
+          <ChildSessionPeek key={drawer.threadId} threadId={drawer.threadId} fromParentId={drawer.fromParentId} launchParentId={drawer.launchParentId} />
         )}
       </aside>
     </>
@@ -159,7 +160,7 @@ function ChildSessionsList({ parentId }: { parentId: string }) {
             className="flex h-10 w-full min-w-0 cursor-pointer items-center gap-2.5 rounded-md px-2 text-left outline-none hover:bg-accent/60 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
           >
             <AgentIcon agentId={child.agentId} className="size-4 shrink-0" />
-            <span className="min-w-0 flex-1 truncate text-sm">{child.title}</span>
+            <span className="min-w-0 flex-1 truncate text-sm">{childTaskTitle(child, calls.get(child.id))}</span>
             {child.parent?.callId === null ? (
               <span className="shrink-0 text-2xs text-muted-foreground/80">{t(`drawer.link.${child.parent.confidence}`)}</span>
             ) : null}
@@ -178,10 +179,21 @@ function ChildSessionsList({ parentId }: { parentId: string }) {
   );
 }
 
-function ChildSessionPeek({ threadId, fromParentId }: { threadId: string; fromParentId?: string }) {
+function ChildSessionPeek({ threadId, fromParentId, launchParentId }: { threadId: string; fromParentId?: string; launchParentId?: string }) {
   const t = useT();
   const summary = useStore((s) => s.threads[threadId] ?? s.open[threadId]?.summary);
   const agentId = summary?.agentId ?? threadId.split(":")[0]!;
+  const parentId = summary?.parent?.threadId ?? launchParentId ?? fromParentId ?? "";
+  const parent = useStore((s) => s.threads[parentId] ?? s.open[parentId]?.summary);
+  const items = useStore((s) => s.open[parentId]?.items);
+  const call = useMemo(() => items && callOfChild(items, threadId), [items, threadId]);
+  const title = childTaskTitle(summary, call) || t("drawer.child");
+
+  useEffect(() => {
+    if (!launchParentId || launchParentId !== parentId || parentId === threadId) return;
+    actions.retain(parentId);
+    return () => actions.release(parentId);
+  }, [launchParentId, parentId, threadId]);
 
   useEffect(() => {
     actions.retain(threadId);
@@ -201,10 +213,11 @@ function ChildSessionPeek({ threadId, fromParentId }: { threadId: string; fromPa
           <span className="w-2" />
         )}
         <AgentIcon agentId={agentId} className="size-4" />
-        <span className="min-w-0 flex-1 truncate text-sm font-medium" title={summary?.title}>
-          {summary?.title ?? t("drawer.child")}
+        <span className="min-w-0 flex-1 truncate text-sm font-medium" title={title}>
+          {title}
         </span>
-        {summary?.status === "running" ? <Spinner className="size-3.5 shrink-0 text-info-foreground" /> : null}
+        <ChildOutcome parentId={parentId} childId={threadId} child={summary} call={call}
+          callRunning={call?.status === "in_progress" && !!parent && (parent.live || parent.status === "running" || parent.status === "awaiting_input")} />
         <Button
           size="xs"
           variant="ghost-muted"

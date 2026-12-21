@@ -256,8 +256,25 @@ fn shell_name(path: &str) -> bool {
             && (start == 0 || matches!(path.as_bytes()[start - 1], b'/' | b'\\'))
     })
 }
-/// The item timestamp is the start of a recorded tool. Never infer a
-/// duration from the next row: commands can overlap.
+pub(crate) fn exit_code(call: &ToolCall) -> Option<i32> {
+    call.content
+        .iter()
+        .find_map(|block| match block {
+            arco_proto::ToolContent::Terminal { exit_code, .. } => *exit_code,
+            _ => None,
+        })
+        .or_else(|| {
+            let output = call.output.as_ref()?;
+            [output, &output["rawOutput"]].into_iter().find_map(|raw| {
+                raw["exit_code"]
+                    .as_i64()
+                    .or_else(|| raw["exitCode"].as_i64())
+                    .and_then(|code| i32::try_from(code).ok())
+            })
+        })
+}
+
+/// A planner row can precede execution. Never infer duration from the next row.
 pub(crate) fn duration(call: &ToolCall, start: Option<i64>) -> Option<String> {
     if !matches!(
         call.status,
@@ -272,7 +289,10 @@ pub(crate) fn duration(call: &ToolCall, start: Option<i64>) -> Option<String> {
         .get("durationMs")
         .and_then(|v| v.as_u64())
         .or_else(|| {
-            let start = start.filter(|s| *s > 0)?;
+            let start = meta["startedAtMs"]
+                .as_i64()
+                .filter(|s| *s > 0)
+                .or(start.filter(|s| *s > 0))?;
             let end = meta.get("completedAtMs")?.as_i64()?;
             u64::try_from(end.checked_sub(start)?).ok()
         })?;

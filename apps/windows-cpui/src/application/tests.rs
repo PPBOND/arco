@@ -102,6 +102,9 @@ fn check_question_state(app: &mut Conversation, ingress: i32) {
         app.product.composer.question_drafts.insert(
             (thread.into(), item.into()),
             AnswerDraft {
+                error: None,
+                focus_free: false,
+                radio: false,
                 expanded: false,
                 page: 0,
                 selected: BTreeMap::from([("choice".into(), vec![thread.into()])]),
