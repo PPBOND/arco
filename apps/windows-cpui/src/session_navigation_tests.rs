@@ -42,6 +42,7 @@ fn snapshot(app: &Conversation, items: Vec<Item>, seq: u64) -> ThreadOpenResult 
         commands: vec![],
         usage: Default::default(),
         queue: vec![],
+        pending_requests: vec![],
     }
 }
 

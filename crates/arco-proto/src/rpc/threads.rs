@@ -47,6 +47,9 @@ pub struct ThreadOpenResult {
     pub thread: ThreadSummary,
     /// Oldest first.
     pub items: Vec<Item>,
+    /// All unresolved requests, independent of the history page and its cursor.
+    #[serde(default)]
+    pub pending_requests: Vec<Item>,
     pub has_more: bool,
     #[ts(type = "number")]
     pub seq: u64,
@@ -55,6 +58,57 @@ pub struct ThreadOpenResult {
     pub usage: ThreadUsage,
     #[serde(default)]
     pub queue: Vec<QueuedMessage>,
+}
+
+impl ThreadOpenResult {
+    /// Merge pending requests into the items after recording the history page's cursor.
+    pub fn merge_pending_requests(&mut self) {
+        if self.pending_requests.is_empty() {
+            return;
+        }
+        let pending = std::mem::take(&mut self.pending_requests);
+        let ids: std::collections::HashSet<_> =
+            pending.iter().map(|item| item.id.as_str()).collect();
+        self.items.retain(|item| !ids.contains(item.id.as_str()));
+        self.items.extend(pending);
+        self.items.sort_by_key(|item| item.ordinal);
+    }
+}
+
+#[test]
+fn pending_request_merge_skips_empty_and_replaces_duplicate_items() {
+    let mut page: ThreadOpenResult = serde_json::from_value(serde_json::json!({
+        "thread":{"id":"test:1","nativeId":"1","agentId":"test","title":"Test","updatedAt":1,
+            "source":"desktop","status":"running","live":true,"resumable":true,"childCount":0,"archived":false},
+        "items":[
+            {"id":"latest","ordinal":9,"type":"request","requestId":"latest","title":"Latest","body":{"type":"permission","options":[]}},
+            {"id":"duplicate","ordinal":5,"type":"request","requestId":"duplicate","title":"Old title","body":{"type":"permission","options":[]}}
+        ],
+        "hasMore":true,"seq":7,"options":[],"commands":[],"usage":ThreadUsage::default()
+    })).unwrap();
+    let original = page.items.clone();
+    page.merge_pending_requests();
+    assert_eq!(page.items, original);
+    let mut pending = original[1].clone();
+    if let crate::ItemKind::Request(request) = &mut pending.kind {
+        request.title = "Current title".into();
+    }
+    let mut older = pending.clone();
+    older.id = "older".into();
+    older.ordinal = 1;
+    page.pending_requests = vec![pending.clone(), older];
+    page.merge_pending_requests();
+    assert_eq!(
+        page.items
+            .iter()
+            .map(|item| item.ordinal)
+            .collect::<Vec<_>>(),
+        [1, 5, 9]
+    );
+    assert_eq!(page.items[1], pending);
+    assert!(page.pending_requests.is_empty());
+    assert!(page.has_more);
+    assert_eq!(page.seq, 7);
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]

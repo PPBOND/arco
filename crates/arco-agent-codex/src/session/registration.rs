@@ -252,10 +252,18 @@ impl Live {
         }
     }
 
-    pub(crate) fn request(&self, id: Id, method: &str, params: &Value) -> bool {
+    pub(crate) async fn request(&self, id: Id, method: &str, params: &Value) -> bool {
         let Some(mut pending) = Pending::new(id, method, params) else {
             return false;
         };
+        if let Some(response) = pending.automatic_response() {
+            return self
+                .app
+                .peer
+                .respond(pending.id, Ok(response))
+                .await
+                .is_ok();
+        }
         let mut state = self.state.lock().unwrap();
         if state.closed || self.sink.is_closed() {
             return false;

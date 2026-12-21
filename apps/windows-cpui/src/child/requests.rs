@@ -149,18 +149,19 @@ impl Conversation {
                 self.receive_child_directory(value, started);
             }
             Read::Open => match serde_json::from_value::<ThreadOpenResult>(value) {
-                Ok(open) => {
+                Ok(mut open) => {
                     if self.child.resync {
                         self.reload_child();
                         return;
                     }
                     self.child.queued = open.queue.len();
-                    self.upsert(vec![open.thread]);
                     self.child.preparing = true;
                     self.child.seq = open.seq;
                     self.child.snapshot_seq = open.seq;
                     self.child.history_before = open.items.iter().map(|item| item.ordinal).min();
                     self.child.has_more = open.has_more;
+                    open.merge_pending_requests();
+                    self.upsert(vec![open.thread]);
                     self.start_child_history(epoch, crate::history_load::Kind::Open, open.items);
                 }
                 Err(error) => self.child_rejected(epoch, Read::Open, "decode", error.to_string()),
@@ -396,6 +397,11 @@ impl Conversation {
             self.reload_child();
             self.status = error;
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn child_history_cursor(&self) -> (Option<u64>, bool) {
+        (self.child.history_before, self.child.has_more)
     }
 
     #[cfg(test)]

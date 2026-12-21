@@ -3,9 +3,12 @@ use super::*;
 fn side_turn() -> (Turn, oneshot::Receiver<Result<String>>) {
     let (answer, response) = oneshot::channel();
     let (_, started) = oneshot::channel::<String>();
+    let (pending, _) = oneshot::channel();
     let turn = Turn {
         id: Some("side-turn".into()),
         started,
+        pending,
+        trace: None,
         answer: Some(answer),
         messages: Vec::new(),
     };
@@ -107,7 +110,7 @@ fn the_answer_after_long_progress_messages_stays_within_the_limit() {
     }
     turn.text("final", "Final answer", true);
     turn.text("closing", "Done.", true);
-    let answer = turn.into_answer().unwrap();
+    let answer = turn.answer_text().unwrap();
     assert!(answer.ends_with("Final answer\n\nDone."));
     assert!(answer.len() <= MAX_ANSWER_BYTES, "{}", answer.len());
 }

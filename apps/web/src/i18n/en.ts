@@ -277,6 +277,7 @@ export const en = {
   "request.answered": "Answered",
   "request.cancelled": "Cancelled",
   "request.submit": "Submit",
+  "request.optional": "Optional",
   "request.otherPlaceholder": "Type your answer",
   "request.dismiss": "Dismiss",
 

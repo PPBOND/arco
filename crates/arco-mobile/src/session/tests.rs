@@ -4,6 +4,58 @@ use arco_relay_channel::{Auth, Handshake, Target, generate_keypair};
 use arco_relay_client::Link;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
+#[test]
+fn fresh_invites_reuse_pending_pairing_identity_without_replacing_confirmed_cards() {
+    let (_, public) = generate_keypair().unwrap();
+    let target = Target {
+        origin: "https://example.org".into(),
+        route: URL_SAFE_NO_PAD.encode([1; 24]),
+        host_key: public,
+    };
+    let offer = Invitation::create(target.clone(), u64::MAX).unwrap();
+    let (tx, _rx) = mpsc::channel(1);
+    let mut s = session(Box::<Memory>::default(), tx);
+    let mut pending = s.pairing_card(&offer).unwrap();
+    pending.name = "Work computer".into();
+    pending.save(&*s.vault).unwrap();
+    let stored = s.vault.load(pending.id.clone()).unwrap();
+
+    // A cancelled controller and a lost pairing reply both leave the saved identity pending.
+    s.catalog().unwrap();
+    assert!(s.view.hosts[0].detail.starts_with("Pending"));
+    let mut fresh = target.clone();
+    fresh.route = URL_SAFE_NO_PAD.encode([2; 24]);
+    let offer = Invitation::create(fresh.clone(), u64::MAX).unwrap();
+    let retry = s.pairing_card(&offer).unwrap();
+    assert_eq!(retry.id, pending.id);
+    assert_eq!(retry.key, pending.key);
+    assert_eq!(retry.name, "Work computer");
+    assert!(retry.target == fresh);
+    assert!(retry.device.is_none());
+    assert_eq!(s.vault.load(pending.id.clone()).unwrap(), stored);
+
+    fresh.origin = "https://other.example.org".into();
+    let other = Invitation::create(fresh, u64::MAX).unwrap();
+    assert_ne!(s.pairing_card(&other).unwrap().id, pending.id);
+    let mut other_host = target;
+    other_host.host_key = generate_keypair().unwrap().1;
+    let other = Invitation::create(other_host, u64::MAX).unwrap();
+    assert_ne!(s.pairing_card(&other).unwrap().id, pending.id);
+    pending.device = Some("confirmed-device".into());
+    pending.save(&*s.vault).unwrap();
+    assert!(matches!(
+        s.pairing_card(&offer),
+        Err(Failure::DuplicateHost)
+    ));
+    assert_eq!(
+        Card::load(&*s.vault, &pending.id)
+            .unwrap()
+            .device
+            .as_deref(),
+        Some("confirmed-device")
+    );
+}
+
 // Encrypted loopback peers exercise real WebSocket framing and RPC dispatch
 // without a TLS bypass or production route.
 async fn fixture() -> (Session, Connection, mpsc::Receiver<Batch>) {

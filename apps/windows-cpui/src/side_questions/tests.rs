@@ -1,4 +1,5 @@
 mod composer;
+mod selection;
 mod toolbar;
 
 use super::*;

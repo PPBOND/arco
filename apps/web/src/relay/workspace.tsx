@@ -27,6 +27,7 @@ import { Brand, More, Dialog, t, errorText } from "./ui";
 import { ThreadStream } from "./stream";
 import type { RelayThreadOpenResult as Snapshot } from "../api/bindings/RelayThreadOpenResult";
 import type { RelayPendingAction } from "../api/bindings/RelayPendingAction";
+import type { Question } from "../api/bindings/Question";
 import type { RequestResolution } from "../api/bindings/RequestResolution";
 import type { FilePreviewContent } from "../api/bindings/FilePreviewContent";
 import type { Item } from "../api/bindings/Item";
@@ -727,6 +728,36 @@ function Message({ item }: { item: Item }) {
   }
 }
 
+function QuestionField({ question, name }: { question: Question; name: string }) {
+  const [custom, setCustom] = useState(false);
+  const exclusive = question.allowFreeText && !question.multiSelect && question.choices.length > 0;
+  return (
+    <div>
+      <p>{question.text}{question.optional && <small> · {t("可选", "Optional")}</small>}</p>
+      {question.choices.map((choice) => (
+        <label key={choice.label}>
+          <input type={question.multiSelect ? "checkbox" : "radio"} name={name} value={choice.label}
+            onChange={() => setCustom(false)} />
+          {choice.label} {choice.description}
+        </label>
+      ))}
+      {question.optional && !question.multiSelect && question.choices.length > 0 && (
+        <label>
+          <input type="radio" name={name} value="" onChange={() => setCustom(false)} />
+          {t("跳过", "Skip")}
+        </label>
+      )}
+      {exclusive && (
+        <label>
+          <input type="radio" name={name} value="" checked={custom} onChange={() => setCustom(true)} />
+          {t("自己填写", "Write my own answer")}
+        </label>
+      )}
+      {question.allowFreeText && <input name={name} aria-label={question.text} hidden={exclusive && !custom} disabled={exclusive && !custom} />}
+    </div>
+  );
+}
+
 function Decision({
   action,
   host,
@@ -781,13 +812,14 @@ function Decision({
             e.preventDefault();
             const data = new FormData(e.currentTarget);
             const answers = Object.fromEntries(
-              body.questions.map((q, i) => [q.id, data.getAll(String(i)).map(String).filter(Boolean)]),
+              body.questions.map((q, i) => [q.id, data.getAll(String(i)).map(String).filter((v) => v.trim())] as const)
+                .filter(([, values]) => values.length),
             );
             if (body.questions.some((q) => {
               const values = answers[q.id] ?? [];
-              return !values.length || (!q.multiSelect && values.length !== 1) || values.some((v) => !v.trim());
+              return (!q.optional && !values.length) || (!q.multiSelect && values.length > 1);
             })) {
-              window.alert(t("请回答每个问题。单选题只能选择一项或填写一个答案。", "Answer every question. For single choice, select one option or enter one answer."));
+              window.alert(t("请回答每个必填问题。单选题只能选择一项或填写一个答案。", "Answer all required questions. For single choice, select one option or enter one answer."));
               return;
             }
             if (confirm(t("向 " + host + " 提交回答？", "Submit answers to " + host + "?")))
@@ -795,16 +827,7 @@ function Decision({
           }}
         >
           {body.questions.map((q, i) => (
-            <div key={q.id}>
-              <p>{q.text}</p>
-              {q.choices.map((c) => (
-                <label key={c.label}>
-                  <input type={q.multiSelect ? "checkbox" : "radio"} name={String(i)} value={c.label} />
-                  {c.label} {c.description}
-                </label>
-              ))}
-              {q.allowFreeText && <input name={String(i)} aria-label={q.text} />}
-            </div>
+            <QuestionField key={q.id} question={q} name={String(i)} />
           ))}
           <button className="primary">{t("提交回答", "Submit answers")}</button>
         </form>

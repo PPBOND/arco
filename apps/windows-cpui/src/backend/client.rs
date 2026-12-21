@@ -3,7 +3,60 @@ use super::*;
 use std::borrow::Cow;
 use std::time::Duration;
 
-type PendingRequests = std::collections::HashMap<u64, (Command, Instant)>;
+type PendingRequests = std::collections::HashMap<u64, (Command, Option<Instant>)>;
+
+#[tokio::test]
+async fn side_turns_survive_other_deadlines_and_close_individually() {
+    let (tx, updates) = mail::channel();
+    let mailbox = Mailbox {
+        tx,
+        scheduled: Arc::new(AtomicBool::new(false)),
+        waker: Waker::new(|| {}),
+    };
+    let (_, incoming) = queue::unbounded_channel();
+    let (outgoing, _requests) = queue::unbounded_channel();
+    let mut client = Client::new(Socket::Channel { incoming, outgoing }, &mailbox);
+    let mut pending = PendingRequests::new();
+    let side = |id| json!({"threadId":"parent","chatId":id});
+    for id in [1, 2] {
+        client
+            .send_command(Command::Rpc(id, "threads.sideChat", side(id)), &mut pending)
+            .await
+            .unwrap();
+    }
+    assert!(pending.values().all(|(_, deadline)| deadline.is_none()));
+    assert!(deadline_for("threads.sideQuestion").is_none());
+    assert!(deadline_for("threads.list").is_some());
+    pending.insert(
+        99,
+        (
+            Command::Rpc(99, "threads.list", json!({})),
+            Some(Instant::now()),
+        ),
+    );
+    client.expire_requests(&mut pending).await;
+    assert!(matches!(updates.try_recv(), Ok(Update::Rejected(99, ..))));
+    client
+        .send_command(
+            Command::Rpc(3, "threads.closeSideChat", side(1)),
+            &mut pending,
+        )
+        .await
+        .unwrap();
+    assert_eq!(pending.len(), 1);
+    let id = *pending.keys().next().unwrap();
+    let packet = WireReply::parse(
+        json!({"id":id,"result":{"answer":"late"}})
+            .to_string()
+            .into(),
+    )
+    .unwrap();
+    client.route_packet(packet, &mut pending).await.unwrap();
+    assert!(
+        matches!(updates.try_recv(), Ok(Update::Reply(2, answer)) if answer["answer"] == "late")
+    );
+    assert!(pending.is_empty());
+}
 
 #[cfg(all(test, windows))]
 #[tokio::test]
@@ -21,7 +74,7 @@ async fn malformed_download_reply_rejects_the_original_ui_request() {
         7,
         (
             Command::Rpc(55, "workspace.downloadFile", json!({})),
-            Instant::now(),
+            Some(Instant::now()),
         ),
     )]);
     client
@@ -110,18 +163,18 @@ pub(crate) const STALE_REQUEST: &str =
     "This request is no longer waiting for an answer. Check the conversation for its state";
 pub(crate) const STALE_TURN: &str = "This turn has already ended";
 
-fn timeout_for(method: &str) -> Duration {
+fn deadline_for(method: &str) -> Option<Instant> {
     let timeout = match method {
         "conversations.submit" | "conversations.preview" => 86400,
         "voice.install" => 900,
-        "threads.sideQuestion" => 780,
-        "threads.sideChat" => 200,
+        // A side turn can keep working without sending intermediate replies.
+        "threads.sideQuestion" | "threads.sideChat" => return None,
         "agents.authenticate" | "workspace.createWorktree" => 310,
         "voice.transcribe" => 150,
         "voice.cleanup" => 45,
         _ => 30,
     };
-    Duration::from_secs(timeout)
+    Some(Instant::now() + Duration::from_secs(timeout))
 }
 
 impl Client<'_> {
@@ -244,7 +297,7 @@ impl Client<'_> {
         loop {
             let next = pending
                 .values()
-                .map(|(_, at)| *at)
+                .filter_map(|(_, at)| *at)
                 .chain(
                     self.relay
                         .iter()
@@ -396,10 +449,11 @@ impl Client<'_> {
             }
             return Ok(());
         }
-        if let (Some(relay), Command::Rpc(_, method, params)) = (self.relay.as_mut(), &command)
+        if let (Some(relay), Command::Rpc(request, method, params)) =
+            (self.relay.as_mut(), &command)
             && matches!(*method, "threads.respond" | "threads.interrupt")
         {
-            let method: &'static str = *method;
+            let method: &'static str = method;
             let thread = params["threadId"].clone();
             let Some(guarded) = relay.known(method, params) else {
                 return self.read_guard(thread, command, pending).await;
@@ -411,9 +465,11 @@ impl Client<'_> {
             let message = self.socket.encode_request(&Request {
                 id,
                 method,
-                params: Cow::Owned(guarded),
+                params: Cow::Borrowed(&guarded),
             })?;
-            pending.insert(id, (command, Instant::now() + timeout_for(method)));
+            // A retry must keep the occurrence the user acted on.
+            let command = Command::Rpc(*request, method, guarded);
+            pending.insert(id, (command, deadline_for(method)));
             return self.socket.send(message).await;
         }
         let mut command = command;
@@ -441,7 +497,7 @@ impl Client<'_> {
             relay.sent_control(id);
         }
         if !closing_side {
-            let deadline = Instant::now() + timeout_for(method);
+            let deadline = deadline_for(method);
             pending.insert(id, (command, deadline));
         }
         self.socket.send(message).await
@@ -488,13 +544,7 @@ impl Client<'_> {
             relay.sent_control(id);
             relay.reads.insert(id);
         }
-        pending.insert(
-            id,
-            (
-                command,
-                Instant::now() + timeout_for("threads.relayActions"),
-            ),
-        );
+        pending.insert(id, (command, deadline_for("threads.relayActions")));
         self.socket.send(message).await
     }
 
@@ -514,7 +564,17 @@ impl Client<'_> {
         let guarded = reply
             .result::<arco_proto::rpc::RelayActions>()
             .ok()
-            .and_then(|actions| relay_guards::guard(method, &params, actions));
+            .and_then(|actions| {
+                let guarded = relay_guards::guard(method, &params, &actions);
+                // Refresh a refused cached occurrence, never cache a one-shot lookup.
+                if params.get("incarnation").is_some()
+                    && let (Some(relay), Some(thread)) =
+                        (self.relay.as_mut(), params["threadId"].as_str())
+                {
+                    relay.opened(thread, actions);
+                }
+                guarded
+            });
         let Some(guarded) = guarded else {
             let message = if method == "threads.interrupt" {
                 STALE_TURN
@@ -533,7 +593,7 @@ impl Client<'_> {
             params: Cow::Owned(guarded),
         })?;
         let command = Command::Rpc(request, method, params);
-        pending.insert(id, (command, Instant::now() + timeout_for(method)));
+        pending.insert(id, (command, deadline_for(method)));
         self.socket.send(message).await
     }
 
@@ -541,7 +601,7 @@ impl Client<'_> {
         let now = Instant::now();
         let expired: Vec<_> = pending
             .iter()
-            .filter(|(_, (_, deadline))| *deadline <= now)
+            .filter(|(_, (_, deadline))| deadline.is_some_and(|at| at <= now))
             .map(|(&id, _)| id)
             .collect();
         if let Some(relay) = self.relay.as_mut() {

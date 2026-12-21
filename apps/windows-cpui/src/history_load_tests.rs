@@ -31,6 +31,7 @@ fn open(app: &Conversation, items: Vec<Item>) -> ThreadOpenResult {
         commands: vec![],
         usage: Default::default(),
         queue: vec![],
+        pending_requests: vec![],
     }
 }
 fn ready(app: &mut Conversation, lane: Lane) {
@@ -413,6 +414,7 @@ fn main_and_child_batches_keep_independent_epochs_and_event_order() {
         commands: vec![],
         usage: Default::default(),
         queue: vec![],
+        pending_requests: vec![],
     };
     app.child_reply(
         epoch,
@@ -504,6 +506,7 @@ fn child_snapshot_already_contains_older_buffered_summary_and_delta() {
         commands: vec![],
         usage: Default::default(),
         queue: vec![],
+        pending_requests: vec![],
     };
     app.child_reply(
         epoch,

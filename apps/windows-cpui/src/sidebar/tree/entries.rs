@@ -424,7 +424,7 @@ impl Conversation {
             self.product.dialogs.confirm = Some((
                 "threads.setDeleted",
                 json!({"threadId":thread.id,"deleted":true}),
-                assets::t("thread.delete").into(),
+                format!("{} · {}", assets::t("thread.delete"), thread.title),
             ));
         }
     }

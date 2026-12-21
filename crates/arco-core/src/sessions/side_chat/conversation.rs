@@ -208,7 +208,7 @@ impl Chat {
         } else {
             combine_reference(&fork.initial_reference, &delta)
         };
-        let charge = Charge::admit(core, thread, question, &reference).await?;
+        let charge = Charge::admit(core, thread, question, &reference, true).await?;
         if let Some(parent) = attached {
             parent.verify_side_chat(fork.session.as_ref())?;
         }
@@ -272,7 +272,7 @@ impl Chat {
         let _access = registry.enter(&summary.agent_id, true).await?;
         let history = self.control_history();
         let prompt = arco_agent_api::side_question_with_history(question, &history);
-        let charge = Charge::admit(core, thread, &prompt, "").await?;
+        let charge = Charge::admit(core, thread, &prompt, "", true).await?;
         if let Some(charge) = &charge {
             charge.confirm_target(&summary.agent_id, Some(session.as_ref()), None)?;
         }

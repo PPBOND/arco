@@ -55,6 +55,7 @@ import { upsertRun, useWorkflows, workflowActions } from "./workflows";
 export interface OpenThread {
   summary: ThreadSummary;
   items: Item[];
+  pendingRequests: Item[];
   hasMore: boolean;
   snapshotSeq: number;
   options: ConfigOption[];
@@ -76,6 +77,12 @@ export interface DraftReply {
   id: string;
   quote: string;
   text: string;
+}
+
+interface QuestionDraft {
+  requestId: string;
+  answers: Record<string, string[]>;
+  free: Record<string, string>;
 }
 
 /** `commit` is set when the note is on a commit's changes rather than the work tree's. */
@@ -170,6 +177,7 @@ interface State {
   unconfirmedDrafts: Record<string, boolean>;
   sideQuestions: Record<string, SideQuestion[]>;
   sideDrafts: Record<string, string>;
+  questionDrafts: Record<string, Record<string, QuestionDraft>>;
   authLost: boolean;
   /** Cursor of the newest-first list; null when everything is loaded. */
   threadsCursor: string | null;
@@ -286,6 +294,7 @@ export const useStore = create<State>(() => ({
   unconfirmedDrafts: {},
   sideQuestions: {},
   sideDrafts: {},
+  questionDrafts: {},
   authLost: false,
   threadsCursor: null,
   projectCursors: {},
@@ -446,9 +455,28 @@ function applyThreadEvent(threadId: string, stream: NonNullable<ReturnType<typeo
     case "item_added":
     case "item_updated": {
       const previous = stream.items.get(event.item.id);
-      stream.items.set(event.item.id, event.item);
       stream.changed.delete(event.item.id);
-      patchOpen(threadId, (thread) => ({ items: upsertItem(thread.items, event.item, previous) }));
+      if (event.item.type === "request" && event.item.resolution) {
+        actions.updateQuestionDraft(threadId, event.item.id, null);
+      }
+      patchOpen(threadId, (thread) => {
+        const item = event.item;
+        if (item.type === "request") {
+          const pendingRequests = thread.pendingRequests.filter((request) => request.id !== item.id);
+          if (!item.resolution) {
+            pendingRequests.push(item);
+            sortItems(pendingRequests);
+          }
+          // An older request may be visible in the dock but outside the current history page.
+          if (thread.hasMore && !previous && item.ordinal < (thread.items[0]?.ordinal ?? 0)) {
+            return { pendingRequests };
+          }
+          stream.items.set(item.id, item);
+          return { pendingRequests, items: upsertItem(thread.items, item, previous) };
+        }
+        stream.items.set(item.id, item);
+        return { items: upsertItem(thread.items, item, previous) };
+      });
       break;
     }
     case "text_delta": {
@@ -523,11 +551,13 @@ function handleEvent(event: ServerEvent) {
       const version = ++summaryVersion;
       const threads = { ...get().threads };
       const sideDrafts = { ...get().sideDrafts };
+      const questionDrafts = { ...get().questionDrafts };
       const unreadCompleted = { ...get().unreadCompleted };
       let unreadChanged = false;
       for (const id of event.data.threadIds) {
         delete threads[id];
         delete sideDrafts[id];
+        delete questionDrafts[id];
         summaryUpdatedAt.delete(id);
         summaryRemovedAt.set(id, version);
         if (unreadCompleted[id]) {
@@ -535,7 +565,7 @@ function handleEvent(event: ServerEvent) {
           unreadChanged = true;
         }
       }
-      set({ threads, sideDrafts, ...(unreadChanged ? { unreadCompleted } : {}) });
+      set({ threads, sideDrafts, questionDrafts, ...(unreadChanged ? { unreadCompleted } : {}) });
       if (unreadChanged) saveUnreadCompleted(unreadCompleted);
       for (const id of event.data.threadIds) {
         if (recentThreads.has(id)) actions.closeThread(id);
@@ -958,7 +988,7 @@ export function startSync() {
           if (get().app?.remoteClient) {
             draftStorageKey = null;
             sendAttempts.clear();
-            set({ authLost: true, drafts: {}, unconfirmedDrafts: {}, sideDrafts: {} });
+            set({ authLost: true, drafts: {}, unconfirmedDrafts: {}, sideDrafts: {}, questionDrafts: {} });
           } else {
             set({ authLost: true });
           }
@@ -1068,6 +1098,19 @@ function drainWorktreePrefetch() {
   }
 }
 
+function snapshotRequests(threadId: string, result: ThreadOpenResult) {
+  const requests = result.pendingRequests ?? result.items.filter((item) => item.type === "request" && !item.resolution);
+  const saved = get().questionDrafts[threadId];
+  if (saved && result.pendingRequests) {
+    for (const [id, draft] of Object.entries(saved)) {
+      if (!requests.some((item) => item.type === "request" && item.id === id && item.requestId === draft.requestId)) {
+        actions.updateQuestionDraft(threadId, id, null);
+      }
+    }
+  }
+  return sortItems(requests);
+}
+
 function applySnapshot(threadId: string, result: ThreadOpenResult) {
   generations.set(threadId, (generations.get(threadId) ?? 0) + 1);
   const previous = get().open[threadId];
@@ -1078,6 +1121,7 @@ function applySnapshot(threadId: string, result: ThreadOpenResult) {
       [threadId]: {
         summary: result.thread,
         items: sortItems(result.items),
+        pendingRequests: snapshotRequests(threadId, result),
         hasMore: result.hasMore,
         snapshotSeq: result.seq,
         options: result.options,
@@ -1394,6 +1438,7 @@ export const actions = {
             [threadId]: {
               summary: result.thread,
               items: sortItems(result.items),
+              pendingRequests: snapshotRequests(threadId, result),
               hasMore: result.hasMore,
               snapshotSeq: result.seq,
               options: result.options,
@@ -1585,6 +1630,18 @@ export const actions = {
 
   async interrupt(threadId: string) {
     await client().request("threads.interrupt", { threadId }).catch((error) => toast.error(errorMessage(error)));
+  },
+
+  updateQuestionDraft(threadId: string, itemId: string, draft: QuestionDraft | null) {
+    const saved = get().questionDrafts;
+    if (!draft && !saved[threadId]?.[itemId]) return;
+    const next = { ...saved[threadId] };
+    if (draft) next[itemId] = draft;
+    else delete next[itemId];
+    const questionDrafts = { ...saved };
+    if (Object.keys(next).length) questionDrafts[threadId] = next;
+    else delete questionDrafts[threadId];
+    set({ questionDrafts });
   },
 
   async respond(threadId: string, requestId: string, resolution: RequestResolution) {

@@ -218,6 +218,9 @@ impl App {
             live.close(error.clone());
         }
         let sides = std::mem::take(&mut state.side_threads);
+        for (_, release) in state.side_closures.drain() {
+            release.closed.send_replace(true);
+        }
         drop(state);
         for side in sides.values().filter_map(Weak::upgrade) {
             side.closed(error.clone());
@@ -253,6 +256,21 @@ impl App {
         params: Value,
     ) -> Option<Arc<arco_agent_api::EventFlow>> {
         let mut state = self.state.lock().unwrap();
+        if (method == "thread/closed"
+            || (method == "thread/status/changed" && params["status"]["type"] == "notLoaded"))
+            && let Some(id) = params["threadId"].as_str()
+            && let Some(release) = state.side_closures.remove(id)
+        {
+            release.closed.send_replace(true);
+        } else if method == "turn/completed"
+            && let Some(id) = params["threadId"].as_str()
+            && let Some(release) = state.side_closures.get_mut(id)
+        {
+            release.pending.take();
+            if release.closed.receiver_count() == 0 {
+                state.side_closures.remove(id);
+            }
+        }
         if let Some(side) = params["threadId"]
             .as_str()
             .and_then(|id| state.side_threads.get(id).and_then(Weak::upgrade))
@@ -320,7 +338,10 @@ impl App {
             app.deny_side_request(id, &method).await;
             return true;
         }
-        let supported = live.is_some_and(|live| live.request(id.clone(), &method, &params));
+        let supported = match live {
+            Some(live) => live.request(id.clone(), &method, &params).await,
+            None => false,
+        };
         if !supported {
             let _ = app
                 .peer

@@ -292,6 +292,52 @@ fn closed_choice_hides_text_and_cancel_does_not_send() {
 }
 
 #[test]
+fn optional_radio_can_be_cleared_without_sending_it() {
+    let mut optional = question("mode", false, false);
+    optional["optional"] = json!(true);
+    let (mut d, mut rx) = form(json!([optional]), true);
+    d.click(Role::RadioButton, "提交前检查");
+    settle(&mut d);
+    d.click(Role::Button, "清除选择");
+    settle(&mut d);
+    d.click(Role::Button, t("request.submit"));
+    assert_eq!(response(&mut rx).1["answers"], json!({}));
+}
+
+#[test]
+fn optional_questions_can_be_skipped_before_or_after_a_required_choice() {
+    for optional_first in [true, false] {
+        let optional = json!({"id":"notes", "text":"Optional notes", "optional":true,
+            "choices":[], "multiSelect":false, "allowFreeText":true});
+        let required = question("required", false, false);
+        let questions = if optional_first {
+            json!([optional, required])
+        } else {
+            json!([required, optional])
+        };
+        let (mut d, mut rx) = form(questions, false);
+        if optional_first {
+            assert!(!d.node(Role::Button, "下一题").is_disabled());
+            d.click(Role::Button, "下一题");
+            settle(&mut d);
+            assert!(d.node(Role::Button, t("request.submit")).is_disabled());
+        }
+        d.click(Role::RadioButton, "提交前检查");
+        settle(&mut d);
+        if !optional_first {
+            d.click(Role::Button, "下一题");
+            settle(&mut d);
+        }
+        assert!(!d.node(Role::Button, t("request.submit")).is_disabled());
+        d.click(Role::Button, t("request.submit"));
+        assert_eq!(
+            response(&mut rx).1["answers"],
+            json!({"required":["提交前检查"]})
+        );
+    }
+}
+
+#[test]
 fn custom_answer_enter_keeps_the_main_draft_and_does_not_send_it() {
     let (mut d, mut rx) = form(json!([question("q", false, true)]), false);
     d.click(Role::RadioButton, "提交前检查");

@@ -145,6 +145,7 @@ fn check_question_state(app: &mut Conversation, ingress: i32) {
                     commands: vec![],
                     usage: ThreadUsage::default(),
                     queue: vec![],
+                    pending_requests: vec![],
                 },
             ));
         }

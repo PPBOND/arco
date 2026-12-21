@@ -560,6 +560,12 @@ try {
   await waitFor(() => evaluate(`!document.querySelector('button[aria-label="Stop"]')`), "idle composer after touch test");
   await sendPrompt("Request approval before stop");
   await visiblePoint("[data-docked-request] button", "Allow once");
+  await click("textarea");
+  await send("Input.dispatchKeyEvent", { type: "keyDown", key: "1", code: "Digit1", windowsVirtualKeyCode: 49, text: "1" });
+  await send("Input.dispatchKeyEvent", { type: "keyUp", key: "1", code: "Digit1", windowsVirtualKeyCode: 49 });
+  assert.equal(await evaluate('document.querySelector("textarea").value'), "1", "typing must not approve a request");
+  await visiblePoint("[data-docked-request] button", "Allow once");
+  await press("Backspace", 8);
   await click('button[aria-label="Stop"]');
   await waitFor(() => evaluate(`!document.querySelector('[data-docked-request], button[aria-label="Stop"]')`), "cancelled approval and idle composer");
 

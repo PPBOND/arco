@@ -36,6 +36,7 @@ struct Entry {
     started: std::time::Instant,
     duration: Option<String>,
     blocks: Option<Vec<Block>>,
+    preparing: Option<std::sync::mpsc::Receiver<Vec<crate::document::PreparedBlock>>>,
     archived: bool,
 }
 
@@ -51,6 +52,7 @@ enum Row {
     Archive,
     Current,
     Question(usize),
+    Preparing(usize),
     Block(usize, usize),
     Status(usize),
 }
@@ -115,11 +117,16 @@ impl Panel {
             }
             self.rows.push(Row::Question(index));
             if let Answer::Text(text) = &entry.state {
-                let blocks = entry
-                    .blocks
-                    .get_or_insert_with(|| crate::document::markdown(text));
-                self.rows
-                    .extend((0..blocks.len()).map(|block| Row::Block(index, block)));
+                // Large answers are parsed by the history pool only when they enter the viewport.
+                if entry.blocks.is_none() && text.len() < 2048 {
+                    entry.blocks = Some(crate::document::markdown(text));
+                }
+                if let Some(blocks) = &entry.blocks {
+                    self.rows
+                        .extend((0..blocks.len()).map(|block| Row::Block(index, block)));
+                } else {
+                    self.rows.push(Row::Preparing(index));
+                }
             }
             self.rows.push(Row::Status(index));
         }
@@ -546,6 +553,7 @@ impl Conversation {
             started: std::time::Instant::now(),
             duration: None,
             blocks: None,
+            preparing: None,
             archived: false,
         });
         panel.layout();
@@ -587,19 +595,17 @@ impl Conversation {
             serde_json::from_value::<ThreadSideQuestionResult>(value)
                 .map_err(|error| error.to_string())
         }) {
-            Ok(result) => {
+            Ok(mut result) => {
                 let elapsed = entry.started.elapsed().as_millis() as u64;
                 entry.duration = Some(if elapsed < 1000 {
                     "<1s".into()
                 } else {
                     crate::history_actions::format_duration(elapsed)
                 });
-                Answer::Text(
-                    result.answer[..result
-                        .answer
-                        .floor_char_boundary(result.answer.len().min(ANSWER_BYTES))]
-                        .to_owned(),
-                )
+                result
+                    .answer
+                    .truncate(result.answer.floor_char_boundary(ANSWER_BYTES));
+                Answer::Text(result.answer)
             }
             Err(error) => {
                 Answer::Error(error[..error.floor_char_boundary(error.len().min(2048))].to_owned())
@@ -622,6 +628,7 @@ mod inference;
 
 mod answers;
 mod composer;
+mod selection;
 use answers::Actions;
 
 // Native-only labels in the same order as the bundled desktop locales.

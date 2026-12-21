@@ -418,7 +418,6 @@ impl Conversation {
         if self.web_comment.is_some() {
             self.web_comment_card(ui);
         }
-        self.dialogs(ui);
         self.child_sheet(ui);
         self.workspace_sheet(ui);
         self.raw_dialog(ui);
@@ -440,6 +439,7 @@ impl Conversation {
             }
         }
         self.theme_dialog(ui);
+        self.dialogs(ui);
         chrome::controls(ui);
     }
 

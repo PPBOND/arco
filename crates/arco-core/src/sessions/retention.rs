@@ -140,6 +140,14 @@ impl Timeline {
             && crate::history::is_codex(&self.summary.agent_id)
     }
 
+    pub(super) fn pending_requests(&self) -> Vec<Item> {
+        let mut pending: Vec<_> = self.pending.values().copied().collect();
+        pending.sort_unstable();
+        pending.into_iter().filter_map(|index| self.items.get(index))
+            .filter(|item| matches!(&item.kind, ItemKind::Request(request) if request.resolution.is_none()))
+            .cloned().collect()
+    }
+
     pub(super) fn blocking_input(&self) -> bool {
         self.pending.keys().any(|id| !self.async_question(id))
     }

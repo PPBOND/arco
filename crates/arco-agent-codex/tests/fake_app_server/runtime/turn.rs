@@ -133,6 +133,16 @@ impl<F: FnMut(Value)> Server<F> {
             json!({"threadId": "thread-1", "turnId": "turn-1", "item":
                     {"type": "commandExecution", "id": "command", "command": "echo approved", "cwd": self.cwd, "status": "inProgress"}}),
         ));
+        for (id, decisions) in [
+            ("empty-decisions", json!([])),
+            ("unknown-decisions", json!(["futureDecision"])),
+        ] {
+            (self.send)(
+                json!({"id":id, "method":"item/commandExecution/requestApproval", "params":{
+                    "threadId":"thread-1", "turnId":"turn-1", "itemId":"command", "availableDecisions":decisions
+                }}),
+            );
+        }
         (self.send)(
             json!({"id": "server-command", "method": "item/commandExecution/requestApproval", "params":
                     {"threadId": "thread-1", "turnId": "turn-1", "itemId": "command", "availableDecisions": ["accept", "decline"]}}),

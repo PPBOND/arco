@@ -279,6 +279,7 @@ export const ko: Record<MessageKey, string> = {
   "request.answered": "응답 완료",
   "request.cancelled": "취소됨",
   "request.submit": "제출",
+  "request.optional": "선택 사항",
   "request.otherPlaceholder": "답변을 입력하세요",
   "request.dismiss": "취소",
 

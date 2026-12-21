@@ -1,7 +1,6 @@
 use std::{
     collections::VecDeque,
     sync::{Arc, Mutex},
-    time::Duration,
 };
 
 use arco_agent_api::{
@@ -12,7 +11,7 @@ use arco_proto::rpc::{ErrorCode, SideChatOptions};
 use serde_json::{Map, Value, json};
 use tokio::sync::{OwnedSemaphorePermit, oneshot};
 
-use crate::{App, TIMEOUT, bad_request, catalog::STANDARD_TIER, transport_error, unavailable};
+use crate::{App, bad_request, catalog::STANDARD_TIER, transport_error, unavailable};
 
 const MAX_ANSWER_BYTES: usize = 32 * 1024;
 const DISABLED_FEATURES: &[&str] = &[
@@ -100,6 +99,8 @@ struct State {
 struct Turn {
     id: Option<String>,
     started: oneshot::Receiver<String>,
+    pending: oneshot::Sender<()>,
+    trace: Option<Arc<arco_agent_api::SubmissionTrace>>,
     answer: Option<oneshot::Sender<Result<String>>>,
     messages: Vec<(String, String)>,
 }
@@ -216,6 +217,16 @@ fn side_config(config: &Value, requirements: &Value, effort: Option<&str>) -> Re
 }
 
 impl Turn {
+    fn identify(&mut self, id: &str) -> bool {
+        if self.id.get_or_insert_with(|| id.into()).as_str() != id {
+            return false;
+        }
+        if let Some(trace) = &self.trace {
+            trace.turn.get_or_init(|| id.into());
+        }
+        true
+    }
+
     fn fail(&mut self, error: AgentError) {
         if let Some(answer) = self.answer.take() {
             let _ = answer.send(Err(error));
@@ -244,7 +255,7 @@ impl Turn {
         append_bounded(entry, text);
     }
 
-    fn into_answer(self) -> Result<String> {
+    fn answer_text(&self) -> Result<String> {
         let messages: Vec<&str> = self
             .messages
             .iter()
@@ -289,53 +300,115 @@ impl Drop for Side {
     fn drop(&mut self) {
         let mut state = self.app.state.lock().unwrap();
         state.side_threads.remove(&self.id);
-        if !state.closed {
-            let (turn, receipt) = self
+        let open = !state.closed;
+        drop(state);
+        if open {
+            let (turn, receipt, pending) = self
                 .state
                 .get_mut()
                 .unwrap()
                 .turn
                 .take()
-                .map_or((None, None), |turn| (turn.id, Some(turn.started)));
-            release(self.app.clone(), self.id.clone(), turn, receipt);
+                .map_or((None, None, None), |turn| {
+                    (turn.id, Some(turn.started), Some(turn.pending))
+                });
+            release(self.app.clone(), self.id.clone(), turn, receipt, pending);
         }
     }
+}
+
+pub(super) struct Release {
+    pub(super) closed: tokio::sync::watch::Sender<bool>,
+    pub(super) pending: Option<oneshot::Sender<()>>,
 }
 
 fn release(
     app: Arc<App>,
     id: String,
-    mut turn: Option<String>,
+    turn: Option<String>,
     receipt: Option<oneshot::Receiver<String>>,
+    pending: Option<oneshot::Sender<()>>,
 ) {
     if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+        let mut closed = {
+            let mut state = app.state.lock().unwrap();
+            if state.closed {
+                return;
+            }
+            let release = state
+                .side_closures
+                .entry(id.clone())
+                .or_insert_with(|| Release {
+                    closed: tokio::sync::watch::channel(false).0,
+                    pending: None,
+                });
+            if turn.is_some() {
+                release.pending.take();
+            } else if pending.is_some() {
+                release.pending = pending;
+            }
+            release.closed.subscribe()
+        };
         runtime.spawn(async move {
-            // A start already on the wire may have no turn ID yet. Give its acknowledgement
-            // a short chance to identify the exact turn before unsubscribing the child.
-            if turn.is_none()
-                && let Some(receipt) = receipt
-            {
-                turn = tokio::time::timeout(Duration::from_millis(500), receipt)
-                    .await
-                    .ok()
-                    .and_then(std::result::Result::ok);
+            let interrupt = async {
+                let turn = match (turn, receipt) {
+                    (Some(turn), _) => Some(turn),
+                    (None, Some(receipt)) => receipt.await.ok(),
+                    _ => None,
+                };
+                if let Some(turn) = turn {
+                    let _ = app
+                        .peer
+                        .request(
+                            "turn/interrupt",
+                            Some(json!({"threadId": id, "turnId": turn})),
+                        )
+                        .await;
+                }
+            };
+            let unsubscribe = app
+                .peer
+                .request("thread/unsubscribe", Some(json!({"threadId": id})));
+            let reply = {
+                let closing = async {
+                    let _ = closed.wait_for(|closed| *closed).await;
+                };
+                tokio::pin!(interrupt, unsubscribe, closing);
+                tokio::select! {
+                    biased;
+                    _ = &mut closing => None,
+                    _ = &mut interrupt => {
+                        tokio::select! {
+                            _ = &mut closing => None,
+                            reply = &mut unsubscribe => Some(reply),
+                        }
+                    }
+                    reply = &mut unsubscribe => Some(reply),
+                }
+            };
+            // Late terminal events must see that this cleanup task has stopped listening.
+            drop(closed);
+            if let Some(reply) = reply {
+                let confirmed = reply.is_ok_and(|reply| {
+                    matches!(
+                        reply["status"].as_str(),
+                        Some("unsubscribed" | "notLoaded" | "notSubscribed")
+                    )
+                });
+                let mut state = app.state.lock().unwrap();
+                // Only an unidentified start still needs a late native event after cleanup fails.
+                if (confirmed
+                    || state.side_closures.get(&id).is_some_and(|release| {
+                        release
+                            .pending
+                            .as_ref()
+                            .is_none_or(oneshot::Sender::is_closed)
+                    }))
+                    && let Some(release) = state.side_closures.remove(&id)
+                {
+                    release.closed.send_replace(true);
+                }
             }
-            if let Some(turn) = turn {
-                let _ = tokio::time::timeout(
-                    Duration::from_secs(3),
-                    app.peer.request(
-                        "turn/interrupt",
-                        Some(json!({"threadId": id, "turnId": turn})),
-                    ),
-                )
-                .await;
-            }
-            let _ = tokio::time::timeout(
-                Duration::from_secs(5),
-                app.peer
-                    .request("thread/unsubscribe", Some(json!({"threadId": id}))),
-            )
-            .await;
         });
     }
 }

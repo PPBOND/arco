@@ -237,22 +237,32 @@ impl Session {
         Ok(())
     }
 
-    async fn enroll(&mut self) -> Result<()> {
-        let offer = self.offer.take().ok_or(Failure::InvalidOffer)?;
-        let card = Card::new(&offer)?;
+    fn pairing_card(&mut self, offer: &Invitation) -> Result<Card> {
+        let card = Card::new(offer)?;
         let existing = ids(&*self.vault)?;
-        if existing.len() >= 128 {
-            return Err(Failure::Busy);
-        }
-        for id in existing {
-            if let Ok(c) = Card::load(&*self.vault, &id)
+        for id in &existing {
+            if let Ok(mut c) = Card::load(&*self.vault, id)
                 && c.target.host_key == card.target.host_key
                 && c.target.origin == card.target.origin
             {
+                if c.device.is_none() {
+                    // Keep the identity recoverable even when an accepted pairing lost its reply.
+                    c.target = offer.target();
+                    return Ok(c);
+                }
                 self.catalog()?;
                 return Err(Failure::DuplicateHost);
             }
         }
+        if existing.len() >= 128 {
+            return Err(Failure::Busy);
+        }
+        Ok(card)
+    }
+
+    async fn enroll(&mut self) -> Result<()> {
+        let offer = self.offer.take().ok_or(Failure::InvalidOffer)?;
+        let card = self.pairing_card(&offer)?;
         card.save(&*self.vault)?;
         self.view.card = card.id.clone();
         self.view.host = card.name.clone();

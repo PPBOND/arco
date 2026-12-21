@@ -279,6 +279,7 @@ export const de: Record<MessageKey, string> = {
   "request.answered": "Beantwortet",
   "request.cancelled": "Abgebrochen",
   "request.submit": "Senden",
+  "request.optional": "Optional",
   "request.otherPlaceholder": "Antwort eingeben",
   "request.dismiss": "Abbrechen",
 

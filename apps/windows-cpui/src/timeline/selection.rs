@@ -54,7 +54,7 @@ pub(super) fn selected_rows(
 
 // A single run borrows its source. Multi-span cells reuse one buffer per
 // selection traversal, including when Markdown changes the selection anchors.
-pub(super) fn visit_cells(
+pub(crate) fn visit_cells(
     block: &Block,
     thought: bool,
     scratch: &mut String,

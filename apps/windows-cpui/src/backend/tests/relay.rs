@@ -14,7 +14,13 @@ fn guards(turn: Option<&str>, request: Option<&str>, uncertain: bool) -> Value {
                 call_id: None,
                 title: "Run the tests?".into(),
                 detail: None,
-                body: RequestBody::Permission { options: vec![] },
+                body: RequestBody::Permission {
+                    options: vec![arco_proto::PermissionOption {
+                        id: "allow".into(),
+                        label: "Allow".into(),
+                        kind: arco_proto::PermissionOptionKind::AllowOnce,
+                    }],
+                },
                 resolution: None,
             },
             uncertain,
@@ -231,11 +237,6 @@ async fn replied(driver: &ChannelDriver, expected: u64) {
     }
 }
 
-fn with_incarnation(mut guards: Value, incarnation: &str) -> Value {
-    guards["incarnation"] = json!(incarnation);
-    guards
-}
-
 #[tokio::test]
 async fn relay_answers_leave_in_one_round_trip_once_the_approval_is_read_ahead() {
     let mut driver = ChannelDriver::relay();
@@ -278,57 +279,109 @@ async fn relay_answers_leave_in_one_round_trip_once_the_approval_is_read_ahead()
 }
 
 #[tokio::test]
-async fn relay_reads_a_refused_known_guard_once_and_sends_again() {
-    let mut driver = ChannelDriver::relay();
-    driver
-        .replies
-        .send(thread_event("thread-1", 3, summary("running")))
-        .unwrap();
-    let ahead = driver.request().await;
-    driver.reply(
-        ahead["id"].as_u64().unwrap(),
-        with_incarnation(guards(Some("turn-1"), None, false), "replaced"),
-    );
-    driver
-        .commands
-        .send(Command::Rpc(1, "app.ping", json!({})))
-        .unwrap();
-    let ping = driver.request().await;
-    driver.reply(ping["id"].as_u64().unwrap(), json!({}));
-    replied(&driver, 1).await;
-    driver
-        .commands
-        .send(Command::Rpc(
-            52,
-            "threads.interrupt",
-            json!({"threadId": "thread-1"}),
-        ))
-        .unwrap();
-    let first = driver.request().await;
-    assert_eq!(first["method"], "threads.interrupt");
-    assert_eq!(first["params"]["incarnation"], "replaced");
-    driver
-        .replies
-        .send(Message::Text(
-            json!({"id": first["id"], "error": {"code": "bad_request", "message": "Stale turn"}})
-                .to_string()
-                .into(),
-        ))
-        .unwrap();
-    let read = driver.request().await;
-    assert_eq!(read["method"], "threads.relayActions");
-    driver.reply(
-        read["id"].as_u64().unwrap(),
-        guards(Some("turn-2"), None, false),
-    );
-    let again = driver.request().await;
-    assert_eq!(
-        again["params"],
-        json!({"threadId": "thread-1", "incarnation": "incarnation-7", "turnId": "turn-2"})
-    );
-    driver.reply(again["id"].as_u64().unwrap(), json!({}));
-    replied(&driver, 52).await;
-    driver.finish().await;
+async fn relay_never_rebinds_a_refused_approval_or_stop() {
+    for (method, identity) in [
+        ("threads.respond", "incarnation"),
+        ("threads.respond", "actionId"),
+        ("threads.interrupt", "incarnation"),
+        ("threads.interrupt", "turnId"),
+    ] {
+        let mut driver = ChannelDriver::relay();
+        driver
+            .replies
+            .send(thread_event("thread-1", 3, summary("running")))
+            .unwrap();
+        let ahead = driver.request().await;
+        driver.reply(
+            ahead["id"].as_u64().unwrap(),
+            guards(Some("turn-1"), Some("request-1"), false),
+        );
+        driver
+            .commands
+            .send(Command::Rpc(1, "app.ping", json!({})))
+            .unwrap();
+        let ping = driver.request().await;
+        driver.reply(ping["id"].as_u64().unwrap(), json!({}));
+        replied(&driver, 1).await;
+        driver
+            .commands
+            .send(Command::Rpc(
+                52,
+                method,
+                json!({"threadId": "thread-1", "requestId":"request-1",
+                "resolution":{"type":"selected","optionId":"allow"}}),
+            ))
+            .unwrap();
+        let first = driver.request().await;
+        assert_eq!(first["method"], method);
+        assert_eq!(first["params"]["incarnation"], "incarnation-7");
+        let reason = if identity == "incarnation" {
+            "Session replaced"
+        } else if method == "threads.respond" {
+            "Stale or uncertain approval"
+        } else {
+            "Stale turn"
+        };
+        driver
+            .replies
+            .send(Message::Text(
+                json!({"id": first["id"], "error": {"code": "bad_request", "message": reason}})
+                    .to_string()
+                    .into(),
+            ))
+            .unwrap();
+        let read = driver.request().await;
+        assert_eq!(read["method"], "threads.relayActions");
+        let mut replacement = guards(Some("turn-1"), Some("request-1"), false);
+        if identity == "actionId" {
+            replacement["pendingActions"][0]["actionId"] = json!("new-action");
+        } else {
+            replacement[identity] = json!("new-identity");
+        }
+        driver.reply(read["id"].as_u64().unwrap(), replacement);
+        let (id, code, message) = rejected(&driver).await;
+        assert_eq!((id, code.as_str()), (52, "stale_view"));
+        assert_eq!(
+            message,
+            if method == "threads.respond" {
+                STALE_REQUEST
+            } else {
+                STALE_TURN
+            }
+        );
+        // A barrier proves the old decision did not produce another write.
+        driver
+            .commands
+            .send(Command::Rpc(2, "app.ping", json!({})))
+            .unwrap();
+        let ping = driver.request().await;
+        assert_eq!(ping["method"], "app.ping");
+        driver.reply(ping["id"].as_u64().unwrap(), json!({}));
+        replied(&driver, 2).await;
+        // A fresh user action may use the refreshed occurrence.
+        driver
+            .commands
+            .send(Command::Rpc(
+                53,
+                method,
+                json!({"threadId":"thread-1", "requestId":"request-1",
+        "resolution":{"type":"selected","optionId":"allow"}}),
+            ))
+            .unwrap();
+        let fresh = driver.request().await;
+        assert_eq!(fresh["method"], method);
+        assert_eq!(
+            fresh["params"][identity],
+            if identity == "actionId" {
+                json!("new-action")
+            } else {
+                json!("new-identity")
+            }
+        );
+        driver.reply(fresh["id"].as_u64().unwrap(), json!({}));
+        replied(&driver, 53).await;
+        driver.finish().await;
+    }
 }
 
 #[tokio::test]

@@ -25,6 +25,7 @@ fn snapshot() -> ThreadOpenResult {
         options: vec![],
         commands: vec![],
         queue: vec![],
+        pending_requests: vec![],
         has_more: false,
         seq: 0,
         usage: Default::default(),

@@ -229,23 +229,23 @@ impl SideChat for FixtureSide {
     }
     async fn ask(
         &self,
-        _question: &str,
+        question: &str,
         _reference: &str,
         _inference: &SideChatOptions,
     ) -> Result<String> {
-        panic!("this test only observes the lifetime of the fork")
+        tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+        Ok(question.to_owned())
     }
 }
 
-#[tokio::test]
-async fn retryable_failure_preserves_a_fork_but_unconfirmed_turn_loss_ends_its_handle() {
+async fn fixture_chat() -> Chat {
     let access = Arc::new(tokio::sync::RwLock::new(())).read_owned().await;
     let side = Arc::new(FixtureSide(SideChatAccount {
         runtime: 1,
         revision: 0,
         provider: "fixture".into(),
     }));
-    let mut chat = Chat {
+    Chat {
         native: Some(Fork {
             session: side,
             _access: access,
@@ -258,17 +258,134 @@ async fn retryable_failure_preserves_a_fork_but_unconfirmed_turn_loss_ends_its_h
             submitting: false,
         }),
         ..Chat::default()
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn slow_answers_keep_the_same_fork_until_explicit_close() {
+    let temp = tempfile::tempdir().unwrap();
+    let core = Core::new(
+        crate::home::Home::open(temp.path().join("arco"), temp.path().into()).unwrap(),
+        Registry::new(Vec::<Arc<dyn arco_agent_api::Agent>>::new()).unwrap(),
+    );
+    core.ledger_ready().await;
+    let state = Timeline::new(super::super::new_summary(
+        "codex",
+        "parent",
+        "Main".into(),
+        None,
+    ));
+    let mut params = SideChatParams {
+        id: SideChatId {
+            thread_id: state.summary.id.clone(),
+            chat_id: 1,
+        },
+        question: "slow".into(),
+        follow: false,
+        require_existing: false,
+        inference: Default::default(),
     };
+    core.sessions.insert(Arc::new(Thread::new(&core, state)));
+    let mut slot = Slot::default();
+    let mut first = slot.prepare(params.clone()).unwrap();
+    *first.chat = fixture_chat().await;
+    assert_eq!(first.run(&core).await.unwrap().answer, "slow");
+    params.require_existing = true;
+    params.question = "follow-up".into();
+    let next = slot.prepare(params.clone()).unwrap();
+    assert!(next.chat.native.is_some() && !next.chat.ended);
+    assert_eq!(next.run(&core).await.unwrap().answer, "follow-up");
+
+    let pending = slot.prepare(params.clone()).unwrap().run(&core);
+    tokio::pin!(pending);
+    tokio::select! {
+        biased;
+        _ = &mut pending => panic!("the slow answer finished early"),
+        _ = tokio::time::sleep(std::time::Duration::from_secs(900)) => {}
+    }
+    slot.close(&params.id);
+    assert!(pending.await.is_err());
+    assert!(!core.sessions.has_active_work());
+}
+
+#[tokio::test]
+async fn retryable_failure_preserves_a_fork_but_unconfirmed_turn_loss_ends_its_handle() {
+    let mut chat = fixture_chat().await;
     let rejected = chat.finish_error(AgentError::new(ErrorCode::Busy, "before dispatch"));
     assert_eq!(rejected.code, ErrorCode::Busy);
     let fork = chat.native.as_mut().unwrap();
     assert_eq!(fork.cursor.through, Some(42));
     assert!(fork.initial_reference.contains("Seed"));
     fork.submitting = true;
-    let timed_out = chat.finish_error(AgentError::new(
+    let lost = chat.finish_error(AgentError::new(
         ErrorCode::AgentUnavailable,
         "unconfirmed turn",
     ));
-    assert_eq!(timed_out.code, ErrorCode::HistoryChanged);
+    assert_eq!(lost.code, ErrorCode::HistoryChanged);
     assert!(chat.ended && chat.native.is_none());
+}
+
+#[tokio::test]
+async fn cancelled_native_side_charge_releases_budget_but_keeps_possible_usage() {
+    let temp = tempfile::tempdir().unwrap();
+    let core = Core::new(
+        crate::home::Home::open(temp.path().join("arco"), temp.path().into()).unwrap(),
+        Registry::new(Vec::<Arc<dyn arco_agent_api::Agent>>::new()).unwrap(),
+    );
+    // The ledger schema is initialized lazily on the first write.
+    core.settle_side(0, None).await.unwrap();
+    let db = rusqlite::Connection::open(core.home.root().join("conversations.sqlite3")).unwrap();
+    db.execute_batch(
+        "INSERT INTO route(root,active) VALUES('codex:side','codex:side');
+             INSERT INTO member VALUES('codex:side','codex:side','codex');
+             INSERT INTO operation(receipt,root,source,target,agent,model,fingerprint,phase,created,estimate,reserved)
+             VALUES('side-test','codex:side','codex:side','codex:side','codex','fixture','h','possible',0,20,1024);",
+    ).unwrap();
+    let seq = db.last_insert_rowid();
+    let charge = Charge {
+        core: core.clone(),
+        seq,
+        target: WriteTarget {
+            agent: "codex".into(),
+            account: None,
+            model: "fixture".into(),
+            access: None,
+        },
+        trace: None,
+        settled: false,
+    };
+    let (started, receipt) = tokio::sync::oneshot::channel();
+    let pending = tokio::spawn(Charge::submit(Some(charge), Arc::default(), async move {
+        arco_agent_api::writing_prompt(None);
+        started.send(()).unwrap();
+        std::future::pending::<Result<String>>().await
+    }));
+    receipt.await.unwrap();
+    pending.abort();
+    assert!(pending.await.unwrap_err().is_cancelled());
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            let (reserved, estimate, phase) = db
+                .query_row(
+                    "SELECT reserved,estimate,phase FROM operation WHERE seq=?",
+                    [seq],
+                    |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, i64>(1)?,
+                            row.get::<_, String>(2)?,
+                        ))
+                    },
+                )
+                .unwrap();
+            if reserved == 0 {
+                assert_eq!(estimate, 20);
+                assert_eq!(phase, "possible");
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
 }

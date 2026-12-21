@@ -1,6 +1,5 @@
 use super::{Question, RequestResolution, Ui, assets, question_answers};
 use crate::application::AnswerDraft;
-use crate::instance::ScopedKey;
 use arco_proto::InteractionRequest;
 
 pub(super) fn card(
@@ -48,6 +47,20 @@ pub(super) fn card(
                         .muted();
                 }
                 if let Some(q) = current {
+                    if q.optional {
+                        ui.text(tr("可选", "Optional")).text_size(12.).muted();
+                        if !q.multi_select
+                            && draft.selected.get(&q.id).is_some_and(|v| !v.is_empty())
+                            && ui
+                                .button(tr("清除选择", "Clear choice"))
+                                .small()
+                                .ghost()
+                                .clicked()
+                        {
+                            draft.selected.remove(&q.id);
+                            draft.free.remove(&q.id);
+                        }
+                    }
                     let kind = if q.choices.is_empty() {
                         tr("自填", "Text")
                     } else if q.multi_select {
@@ -67,7 +80,7 @@ pub(super) fn card(
                         });
                 }
             });
-            ui.scoped_key(("question", draft.page), |ui| {
+            ui.key(("question", draft.page), |ui| {
                 ui.scroll().max_h(238).w_fill().gap(4).children(|ui| {
                     if let Some(q) = current
                         && !matches!(
@@ -185,11 +198,12 @@ fn answered(q: &Question, draft: &AnswerDraft) -> bool {
     if count > 0 {
         return q.multi_select || count == 1;
     }
-    q.allow_free_text
-        && draft
-            .free
-            .get(&q.id)
-            .is_some_and(|text| !text.trim().is_empty())
+    q.optional
+        || q.allow_free_text
+            && draft
+                .free
+                .get(&q.id)
+                .is_some_and(|text| !text.trim().is_empty())
 }
 
 fn choices(ui: &mut Ui<'_>, q: &Question, draft: &mut AnswerDraft, disabled: bool) {

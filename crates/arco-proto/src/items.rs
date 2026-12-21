@@ -192,6 +192,22 @@ pub struct Question {
     pub choices: Vec<QuestionChoice>,
     pub multi_select: bool,
     pub allow_free_text: bool,
+    /// Unanswered optional questions are omitted from the answer map.
+    #[serde(default)]
+    pub optional: bool,
+}
+
+#[test]
+fn legacy_questions_remain_required() {
+    let mut raw = serde_json::json!({"id":"q", "text":"Which?", "choices":[],
+        "multiSelect":false, "allowFreeText":true});
+    assert!(
+        !serde_json::from_value::<Question>(raw.clone())
+            .unwrap()
+            .optional
+    );
+    raw["optional"] = serde_json::json!(true);
+    assert!(serde_json::from_value::<Question>(raw).unwrap().optional);
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]

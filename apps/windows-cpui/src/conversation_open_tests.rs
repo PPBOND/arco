@@ -151,6 +151,7 @@ fn opened(conversation: &Conversation, id: &str) -> ThreadOpenResult {
         commands: vec![],
         usage: Default::default(),
         queue: vec![],
+        pending_requests: vec![],
     }
 }
 

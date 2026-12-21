@@ -1,4 +1,5 @@
 use super::{Actions, AgentKind, Conversation, Panel, Ui, Words, assets, split_width, words};
+use crate::instance::ScopedKey;
 
 impl Conversation {
     pub(crate) fn side_split(&mut self, ui: &mut Ui<'_>, width: f32) {
@@ -38,7 +39,7 @@ impl Conversation {
         };
         panel.previewing = false;
         let labels = words(&self.product.prefs);
-        ui.global_key(("side-chat", panel.chat), |ui| {
+        ui.scoped_key(("side-chat", panel.chat), |ui| {
             ui.column().fill().gap(0).overflow_hidden().children(|ui| {
                 Self::side_header(ui, wide, labels, &mut actions);
                 // An ended chat has no context left to choose, and a stacked panel under an
@@ -206,6 +207,13 @@ impl Conversation {
                 .fill()
                 .stick_to_end()
                 .show(|ui, index| panel.paint_row(ui, index, labels, can_retry, actions));
+            if let Some(index) = actions.prepare
+                && panel.entries[index].prepare(ui)
+            {
+                panel.layout();
+                ui.request_repaint();
+            }
+            panel.copy_selection(ui);
         }
     }
 

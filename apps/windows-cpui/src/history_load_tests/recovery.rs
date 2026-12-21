@@ -1,4 +1,87 @@
 use super::*;
+use serde_json::json;
+
+#[test]
+fn pending_requests_survive_tail_replacement_without_moving_either_lane_cursor() {
+    for lane in [Lane::Main, Lane::Child] {
+        for resolve_during_open in [false, true] {
+            let mut app = fixture();
+            let request = |id: &str, ordinal| -> Item {
+                serde_json::from_value(json!({
+                "id":id, "ordinal":ordinal, "type":"request", "requestId":id,
+                "title":"Which?", "body":{"type":"questions", "questions":[{
+                    "id":"q", "text":"Which?", "choices":[], "multiSelect":false, "allowFreeText":true
+                }]}
+            })).unwrap()
+            };
+            let old = request("old-request", 1u64);
+            let recent = request("recent-request", 60);
+            let mut page = open(&app, (11..61).map(|n| item(n, "Later", false)).collect());
+            *page.items.last_mut().unwrap() = recent.clone();
+            page.pending_requests = vec![old.clone(), recent];
+            page.has_more = true;
+            page.seq = 1;
+            if lane == Lane::Main {
+                app.set_item(item(0, "Replaced timeline", false));
+                app.begin_history_open(1, page);
+            } else {
+                page.thread.id = "codex:pending-child".into();
+                app.upsert(vec![page.thread.clone()]);
+                app.open_child(page.thread.id.clone(), None);
+                app.child_reply(
+                    app.child.epoch,
+                    crate::child::Read::Open,
+                    serde_json::to_value(page).unwrap(),
+                );
+            }
+            if resolve_during_open {
+                let mut resolved = old;
+                let ItemKind::Request(request) = &mut resolved.kind else {
+                    unreachable!()
+                };
+                request.resolution = Some(arco_proto::RequestResolution::Cancelled);
+                let event = ThreadEvent::ItemUpdated { item: resolved };
+                if lane == Lane::Main {
+                    app.event(2, event);
+                } else {
+                    app.child_event(2, event);
+                }
+            }
+            finish(&mut app);
+            let timeline = if lane == Lane::Main {
+                &app.timeline
+            } else {
+                app.child_history_timeline()
+            };
+            assert_eq!(
+                timeline.requests.len(),
+                2 - usize::from(resolve_during_open),
+                "{lane:?}, resolved={resolve_during_open}"
+            );
+            assert_eq!(
+                timeline.requests.contains_key("old-request"),
+                !resolve_during_open,
+                "{lane:?}, resolved={resolve_during_open}"
+            );
+            if resolve_during_open {
+                assert!(
+                    timeline
+                        .rows
+                        .iter()
+                        .any(|row| row.ordinal == 1 && matches!(&row.block, Block::Note(_)))
+                );
+            }
+            assert!(timeline.requests["recent-request"].resolution.is_none());
+            assert_eq!(timeline.item_count(), 51);
+            if lane == Lane::Main {
+                assert_eq!(app.history_before, Some(11));
+                assert!(app.has_more);
+            } else {
+                assert_eq!(app.child_history_cursor(), (Some(11), true));
+            }
+        }
+    }
+}
 
 #[test]
 fn failed_earlier_preparation_resyncs_instead_of_leaving_live_events_buffered() {
@@ -65,6 +148,7 @@ fn partial_open_cannot_be_replaced_by_an_older_page_request() {
                 commands: vec![],
                 usage: Default::default(),
                 queue: vec![],
+                pending_requests: vec![],
             };
             app.child_reply(
                 epoch,

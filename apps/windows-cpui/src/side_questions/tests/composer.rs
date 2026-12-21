@@ -508,6 +508,171 @@ fn side_chat_frame_performance() {
     eprintln!("BTW frame p50/p95 us unopened={unopened:?} open={open:?} closed={closed:?}");
 }
 
+#[test]
+fn side_drag_copies_across_blocks_and_turns_without_controls() {
+    let (mut app, mut wire) = fixture("en", false);
+    app.0.open_side_chat();
+    for (q, a) in [
+        ("First question", "First sentence.\n\n**Second** sentence."),
+        ("Next question", "最后一句。"),
+    ] {
+        assert!(app.0.ask_side(q, None));
+        let (id, _) = question(&mut wire);
+        app.0.receive_reply(id, json!({"answer":a}));
+    }
+    let mut d = Driver::with_size(app, 1440., 900.);
+    for _ in 0..6 {
+        d.frame();
+    }
+    let first = visible_text(&d, "First sentence.").bounds().unwrap();
+    let last = visible_text(&d, "最后一句。").bounds().unwrap();
+    d.ctx.input.pointer = Some(((first.x0 + 0.1) as f32, ((first.y0 + first.y1) / 2.) as f32));
+    (d.ctx.input.pressed, d.ctx.input.down) = (true, true);
+    d.frame();
+    d.ctx.input.pointer = Some(((last.x1 - 0.1) as f32, ((last.y0 + last.y1) / 2.) as f32));
+    d.frame();
+    (d.ctx.input.released, d.ctx.input.down) = (true, false);
+    d.frame();
+    d.ctx.input.keys.push(cpui::Key::Copy);
+    let copy = d.frame().clipboard.or_else(|| d.frame().clipboard);
+    assert_eq!(
+        copy.as_deref(),
+        Some("First sentence.\nSecond sentence.\nNext question\n最后一句。")
+    );
+}
+
+#[test]
+fn side_long_answer_prepares_once_and_releases_blocks_on_close() {
+    let (mut app, mut wire) = fixture("en", false);
+    app.0.open_side_chat();
+    assert!(app.0.ask_side("long", None));
+    let (id, _) = question(&mut wire);
+    let body = "**Detail** here.\n\n".repeat(180);
+    app.0.receive_reply(id, json!({"answer":body}));
+    assert!(
+        app.0.product.side_questions.panel.as_ref().unwrap().entries[0]
+            .blocks
+            .is_none()
+    );
+    let mut d = Driver::with_size(app, 1400., 840.);
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        d.frame();
+        let entry = &d
+            .app
+            .0
+            .product
+            .side_questions
+            .panel
+            .as_ref()
+            .unwrap()
+            .entries[0];
+        if let Some(blocks) = &entry.blocks {
+            assert_eq!(blocks.len(), 180);
+            assert!(entry.preparing.is_none());
+            break;
+        }
+        assert!(std::time::Instant::now() < until);
+    }
+    d.app.0.close_side_chat();
+    let entry = &d
+        .app
+        .0
+        .product
+        .side_questions
+        .recent
+        .back()
+        .unwrap()
+        .entries[0];
+    assert!(entry.blocks.is_none() && entry.preparing.is_none());
+}
+
+#[test]
+#[ignore = "large side history and reply timings"]
+fn side_history_cost() {
+    let (mut app, mut wire) = fixture("en", false);
+    app.0.open_side_chat();
+    let body =
+        "## 结果\n\n**结论** 与 [来源](https://example.org)\n\n- 第一项\n- 第二项\n\n".repeat(220);
+    assert!(body.len() <= ANSWER_BYTES);
+    let mut received = Vec::new();
+    for i in 0..ENTRIES_TO_KEEP {
+        assert!(app.0.ask_side(&format!("question {i}"), None));
+        let (id, _) = question(&mut wire);
+        let reply = json!({"answer":body});
+        let start = std::time::Instant::now();
+        app.0.receive_reply(id, reply);
+        received.push(start.elapsed().as_micros());
+    }
+    let mut restored = Vec::new();
+    for _ in 0..9 {
+        app.0.close_side_chat();
+        let start = std::time::Instant::now();
+        app.0.open_side_chat();
+        restored.push(start.elapsed().as_micros());
+        assert_eq!(
+            app.0
+                .product
+                .side_questions
+                .panel
+                .as_ref()
+                .unwrap()
+                .entries
+                .len(),
+            ENTRIES_TO_KEEP
+        );
+    }
+    received.sort_unstable();
+    restored.sort_unstable();
+    eprintln!(
+        "side history {} bytes: median receive={}us restore={}us",
+        body.len(),
+        received[received.len() / 2],
+        restored[4]
+    );
+    app.0.close_side_chat();
+    let mut d = Driver::with_size(app, 1440., 900.);
+    for eager in [true, false] {
+        let mut ready = Vec::new();
+        for _ in 0..7 {
+            let start = std::time::Instant::now();
+            if eager {
+                // Reproduce the old restore pass with the same data, fonts and renderer.
+                for entry in &mut d
+                    .app
+                    .0
+                    .product
+                    .side_questions
+                    .recent
+                    .back_mut()
+                    .unwrap()
+                    .entries
+                {
+                    if let Answer::Text(text) = &entry.state {
+                        entry.blocks = Some(crate::document::markdown(text));
+                    }
+                }
+            }
+            d.app.0.open_side_chat();
+            loop {
+                d.frame();
+                let panel = d.app.0.product.side_questions.panel.as_ref().unwrap();
+                if panel.entries.last().unwrap().blocks.is_some() {
+                    break;
+                }
+                assert!(start.elapsed().as_secs() < 5);
+            }
+            d.frame();
+            ready.push(start.elapsed().as_micros());
+            visible_text(&d, "第二项");
+            d.app.0.close_side_chat();
+            d.frame();
+        }
+        ready.sort_unstable();
+        eprintln!("side history eager={eager} median visible={}us", ready[3]);
+    }
+}
+
 /// At 900 x 600 with the default sidebar and the SSH terminal at its tallest, the stacked side
 /// chat is about 101 pixels tall. An ended chat still shows its restart there.
 #[test]

@@ -73,7 +73,8 @@ impl ClaudeSession {
             ultracode: choices.get("ultracode").map(|v| ultracode(v)).transpose()?,
             ..State::default()
         };
-        let session = Arc::new(Self {
+        let session = Arc::new_cyclic(|weak| Self {
+            weak: weak.clone(),
             id,
             process,
             sink: Mutex::new(sink),
@@ -182,7 +183,7 @@ impl ClaudeSession {
         self.control_with_id(
             format!("{SETTINGS_PREFIX}{id}"),
             json!({"subtype":"get_settings"}),
-            Duration::from_secs(2),
+            Some(Duration::from_secs(2)),
         )
         .await
         .unwrap_or_default()
@@ -276,14 +277,14 @@ impl ClaudeSession {
     }
 
     pub(super) async fn control(&self, request: Value, deadline: Duration) -> Result<Value> {
-        self.control_with_id(uuid()?, request, deadline).await
+        self.control_with_id(uuid()?, request, Some(deadline)).await
     }
 
     pub(super) async fn control_with_id(
         &self,
         id: String,
         request: Value,
-        deadline: Duration,
+        deadline: Option<Duration>,
     ) -> Result<Value> {
         let (sender, receiver) = oneshot::channel();
         {
@@ -314,6 +315,9 @@ impl ClaudeSession {
                     .unwrap_or_else(|| "Claude process closed".into());
                 AgentError::new(ErrorCode::AgentUnavailable, detail)
             })?
+        };
+        let Some(deadline) = deadline else {
+            return operation.await;
         };
         tokio::time::timeout(deadline, operation)
             .await

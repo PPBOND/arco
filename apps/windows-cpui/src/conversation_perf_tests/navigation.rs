@@ -712,6 +712,7 @@ fn measure_navigation(
             commands: vec![],
             usage: Default::default(),
             queue: vec![],
+            pending_requests: vec![],
         };
         let incoming = history_load::Opening::new(page, Some(&waker));
         bench

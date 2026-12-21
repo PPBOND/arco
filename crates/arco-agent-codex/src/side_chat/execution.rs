@@ -36,27 +36,53 @@ impl SideChat for Side {
             .as_deref()
             .unwrap_or(&self.known_tier);
         let slot = self.app.side_request_slot()?;
-        let (started, response) = self.reserve_turn(inference, effort)?;
+        let (started, mut response, completed) = self.reserve_turn(inference, effort)?;
         let params = self.turn_params(question, reference, effort, tier);
-        self.submit_turn(params, slot, started).await?;
-        let answer = response
-            .await
-            .map_err(|_| unavailable("Codex closed the side chat turn"))??;
-        self.app.check_side_account(self.account.revision)?;
+        let submitted = self.submit_turn(params, slot, started, completed);
+        tokio::pin!(submitted);
+        // Completion or thread closure can arrive before the turn/start acknowledgement.
+        let answer = tokio::select! {
+            biased;
+            answer = &mut response => match answer {
+                Ok(answer) => Ok(answer),
+                Err(error) => {
+                    submitted.await?;
+                    Err(error)
+                }
+            },
+            result = &mut submitted => {
+                match result {
+                    Ok(()) => response.await,
+                    Err(error) => match response.try_recv() {
+                        Ok(answer) => Ok(answer),
+                        Err(_) => return Err(error),
+                    },
+                }
+            }
+        }
+        .map_err(|_| unavailable("Codex closed the side chat turn"))??;
+        self.app.check_side_answer(self.account.revision)?;
         Ok(answer)
     }
 }
 
+type TurnChannels = (
+    oneshot::Sender<String>,
+    oneshot::Receiver<Result<String>>,
+    oneshot::Receiver<()>,
+);
+
 impl Side {
-    // Reserve both channels under one state transition. No request goes on
+    // Reserve all channels under one state transition. No request goes on
     // the wire until the side thread owns its expected inference settings.
     fn reserve_turn(
         &self,
         inference: &SideChatOptions,
         effort: Option<&str>,
-    ) -> Result<(oneshot::Sender<String>, oneshot::Receiver<Result<String>>)> {
+    ) -> Result<TurnChannels> {
         let (answer, response) = oneshot::channel();
         let (started, receipt) = oneshot::channel();
+        let (pending, completed) = oneshot::channel();
         {
             let mut state = self.state.lock().unwrap();
             if state.closed || state.turn.is_some() {
@@ -73,11 +99,13 @@ impl Side {
             state.turn = Some(Turn {
                 id: None,
                 started: receipt,
+                pending,
+                trace: arco_agent_api::SUBMISSION_TRACE.try_with(Arc::clone).ok(),
                 answer: Some(answer),
                 messages: Vec::new(),
             });
         }
-        Ok((started, response))
+        Ok((started, response, completed))
     }
     fn turn_params(
         &self,
@@ -113,6 +141,7 @@ impl Side {
         params: Value,
         slot: OwnedSemaphorePermit,
         started: oneshot::Sender<String>,
+        completed: oneshot::Receiver<()>,
     ) -> Result<()> {
         let side = self
             .app
@@ -124,10 +153,12 @@ impl Side {
             .cloned();
         let app = Arc::downgrade(&self.app);
         let id = self.id.clone();
-        let start =
-            self.app
+        let owner = self.app.clone();
+        // The request must outlive a cancelled caller until native release is confirmed.
+        let start = tokio::spawn(async move {
+            let request = owner
                 .peer
-                .request_with_late_reply("turn/start", Some(params), move |reply| {
+                .request_with("turn/start", Some(params), move |reply| {
                     let _slot = slot;
                     let Ok(reply) = reply else { return };
                     let Some(turn_id) = nonempty(&reply["turn"]["id"]) else {
@@ -139,14 +170,20 @@ impl Side {
                     } else if let Err(turn_id) = started.send(turn_id.into())
                         && let Some(app) = app.upgrade()
                     {
-                        release(app, id, Some(turn_id), None);
+                        release(app, id, Some(turn_id), None, None);
                     }
                 });
+            tokio::select! {
+                biased;
+                _ = completed => Err(Error::Unconfirmed),
+                result = request => result,
+            }
+        });
         arco_agent_api::writing_prompt(None);
-        let reply = tokio::time::timeout(TIMEOUT, start)
+        let started = match start
             .await
-            .map_err(|_| unavailable("Codex did not confirm the side chat turn"))?;
-        let started = match reply {
+            .map_err(|_| unavailable("Codex side chat request stopped"))?
+        {
             Ok(started) => started,
             Err(error) => {
                 if matches!(&error, Error::Remote(rejection) if rejection.code == -32602) {
@@ -169,7 +206,7 @@ impl Side {
             return;
         }
         if let Some(turn) = &mut state.turn {
-            turn.id.get_or_insert_with(|| id.into());
+            turn.identify(id);
         }
     }
 
@@ -202,6 +239,7 @@ impl Side {
                 | "item/completed"
                 | "item/agentMessage/delta"
                 | "model/rerouted"
+                | "error"
         ) {
             return;
         }
@@ -214,7 +252,7 @@ impl Side {
             return;
         }
         let Some(turn) = &mut state.turn else { return };
-        if turn.id.get_or_insert_with(|| id.into()).as_str() != id {
+        if !turn.identify(id) {
             return;
         }
         match method {
@@ -232,6 +270,13 @@ impl Side {
             }
             "model/rerouted" => {
                 turn.fail(bad_request("Codex rerouted the side chat to another model"));
+                state.closed = true;
+            }
+            "error" if params["willRetry"] == false => {
+                turn.fail(unavailable(
+                    nonempty(&params["error"]["message"]).unwrap_or("Codex side chat failed"),
+                ));
+                // The turn may still be active. Close its handle and explicitly unload it.
                 state.closed = true;
             }
             "turn/completed" => {
@@ -258,7 +303,7 @@ impl Side {
             }
             let answer = turn.answer.take().unwrap();
             let result = if turn_info["status"] == "completed" {
-                turn.into_answer()
+                turn.answer_text()
             } else {
                 Err(unavailable(
                     nonempty(&turn_info["error"]["message"])

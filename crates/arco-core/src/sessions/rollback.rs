@@ -1,7 +1,7 @@
 use super::{
-    AgentError, Arc, ContentBlock, Duration, ErrorCode, ItemKind, NoticeLevel, Path, Result,
-    RewindFilesResult, ServerEvent, SideQuestion, Thread, ThreadOpenResult, ThreadSummary,
-    bad_request, now, rollback_reload_error,
+    AgentError, Arc, Duration, ErrorCode, ItemKind, NoticeLevel, Path, Result, RewindFilesResult,
+    ServerEvent, SideQuestion, Thread, ThreadOpenResult, ThreadSummary, bad_request, now,
+    rollback_reload_error,
 };
 
 impl Thread {
@@ -138,7 +138,7 @@ impl Thread {
             return Err(bad_request("Agent does not support side questions"));
         }
         let member = self.state.lock().unwrap().summary.id.clone();
-        let (session, seq) = {
+        let (session, charge) = {
             let _gate = self
                 .route_gate
                 .try_read()
@@ -146,43 +146,24 @@ impl Thread {
             let bound = core.membership_ready(&member).await;
             let _operation = self.operations.lock().await;
             let session = self.attach(None).await?;
-            let seq = if bound {
-                core.admit_native(
-                    self.meter_snapshot(8, false),
-                    &[ContentBlock::Text {
-                        text: question.into(),
-                    }],
-                    None,
-                    true,
-                )
-                .await?
+            let charge = if bound {
+                super::side_chat::Charge::admit(&core, self, question, "", false).await?
             } else {
                 None
             };
             self.state.lock().unwrap().side_questions += 1;
-            (session, seq)
+            (session, charge)
         };
         let _pending = SideQuestion(self);
         let registry = core.registry();
-        if let Some((seq, expected)) = seq {
-            let result = if expected.agent != agent_id
-                || expected.account != core.target_account(&agent_id).flatten()
-            {
-                Err(bad_request("Review the side question destination again."))
-            } else if let Err(error) = expected.verify(session.as_ref()) {
-                Err(error)
-            } else {
-                core.submit_once(&registry, &agent_id, || session.side_question(question))
-                    .await
-            };
-            if core
-                .settle_side(seq, result.as_ref().err().map(|e| e.code))
-                .await
-                .is_err()
-            {
-                core.home.log("Side usage requires reconciliation");
-            }
-            result
+        if let Some(charge) = charge {
+            charge.confirm_target(&agent_id, Some(session.as_ref()), None)?;
+            super::side_chat::Charge::submit(
+                Some(charge),
+                Arc::default(),
+                core.submit_once(&registry, &agent_id, || session.side_question(question)),
+            )
+            .await
         } else {
             core.user_agent_call_on(&registry, &agent_id, || session.side_question(question))
                 .await

@@ -288,7 +288,7 @@ impl Session for ClaudeSession {
 
     async fn side_question(&self, question: &str) -> Result<String> {
         let request = json!({"subtype":"side_question","question":question});
-        let reply = self.control(request, Duration::from_secs(12 * 60)).await?;
+        let reply = self.side_control(request).await?;
         string(&reply, "response")
             .map(str::to_owned)
             .ok_or_else(|| AgentError::new(ErrorCode::Internal, "Claude Code gave no answer"))
@@ -309,15 +309,7 @@ impl Session for ClaudeSession {
             let question = arco_agent_api::side_question_with_history(question, history);
             json!({"subtype": "side_question", "question": question})
         };
-        let mut cancel = SideControl {
-            session: Arc::downgrade(&self),
-            id: format!("{SIDE_CONTROL_PREFIX}{}", uuid()?),
-            complete: false,
-        };
-        let reply = self
-            .control_with_id(cancel.id.clone(), request, Duration::from_secs(12 * 60))
-            .await?;
-        cancel.complete = true;
+        let reply = self.side_control(request).await?;
         if reply["synthetic"] == true || !reply["refusal_fallback"].is_null() {
             return Err(AgentError::new(
                 ErrorCode::AgentUnavailable,
@@ -349,5 +341,20 @@ impl Session for ClaudeSession {
 
     fn background_processes(&self) -> usize {
         self.process.background_processes()
+    }
+}
+
+impl ClaudeSession {
+    async fn side_control(&self, request: Value) -> Result<Value> {
+        let mut cancel = SideControl {
+            session: self.weak.clone(),
+            id: format!("{SIDE_CONTROL_PREFIX}{}", uuid()?),
+            complete: false,
+        };
+        let reply = self
+            .control_with_id(cancel.id.clone(), request, None)
+            .await?;
+        cancel.complete = true;
+        Ok(reply)
     }
 }

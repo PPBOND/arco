@@ -83,6 +83,54 @@ fn popup_history(status: &str) -> serde_json::Value {
 }
 
 #[test]
+fn quit_confirmation_stays_above_full_workflow_and_recovery_dialogs() {
+    use crate::test_driver::Driver;
+    use cpui::{Key, accesskit::Role};
+    for width in [720., 1440.] {
+        let mut d = Driver::with_size(popup_fixture(), width, 930.);
+        for _ in 0..4 {
+            d.frame();
+        }
+        d.click(Role::Button, "协议与类型核验");
+        d.app
+            .0
+            .receive_reply(d.app.0.product.next, popup_history("running"));
+        d.app.0.finish_history_for_test();
+        for _ in 0..4 {
+            d.frame();
+        }
+        d.click(Role::Button, assets::t("workflow.openFull"));
+        d.app.0.product.recovery.insert(
+            "pending".into(),
+            ("threads.send", json!({"clientMessageId":"receipt"})),
+        );
+        d.app.0.product.dialogs.confirm = Some(("quit", json!({"work":[]}), "Quit Arco?".into()));
+        for _ in 0..4 {
+            d.frame();
+        }
+        assert_eq!(d.last(Role::Dialog).label(), Some("Quit Arco?"));
+        d.key(Key::Escape);
+        d.frame();
+        assert!(d.app.0.product.dialogs.confirm.is_none());
+        assert!(!d.app.0.shutting_down());
+        assert!(d.app.0.product.workflows.popup.is_some());
+        assert_eq!(d.app.0.product.recovery.len(), 1);
+        assert_eq!(
+            d.last(Role::Dialog).label(),
+            Some(assets::t("native.deliveryUnknownTitle"))
+        );
+        d.key(Key::Escape);
+        for _ in 0..3 {
+            d.frame();
+        }
+        assert!(d.app.0.product.workflows.popup.is_some());
+        d.key(Key::Escape);
+        d.frame();
+        assert!(d.app.0.product.workflows.popup.is_none());
+    }
+}
+
+#[test]
 fn popup_expands_in_place_and_a_completed_step_accepts_followups() {
     use crate::{
         backend::{Backend, Command},

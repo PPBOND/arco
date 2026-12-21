@@ -32,6 +32,7 @@ fn opened_fixture(items: Vec<Item>, has_more: bool) -> Fixture {
             commands: vec![],
             usage: Default::default(),
             queue: vec![],
+            pending_requests: vec![],
         },
     ));
     fixture.0.finish_history_for_test();
@@ -518,6 +519,7 @@ fn a_group_header_bookmark_with_a_zero_row_first_member_stops_loading_history() 
             seq: 0,
             options: vec![],
             commands: vec![],
+            pending_requests: vec![],
             usage: Default::default(),
             queue: vec![],
         },

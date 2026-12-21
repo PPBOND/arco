@@ -40,6 +40,7 @@ pub(crate) fn request(raw: &Value, turn: Option<&str>) -> Option<ItemDraft> {
             choices,
             multi_select: false,
             allow_free_text: true,
+            optional: false,
         });
     }
     Some(ItemDraft {

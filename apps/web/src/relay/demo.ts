@@ -25,7 +25,21 @@ export function demoClient(mode: string): Client {
       status: "running",
     },
   ];
-  const actions = [
+  const actions = mode === "questions" ? [{
+    actionId: "choose",
+    requestId: "questions",
+    uncertain: false,
+    request: {
+      title: t("选择搜索范围", "Choose the search scope"),
+      body: {
+        type: "questions",
+        questions: [
+          { id: "scope", text: t("搜索范围", "Scope"), choices: [{ label: "src" }], multiSelect: false, allowFreeText: true, optional: false },
+          { id: "note", text: t("备注", "Note"), choices: [], multiSelect: false, allowFreeText: true, optional: true },
+        ],
+      },
+    },
+  }] : [
     {
       actionId: "example",
       requestId: "approval",
@@ -83,7 +97,7 @@ export function demoClient(mode: string): Client {
     start() {
       this.notify("ready", null);
       this.notify("hosts", cards);
-      if (mode === "chat") this.switch("open");
+      if (mode === "chat" || mode === "questions") this.switch("open");
     },
     rename(_: string, name: string) {
       cards[0]!.name = name;

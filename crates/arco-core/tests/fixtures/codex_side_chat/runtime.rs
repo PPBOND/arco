@@ -213,6 +213,10 @@ impl SideServer {
             return;
         }
         let turn = Self::answer(self.side_turns, child, question);
+        // A completed turn must be delivered even if the start acknowledgement is missing.
+        if question == "side fixed follow-up" {
+            return;
+        }
         emit(json!({"id":id,"result":{"turn":{"id":turn,"status":"inProgress"}}}));
     }
     // Codex reports the dynamic tool item before it asks the host to run the tool.

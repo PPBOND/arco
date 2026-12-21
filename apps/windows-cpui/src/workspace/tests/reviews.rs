@@ -1,6 +1,46 @@
 use super::*;
 
 #[test]
+fn upper_confirmation_owns_escape_before_file_and_git_notes() {
+    use cpui::{Key, accesskit::Role};
+    struct Page(Conversation);
+    impl cpui::App for Page {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            self.0.review_composer(ui);
+            self.0.dialogs(ui);
+        }
+    }
+    for git in [false, true] {
+        let mut app = trace_fixture();
+        if git {
+            app.read_diff("file.rs".into(), None, None);
+            app.receive_reply(
+                app.product.next,
+                json!({"snapshot":"diff","notes":[],"gaps":[],"rows":[]}),
+            );
+        }
+        let selection = (if git { "new" } else { "source" }.into(), 1, 1);
+        app.workspace.selection = Some(selection.clone());
+        app.workspace.note = "Unsent note".into();
+        let mut d = crate::test_driver::Driver::with_size(Page(app), 700., 600.);
+        d.app.0.product.dialogs.confirm = Some(("quit", json!({"work":[]}), "Quit?".into()));
+        for _ in 0..3 {
+            d.frame();
+        }
+        assert_eq!(d.last(Role::Dialog).label(), Some("Quit?"));
+        d.key(Key::Escape);
+        d.frame();
+        assert!(d.app.0.product.dialogs.confirm.is_none());
+        assert_eq!(d.app.0.workspace.selection, Some(selection));
+        assert_eq!(d.app.0.workspace.note, "Unsent note");
+        d.key(Key::Escape);
+        d.frame();
+        assert!(d.app.0.workspace.selection.is_none());
+        assert_eq!(d.app.0.workspace.note, "Unsent note");
+    }
+}
+
+#[test]
 fn review_click_waits_for_save_but_not_for_agent_or_background_reads() {
     use cpui::accesskit::Role;
     struct Lines(Conversation);

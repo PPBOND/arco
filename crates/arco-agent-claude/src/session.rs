@@ -45,6 +45,7 @@ fn main_wire_line(line: &str) -> bool {
 }
 
 pub(crate) struct ClaudeSession {
+    weak: Weak<Self>,
     id: String,
     process: Process,
     sink: Mutex<EventSink>,

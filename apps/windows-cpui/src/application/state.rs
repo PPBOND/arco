@@ -191,6 +191,7 @@ pub(crate) struct Dialogs {
     pub changes: Option<crate::turn_changes::Dialog>,
     pub confirm: Option<(&'static str, Value, String)>,
     pub confirm_shown: Option<(&'static str, Value, String)>,
+    pub recovery_shown: bool,
     pub fields: HashMap<String, String>,
     pub fonts_key: Option<(String, String, String)>,
     #[cfg(windows)]

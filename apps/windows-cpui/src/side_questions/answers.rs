@@ -10,6 +10,7 @@ pub(super) struct Actions {
     pub(super) retry: Option<(u64, String)>,
     pub(super) quote: Option<String>,
     pub(super) link: Option<String>,
+    pub(super) prepare: Option<usize>,
 }
 
 impl Panel {
@@ -21,6 +22,7 @@ impl Panel {
         can_retry: bool,
         actions: &mut Actions,
     ) {
+        let group = self.selection_group();
         match self.rows[row] {
             Row::Archive | Row::Current => {
                 ui.row().w_fill().px(12).py(5).children(|ui| {
@@ -33,7 +35,16 @@ impl Panel {
                 });
             }
             Row::Question(index) => {
-                self.question_bubble(ui, index);
+                ui.selection_block(group, [self.entries[index].id, 0, 0], |ui| {
+                    self.question_bubble(ui, index)
+                });
+            }
+            Row::Preparing(index) => {
+                // Prioritize the newest visible answer. Expanding it may move older rows offscreen.
+                actions.prepare = Some(index);
+                ui.row().w_fill().px(16).py(6).children(|ui| {
+                    ui.text(labels.waiting).text_sm().muted();
+                });
             }
             Row::Block(index, at) => {
                 let entry = &self.entries[index];
@@ -42,21 +53,24 @@ impl Panel {
                     .as_ref()
                     .expect("answer rows are prepared before painting");
                 let block = &blocks[at];
-                ui.key(("side-answer", entry.id, at), |ui| {
-                    let spacing = if at == 0 || block.markup().is_some_and(|m| m.before.is_some()) {
-                        0.
-                    } else {
-                        crate::document::block_gap(&blocks[at - 1], block)
-                    };
-                    ui.column().w_fill().px(16).pt(spacing).children(|ui| {
-                        if let Block::InlineImage { alt, .. } = block.content() {
-                            ui.text(alt).text_sm().muted().selectable().w_fill();
-                        } else if let Some(crate::PaintAction::Link(link)) =
-                            crate::paint_block(ui, block, &mut self.math, &mut self.images, "")
-                        {
-                            actions.link = Some(link);
-                        }
-                    });
+                ui.selection_block(group, [entry.id, at as u64 + 1, 0], |ui| {
+                    ui.key(("side-answer", entry.id, at), |ui| {
+                        let spacing =
+                            if at == 0 || block.markup().is_some_and(|m| m.before.is_some()) {
+                                0.
+                            } else {
+                                crate::document::block_gap(&blocks[at - 1], block)
+                            };
+                        ui.column().w_fill().px(16).pt(spacing).children(|ui| {
+                            if let Block::InlineImage { alt, .. } = block.content() {
+                                ui.text(alt).text_sm().muted().selectable().w_fill();
+                            } else if let Some(crate::PaintAction::Link(link)) =
+                                crate::paint_block(ui, block, &mut self.math, &mut self.images, "")
+                            {
+                                actions.link = Some(link);
+                            }
+                        });
+                    })
                 });
             }
             Row::Status(index) => {
@@ -128,7 +142,9 @@ impl Panel {
                             Answer::Error(error) => error.as_str(),
                             _ => labels.cancelled,
                         };
-                        ui.text(message).text_sm().w_fill().selectable();
+                        ui.selection_block(self.selection_group(), [entry.id, u64::MAX, 0], |ui| {
+                            ui.text(message).text_sm().w_fill().selectable();
+                        });
                         if !entry.archived
                             && ui
                                 .button(assets::t("common.retry"))
@@ -186,5 +202,41 @@ impl Panel {
                 }
             });
         });
+    }
+}
+
+impl super::Entry {
+    pub(super) fn prepare(&mut self, ui: &mut Ui<'_>) -> bool {
+        use std::sync::mpsc::{self, TryRecvError};
+        let Answer::Text(text) = &self.state else {
+            return false;
+        };
+        if let Some(rx) = &self.preparing {
+            match rx.try_recv() {
+                Ok(blocks) => {
+                    self.blocks = Some(blocks.into_iter().map(crate::document::localize).collect());
+                    self.preparing = None;
+                    return true;
+                }
+                Err(TryRecvError::Empty) => return false,
+                Err(TryRecvError::Disconnected) => self.preparing = None,
+            }
+        } else {
+            let (tx, rx) = mpsc::channel();
+            let source = text.clone();
+            let wake = ui.waker();
+            if crate::history_load::try_background(move || {
+                if tx.send(crate::document::prepare_answer(&source)).is_ok() {
+                    wake.wake();
+                }
+            })
+            .is_ok()
+            {
+                self.preparing = Some(rx);
+                return false;
+            }
+        }
+        self.blocks = Some(crate::document::markdown(text));
+        true
     }
 }

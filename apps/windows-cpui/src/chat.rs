@@ -237,6 +237,16 @@ fn question_answers(
     }
     questions
         .iter()
+        .filter(|question| {
+            !question.optional
+                || selected
+                    .get(&question.id)
+                    .is_some_and(|answer| !answer.is_empty())
+                || (question.allow_free_text
+                    && free
+                        .get(&question.id)
+                        .is_some_and(|text| !text.trim().is_empty()))
+        })
         .map(|question| {
             let mut answer = selected.get(&question.id).cloned().unwrap_or_default();
             if question.allow_free_text

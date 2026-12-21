@@ -218,6 +218,7 @@ fn opened(app: &mut Conversation, id: &str) {
         commands: vec![],
         usage: Default::default(),
         queue: vec![],
+        pending_requests: vec![],
     };
     app.update_model(crate::backend::Update::opened(app.generation, result));
     app.finish_history_for_test();

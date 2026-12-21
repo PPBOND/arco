@@ -27,6 +27,8 @@ fn main() {
             .block_on(async {
                 if env::args().any(|arg| arg == "refresh-live-models") {
                     test_live_model_refresh().await;
+                } else if env::args().any(|arg| arg == "side-chat-lifecycle") {
+                    side_chat::exercise().await;
                 } else {
                     test_adapter().await;
                 }
@@ -53,3 +55,6 @@ use runtime::*;
 #[path = "fake_app_server/scenarios.rs"]
 mod scenarios;
 use scenarios::*;
+
+#[path = "fake_app_server/side_chat.rs"]
+mod side_chat;

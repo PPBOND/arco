@@ -367,6 +367,7 @@ mod tests {
             options: vec![],
             commands: vec![],
             queue: vec![],
+            pending_requests: vec![],
             usage: Default::default(),
         };
         let (tx, rx) = channel();

@@ -863,6 +863,7 @@ function questionThread(): MockThread {
             ],
             multiSelect: false,
             allowFreeText: false,
+            optional: false,
           },
           {
             id: "routes",
@@ -875,7 +876,9 @@ function questionThread(): MockThread {
             ],
             multiSelect: true,
             allowFreeText: true,
+            optional: false,
           },
+          { id: "note", header: null, text: "Additional context", choices: [], multiSelect: false, allowFreeText: true, optional: true },
         ],
       },
       resolution: null,

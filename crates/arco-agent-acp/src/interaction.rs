@@ -186,6 +186,30 @@ fn question_card_restores_acp_values_and_free_text() {
             ("notes".into(), vec!["自填".into()]),
         ]),
     };
+    let RequestBody::Questions { questions } = &req.body else {
+        panic!()
+    };
+    assert!(!questions.iter().find(|q| q.id == "scope").unwrap().optional);
+    assert!(questions.iter().find(|q| q.id == "notes").unwrap().optional);
+    assert_eq!(
+        form.reply(
+            &req.body,
+            &RequestResolution::Answered {
+                answers: BTreeMap::from([("scope".into(), vec!["First".into()])]),
+            }
+        )
+        .unwrap(),
+        json!({"action":"accept","content":{"scope":["a"]}})
+    );
+    assert!(
+        form.reply(
+            &req.body,
+            &RequestResolution::Answered {
+                answers: BTreeMap::new()
+            }
+        )
+        .is_err()
+    );
     assert_eq!(
         form.reply(&req.body, &reply).unwrap(),
         json!({"action":"accept","content":{"scope":["a","b"],"notes":"自填"}})
@@ -382,6 +406,7 @@ fn parse_field(
             allow_free_text: choices.is_empty(),
             choices,
             multi_select: multiple,
+            optional: !required,
         },
     ))
 }

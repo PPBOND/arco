@@ -40,9 +40,11 @@ struct Pending(Option<PageWork>);
 
 impl Opening {
     pub(crate) fn new(mut snapshot: ThreadOpenResult, waker: Option<&Waker>) -> Self {
+        let count = snapshot.items.len();
+        let before = snapshot.items.iter().map(|item| item.ordinal).min();
+        // Pending requests must not move the history page's backwards cursor.
+        snapshot.merge_pending_requests();
         let items = std::mem::take(&mut snapshot.items);
-        let count = items.len();
-        let before = items.iter().map(|item| item.ordinal).min();
         let mut work = PageWork::new(items);
         if let Some(waker) = waker
             && !work.empty
@@ -119,6 +121,7 @@ mod tests {
             options: vec![],
             commands: vec![],
             queue: vec![],
+            pending_requests: vec![],
             usage: Default::default(),
         };
         let waker = Waker::new(|| {});

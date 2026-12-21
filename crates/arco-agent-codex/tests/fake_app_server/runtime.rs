@@ -2,6 +2,10 @@ use super::*;
 
 pub(super) fn app_server() {
     let scenario = env::args().nth(2);
+    if scenario.as_deref() == Some("side-chat-lifecycle") {
+        super::side_chat::fake();
+        return;
+    }
     let mut output = io::stdout().lock();
     let send = |message: Value| {
         writeln!(output, "{message}").unwrap();
@@ -19,6 +23,7 @@ pub(super) fn app_server() {
         cwd: Value::Null,
         first_catalog,
         model_lists: 0,
+        cancelled_approvals: 0,
     };
     for line in io::stdin().lock().lines() {
         let message: Value = serde_json::from_str(&line.unwrap()).unwrap();
@@ -41,6 +46,7 @@ struct Server<F> {
     cwd: Value,
     first_catalog: Option<Vec<Value>>,
     model_lists: usize,
+    cancelled_approvals: usize,
 }
 
 impl<F: FnMut(Value)> Server<F> {
@@ -53,7 +59,16 @@ impl<F: FnMut(Value)> Server<F> {
             return true;
         }
         if message["id"] == "server-command" {
+            assert_eq!(self.cancelled_approvals, 2);
             self.command_reply(message);
+            return true;
+        }
+        if matches!(
+            message["id"].as_str(),
+            Some("empty-decisions" | "unknown-decisions")
+        ) {
+            assert_eq!(message["result"], json!({"decision":"cancel"}));
+            self.cancelled_approvals += 1;
             return true;
         }
         assert!(self.initialized || method == "initialize");

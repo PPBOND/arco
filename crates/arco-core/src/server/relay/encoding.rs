@@ -154,6 +154,7 @@ fn write_open(out: &mut Writer, page: &RelayThreadOpenResult, id: u64) -> anyhow
     let arco_proto::rpc::ThreadOpenResult {
         thread,
         items,
+        pending_requests,
         has_more,
         seq,
         options,
@@ -161,7 +162,7 @@ fn write_open(out: &mut Writer, page: &RelayThreadOpenResult, id: u64) -> anyhow
         usage,
         queue,
     } = &page.snapshot;
-    out.extend_map(&page.actions, 8)?;
+    out.extend_map(&page.actions, 9)?;
     out.field("thread", thread)?;
     out.history(items, *has_more)?;
     out.field("seq", seq)?;
@@ -169,6 +170,7 @@ fn write_open(out: &mut Writer, page: &RelayThreadOpenResult, id: u64) -> anyhow
     out.field("commands", commands)?;
     out.field("usage", usage)?;
     out.field("queue", queue)?;
+    out.field("pendingRequests", pending_requests)?;
     packet::finish(out, Kind::Reply, id)
 }
 
@@ -352,7 +354,8 @@ mod tests {
 
     #[test]
     fn streamed_history_matches_the_rpc_schema_and_releases_its_budget() {
-        let page = history_page();
+        let mut page = history_page();
+        page.snapshot.pending_requests = vec![page.snapshot.items[5].clone()];
         let budget = Pool::default().device("history");
         let packet = encode(Some(&budget), |out| write_open(out, &page, 52)).unwrap();
         let (kind, id, body) = packet::split(packet.data).unwrap();
@@ -363,6 +366,10 @@ mod tests {
         );
         let decoded: RelayThreadOpenResult = packet::decode(&body).unwrap();
         assert_eq!(decoded.snapshot.items, page.snapshot.items);
+        assert_eq!(
+            decoded.snapshot.pending_requests,
+            page.snapshot.pending_requests
+        );
         assert_eq!(decoded.actions.pending_actions[0].action_id, "action");
         drop(packet.lease);
         let earlier = ThreadItemsResult {

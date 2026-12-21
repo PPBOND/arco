@@ -8,6 +8,10 @@ thread_local! {
     static SCOPE: Cell<u64> = const { Cell::new(0) };
 }
 
+pub(crate) fn scope() -> u64 {
+    SCOPE.get()
+}
+
 /// Renders `f` with the global keys of the view scoped by `scope`. The local view uses 0.
 pub(crate) fn within<R>(scope: u64, f: impl FnOnce() -> R) -> R {
     let previous = SCOPE.replace(scope);

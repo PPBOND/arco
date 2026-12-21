@@ -506,7 +506,7 @@ pub(crate) use code::toggle_code;
 #[path = "document/preparation.rs"]
 mod preparation;
 pub(crate) use preparation::resolved_request;
-pub(crate) use preparation::{prepare, prepare_history_user};
+pub(crate) use preparation::{prepare, prepare_answer, prepare_history_user};
 #[path = "document/markdown_parser.rs"]
 mod markdown_parser;
 pub(crate) use markdown_parser::history_markdown;

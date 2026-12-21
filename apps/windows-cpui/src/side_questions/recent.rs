@@ -23,6 +23,7 @@ impl State {
         panel.archive();
         for entry in &mut panel.entries {
             entry.blocks = None;
+            entry.preparing = None;
         }
         self.recent.retain(|chat| chat.thread != panel.thread);
         self.recent.push_back(SavedChat {

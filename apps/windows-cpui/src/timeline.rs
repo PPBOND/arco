@@ -193,7 +193,8 @@ fn defer_tool_summary(call: &arco_proto::ToolCall) -> bool {
 mod selection;
 #[cfg(test)]
 use selection::matching_selection;
-use selection::{TrackedSelection, affects_selection, remap_selection, selected_rows, visit_cells};
+pub(crate) use selection::visit_cells;
+use selection::{TrackedSelection, affects_selection, remap_selection, selected_rows};
 
 #[derive(Default)]
 struct Stream {

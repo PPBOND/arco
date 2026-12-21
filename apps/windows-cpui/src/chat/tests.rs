@@ -1,6 +1,10 @@
 use super::model_catalog::MoreRow;
 use super::*;
 
+#[cfg(windows)]
+#[path = "tests/questions.rs"]
+mod question_cards;
+
 #[test]
 fn switch_warmup_carries_only_model_settings() {
     let target = serde_json::from_value(json!({
@@ -401,13 +405,14 @@ fn a_new_conversation_centers_its_composer_and_keeps_the_project_below() {
 }
 #[test]
 fn questions_merge_current_choices_and_free_text_and_require_every_answer() {
-    let questions = vec![Question {
+    let mut questions = vec![Question {
         id: "q".into(),
         header: None,
         text: "choose".into(),
         choices: Vec::new(),
         multi_select: true,
         allow_free_text: true,
+        optional: false,
     }];
     let mut selected =
         std::collections::BTreeMap::from([("q".into(), vec!["A".into(), "B".into()])]);
@@ -423,4 +428,15 @@ fn questions_merge_current_choices_and_free_text_and_require_every_answer() {
     );
     selected.clear();
     assert!(question_answers(&questions, &selected, &free).is_none());
+    questions[0].optional = true;
+    assert!(
+        question_answers(&questions, &selected, &free)
+            .unwrap()
+            .is_empty()
+    );
+    free.insert("q".into(), " notes ".into());
+    assert_eq!(
+        question_answers(&questions, &selected, &free).unwrap()["q"],
+        ["notes"]
+    );
 }

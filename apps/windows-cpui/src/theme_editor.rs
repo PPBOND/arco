@@ -109,6 +109,11 @@ impl Conversation {
                 "delete-theme",
                 assets::text(&self.product.prefs, "theme.delete"),
             )
+            .description(format!(
+                "{} · {}",
+                theme["name"].as_str().unwrap_or_default(),
+                theme["id"].as_str().unwrap_or_default()
+            ))
             .confirm(assets::text(&self.product.prefs, "theme.delete"))
             .danger();
         delete |= confirm.confirmed();
@@ -283,6 +288,55 @@ impl Conversation {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn delete_confirmation_names_the_theme_and_escape_keeps_the_editor() {
+        use crate::test_driver::Driver;
+        use cpui::{App, Key, accesskit::Role};
+        struct Page(Conversation, bool);
+        impl App for Page {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                if std::mem::take(&mut self.1) {
+                    ui.open_dialog("theme-editor");
+                    ui.open_dialog("delete-theme");
+                }
+                self.0.render(ui);
+            }
+        }
+        for width in [620., 1040.] {
+            let mut app = crate::render_tests::conversation_fixture();
+            let theme = json!({"id":"custom-work","name":"Work theme","appearance":"both",
+                "light":{},"dark":{},"overrides":{"light":{},"dark":{}}});
+            app.product.prefs["customThemes"] = json!([theme]);
+            app.product.theme.editing = Some(theme);
+            let mut d = Driver::with_size(Page(app, true), width, 900.);
+            for _ in 0..3 {
+                d.frame();
+            }
+            assert_eq!(
+                d.last(Role::Dialog).label(),
+                Some(assets::t("theme.delete"))
+            );
+            assert!(
+                d.nodes()
+                    .iter()
+                    .any(|(_, node)| { node.value() == Some("Work theme · custom-work") })
+            );
+            d.key(Key::Escape);
+            for _ in 0..3 {
+                d.frame();
+            }
+            assert!(d.app.0.product.theme.editing.is_some());
+            assert_eq!(
+                d.app.0.product.prefs["customThemes"][0]["id"],
+                "custom-work"
+            );
+            assert_eq!(
+                d.last(Role::Dialog).label(),
+                Some(assets::t("theme.editor.title"))
+            );
+        }
+    }
+
     #[test]
     fn single_appearance_themes_take_their_own_mode_and_keep_the_saved_choice() {
         let mut prefs = json!({"theme":"dark","themeId":"custom-a","customThemes":[

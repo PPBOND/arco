@@ -159,6 +159,7 @@ impl Pending {
                         .collect(),
                     multi_select: false,
                     allow_free_text: raw["isOther"] == true || array(&raw["options"]).is_empty(),
+                    optional: false,
                 })
             })
             .collect::<Option<_>>()
@@ -244,6 +245,13 @@ impl Pending {
         }
     }
 
+    pub(crate) fn automatic_response(&self) -> Option<Value> {
+        match &self.response {
+            Response::Select { choices, cancel } if choices.is_empty() => Some(cancel.clone()),
+            _ => None,
+        }
+    }
+
     pub(crate) fn payload(&self, resolution: &RequestResolution) -> Result<Value> {
         match (&self.response, resolution) {
             (Response::Select { choices, .. }, RequestResolution::Selected { option_id }) => {
@@ -319,6 +327,77 @@ fn question_card_obeys_the_codex_other_flag() {
             json!({"answers":{}})
         );
     }
+}
+
+#[test]
+fn empty_or_unknown_approval_decisions_cancel_automatically() {
+    for decisions in [json!([]), json!(["futureDecision", {"unknown": {}}])] {
+        let pending = Pending::new(
+            Id::Number(1.into()),
+            "item/commandExecution/requestApproval",
+            &json!({"availableDecisions": decisions}),
+        )
+        .unwrap();
+        assert_eq!(
+            pending.automatic_response(),
+            Some(json!({"decision":"cancel"}))
+        );
+    }
+    for params in [
+        json!({}),
+        json!({"availableDecisions":["unknown", "decline"]}),
+    ] {
+        let pending = Pending::new(
+            Id::Number(1.into()),
+            "item/commandExecution/requestApproval",
+            &params,
+        )
+        .unwrap();
+        assert!(pending.automatic_response().is_none());
+    }
+}
+
+#[test]
+fn mcp_form_preserves_optional_fields_and_omits_unanswered_values() {
+    let pending = Pending::new(
+        Id::Number(1.into()),
+        "mcpServer/elicitation/request",
+        &json!({
+            "mode":"form", "requestedSchema":{"type":"object", "required":["choice"], "properties":{
+                "choice":{"type":"string","enum":["One","Two"]}, "notes":{"type":"string"}
+            }}
+        }),
+    )
+    .unwrap();
+    let ItemKind::Request(request) = &pending.item.kind else {
+        panic!()
+    };
+    let RequestBody::Questions { questions } = &request.body else {
+        panic!()
+    };
+    assert!(
+        !questions
+            .iter()
+            .find(|q| q.id == "choice")
+            .unwrap()
+            .optional
+    );
+    assert!(questions.iter().find(|q| q.id == "notes").unwrap().optional);
+    assert_eq!(
+        pending
+            .payload(&RequestResolution::Answered {
+                answers: BTreeMap::from([("choice".into(), vec!["One".into()])]),
+            })
+            .unwrap(),
+        json!({"action":"accept", "content":{"choice":"One"}, "_meta":null})
+    );
+    assert!(
+        pending
+            .payload(&RequestResolution::Answered {
+                answers: BTreeMap::new()
+            })
+            .is_err()
+    );
 }
 
 fn approvals(decisions: Vec<Value>) -> (RequestBody, Response) {
@@ -398,6 +477,9 @@ fn form_questions(schema: &Value) -> Option<Vec<Question>> {
                     .unwrap_or_else(|| id.clone()),
                 multi_select: field["type"] == "array",
                 allow_free_text: choices.is_empty(),
+                optional: !array(&schema["required"])
+                    .iter()
+                    .any(|field| field.as_str() == Some(id)),
                 choices: choices.into_iter().map(|(choice, _)| choice).collect(),
             })
         })

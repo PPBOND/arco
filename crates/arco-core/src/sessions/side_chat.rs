@@ -3,7 +3,6 @@ use std::{
     collections::VecDeque,
     hash::{DefaultHasher, Hash, Hasher},
     sync::{Arc, Weak},
-    time::Duration,
 };
 
 use arco_agent_api::{
@@ -19,7 +18,6 @@ use tokio::sync::{Mutex, OwnedMutexGuard, OwnedRwLockReadGuard, watch};
 use super::{SideQuestion, Thread, Timeline};
 use crate::{Core, bad_request, history::is_codex, registry::Registry};
 
-const DEADLINE: Duration = Duration::from_secs(180);
 pub const SIDE_CHAT_LIMIT: usize = 12;
 const QUESTION_BYTES: usize = 8 * 1024;
 const ANSWER_BYTES: usize = 32 * 1024;
@@ -67,7 +65,7 @@ struct Fork {
     submitting: bool,
 }
 
-struct Charge {
+pub(super) struct Charge {
     core: Arc<Core>,
     seq: i64,
     target: WriteTarget,
@@ -76,20 +74,28 @@ struct Charge {
 }
 
 impl Charge {
-    async fn admit(
+    pub(super) async fn admit(
         core: &Arc<Core>,
         thread: &Arc<Thread>,
         question: &str,
         reference: &str,
+        isolated: bool,
     ) -> Result<Option<Self>> {
         let id = thread.state.lock().unwrap().summary.id.clone();
         if !core.membership_ready(&id).await {
             return Ok(None);
         }
-        let _route = thread
-            .route_gate
-            .try_read()
-            .map_err(|_| crate::conversation::busy())?;
+        // Native side questions already hold the route gate while attaching their session.
+        let _route = if isolated {
+            Some(
+                thread
+                    .route_gate
+                    .try_read()
+                    .map_err(|_| crate::conversation::busy())?,
+            )
+        } else {
+            None
+        };
         let snapshot = thread.meter_snapshot(8, false);
         let mut blocks = vec![ContentBlock::Text {
             text: question.to_owned(),
@@ -103,7 +109,11 @@ impl Charge {
         // The ledger write can already be committed when a connection closes. The task result
         // owns the charge, so dropping it also settles a reservation that arrived after close.
         tokio::spawn(async move {
-            let admitted = core.admit_side_chat(snapshot, &blocks).await?;
+            let admitted = if isolated {
+                core.admit_side_chat(snapshot, &blocks).await?
+            } else {
+                core.admit_native(snapshot, &blocks, None, true).await?
+            };
             Ok(admitted.map(|(seq, target)| Self {
                 core,
                 seq,
@@ -116,7 +126,7 @@ impl Charge {
         .map_err(crate::internal)?
     }
 
-    fn confirm_target(
+    pub(super) fn confirm_target(
         &self,
         agent: &str,
         parent: Option<&dyn Session>,
@@ -142,7 +152,7 @@ impl Charge {
         Ok(())
     }
 
-    async fn submit(
+    pub(super) async fn submit(
         charge: Option<Self>,
         trace: Arc<SubmissionTrace>,
         answer: impl std::future::Future<Output = Result<String>>,
@@ -262,9 +272,7 @@ impl Question {
         let result = tokio::select! {
             biased;
             _ = self.closed.changed() => Err(AgentError::new(ErrorCode::Busy, "The side chat closed")),
-            result = tokio::time::timeout(DEADLINE, self.chat.ask(core, &self.params)) => {
-                result.unwrap_or_else(|_| Err(AgentError::new(ErrorCode::AgentUnavailable, "The side question timed out")))
-            }
+            result = self.chat.ask(core, &self.params) => result,
         };
         result
             .map(|answer| ThreadSideQuestionResult { answer })

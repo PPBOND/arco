@@ -591,25 +591,32 @@ export const RequestItem = memo(function RequestItem({ item, threadId, shortcuts
 
 function QuestionsForm({ item, questions, threadId }: { item: ItemOf<"request">; questions: Question[]; threadId: string }) {
   const t = useT();
-  const [answers, setAnswers] = useState<Record<string, string[]>>({});
-  const [free, setFree] = useState<Record<string, string>>({});
+  const stored = useStore((s) => s.questionDrafts[threadId]?.[item.id]);
+  const draft = stored?.requestId === item.requestId ? stored : undefined;
+  const answers = draft?.answers ?? {};
+  const free = draft?.free ?? {};
+  const save = (selected: typeof answers, written: typeof free) =>
+    actions.updateQuestionDraft(threadId, item.id, { requestId: item.requestId, answers: selected, free: written });
   const writing = (q: Question) =>
     q.allowFreeText && (q.multiSelect || !q.choices.length || (free[q.id] !== undefined && !answers[q.id]?.length));
-  const complete = questions.every((q) => answers[q.id]?.length || (writing(q) && free[q.id]?.trim()));
+  const complete = questions.every((q) => q.optional || answers[q.id]?.length || (writing(q) && free[q.id]?.trim()));
   const toggle = (question: Question, label: string) => {
     const current = answers[question.id] ?? [];
-    const next = question.multiSelect ? (current.includes(label) ? current.filter((l) => l !== label) : [...current, label]) : [label];
-    setAnswers({ ...answers, [question.id]: next });
+    const next = question.multiSelect ? (current.includes(label) ? current.filter((l) => l !== label) : [...current, label])
+      : question.optional && current.includes(label) ? [] : [label];
+    save({ ...answers, [question.id]: next }, free);
   };
   return (
     <form
       className="flex flex-col gap-4 px-3.5 pt-3 pb-3 ps-10"
       onSubmit={(event) => {
         event.preventDefault();
+        if (!complete) return;
         const result: Record<string, string[]> = {};
         for (const question of questions) {
           const text = writing(question) ? (free[question.id] ?? "").trim() : "";
-          result[question.id] = [...(answers[question.id] ?? []), ...(text ? [text] : [])];
+          const values = [...(answers[question.id] ?? []), ...(text ? [text] : [])];
+          if (values.length) result[question.id] = values;
         }
         void actions.respond(threadId, item.requestId, { type: "answered", answers: result });
       }}
@@ -619,6 +626,7 @@ function QuestionsForm({ item, questions, threadId }: { item: ItemOf<"request">;
           <legend className="mb-1.5 text-sm">
             {question.header ? <span className="me-1.5 text-xs font-medium uppercase tracking-wide text-muted-foreground">{question.header}</span> : null}
             <span className="text-foreground">{question.text}</span>
+            {question.optional && <span className="ms-2 text-xs text-muted-foreground">{t("request.optional")}</span>}
           </legend>
           <div className="flex flex-wrap gap-1.5">
             {question.choices.map((choice) => {
@@ -651,8 +659,7 @@ function QuestionsForm({ item, questions, threadId }: { item: ItemOf<"request">;
                 type="button"
                 aria-pressed={writing(question)}
                 onClick={() => {
-                  setAnswers({ ...answers, [question.id]: [] });
-                  setFree({ ...free, [question.id]: free[question.id] ?? "" });
+                  save({ ...answers, [question.id]: [] }, { ...free, [question.id]: free[question.id] ?? "" });
                 }}
                 className="rounded-lg border border-input px-2.5 py-1.5 text-sm aria-pressed:border-primary/60 aria-pressed:bg-primary/8"
               >
@@ -664,7 +671,7 @@ function QuestionsForm({ item, questions, threadId }: { item: ItemOf<"request">;
             <input
               aria-label={t("request.otherPlaceholder")}
               value={free[question.id] ?? ""}
-              onChange={(event) => setFree({ ...free, [question.id]: event.target.value })}
+              onChange={(event) => save(answers, { ...free, [question.id]: event.target.value })}
               placeholder={t("request.otherPlaceholder")}
               className="h-8 w-full max-w-sm rounded-md border border-input bg-background/70 px-2.5 text-sm outline-none placeholder:text-placeholder focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/24"
             />

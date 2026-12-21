@@ -163,6 +163,7 @@ impl Core {
                 ThreadOpenResult {
                     thread: self.overlay(state.summary.clone()),
                     items,
+                    pending_requests: vec![],
                     has_more,
                     seq: state.seq,
                     options: state.options.clone(),
@@ -181,6 +182,7 @@ impl Core {
                 ThreadOpenResult {
                     thread: self.overlay(summary),
                     items: vec![],
+                    pending_requests: vec![],
                     has_more: true,
                     seq: 0,
                     options: vec![],

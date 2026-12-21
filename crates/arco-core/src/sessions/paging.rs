@@ -34,6 +34,7 @@ impl Thread {
             ThreadOpenResult {
                 thread,
                 items,
+                pending_requests: vec![],
                 has_more: state.items.len() > limit,
                 seq: state.seq,
                 options: vec![],
@@ -78,6 +79,7 @@ impl Thread {
         ThreadOpenResult {
             thread,
             items: page.items,
+            pending_requests: state.pending_requests(),
             has_more: page.has_more,
             seq: state.seq,
             options,

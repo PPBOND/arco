@@ -42,14 +42,18 @@ impl App {
                     let _ = send.send(result);
                 }
             });
-        tokio::time::timeout(TIMEOUT, fork)
-            .await
-            .map_err(|_| unavailable("Codex did not confirm the side chat fork"))?
-            .map_err(transport_error)?;
+        fork.await.map_err(transport_error)?;
         let side = created
             .await
             .map_err(|_| unavailable("Codex side chat closed before opening"))??;
         Ok(side)
+    }
+
+    async fn side_read(&self, method: &str, params: Value) -> Result<Value> {
+        self.peer
+            .request(method, Some(params))
+            .await
+            .map_err(transport_error)
     }
 
     async fn prepare_fork(
@@ -59,7 +63,7 @@ impl App {
         active: bool,
     ) -> Result<(Value, InferenceSettings, String)> {
         let parent = self
-            .call(
+            .side_read(
                 "thread/read",
                 json!({
                     "threadId": source.native_id, "includeTurns": false,
@@ -117,8 +121,8 @@ impl App {
         service_tier: Option<&str>,
     ) -> Result<Value> {
         let (configuration, requirements) = tokio::try_join!(
-            self.call("config/read", json!({"cwd": cwd, "includeLayers": false})),
-            self.call("configRequirements/read", json!({})),
+            self.side_read("config/read", json!({"cwd": cwd, "includeLayers": false})),
+            self.side_read("configRequirements/read", json!({})),
         )?;
         let config = side_config(
             &configuration["config"],
@@ -263,10 +267,16 @@ impl App {
     }
 
     pub(super) fn check_side_account(&self, revision: u64) -> Result<()> {
-        let state = self.state.lock().unwrap();
-        if state.closed {
-            Err(unavailable("Codex app-server closed"))
-        } else if state.account_revision != revision {
+        self.check_side_answer(revision)?;
+        if self.state.lock().unwrap().closed {
+            return Err(unavailable("Codex app-server closed"));
+        }
+        Ok(())
+    }
+
+    // A confirmed answer survives EOF; reusing the handle still requires a live runtime.
+    pub(super) fn check_side_answer(&self, revision: u64) -> Result<()> {
+        if self.state.lock().unwrap().account_revision != revision {
             Err(AgentError::new(
                 ErrorCode::AuthRequired,
                 "The Codex account changed. Reopen the side chat to continue.",

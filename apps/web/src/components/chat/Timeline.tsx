@@ -888,7 +888,12 @@ function ScrollingTimeline({
 }) {
   const t = useT();
   const thread = useStore((s) => s.open[threadId]);
-  const items = useMemo(() => thread?.items ?? [], [thread?.items]);
+  const items = useMemo(() => {
+    const page = thread?.items ?? [];
+    if (dockRequests || !thread?.pendingRequests.length) return page;
+    const older = thread.pendingRequests.filter(item => item.ordinal < (page[0]?.ordinal ?? Infinity));
+    return older.length ? [...older, ...page] : page;
+  }, [dockRequests, thread?.items, thread?.pendingRequests]);
   const scrollerRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
   const [memory] = useState(() => scrollMemory.get(threadId));

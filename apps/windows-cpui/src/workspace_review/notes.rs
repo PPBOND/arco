@@ -184,7 +184,11 @@ impl Conversation {
             return;
         }
         // Keep an offscreen selection editable without losing its draft.
-        if !self.note_pending() && ui.input().preedit.is_empty() && ui.take_key(cpui::Key::Escape) {
+        if !self.note_pending()
+            && ui.input().preedit.is_empty()
+            && ui.key_pressed(cpui::Key::Escape)
+            && ui.take_key(cpui::Key::Escape)
+        {
             self.dismiss_review_selection(ui);
             return;
         }

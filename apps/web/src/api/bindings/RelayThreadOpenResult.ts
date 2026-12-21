@@ -11,4 +11,8 @@ export type RelayThreadOpenResult = { thread: ThreadSummary,
 /**
  * Oldest first.
  */
-items: Array<Item>, hasMore: boolean, seq: number, options: Array<ConfigOption>, commands: Array<SlashCommand>, usage: ThreadUsage, queue: Array<QueuedMessage>, incarnation?: string, turnId?: string, pendingActions: Array<RelayPendingAction>, };
+items: Array<Item>,
+/**
+ * All unresolved requests, independent of the history page and its cursor.
+ */
+pendingRequests: Array<Item>, hasMore: boolean, seq: number, options: Array<ConfigOption>, commands: Array<SlashCommand>, usage: ThreadUsage, queue: Array<QueuedMessage>, incarnation?: string, turnId?: string, pendingActions: Array<RelayPendingAction>, };

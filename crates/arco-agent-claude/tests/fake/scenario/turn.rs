@@ -86,29 +86,45 @@ async fn exercise_side(session: &Arc<dyn Session>, temp: &tempfile::TempDir) {
         session.side_question("What now?").await.unwrap(),
         "Side answer"
     );
-    let pending = tokio::spawn(
-        session
-            .clone()
-            .ask_side_chat("hold a native side question", &[]),
-    );
     let side_id = temp.path().join("side-control-id");
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while !side_id.is_file() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
-    pending.abort();
-    assert!(pending.await.unwrap_err().is_cancelled());
     let cancelled = temp.path().join("side-control-cancelled");
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while !cancelled.is_file() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    for desktop in [false, true] {
+        let pending_session = session.clone();
+        let pending = tokio::spawn(async move {
+            if desktop {
+                pending_session
+                    .ask_side_chat("hold a native side question", &[])
+                    .await
+            } else {
+                pending_session
+                    .side_question("hold a native side question")
+                    .await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !side_id.is_file() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        pending.abort();
+        assert!(pending.await.unwrap_err().is_cancelled());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !cancelled.is_file() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        // This reply is a barrier after the fake's late response to the cancelled request.
+        assert_eq!(
+            session.side_question("What now?").await.unwrap(),
+            "Side answer"
+        );
+        fs::remove_file(&side_id).unwrap();
+        fs::remove_file(&cancelled).unwrap();
+    }
     assert_eq!(
         session
             .clone()
@@ -133,9 +149,6 @@ async fn exercise_side(session: &Arc<dyn Session>, temp: &tempfile::TempDir) {
     assert!(!log.contains("hold a native side question"));
     assert!(!log.contains("desktop side follow-up"));
     assert!(!log.contains("Late private answer"));
-    // The follow-up response confirms the fake is done with both markers.
-    fs::remove_file(side_id).unwrap();
-    fs::remove_file(cancelled).unwrap();
 }
 impl Turn {
     async fn wait_request(&mut self, receiver: &mut Events, step: &str) {

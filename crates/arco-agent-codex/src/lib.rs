@@ -223,6 +223,7 @@ struct AppState {
     closed: bool,
     threads: HashMap<String, Weak<Live>>,
     side_threads: HashMap<String, Weak<side_chat::Side>>,
+    side_closures: HashMap<String, side_chat::Release>,
     account_revision: u64,
     limits: BTreeMap<String, Value>,
     limits_revision: u64,

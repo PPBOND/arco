@@ -736,6 +736,7 @@ export class MockTransport implements Transport {
         thread: thread.summary,
         items,
         hasMore: thread.items.length > items.length,
+        pendingRequests: thread.items.filter((item) => item.type === "request" && !item.resolution),
         seq: this.seq.get(params.threadId) ?? 0,
         options: thread.options,
         commands: thread.commands,

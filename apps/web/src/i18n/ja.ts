@@ -279,6 +279,7 @@ export const ja: Record<MessageKey, string> = {
   "request.answered": "回答済み",
   "request.cancelled": "キャンセル済み",
   "request.submit": "送信",
+  "request.optional": "任意",
   "request.otherPlaceholder": "回答を入力",
   "request.dismiss": "キャンセル",
 

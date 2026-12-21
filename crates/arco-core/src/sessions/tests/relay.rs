@@ -132,6 +132,56 @@ fn approval_request() -> ItemDraft {
     }
 }
 
+#[tokio::test]
+async fn snapshots_keep_all_pending_requests_separate_from_the_history_page() {
+    let (_root, _core, thread) = fixture();
+    {
+        let mut state = thread.state.lock().unwrap();
+        for id in ["first", "second", "resolved"] {
+            let mut draft = approval_request();
+            draft.id = id.into();
+            let ItemKind::Request(request) = &mut draft.kind else {
+                unreachable!()
+            };
+            request.request_id = format!("codex:async:{id}");
+            if id == "resolved" {
+                request.resolution = Some(RequestResolution::Cancelled);
+            }
+            state.item(draft);
+        }
+        for index in 0..60 {
+            state.item(assistant(&format!("later-{index}"), None, "Still working"));
+        }
+        let mut recent = approval_request();
+        recent.id = "recent".into();
+        state.item(recent);
+    }
+    for limit in [12, 50] {
+        let snapshot = thread.snapshot(Some(limit));
+        assert_eq!(snapshot.items.len(), limit as usize);
+        assert!(snapshot.has_more);
+        assert!(!snapshot.items.iter().any(|item| item.id == "first"));
+        assert_eq!(
+            snapshot
+                .pending_requests
+                .iter()
+                .map(|item| item.id.as_str())
+                .collect::<Vec<_>>(),
+            ["first", "second", "recent"]
+        );
+        let before = snapshot.items[0].ordinal;
+        let previous = thread
+            .items(before, Some(limit), Some(snapshot.seq), false)
+            .unwrap();
+        assert_eq!(previous.items.last().unwrap().ordinal + 1, before);
+    }
+    {
+        let mut state = thread.state.lock().unwrap();
+        let _ = state.resolve("codex:async:first", RequestResolution::Cancelled);
+    }
+    assert_eq!(thread.snapshot(Some(12)).pending_requests.len(), 2);
+}
+
 #[cfg(feature = "codex")]
 #[tokio::test]
 async fn async_question_survives_replay_and_can_only_be_dismissed_once() {
@@ -150,6 +200,7 @@ async fn async_question_survives_replay_and_can_only_be_dismissed_once() {
             choices: vec![],
             allow_free_text: true,
             multi_select: false,
+            optional: false,
         }],
     };
     let request_id = r.request_id.clone();

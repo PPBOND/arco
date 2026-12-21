@@ -110,7 +110,7 @@ impl Relay {
     /// what the view acts on.
     pub(super) fn known(&self, method: &str, params: &Value) -> Option<Value> {
         let actions = self.known.get(params["threadId"].as_str()?)?;
-        guard(method, params, actions.clone())
+        guard(method, params, actions)
     }
 
     /// A closed thread is no longer told about, so its values would go stale.
@@ -141,21 +141,39 @@ pub(super) fn refused(error: &RpcError) -> bool {
 /// The relay form of an answer or a Stop, bound to the guard values the host reports. An answer
 /// needs the occurrence of its request that is still pending. An uncertain occurrence may already
 /// be applied and is never answered again.
-pub(super) fn guard(method: &str, params: &Value, actions: RelayActions) -> Option<Value> {
-    let incarnation = actions.incarnation?;
+pub(super) fn guard(method: &str, params: &Value, actions: &RelayActions) -> Option<Value> {
+    let incarnation = actions.incarnation.as_deref()?;
+    if params
+        .get("incarnation")
+        .is_some_and(|value| value.as_str() != Some(incarnation))
+    {
+        return None;
+    }
     if method == "threads.interrupt" {
-        let turn = actions.turn_id?;
+        let turn = actions.turn_id.as_deref()?;
+        if params
+            .get("turnId")
+            .is_some_and(|value| value.as_str() != Some(turn))
+        {
+            return None;
+        }
         return Some(json!({
             "threadId": params["threadId"], "incarnation": incarnation, "turnId": turn
         }));
     }
     let request = params["requestId"].as_str()?;
-    let action = actions.pending_actions.into_iter().find(|action| {
+    let action = actions.pending_actions.iter().find(|action| {
         action.request_id == request
             && action.request.request_id == request
             && action.request.resolution.is_none()
             && !action.uncertain
     })?;
+    if params
+        .get("actionId")
+        .is_some_and(|value| value.as_str() != Some(&action.action_id))
+    {
+        return None;
+    }
     let mut guarded = params.clone();
     guarded["incarnation"] = json!(incarnation);
     guarded["actionId"] = json!(action.action_id);

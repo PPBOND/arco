@@ -523,6 +523,7 @@ impl Conversation {
             || (query && method == "conversations.submit" && code != "rejected")
         {
             self.product.recovery.insert(thread, (method, params));
+            self.product.dialogs.recovery_shown = false;
         } else if let Some(receipt) = params["clientMessageId"].as_str() {
             self.product.composer.review_receipts.remove(receipt);
         }

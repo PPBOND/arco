@@ -279,6 +279,7 @@ export const zhHant: Record<MessageKey, string> = {
   "request.answered": "已回答",
   "request.cancelled": "已取消",
   "request.submit": "送出",
+  "request.optional": "選填",
   "request.otherPlaceholder": "輸入你的回答",
   "request.dismiss": "忽略",
 

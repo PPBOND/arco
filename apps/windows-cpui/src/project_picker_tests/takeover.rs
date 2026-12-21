@@ -28,6 +28,8 @@ fn secondary_click_opens_real_sidebar_menus_and_delete_still_requires_confirmati
         });
         app.product.sidebar.children_open.insert(root.id.clone());
         app.upsert(vec![root.clone(), child.clone()]);
+        app.selected = child.id.clone();
+        app.product.thread = Some(child.clone());
         app.product.catalogue.loaded = true;
         let mut d = driver(app, 1000., 740.);
         for (key, title) in [
@@ -93,6 +95,14 @@ fn verify_context_menu(
         assert!(d.node(Role::MenuItem, t("thread.detach")).is_disabled());
         d.click(Role::MenuItem, t("thread.delete"));
         settle(d);
+        assert_eq!(
+            d.last(Role::Dialog).label(),
+            Some(format!("{} · {title}", t("thread.delete")).as_str())
+        );
+        let (_, params, _) = d.app.0.product.dialogs.confirm.as_ref().unwrap();
+        let id = params["threadId"].as_str().unwrap();
+        assert_ne!(id, d.app.0.selected);
+        assert!(d.nodes().iter().any(|(_, node)| node.value() == Some(id)));
         assert!(
             d.nodes()
                 .iter()

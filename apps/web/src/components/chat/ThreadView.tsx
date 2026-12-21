@@ -144,32 +144,26 @@ function editable(target: EventTarget | null) {
 /** Questions and approvals the agent is waiting on sit above the composer, outside the scroller,
  * so reading back through the thread never hides them. */
 function DockedRequests({ thread }: { thread: OpenThread }) {
-  const pending = useMemo(() => thread.items.filter(isPendingRequest), [thread.items]);
+  const pending = useMemo(() => thread.pendingRequests.filter(isPendingRequest), [thread.pendingRequests]);
   const threadId = thread.summary.id;
   const first = pending[0];
 
-  useEffect(() => {
-    if (!first || first.body.type !== "permission") return;
-    const options = first.body.options;
-    const onKey = (event: KeyboardEvent) => {
-      if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey || !/^[1-9]$/.test(event.key)) return;
-      const field = editable(event.target);
-      if (field && !(field instanceof HTMLTextAreaElement && field.value === "")) return;
-      if (document.querySelector('[role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"]')) return;
-      const option = options[Number(event.key) - 1];
-      if (!option) return;
-      event.preventDefault();
-      void actions.respond(threadId, first.requestId, { type: "selected", optionId: option.id });
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [first, threadId]);
+  const onKey = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    if (first?.body.type !== "permission" || event.defaultPrevented || event.nativeEvent.isComposing || event.repeat) return;
+    if (editable(event.target) || event.metaKey || event.ctrlKey || event.altKey || !/^[1-9]$/.test(event.key)) return;
+    if (!(event.target instanceof Node) || !event.currentTarget.contains(event.target)) return;
+    if (document.querySelector('[role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"]')) return;
+    const option = first.body.options[Number(event.key) - 1];
+    if (!option) return;
+    event.preventDefault();
+    void actions.respond(threadId, first.requestId, { type: "selected", optionId: option.id });
+  };
 
   if (pending.length === 0) return null;
   return (
     <div className="mx-auto mb-2 flex min-h-0 max-h-[45vh] w-full max-w-(--chat-content-max-width) flex-col gap-2 overflow-y-auto">
       {pending.map((item, index) => (
-        <div key={item.id} data-item-id={item.id} data-docked-request tabIndex={-1} className="rounded-xl focus-visible:outline-2 focus-visible:outline-ring">
+        <div key={item.id} data-item-id={item.id} data-docked-request tabIndex={-1} onKeyDown={index === 0 ? onKey : undefined} className="rounded-xl focus-visible:outline-2 focus-visible:outline-ring">
           <RequestItem item={item} threadId={threadId} shortcuts={index === 0} />
         </div>
       ))}

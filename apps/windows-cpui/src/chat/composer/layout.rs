@@ -68,6 +68,18 @@ impl Conversation {
                 self.attach_path_hint(selected, &path);
             }
         }
+        if !self.product.recovery.is_empty() {
+            ui.row().w_fill().mx(inset).children(|ui| {
+                if ui
+                    .button(assets::t("native.deliveryUnknownTitle"))
+                    .small()
+                    .outline()
+                    .clicked()
+                {
+                    ui.open_dialog((crate::instance::scope(), "recover-send"));
+                }
+            });
+        }
         self.approvals(ui, inset);
         if let Some((generation, owner, error)) = &self.product.composer.send_failure
             && *generation == self.generation
