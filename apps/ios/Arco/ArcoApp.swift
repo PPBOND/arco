@@ -31,7 +31,7 @@ final class HostModel: ObservableObject {
     func unlock() {
         guard current == nil, UIApplication.shared.isProtectedDataAvailable else { return }
         let client = Controller(vault: DeviceVault())
-        guard client.revision() == 2 else { client.disconnect(); notice = tr("请更新 Arco。", "Update Arco."); return }
+        guard client.revision() == 3 else { client.disconnect(); notice = tr("请更新 Arco。", "Update Arco."); return }
         current = client
         reader = Task { [weak self] in
             while !Task.isCancelled, let batch = await client.nextBatch() {
@@ -604,9 +604,9 @@ struct Decision: SwiftUI.View {
     @State private var answers: [String: [String]] = [:]
     var body: some SwiftUI.View {
         VStack(alignment: .leading, spacing: 12) {
-            Label(tr("等待确认", "Needs review") + " · " + host, systemImage: "checkmark.shield")
+            Label((request.suggested ? tr("从正文识别 · 可选回复", "Suggested replies") : tr("等待确认", "Needs review")) + " · " + host, systemImage: request.suggested ? "text.bubble" : "checkmark.shield")
                 .font(.footnote).foregroundStyle(.indigo)
-            Text(verbatim: request.title).font(.headline)
+            if !request.suggested { Text(verbatim: request.title).font(.headline) }
             if !request.detail.isEmpty { Text(verbatim: request.detail).font(.callout).textSelection(.enabled) }
             ForEach(request.permissions, id: \.id) { p in
                 let kind = friendly(p.detail)
@@ -630,8 +630,13 @@ struct Decision: SwiftUI.View {
                 }
             }
             if !request.questions.isEmpty {
-                Button(tr("提交回答","Submit answers")) {
-                    confirm(tr("提交回答？","Submit answers?"), .respond(action: request.id, option: nil, answers: answers))
+                Button(request.suggested ? tr("发送回复","Send reply") : tr("提交回答","Submit answers")) {
+                    confirm(request.suggested ? tr("发送回复？","Send reply?") : tr("提交回答？","Submit answers?"), .respond(action: request.id, option: nil, answers: answers))
+                }.disabled(request.suggested && (answers["reply"]?.first ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                if request.suggested {
+                    Button(tr("忽略","Dismiss")) {
+                        confirm(tr("忽略建议？","Dismiss suggestions?"), .dismissReply(action: request.id))
+                    }
                 }
             }
         }.buttonStyle(.bordered).frame(maxWidth: .infinity, alignment: .leading)

@@ -114,7 +114,7 @@ class HostModel(app: Application) : AndroidViewModel(app), DefaultLifecycleObser
     fun unlock() {
         if (controller != null || getApplication<Application>().getSystemService(KeyguardManager::class.java).isDeviceLocked) return
         val client = Controller(vault)
-        check(client.revision() == 2u)
+        check(client.revision() == 3u)
         controller = client
         reader = viewModelScope.launch {
             while (isActive && controller === client) {
@@ -593,8 +593,9 @@ private fun Action(v: View, action: Approval, confirm: (String, Operation) -> Un
     val colors = MaterialTheme.colorScheme
     Surface(modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(18.dp), border = BorderStroke(1.dp, colors.outlineVariant)) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(9.dp)) {
-            Text(tr("等待确认", "Needs review") + " · " + v.host + " · " + v.projectName(), style = MaterialTheme.typography.labelMedium, color = colors.primary)
-            Text(action.title, fontWeight = FontWeight.SemiBold)
+            val heading = if (action.suggested) tr("从正文识别 · 可选回复", "Suggested replies") else tr("等待确认", "Needs review")
+            Text(heading + " · " + v.host + " · " + v.projectName(), style = MaterialTheme.typography.labelMedium, color = colors.primary)
+            if (!action.suggested) Text(action.title, fontWeight = FontWeight.SemiBold)
             if (action.detail.isNotBlank()) Text(action.detail, style = MaterialTheme.typography.bodyMedium)
             action.permissions.forEach { p ->
                 val kind = friendly(p.detail)
@@ -613,9 +614,10 @@ private fun Action(v: View, action: Approval, confirm: (String, Operation) -> Un
                 }
                 if (q.freeText) OutlinedTextField(selected.singleOrNull().orEmpty(), { answers[q.id] = listOf(it) }, label = { Text(tr("回答", "Answer")) })
             }
-            if (action.questions.isNotEmpty()) Button(onClick = {
-                confirm(tr("提交回答？", "Submit answers?"), Operation.Respond(action.id, null, answers.toMap()))
-            }) { Text(tr("提交回答", "Submit answers")) }
+            if (action.questions.isNotEmpty()) Button(enabled = !action.suggested || !answers["reply"]?.singleOrNull().isNullOrBlank(), onClick = {
+                confirm(if (action.suggested) tr("发送回复？", "Send reply?") else tr("提交回答？", "Submit answers?"), Operation.Respond(action.id, null, answers.toMap()))
+            }) { Text(if (action.suggested) tr("发送回复", "Send reply") else tr("提交回答", "Submit answers")) }
+            if (action.suggested) TextButton(onClick = { confirm(tr("忽略建议？", "Dismiss suggestions?"), Operation.DismissReply(action.id)) }) { Text(tr("忽略", "Dismiss")) }
         }
     }
 }

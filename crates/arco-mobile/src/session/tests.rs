@@ -282,6 +282,31 @@ async fn tool_deltas_advance_without_reopening_and_resume_discards_old_watermark
 }
 
 #[tokio::test]
+async fn suggested_reply_appears_only_as_a_dismissible_action() {
+    let (mut session, _peer, _rx) = fixture().await;
+    let item:Item=serde_json::from_value(json!({"id":"item","ordinal":1,"type":"request","requestId":"arco:suggested-reply:test","title":"Choose one",
+        "body":{"type":"questions","questions":[{"id":"reply","text":"Choose one","multiSelect":false,"allowFreeText":true,"choices":[{"label":"A"},{"label":"B"}]}]}})).unwrap();
+    assert!(row(item.clone()).is_none());
+    let ItemKind::Request(mut request) = item.kind else {
+        panic!()
+    };
+    session.actions(RelayActions {
+        incarnation: Some("host".into()),
+        turn_id: None,
+        pending_actions: vec![RelayPendingAction {
+            action_id: "a".into(),
+            request_id: request.request_id.clone(),
+            request: request.clone(),
+            uncertain: false,
+        }],
+    });
+    assert!(session.view.approvals[0].suggested);
+    assert_eq!(session.view.approvals[0].questions[0].text, "Choose one");
+    request.request_id = "native".into();
+    assert!(!Approval::from_request("b".into(), request).suggested);
+}
+
+#[tokio::test]
 async fn steering_is_derived_from_current_actions() {
     let (mut s, _peer, _rx) = fixture().await;
     s.mid_turn.push("demo".into());

@@ -103,7 +103,7 @@ impl Session {
                     .items
                     .into_iter()
                     .filter(|i| !known.contains(i.id.as_str()))
-                    .map(row)
+                    .filter_map(row)
                     .collect::<Vec<_>>();
                 self.view.items.splice(0..0, older);
             }
@@ -144,6 +144,16 @@ impl Session {
                 if !turn.is_empty() && turn == self.view.turn && !self.incarnation.is_empty() =>
             {
                 self.mutate("threads.interrupt",json!({"threadId":self.view.thread,"incarnation":self.incarnation,"turnId":turn})).await?;
+            }
+            DismissReply { action }
+                if !self.incarnation.is_empty()
+                    && self
+                        .view
+                        .approvals
+                        .iter()
+                        .any(|a| a.id == action && a.suggested) =>
+            {
+                self.mutate("threads.respond",json!({"threadId":self.view.thread,"requestId":self.requests.get(&action),"incarnation":self.incarnation,"actionId":action,"resolution":RequestResolution::Cancelled})).await?;
             }
             Respond {
                 action,
@@ -328,7 +338,7 @@ impl Session {
         self.view.title = page.thread.title;
         self.view.older = page.has_more;
         self.before = page.items.first().map_or(0, |i| i.ordinal);
-        self.view.items = page.items.into_iter().map(row).collect();
+        self.view.items = page.items.into_iter().filter_map(row).collect();
         self.view.seq = page.seq;
         self.snapshot_seq = page.seq;
         self.view.queue = page.queue.into_iter().map(|m| message(m.content)).collect();
@@ -426,12 +436,15 @@ impl Session {
                                 | ItemKind::TurnEnd { .. }
                                 | ItemKind::UserMessage { .. }
                         );
-                        if let Some(old) =
-                            self.view.items.iter_mut().rev().find(|v| v.id == item.id)
-                        {
-                            *old = row(item)
-                        } else if item.ordinal >= self.before {
-                            self.view.items.push(row(item))
+                        let visible = item.ordinal >= self.before;
+                        if let Some(entry) = row(item) {
+                            if let Some(old) =
+                                self.view.items.iter_mut().rev().find(|v| v.id == entry.id)
+                            {
+                                *old = entry;
+                            } else if visible {
+                                self.view.items.push(entry);
+                            }
                         }
                     }
                     ThreadEvent::Summary { thread } => {

@@ -91,6 +91,9 @@ pub enum Operation {
         option: Option<String>,
         answers: HashMap<String, Vec<String>>,
     },
+    DismissReply {
+        action: String,
+    },
     Interrupt {
         turn: String,
     },
@@ -166,7 +169,7 @@ impl Controller {
         self.worker.abort()
     }
     pub fn revision(&self) -> u32 {
-        2
+        3
     }
 }
 

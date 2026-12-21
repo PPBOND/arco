@@ -33,6 +33,7 @@ pub struct Prompt {
 #[cfg_attr(feature = "ffi", derive(uniffi::Record))]
 pub struct Approval {
     pub id: String,
+    pub suggested: bool,
     pub title: String,
     pub detail: String,
     pub permissions: Vec<Entry>,
@@ -43,6 +44,7 @@ impl Approval {
     pub fn from_request(id: String, r: InteractionRequest) -> Self {
         let mut a = Self {
             id,
+            suggested: suggested(&r),
             title: r.title,
             detail: r.detail.unwrap_or_default(),
             permissions: vec![],
@@ -60,7 +62,10 @@ impl Approval {
                     .into_iter()
                     .map(|q| Prompt {
                         id: q.id,
-                        text: format!("{}\n{}", q.header.unwrap_or_default(), q.text),
+                        text: match q.header {
+                            Some(header) => format!("{header}\n{}", q.text),
+                            None => q.text,
+                        },
                         multiple: q.multi_select,
                         free_text: q.allow_free_text,
                         choices: q
@@ -134,7 +139,12 @@ pub fn message(blocks: Vec<ContentBlock>) -> String {
         .join("\n")
 }
 
-pub fn row(item: Item) -> Entry {
+fn suggested(r: &InteractionRequest) -> bool {
+    r.request_id.starts_with("arco:suggested-reply:")
+        && matches!(r.body, RequestBody::Questions { .. })
+}
+
+pub fn row(item: Item) -> Option<Entry> {
     let (title, text) = match item.kind {
         ItemKind::UserMessage { content } => ("You", message(content)),
         ItemKind::AgentMessage { text, .. } => ("Agent", text),
@@ -142,6 +152,7 @@ pub fn row(item: Item) -> Entry {
         ItemKind::Notice { text, .. } => ("Notice", text),
         ItemKind::TurnEnd { stop_reason, .. } => ("Turn", format!("{stop_reason:?}")),
         ItemKind::ToolCall(tool) => ("Tool", format!("{} · {:?}", tool.title, tool.status)),
+        ItemKind::Request(r) if suggested(&r) => return None,
         ItemKind::Request(r) => ("Request", r.title),
         ItemKind::Plan { entries } => (
             "Plan",
@@ -152,5 +163,5 @@ pub fn row(item: Item) -> Entry {
                 .join("\n"),
         ),
     };
-    Entry::new(item.id, title, text)
+    Some(Entry::new(item.id, title, text))
 }
