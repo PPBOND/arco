@@ -196,10 +196,18 @@ impl Agent for Fake {
         if cursor.is_none()
             && let Ok(metadata) = std::fs::metadata(self.history_path.with_file_name("fake-child"))
         {
+            // The fixture creates this file once, after the live parent starts its tool.
+            let started = metadata
+                .modified()
+                .unwrap()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as i64;
             sessions.push(SessionRecord {
                 native_id: "external-child".into(),
                 title: "External child".into(),
-                updated_at: metadata.len() as i64,
+                created_at: Some(started),
+                updated_at: started,
                 source: ThreadSource::Exec,
                 ..sessions[0].clone()
             });
