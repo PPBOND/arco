@@ -714,6 +714,10 @@ struct Client<'a> {
     desired: std::collections::BTreeSet<String>,
     /// Set on a relay circuit, whose host takes approvals and Stop only with guard values.
     relay: Option<Box<relay_guards::Relay>>,
+    /// Takes the large reads of a paired computer whose host offers a circuit for them.
+    content: Option<queue::UnboundedSender<Command>>,
+    /// The reads which that circuit could not finish.
+    returned: Option<queue::UnboundedReceiver<Command>>,
 }
 
 impl<'a> Client<'a> {
@@ -725,6 +729,8 @@ impl<'a> Client<'a> {
             next: 0,
             desired: Default::default(),
             relay: None,
+            content: None,
+            returned: None,
         }
     }
 }
@@ -757,6 +763,10 @@ mod connection;
 use connection::*;
 #[path = "backend/client.rs"]
 mod client;
+
+#[cfg(windows)]
+#[path = "backend/content.rs"]
+mod content;
 pub(crate) use client::{STALE_REQUEST, STALE_TURN};
 #[path = "backend/relay_guards.rs"]
 mod relay_guards;

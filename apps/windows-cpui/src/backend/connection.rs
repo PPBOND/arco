@@ -126,19 +126,31 @@ async fn run_computer(
             _ = &mut *stopping => return Ok(()),
         };
         let failure = match setup {
-            Ok(mut client) => {
+            Ok((mut client, content)) => {
                 failures = 0;
+                let mut reads = content.then(|| content::Reads::attach(&mut client));
+                let content = async {
+                    if let Some(reads) = &mut reads {
+                        reads
+                            .serve(async || open_content(computer, mailbox).await)
+                            .await;
+                    }
+                    std::future::pending::<()>().await;
+                };
                 let served = tokio::select! {
                     result = client.serve(commands) => result,
+                    _ = content => unreachable!(),
                     _ = &mut *stopping => return Ok(()),
                 };
                 let Err(error) = served else {
                     return Ok(());
                 };
+                let reason = format!("{error:#}");
+                if let Some(reads) = reads {
+                    reads.reject(mailbox, &reason).await;
+                }
                 computer.latency.clear();
-                mailbox
-                    .post(Update::Disconnected(format!("{error:#}")))
-                    .await;
+                mailbox.post(Update::Disconnected(reason)).await;
                 Failure::TransportClosed
             }
             Err(failure) => failure,
@@ -172,12 +184,13 @@ async fn run_computer(
 
 /// Verifies the circuit and the host before the view sends anything else. The relay
 /// authenticated this device, so hello carries no local session. Presence follows from the view
-/// with its first requests, so connecting waits for one round trip less.
+/// with its first requests, so connecting waits for one round trip less. Also says whether the host
+/// takes a second circuit for large reads.
 #[cfg(windows)]
 async fn open_computer<'a>(
     computer: &crate::relay::Computer,
     mailbox: &'a Mailbox,
-) -> std::result::Result<Client<'a>, arco_mobile::Failure> {
+) -> std::result::Result<(Client<'a>, bool), arco_mobile::Failure> {
     use arco_mobile::Failure;
     let paired = computer.connect().await?;
     let device = paired.connection.device_id().to_owned();
@@ -202,7 +215,30 @@ async fn open_computer<'a>(
         return Err(Failure::UnsupportedVersion);
     }
     computer.latency.record(started.elapsed());
+    let content = info.content_connections;
     mailbox.post(Update::Connected(info)).await;
+    Ok((client, content))
+}
+
+/// The second circuit of a computer that [`open_computer`] verified.
+#[cfg(windows)]
+async fn open_content<'a>(
+    computer: &crate::relay::Computer,
+    mailbox: &'a Mailbox,
+) -> Result<Client<'a>> {
+    let paired = computer
+        .connect()
+        .await
+        .map_err(|failure| anyhow::anyhow!("{failure:?}"))?;
+    let mut client = Client::new(Socket::Relay(Box::new(paired.connection)), mailbox);
+    client.remote_history = true;
+    client
+        .call(
+            "app.hello",
+            json!({"clientName":"Arco","devicePlatform":"windows","deflate":true,"contentOnly":true,
+                "protocolVersion":arco_proto::PROTOCOL_VERSION}),
+        )
+        .await?;
     Ok(client)
 }
 

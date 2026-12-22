@@ -3,7 +3,7 @@ use super::*;
 use std::borrow::Cow;
 use std::time::Duration;
 
-type PendingRequests = std::collections::HashMap<u64, (Command, Option<Instant>)>;
+pub(super) type PendingRequests = std::collections::HashMap<u64, (Command, Option<Instant>)>;
 
 #[tokio::test]
 async fn side_turns_survive_other_deadlines_and_close_individually() {
@@ -87,6 +87,18 @@ async fn malformed_download_reply_rejects_the_original_ui_request() {
     );
 }
 
+#[cfg(test)]
+#[test]
+fn a_remote_picture_is_read_no_larger_than_the_viewer_shows_it() {
+    let edge = |params: Value, remote| {
+        let read = Command::Rpc(1, "workspace.readFile", params);
+        read.request(1, remote).params["edge"].clone()
+    };
+    assert_eq!(edge(json!({"path":"a.png"}), true), 4096);
+    assert_eq!(edge(json!({"path":"a.png","edge":192}), true), 192);
+    assert!(edge(json!({"path":"a.png"}), false).is_null());
+}
+
 #[derive(serde::Serialize)]
 struct Request<'a> {
     id: u64,
@@ -108,7 +120,7 @@ impl Socket {
 
 impl Command {
     /// `remote` when the host is another computer. A page from there leaves out the images that
-    /// messages embed, and each is read once it is shown.
+    /// messages embed, and each is read once it is shown, no larger than the viewer shows it.
     fn request(&self, id: u64, remote: bool) -> Request<'_> {
         use Cow::{Borrowed, Owned};
         let open_limit = if remote {
@@ -146,7 +158,20 @@ impl Command {
         {
             params.to_mut()["deferImages"] = json!(true);
         }
+        // The host scales a picture alone. A text file has no such size.
+        if remote && method == "workspace.readFile" && params["edge"].is_null() {
+            params.to_mut()["edge"] = json!(4096);
+        }
         Request { id, method, params }
+    }
+
+    /// Whether a paired computer's second circuit can serve this.
+    fn reads_content(&self) -> bool {
+        match self {
+            Self::Earlier(..) => true,
+            Self::Rpc(_, method, _) => arco_proto::rpc::reads_content(method),
+            _ => false,
+        }
     }
 
     fn supersede(&self, pending: &mut PendingRequests) -> bool {
@@ -308,6 +333,7 @@ impl Client<'_> {
         commands: &mut queue::UnboundedReceiver<Command>,
     ) -> Result<()> {
         let mut pending = PendingRequests::new();
+        let mut returned = self.returned.take();
         loop {
             let next = pending
                 .values()
@@ -327,6 +353,9 @@ impl Client<'_> {
                    Some(command) => self.send_command(command, &mut pending).await,
                    None => return Ok(()),
                },
+               Some(command) = async { returned.as_mut().unwrap().recv().await }, if returned.is_some() => {
+                   self.send_here(command, &mut pending).await
+               },
                _ = async { tokio::time::sleep_until(next.unwrap().into()).await }, if next.is_some() => {
                    self.expire_requests(&mut pending).await;
                    Ok(())
@@ -337,12 +366,16 @@ impl Client<'_> {
                 for (_, (command, _)) in pending.drain() {
                     self.reject(command, "delivery_unknown", &reason).await;
                 }
+                while let Some(Ok(command)) = returned.as_mut().map(|returned| returned.try_recv())
+                {
+                    self.reject(command, "delivery_unknown", &reason).await;
+                }
                 return Err(error);
             }
         }
     }
 
-    async fn route_packet(
+    pub(super) async fn route_packet(
         &mut self,
         packet: Received,
         pending: &mut PendingRequests,
@@ -438,7 +471,7 @@ impl Client<'_> {
         Ok(())
     }
 
-    async fn send_command(
+    pub(super) async fn send_command(
         &mut self,
         command: Command,
         pending: &mut PendingRequests,
@@ -446,6 +479,18 @@ impl Client<'_> {
         if let Command::Subscriptions(ids) = command {
             return self.subscriptions(ids).await;
         }
+        let command = match &self.content {
+            Some(content) if command.reads_content() => match content.send(command) {
+                Ok(()) => return Ok(()),
+                Err(queue::error::SendError(command)) => command,
+            },
+            _ => command,
+        };
+        self.send_here(command, pending).await
+    }
+
+    /// Sends on this circuit whatever the second one could serve.
+    async fn send_here(&mut self, command: Command, pending: &mut PendingRequests) -> Result<()> {
         let closing_side = command.supersede(pending);
         // Match the core's single extra slot for Stop and approval replies.
         let control = matches!(
@@ -607,7 +652,7 @@ impl Client<'_> {
         self.socket.send(message).await
     }
 
-    async fn expire_requests(&mut self, pending: &mut PendingRequests) {
+    pub(super) async fn expire_requests(&mut self, pending: &mut PendingRequests) {
         let now = Instant::now();
         let expired: Vec<_> = pending
             .iter()
