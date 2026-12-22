@@ -118,7 +118,7 @@ export function Workspace({
     if (!thread) return;
     const live = new ThreadStream(
       thread,
-      () => client.rpc("threads.open", { threadId: thread, limit: 40, deferTerminalOutput: true }),
+      () => client.rpc("threads.open", { threadId: thread, limit: 40, deferTerminalOutput: true, deferImages: true }),
       (result) => {
         if (valid()) setSnapshot(result);
       },
@@ -451,6 +451,7 @@ export function Workspace({
                               snapshotSeq,
                               limit: 40,
                               deferTerminalOutput: true,
+                              deferImages: true,
                             });
                             live.prepend(old, snapshotSeq);
                           } catch {
@@ -645,7 +646,7 @@ export function Workspace({
             onSubmit={(e) => {
               e.preventDefault();
               void run(async () =>
-                setPreview((await client.rpc("workspace.readFile", { cwd: project, path })).content),
+                setPreview((await client.rpc("workspace.readFile", { cwd: project, path, edge: 2048 })).content),
               );
             }}
           >

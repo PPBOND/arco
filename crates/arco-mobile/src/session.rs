@@ -323,7 +323,8 @@ impl Session {
         let hello: Value = self
             .rpc(
                 "app.hello",
-                json!({"protocolVersion":PROTOCOL_VERSION,"clientName":"Arco Native","devicePlatform":std::env::consts::OS}),
+                json!({"protocolVersion":PROTOCOL_VERSION,"clientName":"Arco Native","devicePlatform":std::env::consts::OS,
+                    "deflate":true}),
             )
             .await?;
         if hello["remoteClient"] != true
@@ -485,7 +486,8 @@ impl Session {
         {
             return Err(Failure::PermissionDenied);
         }
-        let params = json!({"cwd":self.view.project,"path":path});
+        // The host scales a picture to what a phone shows.
+        let params = json!({"cwd":self.view.project,"path":path,"edge":2048});
         self.view.preview.clear();
         self.view.image.clear();
         if diff {

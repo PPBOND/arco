@@ -91,7 +91,8 @@ impl Session {
             }
             Earlier if self.view.older => {
                 let response=self.rpc::<ThreadItemsResult>("threads.items",json!({"threadId":self.view.thread,
-                    "before":self.before,"snapshotSeq":self.snapshot_seq,"limit":40,"deferTerminalOutput":true})).await;
+                    "before":self.before,"snapshotSeq":self.snapshot_seq,"limit":40,"deferTerminalOutput":true,
+                    "deferImages":true})).await;
                 let page = match response {
                     Ok(page) => page,
                     Err(Failure::StaleView) => return self.refresh().await,
@@ -321,13 +322,15 @@ impl Session {
         if self.view.thread.is_empty() {
             return Ok(());
         }
+        // An image in a message shows as a word here, so its data stays on the host.
         let RelayThreadOpenResult {
             snapshot: page,
             actions,
         } = self
             .rpc(
                 "threads.open",
-                json!({"threadId":self.view.thread,"limit":40,"deferTerminalOutput":true}),
+                json!({"threadId":self.view.thread,"limit":40,"deferTerminalOutput":true,
+                    "deferImages":true}),
             )
             .await?;
         if page.thread.id != self.view.thread
