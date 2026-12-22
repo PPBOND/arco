@@ -187,6 +187,7 @@ fn arco_worktrees_group_under_their_repository_instead_of_scratch_or_temporary_f
         data_dir: "D:/state/.orchestra/home".into(),
         remote_client: false,
         relay_actions_v1: false,
+        content_connections: false,
     });
     let mut new = project(worktree, 1, now);
     new.added = false;

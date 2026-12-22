@@ -6,6 +6,12 @@ export type HelloParams = { clientName: string, devicePlatform?: string, deviceM
  */
 deflate?: boolean, 
 /**
+ * A second connection of the same device, for content alone. A reply holds up everything after
+ * it on its connection, so pictures, files and older pages can travel beside the main one. The
+ * host sends it no events and answers only [`reads_content`] methods and `app.ping`.
+ */
+contentOnly?: boolean,
+/**
  * The session string from `POST /api/auth/local` or `/api/auth/pair`. A connection can call nothing
  * else until a hello with a valid session succeeded.
  */

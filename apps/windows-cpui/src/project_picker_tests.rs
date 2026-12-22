@@ -77,6 +77,7 @@ fn configure_agent(app: &mut Conversation) {
         home_dir: HOME.into(),
         data_dir: format!("{HOME}/.arco"),
         remote_client: false,
+        content_connections: false,
         relay_actions_v1: false,
     });
     app.product.catalogue.projects = serde_json::from_value(json!([

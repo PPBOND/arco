@@ -210,6 +210,7 @@ fn completed_turn_groups_file_changes_and_keeps_other_turns_out() {
         data_dir: "C:/fixture/.arco".into(),
         remote_client: false,
         relay_actions_v1: false,
+        content_connections: false,
     });
     for (n, path) in [
         "src/main.rs",

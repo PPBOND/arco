@@ -91,7 +91,7 @@ pub(super) async fn authenticated(
 ) {
     let mut stopping = state.stopping.clone();
     let mut connection = connection;
-    let mut events = state.core.events.subscribe();
+    let mut events = (!connection.content_only).then(|| state.core.events.subscribe());
     let transport = if client.remote() { "remote" } else { "local" };
     let presence = state.core.presence_join();
     connection.presence = Some(presence.id());
@@ -120,7 +120,7 @@ pub(super) async fn authenticated(
                 let Some(frame) = reply else { break };
                 session.outgoing.push_back(frame);
             },
-            event = events.recv() => {
+            event = next_event(&mut events) => {
                 if !session.event(event).await {
                     break;
                 }
@@ -137,6 +137,16 @@ pub(super) async fn authenticated(
               sent = send_frame(&mut socket, frame, &state, transport, &mut session) => if !sent { return; },
             }
         }
+    }
+}
+
+type Event = std::result::Result<Arc<ServerEvent>, broadcast::error::RecvError>;
+
+/// Waits forever on a connection that takes no events.
+async fn next_event(events: &mut Option<broadcast::Receiver<Arc<ServerEvent>>>) -> Event {
+    match events {
+        Some(events) => events.recv().await,
+        None => std::future::pending().await,
     }
 }
 
@@ -275,7 +285,14 @@ impl<'a> SocketSession<'a> {
                 if let Some(trace) = self.trace {
                     trace.request("receive", &request);
                 }
-                if matches!(request.method.as_str(), "prefs.get" | "prefs.set") {
+                if self.refuses(&request.method) {
+                    let error = crate::bad_request("This connection only reads content");
+                    self.outgoing
+                        .push_back(DesktopFrame::reply(rpc::Response::new(
+                            request.id,
+                            Err(error),
+                        )));
+                } else if matches!(request.method.as_str(), "prefs.get" | "prefs.set") {
                     let id = request.id;
                     if !self
                         .preferences
@@ -300,6 +317,10 @@ impl<'a> SocketSession<'a> {
             _ => {}
         }
         true
+    }
+
+    fn refuses(&self, method: &str) -> bool {
+        self.connection.content_only && method != "app.ping" && !reads_content(method)
     }
 
     fn supersede(&mut self, id: &str) {
@@ -343,6 +364,9 @@ impl arco_relay_client::ControlHandler for SocketSession<'_> {
         }
         if !self.client.valid(self.state) {
             anyhow::bail!("revoked");
+        }
+        if self.refuses(&request.method) {
+            return Ok(Service::Defer);
         }
         match request.method.as_str() {
             "threads.respond" | "threads.interrupt" => {
@@ -544,6 +568,7 @@ impl SocketSession<'_> {
                     if (!self.client.remote() || rpc::paired_event(&self.state.core, &event))
                         && self.connection.accepts(&event)
                     {
+                        let event = self.connection.event(event);
                         self.outgoing.push_back(DesktopFrame::Event(event));
                     }
                 }
@@ -552,10 +577,7 @@ impl SocketSession<'_> {
         }
     }
 
-    async fn event(
-        &mut self,
-        event: std::result::Result<Arc<ServerEvent>, broadcast::error::RecvError>,
-    ) -> bool {
+    async fn event(&mut self, event: Event) -> bool {
         if !self.client.valid(self.state) {
             return false;
         }
@@ -586,7 +608,7 @@ impl SocketSession<'_> {
                     status: auth::status(self.state, Some(self.client)),
                 }))
             }
-            Ok(event) => DesktopFrame::Event(event),
+            Ok(event) => DesktopFrame::Event(self.connection.event(event)),
             Err(broadcast::error::RecvError::Lagged(_)) if self.connection.hello => {
                 DesktopFrame::resync()
             }

@@ -11,6 +11,7 @@ use std::{
 use arco_agent_api::Result;
 use arco_proto::rpc::{
     ErrorCode, HelloParams, RpcError, RpcRequest, ServerEvent, ThreadItemsResult, ThreadOpenResult,
+    reads_content,
 };
 use axum::{
     Json, Router,

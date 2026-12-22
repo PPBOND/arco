@@ -63,6 +63,7 @@ fn new_worktree_mode_needs_a_local_repository_and_resets_its_base_with_the_proje
         home_dir: String::new(),
         data_dir: String::new(),
         remote_client: true,
+        content_connections: false,
         relay_actions_v1: false,
     });
     assert!(

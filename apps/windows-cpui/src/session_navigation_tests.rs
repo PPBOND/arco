@@ -294,6 +294,7 @@ fn reconnecting_to_the_same_core_keeps_replicas_and_the_view_usable() {
         data_dir: "C:/Users/host/.arco".into(),
         remote_client: true,
         relay_actions_v1: true,
+        content_connections: false,
     };
     for (version, same) in [("1.0.0", true), ("1.0.1", false)] {
         let (mut app, mut commands) = fixture();

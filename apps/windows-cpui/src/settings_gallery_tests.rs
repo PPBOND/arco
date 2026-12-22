@@ -100,6 +100,7 @@ pub(super) fn app(language: &str, dark: bool, zoom: f64) -> Conversation {
         data_dir: "C:/Users/fixture/.arco".into(),
         remote_client: false,
         relay_actions_v1: false,
+        content_connections: false,
     });
     app
 }
@@ -356,6 +357,7 @@ fn computer_view(card: &str, name: &str, home: &std::path::Path, title: &str) ->
         data_dir: "C:/Users/remote/.arco".into(),
         remote_client: true,
         relay_actions_v1: true,
+        content_connections: false,
     });
     for thread in &mut view.catalog {
         thread.title = title.into();

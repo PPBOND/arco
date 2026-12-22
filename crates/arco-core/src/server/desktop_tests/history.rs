@@ -116,6 +116,58 @@ async fn desktop_history_replies_are_typed_and_match_the_websocket_json() {
     assert_invalid_page(&state, &client, &mut connection).await;
 }
 
+#[tokio::test]
+async fn events_leave_out_the_images_that_the_client_reads_on_request() {
+    let image = "A".repeat(64 * 1024);
+    for deferred in [false, true] {
+        let (started, _starts) = mpsc::unbounded_channel();
+        let agent = Arc::new(BlockedHistory {
+            started,
+            gate: tokio::sync::Semaphore::new(64),
+            transcript: history_transcript(),
+        });
+        let registry = crate::registry::Registry::new([agent as Arc<dyn Agent>]).unwrap();
+        let (_root, state, _stop) = fixture_with_registry(registry);
+        let mut connection = DesktopConnector::new(state.clone()).unwrap().connect();
+        hello(&mut connection).await;
+        let open = json!({"threadId":"blocked:history","limit":3,"deferImages":deferred});
+        connection
+            .send(json!({"id":2,"method":"threads.open","params":open}).to_string())
+            .await
+            .unwrap();
+        let DesktopReply::Opened(2, snapshot) = desktop_reply(&mut connection, 2).await else {
+            panic!("the desktop receives the open snapshot as a value");
+        };
+        let item = serde_json::from_value(json!({
+            "id": "shot", "ordinal": 90, "type": "tool_call", "callId": "c", "kind": "mcp",
+            "title": "shot", "status": "completed", "locations": [], "childThreadIds": [],
+            "content": [{"type": "image", "mimeType": "image/png", "data": image}],
+            "output": {"content": [{"mimeType": "image/png", "data": image}]}
+        }))
+        .unwrap();
+        state.core.publish(ServerEvent::Thread {
+            thread_id: "blocked:history".into(),
+            seq: snapshot.seq + 1,
+            event: arco_proto::ThreadEvent::ItemAdded { item },
+        });
+        let frame = tokio::time::timeout(Duration::from_secs(5), connection.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let text = frame.text().unwrap();
+        let event: Value = serde_json::from_str(&text).unwrap();
+        let item = &event["data"]["event"]["item"];
+        if deferred {
+            assert_eq!(item["content"][0]["data"], "");
+            assert_eq!(item["content"][0]["mimeType"], "image/png");
+            assert!(text.len() < 1024, "{} bytes", text.len());
+        } else {
+            assert_eq!(item["content"][0]["data"], image);
+            assert_eq!(item["output"]["content"][0]["data"], image);
+        }
+    }
+}
+
 async fn browser_reply(
     state: &HttpState,
     client: &auth::Client,

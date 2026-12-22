@@ -717,6 +717,7 @@ export class MockTransport implements Transport {
       homeDir: HOME,
       dataDir: `${HOME}\\.arco`,
       remoteClient,
+      contentConnections: false,
     }),
     "agents.list": () => ({ agents: this.agents }),
     "agents.refresh": () => {

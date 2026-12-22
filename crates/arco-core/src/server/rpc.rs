@@ -27,6 +27,10 @@ pub(super) struct Connection {
     pub(super) device: auth::DeviceInfo,
     /// The client behind this relay circuit reads packets in raw deflate.
     pub(super) deflate: bool,
+    /// A client's second connection, which reads content and takes no events.
+    pub(super) content_only: bool,
+    /// The client opened a thread without its images, so its events leave them out as well.
+    defer_images: bool,
     pub(super) search_cancel: Option<arco_agent_api::blocking::Cancellation>,
     /// Set on the socket's own connection, so `app.presence` knows which client it describes.
     pub(super) presence: Option<u64>,
@@ -142,6 +146,15 @@ impl Connection {
         true
     }
 
+    /// An accepted event as this client reads it.
+    pub(super) fn event(&self, event: Arc<ServerEvent>) -> Arc<ServerEvent> {
+        if self.defer_images {
+            crate::transcript::live::without_images(event)
+        } else {
+            event
+        }
+    }
+
     fn subscribe(&mut self, id: String, thread: Arc<Thread>, seq: u64) {
         thread.add_subscriber();
         self.subscriptions.insert(id, Subscription { thread, seq });
@@ -149,6 +162,7 @@ impl Connection {
 
     pub(super) fn merge(&mut self, completed: Self) -> Option<Vec<Arc<ServerEvent>>> {
         let mut replay = Some(Vec::new());
+        self.defer_images |= completed.defer_images;
         for (id, subscription) in completed.subscriptions {
             match subscription.thread.events_after(subscription.seq) {
                 Some(events) => {
@@ -293,6 +307,7 @@ pub(super) async fn open_thread(
         .await?;
     if params.defer_images == Some(true) {
         crate::transcript::page::leave_out_images(&mut snapshot.items);
+        connection.defer_images = true;
     }
     connection.subscribe(params.thread_id, thread, snapshot.seq);
     Ok(snapshot)

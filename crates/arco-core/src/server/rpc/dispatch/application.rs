@@ -43,6 +43,7 @@ impl RpcCall<'_> {
         connection.hello = true;
         let relay = matches!(client, Client::Relay(_));
         connection.deflate = relay && params.deflate == Some(true);
+        connection.content_only = params.content_only == Some(true);
         let mut info = core.app_info(client.remote());
         info.relay_actions_v1 = relay;
         output(info)

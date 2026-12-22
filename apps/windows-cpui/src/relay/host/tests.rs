@@ -45,6 +45,7 @@ fn host() -> Conversation {
     app.product.settings_page = Some("remote".into());
     app.product.host.app_info = Some(arco_proto::rpc::AppInfo {
         remote_client: false,
+        content_connections: false,
         relay_actions_v1: false,
         version: "1".into(),
         protocol_version: 1,

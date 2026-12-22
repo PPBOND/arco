@@ -20,6 +20,7 @@ fn build_output_links_reveal_without_launching_and_have_a_file_menu() {
             home_dir: "C:/fixture".into(),
             data_dir: "C:/fixture/.arco".into(),
             remote_client: false,
+            content_connections: false,
             relay_actions_v1: false,
         });
         let (backend, mut requests) = Backend::recording();
@@ -178,6 +179,7 @@ fn narrow_markdown_sheet_keeps_the_download_menu_and_cancel_button_interactive()
         home_dir: "/home/demo".into(),
         data_dir: "/home/demo/.arco".into(),
         remote_client: true,
+        content_connections: false,
         relay_actions_v1: false,
     });
     app.0.workspace.tab = "files".into();

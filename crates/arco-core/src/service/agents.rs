@@ -24,6 +24,7 @@ impl Core {
             home_dir: self.home.user_home().to_string_lossy().into_owned(),
             data_dir: self.home.root().to_string_lossy().into_owned(),
             remote_client,
+            content_connections: true,
         }
     }
 

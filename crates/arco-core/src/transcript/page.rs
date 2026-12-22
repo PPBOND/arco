@@ -3,7 +3,7 @@ use arco_proto::{ContentBlock, Item, ItemKind, ToolCall, ToolContent, ToolStatus
 use serde_json::Value;
 pub(crate) const INLINE_OUTPUT_BYTES: usize = 8 * 1024;
 /// A smaller embedded image stays in the page. It costs less than another request.
-const INLINE_IMAGE_BYTES: usize = 8 * 1024;
+pub(super) const INLINE_IMAGE_BYTES: usize = 8 * 1024;
 
 /// Empties the larger images that messages and tool calls embed. One screenshot weighs more than a
 /// long conversation, and a client reads those it shows in the size it shows them. A tool's raw

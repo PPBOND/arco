@@ -42,6 +42,8 @@ Paired clients can include optional display hints in `app.hello`. The `devicePla
 
 After `app.hello`, requests can complete out of order while events continue to arrive. Match responses by `id`. If the server sends `{"event":"app.resync","data":{}}`, reload lists and reopen open threads.
 
+Replies on one connection arrive in the order the host sent them, so a picture holds up every answer and event behind it. When `AppInfo.contentConnections` is true, a client can open a second connection with the same credential and `contentOnly: true` in `app.hello`. The host sends no events on it and answers only `app.ping` and the reads named by [`reads_content`](../crates/arco-proto/src/rpc.rs), such as `workspace.readFile`. None of them changes anything, so a client can repeat one on its main connection when the second one fails. Open it for the first large read and close it once it is idle. A host keeps at most eight circuits open through its relay.
+
 Supply a unique `clientMessageId` on `threads.start` and `threads.send`. IDs are scoped to the originating device and, for `threads.send`, to the thread. After a lost response, repeat the request with the original ID and `recoverOnly: true` to check the result. A confirmed start returns the original thread. A confirmed send returns the original acknowledgement. The host retains up to 256 start attempts and 256 accepted sends per retained thread in memory. If a receipt is missing, including after a host restart, recovery returns `delivery_unknown` without creating a session or submitting a message. Check the thread history before sending again. Use a fresh ID for each new message, including repeated text.
 
 Unknown fields must be ignored by both sides. Timestamps are milliseconds since the Unix epoch.

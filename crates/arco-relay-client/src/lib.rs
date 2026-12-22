@@ -301,6 +301,11 @@ impl Connection {
     pub fn device_id(&self) -> &str {
         &self.device_id
     }
+    /// When the peer was last heard. A large message counts with every record, so a heartbeat can
+    /// tell a busy circuit from a dead one.
+    pub fn heard_at(&self) -> Instant {
+        self.link.1
+    }
     /// Wait for the loopback fixture's peer to write without draining its receive buffer.
     #[cfg(feature = "test-support")]
     pub async fn test_wait_readable(&self) -> Result<()> {

@@ -63,6 +63,12 @@ pub(in crate::server) async fn supervise(state: Arc<HttpState>) {
         }
     }
 }
+
+/// Open circuits at once. A device can hold two: its main one and one for content.
+const CIRCUITS: usize = 8;
+/// Circuits that are still being accepted or authenticated.
+const HANDSHAKES: usize = 4;
+
 async fn registered(state: &Arc<HttpState>, profile: &Profile, generation: &Arc<()>) -> Result<()> {
     let (mut control, elapsed) =
         Link::register_timed(&profile.target, &profile.slot, &profile.secret).await?;
@@ -73,8 +79,8 @@ async fn registered(state: &Arc<HttpState>, profile: &Profile, generation: &Arc<
         active.registration_ms = Some(elapsed.as_millis().clamp(1, u32::MAX as u128) as u32);
     }
     publish(state);
-    let main = Arc::new(Semaphore::new(4));
-    let handshakes = Arc::new(Semaphore::new(4));
+    let circuits = Arc::new(Semaphore::new(CIRCUITS));
+    let handshakes = Arc::new(Semaphore::new(HANDSHAKES));
     let mut tasks = JoinSet::new();
     loop {
         let incoming = tokio::select! {
@@ -89,13 +95,13 @@ async fn registered(state: &Arc<HttpState>, profile: &Profile, generation: &Arc<
         else {
             bail!("invalid relay control")
         };
-        if tasks.len() >= 8 {
+        if tasks.len() >= CIRCUITS + HANDSHAKES {
             continue;
         }
         let Ok(handshake) = handshakes.clone().try_acquire_owned() else {
             continue;
         };
-        let main = main.clone();
+        let circuits = circuits.clone();
         let target = profile.target.clone();
         let generation = generation.clone();
         let state = state.clone();
@@ -115,7 +121,7 @@ async fn registered(state: &Arc<HttpState>, profile: &Profile, generation: &Arc<
                 };
                 return link.write(channel.auth(&auth)?).await;
             }
-            let _permit = main.try_acquire_owned()?;
+            let _permit = circuits.try_acquire_owned()?;
             let Some(id) = lookup(&state, &generation, &peer) else {
                 return link.write(channel.auth(&Auth::Error {})?).await;
             };

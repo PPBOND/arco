@@ -166,6 +166,12 @@ pub struct HelloParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub deflate: Option<bool>,
+    /// A second connection of the same device, for content alone. A reply holds up everything after
+    /// it on its connection, so pictures, files and older pages can travel beside the main one. The
+    /// host sends it no events and answers only [`reads_content`] methods and `app.ping`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub content_only: Option<bool>,
     /// The session string from `POST /api/auth/local` or `/api/auth/pair`. A connection can call nothing
     /// else until a hello with a valid session succeeded.
     pub session: Option<String>,
@@ -206,6 +212,28 @@ pub struct AppInfo {
     pub data_dir: String,
     /// This connection comes from another device.
     pub remote_client: bool,
+    /// The host takes a second connection with `contentOnly`.
+    #[serde(default)]
+    pub content_connections: bool,
+}
+
+/// The methods that only read content which can be large. None changes anything or depends on the
+/// connection it arrives on, so a client may send them on one with `contentOnly`, and send them again
+/// on its main one when that fails.
+pub fn reads_content(method: &str) -> bool {
+    matches!(
+        method,
+        "threads.items"
+            | "threads.raw"
+            | "threads.readImage"
+            | "workspace.downloadFile"
+            | "workspace.gitCommitDiff"
+            | "workspace.gitDiff"
+            | "workspace.gitReview"
+            | "workspace.gitReviewContext"
+            | "workspace.readAsset"
+            | "workspace.readFile"
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]

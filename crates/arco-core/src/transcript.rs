@@ -3,6 +3,7 @@
 
 pub(crate) mod budget;
 pub(crate) mod handoff;
+pub(crate) mod live;
 pub(crate) mod page;
 pub(crate) mod search;
 

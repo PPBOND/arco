@@ -244,6 +244,7 @@ fn restart_uses_embedded_preferences_and_opens_once_before_background_services()
         home_dir: "C:/fixture".into(),
         data_dir: "C:/fixture/.arco".into(),
         remote_client: false,
+        content_connections: false,
         relay_actions_v1: false,
     };
     app.update_model(Update::DesktopReady(

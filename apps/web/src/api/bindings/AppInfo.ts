@@ -12,4 +12,8 @@ dataDir: string,
 /**
  * This connection comes from another device.
  */
-remoteClient: boolean, };
+remoteClient: boolean,
+/**
+ * The host takes a second connection with `contentOnly`.
+ */
+contentConnections: boolean, };

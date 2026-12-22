@@ -144,11 +144,17 @@ async fn short_control_error_passes_an_in_progress_reply() -> Result<()> {
     paired_session(Scenario::ControlError).await
 }
 
+#[tokio::test]
+async fn a_content_circuit_reads_without_events_or_actions() -> Result<()> {
+    paired_session(Scenario::Content).await
+}
+
 enum Scenario {
     Normal,
     Measure,
     LocalCredential,
     ControlError,
+    Content,
 }
 
 async fn paired_session(scenario: Scenario) -> Result<()> {
@@ -302,11 +308,48 @@ async fn paired_session(scenario: Scenario) -> Result<()> {
         "app.hello",
         json!({"clientName":"arco-mobile/1","devicePlatform":"android","deviceModel":"Pixel 9",
             "protocolVersion":arco_proto::PROTOCOL_VERSION,
+            "contentOnly":matches!(scenario, Scenario::Content),
             "deflate":matches!(scenario, Scenario::Normal)}),
     )
     .await?;
     assert_eq!(hello["result"]["remoteClient"], true);
     assert_eq!(hello["result"]["relayActionsV1"], true);
+    assert_eq!(hello["result"]["contentConnections"], true);
+    if matches!(scenario, Scenario::Content) {
+        use arco_relay_client::packet::{self, Kind};
+        for (id, method) in [
+            (2, "threads.list"),
+            (3, "threads.open"),
+            (4, "threads.send"),
+            (5, "threads.interrupt"),
+            (6, "app.presence"),
+            (7, "prefs.get"),
+        ] {
+            let refused = call(&mut client, id, method, json!({"visible":true})).await?;
+            assert_eq!(refused["error"]["code"], "bad_request", "{method}");
+        }
+        assert!(!state.core.presence.snapshot().0);
+        let page = _dir.path().join("page");
+        std::fs::create_dir(&page)?;
+        std::fs::write(page.join("icon.png"), vec![0xfd; 300_000])?;
+        for id in 10..14 {
+            for _ in 0..4 {
+                state.core.publish(ServerEvent::AppResync {});
+            }
+            let read = json!({"root":page,"path":"icon.png","offset":0});
+            client
+                .send_bytes(&packet::request(id, "workspace.readAsset", &read)?)
+                .await?;
+            // The answer is the next packet, whatever the core announced meanwhile.
+            let (kind, answered, body) =
+                timeout(Duration::from_secs(5), client.recv_packet()).await??;
+            assert_eq!((kind, answered), (Kind::Asset, id));
+            assert_eq!(packet::Asset::parse(body)?.data.len(), 300_000);
+        }
+        auth::revoke(&state, &local, &device_id)?;
+        timeout(Duration::from_secs(3), task).await???;
+        return Ok(());
+    }
     let status = call(&mut client, 2, "remote.status", json!({})).await?;
     if matches!(scenario, Scenario::Normal) {
         // This client said that it reads deflated packets, so repeated words take little room.
