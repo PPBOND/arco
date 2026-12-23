@@ -3,7 +3,7 @@
 set -eu
 test "$(uname -sm)" = "Linux x86_64"
 cd "$(dirname "$0")/../.."
-cargo build --release --locked -p arco-core --bin arco-remote --features claude,codex,acp,antigravity-store
+cargo build --release --locked -p arco-core --bin arco-remote --features claude,codex,acp,antigravity-store,pi
 target_dir=$(cd "${CARGO_TARGET_DIR:-target}/release" && pwd)
 cd "$target_dir"
 gzip -n -6 -c arco-remote >arco-remote.gz
