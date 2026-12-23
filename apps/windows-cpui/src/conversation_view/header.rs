@@ -214,5 +214,15 @@ impl Conversation {
                 serde_json::json!({"threadId":self.selected}),
             );
         }
+        ui.menu_separator();
+        let copy = assets::icon(ui, "copy", false);
+        if ui
+            .menu_item(assets::t("thread.copyId"))
+            .icon(&copy)
+            .disabled(self.product.thread.is_none())
+            .clicked()
+        {
+            self.copy_session_id(ui, &self.selected);
+        }
     }
 }

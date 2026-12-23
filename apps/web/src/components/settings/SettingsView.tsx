@@ -8,7 +8,6 @@ import {
   ExternalLinkIcon,
   GlobeIcon,
   InfoIcon,
-  LogInIcon,
   MessageSquareIcon,
   MicIcon,
   MonitorIcon,
@@ -17,27 +16,25 @@ import {
   RefreshCwIcon,
   SettingsIcon,
   SmartphoneIcon,
+  SquareTerminalIcon,
   SunIcon,
   Trash2Icon,
 } from "~/components/icons";
-import { memo, type ReactNode, useEffect, useId, useMemo, useRef, useState } from "react";
+import { type ReactNode, useEffect, useId, useRef, useState } from "react";
 import { client } from "~/api/client";
 import type {
-  AgentInfo,
-  AgentSettings,
   BadgeClearMode,
   BadgeScope,
   NotificationMode,
   NotificationSettings,
   Pairing,
-  Settings,
   ThreadSendMode,
   VoiceSettings,
 } from "~/api/types";
 import type { RemoteSetParams } from "~/api/bindings/RemoteSetParams";
 import type { TailscaleStatus } from "~/api/bindings/TailscaleStatus";
 import { htmlLangTag, LOCALE_LABELS, LOCALES, useT } from "~/i18n";
-import { relativeTime, shortVersion } from "~/lib/format";
+import { relativeTime } from "~/lib/format";
 import {
   hasPopup,
   hasSound,
@@ -80,12 +77,11 @@ import {
 } from "~/state/prefs";
 import { type SettingsSection, actions, useStore } from "~/state/store";
 import { errorMessage, toast } from "~/state/toast";
-import { AgentIcon } from "../AgentIcon";
-import { BUILTIN_AGENT_IDS, CustomAgents } from "./CustomAgents";
-import { SignInMethods } from "../SignIn";
+import { AgentsSection } from "./AgentsSection";
+import { HarnessSection } from "./HarnessSection";
+import { Group, Row, SectionTitle, SubTitle, useSettings } from "./parts";
 import { voiceModelDescription, voiceModelLabel } from "../chat/VoiceButton";
 import { Markdown } from "../chat/Markdown";
-import { limitBarTone, limitTone, rateLimitSource, resetLabel, shortLimitLabel, shownPercent, snapshotAge } from "../chat/RateLimits";
 import { QrCodeSvg } from "../QrCode";
 import { MobileSidebarButton } from "../Shell";
 import { ThemeGallery } from "./ThemeStudio";
@@ -112,18 +108,24 @@ const SECTIONS: { id: SettingsSection; icon: typeof BotIcon }[] = [
   { id: "appearance", icon: PaletteIcon },
   { id: "notifications", icon: BellIcon },
   { id: "agents", icon: BotIcon },
+  { id: "harnesses", icon: SquareTerminalIcon },
   { id: "voice", icon: MicIcon },
   { id: "remote", icon: BroadcastIcon },
   { id: "about", icon: InfoIcon },
 ];
 
-export function SettingsView({ section }: { section: SettingsSection }) {
+export function SettingsView({ section, item }: { section: SettingsSection; item?: string }) {
   const t = useT();
   const updateAvailable = useStore((s) => !!s.updateCheck?.available);
   useEffect(() => {
     if (section !== "appearance" && section !== "threads" && section !== "about") {
       void actions.ensureSettings().catch((error) => toast.error(errorMessage(error)));
     }
+  }, [section]);
+  const nav = useRef<HTMLElement>(null);
+  useEffect(() => {
+    // In a narrow window the sections are a row that scrolls, and the open one can be out of view.
+    nav.current?.querySelector("[aria-current]")?.scrollIntoView({ block: "nearest", inline: "center" });
   }, [section]);
   return (
     <div className="flex min-h-0 flex-1 flex-col">
@@ -132,14 +134,14 @@ export function SettingsView({ section }: { section: SettingsSection }) {
         <h1 className="text-sm font-medium">{t("settings.title")}</h1>
       </header>
       <div className="flex min-h-0 flex-1 flex-col md:flex-row">
-        <nav className="flex shrink-0 gap-1 overflow-x-auto border-b px-(--workspace-gutter) pb-2 [scrollbar-width:none] md:w-52 md:flex-col md:border-b-0 md:px-3 md:pb-0">
+        <nav ref={nav} className="flex shrink-0 gap-1 overflow-x-auto border-b px-(--workspace-gutter) pb-2 [scrollbar-width:none] md:w-52 md:flex-col md:border-b-0 md:px-3 md:pb-0">
           {SECTIONS.map(({ id, icon: Icon }) => (
             <button
               key={id}
               type="button"
               aria-current={section === id ? "page" : undefined}
               onClick={() => {
-                if (section !== id) actions.navigate({ view: "settings", section: id }, true);
+                if (section !== id || item) actions.navigate({ view: "settings", section: id }, true);
               }}
               className={cn(
                 "flex h-8 shrink-0 items-center gap-2.5 rounded-md px-2.5 text-sm font-medium text-foreground/80 hover:bg-accent hover:text-foreground",
@@ -147,7 +149,7 @@ export function SettingsView({ section }: { section: SettingsSection }) {
               )}
             >
               <Icon className="size-4 text-muted-foreground" />
-              <span className="truncate">{t(`settings.${id}`)}</span>
+              <span className="truncate">{t(id === "harnesses" ? "harness.title" : `settings.${id}`)}</span>
               {id === "about" && updateAvailable ? (
                 <span className="ms-auto size-2 shrink-0 rounded-full bg-primary" />
               ) : null}
@@ -160,7 +162,8 @@ export function SettingsView({ section }: { section: SettingsSection }) {
             {section === "threads" ? <ThreadsSection /> : null}
             {section === "appearance" ? <AppearanceSection /> : null}
             {section === "notifications" ? <NotificationsSection /> : null}
-            {section === "agents" ? <AgentsSection /> : null}
+            {section === "agents" ? <AgentsSection item={item} /> : null}
+            {section === "harnesses" ? <HarnessSection item={item} /> : null}
             {section === "voice" ? <VoiceSection /> : null}
             {section === "remote" ? <RemoteSection /> : null}
             {section === "about" ? <AboutSection /> : null}
@@ -171,317 +174,9 @@ export function SettingsView({ section }: { section: SettingsSection }) {
   );
 }
 
-function SectionTitle({ title, action }: { title: string; action?: ReactNode }) {
-  return (
-    <div className="mb-3 flex items-center justify-between gap-3">
-      <h2 className="text-base font-semibold">{title}</h2>
-      {action}
-    </div>
-  );
-}
-
-function Group({ children, className }: { children: ReactNode; className?: string }) {
-  return <div className={cn("divide-y divide-border/50 overflow-hidden rounded-xl border border-border/60 bg-card/40 shadow-xs/5", className)}>{children}</div>;
-}
-
-function Row({ label, hint, labelId, children }: { label: ReactNode; hint?: ReactNode; labelId?: string; children?: ReactNode }) {
-  return (
-    <div className="@container">
-      <div className="flex flex-col gap-3 px-4 py-3 @min-[32rem]:grid @min-[32rem]:grid-cols-[minmax(0,1fr)_auto] @min-[32rem]:items-center @min-[32rem]:gap-8">
-        <div className="min-w-0">
-          <div id={labelId} className="text-sm font-medium text-foreground">{label}</div>
-          {hint ? <div className="mt-0.5 max-w-2xl text-pretty text-xs text-muted-foreground">{hint}</div> : null}
-        </div>
-        {children ? <div className="flex shrink-0 items-center gap-2 @max-[32rem]:self-end">{children}</div> : null}
-      </div>
-    </div>
-  );
-}
-
 function countdown(ms: number) {
   const seconds = Math.max(0, Math.round(ms / 1000));
   return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
-}
-
-export function displayPath(path: string | null) {
-  return path?.startsWith("\\\\?\\") ? path.slice(4) : (path ?? "");
-}
-
-async function updateSettings(patch: unknown) {
-  try {
-    const next = await client().request("settings.update", { patch: patch as never });
-    actions.setSettings(next);
-    return next;
-  } catch (error) {
-    toast.error(errorMessage(error));
-    return null;
-  }
-}
-
-function useSettings() {
-  return { settings: useStore((s) => s.settings), update: updateSettings };
-}
-
-const builtInAgentIds = new Set(BUILTIN_AGENT_IDS);
-
-function AgentsSection() {
-  const t = useT();
-  const agents = useStore((s) => s.agents);
-  const { settings, update } = useSettings();
-  const [refreshing, setRefreshing] = useState(false);
-  const [showMoreAgents, setShowMoreAgents] = useState(false);
-  const remoteClient = useStore((s) => s.app?.remoteClient ?? false);
-  const { installedAgents, uninstalledAgents, customIds, reservedIds } = useMemo(() => {
-    const customIds = new Set(settings?.customAcpAgents.map(({ id }) => id).filter((id) => !builtInAgentIds.has(id)));
-    const seen = new Set<string>();
-    const reservedIds = new Set(builtInAgentIds);
-    const installedAgents: AgentInfo[] = [];
-    const uninstalledAgents: AgentInfo[] = [];
-    for (const agent of agents) {
-      if (seen.has(agent.id)) continue;
-      seen.add(agent.id);
-      if (!customIds.has(agent.id)) reservedIds.add(agent.id);
-      if (agent.installed || customIds.has(agent.id) || settings?.agents[agent.id]?.binaryPath) {
-        installedAgents.push(agent);
-      } else {
-        uninstalledAgents.push(agent);
-      }
-    }
-    return { installedAgents, uninstalledAgents, customIds, reservedIds: [...reservedIds] };
-  }, [agents, settings?.agents, settings?.customAcpAgents]);
-  const expandedMore = showMoreAgents || installedAgents.length === 0;
-  return (
-    <section>
-      <SectionTitle
-        title={t("settings.agents")}
-        action={
-          <Button
-            size="sm"
-            variant="outline"
-            disabled={refreshing}
-            onClick={() => {
-              setRefreshing(true);
-              actions
-                .refreshAgents()
-                .catch((error) => toast.error(errorMessage(error)))
-                .finally(() => setRefreshing(false));
-            }}
-          >
-            {refreshing ? <Spinner className="size-3.5" /> : <RefreshCwIcon />}
-            {t("settings.refreshAgents")}
-          </Button>
-        }
-      />
-      {remoteClient ? <p className="mb-3 text-xs text-muted-foreground">{t("settings.remoteReadOnly")}</p> : null}
-      <div className="flex flex-col gap-3">
-        {installedAgents.map((agent) => (
-          <AgentCard key={agent.id} agent={agent} settings={settings?.agents[agent.id]} custom={customIds.has(agent.id)} onSave={update} readOnly={remoteClient} />
-        ))}
-      </div>
-      {uninstalledAgents.length > 0 ? (
-        <div className="mt-4">
-          <button
-            type="button"
-            aria-expanded={expandedMore}
-            onClick={() => setShowMoreAgents((open) => !open)}
-            className="flex cursor-pointer items-center gap-2 rounded-md py-1.5 text-xs font-medium text-muted-foreground hover:text-foreground"
-          >
-            <ChevronDownIcon className={cn("size-3.5 transition-transform", !expandedMore && "-rotate-90")} />
-            {t("settings.moreAgents", { n: uninstalledAgents.length })}
-          </button>
-          {expandedMore ? (
-            <div className="mt-2 flex flex-col gap-3">
-              {uninstalledAgents.map((agent) => (
-                <AgentCard key={agent.id} agent={agent} settings={settings?.agents[agent.id]} custom={customIds.has(agent.id)} onSave={update} readOnly={remoteClient} />
-              ))}
-            </div>
-          ) : null}
-        </div>
-      ) : null}
-      <CustomAgents
-        settings={settings}
-        readOnly={remoteClient}
-        reservedIds={reservedIds}
-        onSave={update}
-      />
-    </section>
-  );
-}
-
-const AgentCard = memo(function AgentCard({
-  agent,
-  settings,
-  custom,
-  onSave,
-  readOnly,
-}: {
-  agent: AgentInfo;
-  settings: AgentSettings | undefined;
-  custom: boolean;
-  onSave: (patch: unknown) => Promise<Settings | null>;
-  readOnly: boolean;
-}) {
-  const t = useT();
-  const [open, setOpen] = useState(false);
-  const [pendingEnabled, setPendingEnabled] = useState<boolean | null>(null);
-  const current: AgentSettings = settings ?? { enabled: true, binaryPath: null, extraArgs: [], env: {} };
-  const [binary, setBinary] = useState(current.binaryPath ?? "");
-  const [args, setArgs] = useState(current.extraArgs.join("\n"));
-  const [env, setEnv] = useState(Object.entries(current.env).map(([k, v]) => `${k}=${v}`).join("\n"));
-
-  useEffect(() => {
-    setBinary(current.binaryPath ?? "");
-    setArgs(current.extraArgs.join("\n"));
-    setEnv(Object.entries(current.env).map(([k, v]) => `${k}=${v}`).join("\n"));
-  }, [settings]);
-
-  const provider = agent.auth.provider;
-  const authBadge = provider && agent.auth.state !== "required" ? (
-    <Badge variant="info">{t("settings.via", { provider })}</Badge>
-  ) : agent.auth.state === "ok" ? (
-    <Badge variant="success">{agent.auth.account ?? t("settings.authOk")}</Badge>
-  ) : agent.auth.state === "required" ? (
-      <Badge variant="warning">
-        <LogInIcon />
-        {t("settings.authRequired")}
-      </Badge>
-    ) : null;
-
-  const save = () => {
-    const envMap: Record<string, string> = {};
-    for (const line of env.split("\n")) {
-      const index = line.indexOf("=");
-      if (index > 0) envMap[line.slice(0, index).trim()] = line.slice(index + 1);
-    }
-    void onSave({
-      agents: {
-        [agent.id]: {
-          enabled: current.enabled,
-          binaryPath: binary.trim() || null,
-          extraArgs: args.split("\n").map((a) => a.trim()).filter(Boolean),
-          env: envMap,
-        },
-      },
-    });
-  };
-
-  return (
-    <Group>
-      <div className="flex items-center gap-3 px-4 py-3">
-        <AgentIcon agentId={agent.id} className="size-6" />
-        <div className="min-w-0 flex-1">
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="text-sm font-medium">{agent.name}</span>
-            {agent.version ? <span className="text-xs tabular-nums text-muted-foreground" title={agent.version}>{shortVersion(agent.version)}</span> : null}
-            {custom ? <Badge variant="outline">{t("settings.customAgent")}</Badge> : null}
-            {!current.enabled ? <Badge variant="secondary">{t("settings.disabled")}</Badge> : null}
-            {agent.installed ? authBadge : <Badge variant="error">{t("settings.notInstalled")}</Badge>}
-          </div>
-          {provider ? (
-            <div className="mt-0.5 truncate text-xs text-muted-foreground">
-              {t("settings.routing", { provider })}
-              {agent.auth.endpoint ? <span className="font-mono text-[11px]"> · {agent.auth.endpoint}</span> : null}
-              {agent.auth.account ? <span className="text-muted-foreground/70"> · {t("settings.localSignIn", { account: agent.auth.account })}</span> : null}
-            </div>
-          ) : null}
-          <div className="mt-0.5 truncate font-mono text-[11px] text-muted-foreground" title={agent.path ?? undefined}>
-            {displayPath(agent.path) || "—"}
-          </div>
-          {agent.error ? <div className="mt-0.5 text-xs text-destructive-foreground">{agent.error}</div> : null}
-        </div>
-        <Switch
-          checked={pendingEnabled ?? current.enabled}
-          disabled={readOnly || pendingEnabled !== null}
-          aria-label={t("settings.enabled")}
-          onCheckedChange={(enabled) => {
-            setPendingEnabled(enabled);
-            void onSave({ agents: { [agent.id]: { ...current, enabled } } }).finally(() => setPendingEnabled(null));
-          }}
-        />
-      </div>
-      {agent.installed && agent.rateLimits && agent.rateLimits.length > 0 ? <AgentRateLimits agent={agent} /> : null}
-      {agent.installed && (agent.auth.state === "required" || (agent.auth.state !== "ok" && agent.auth.methods.length > 0)) ? (
-        <div className={cn("flex flex-col gap-2 px-4 py-2.5", agent.auth.state === "required" && "bg-warning-surface/50")}>
-          <span className="text-xs text-muted-foreground">{t(agent.auth.state === "required" ? "composer.signInHint" : "settings.signInOptional", { agent: agent.name })}</span>
-          <SignInMethods agent={agent} size="xs" />
-        </div>
-      ) : null}
-      <button
-        type="button"
-        disabled={readOnly}
-        onClick={() => setOpen(!open)}
-        className="flex w-full items-center gap-2 px-4 py-2 text-left disabled:cursor-default disabled:opacity-60 text-xs font-medium text-muted-foreground hover:bg-accent/50 hover:text-foreground"
-      >
-        <ChevronDownIcon className={cn("size-3.5 transition-transform", !open && "-rotate-90")} />
-        {t("settings.binaryOverride")} · {t("settings.extraArgs")} · {t("settings.env")}
-      </button>
-      {open ? (
-        <div className="flex flex-col gap-3 px-4 py-3">
-          <div className="flex flex-col gap-1.5">
-            <Label>{t("settings.binaryOverride")}</Label>
-            <Input value={binary} placeholder={agent.path ?? ""} onChange={(e) => setBinary(e.target.value)} className="font-mono text-xs sm:text-xs" />
-            <span className="text-xs text-muted-foreground">{t("settings.binaryOverrideHint")}</span>
-          </div>
-          <div className="grid gap-3 sm:grid-cols-2">
-            <div className="flex flex-col gap-1.5">
-              <Label>{t("settings.extraArgs")}</Label>
-              <Textarea rows={3} value={args} onChange={(e) => setArgs(e.target.value)} />
-              <span className="text-xs text-muted-foreground">{t("settings.extraArgsHint")}</span>
-            </div>
-            <div className="flex flex-col gap-1.5">
-              <Label>{t("settings.env")}</Label>
-              <Textarea rows={3} value={env} onChange={(e) => setEnv(e.target.value)} />
-              <span className="text-xs text-muted-foreground">{t("settings.envHint")}</span>
-            </div>
-          </div>
-          <div className="flex justify-end">
-            <Button size="sm" disabled={pendingEnabled !== null} onClick={save}>
-              {t("common.save")}
-            </Button>
-          </div>
-        </div>
-      ) : null}
-    </Group>
-  );
-});
-
-function AgentRateLimits({ agent }: { agent: AgentInfo }) {
-  const t = useT();
-  const display = usePrefs((s) => s.usageDisplay);
-  const now = useNow(30_000);
-  const { limits, updatedAt, provider, source } = rateLimitSource(null, agent);
-  const labels = limits.map((limit) => limit.label);
-  const age = snapshotAge(updatedAt, now, t);
-  return (
-    <div className="flex flex-col gap-1.5 px-4 py-2.5">
-      {limits.map((limit) => {
-        const percent = shownPercent(limit, display);
-        const reset = resetLabel(limit, now, t);
-        return (
-          <div key={limit.label} className="flex flex-col gap-0.5">
-            <div className="flex items-center gap-3 text-xs tabular-nums">
-              <span className="w-24 min-w-0 truncate text-muted-foreground" title={limit.label}>
-                {shortLimitLabel(limit.label, labels)}
-              </span>
-              <div className="h-1 min-w-0 flex-1 overflow-hidden rounded-full bg-muted">
-                <div className={cn("h-full rounded-full", limitBarTone(limit))} style={{ width: `${percent}%` }} />
-              </div>
-              <span className={cn("w-20 shrink-0 text-right", limitTone(limit))}>
-                {t(display === "used" ? "usage.used" : "usage.remaining", { n: percent })}
-              </span>
-              <span className="w-28 min-w-0 truncate text-right text-muted-foreground/80">{reset ?? ""}</span>
-            </div>
-            {limit.detail ? <div className="text-[11px] text-muted-foreground/75">{limit.detail}</div> : null}
-          </div>
-        );
-      })}
-      {age || source || provider ? (
-        <div className="text-[11px] text-muted-foreground/80">
-          {[source, age, provider ? t("usage.viaLocal", { provider }) : null].filter(Boolean).join(" · ")}
-        </div>
-      ) : null}
-    </div>
-  );
 }
 
 function formatMb(bytes: number) {
@@ -1263,10 +958,6 @@ function GeneralSection() {
       </Group>
     </section>
   );
-}
-
-function SubTitle({ children, first }: { children: ReactNode; first?: boolean }) {
-  return <h3 className={cn("mb-2 text-sm font-medium text-muted-foreground", !first && "mt-6")}>{children}</h3>;
 }
 
 function ThreadsSection() {

@@ -3,7 +3,7 @@
 #[path = "codex_cli/candidate.rs"]
 mod candidate;
 use super::{Core, Registry};
-use crate::{bad_request, internal, registry::is_codex_profile};
+use crate::{bad_request, internal};
 use arco_agent_api::{AgentError, Result};
 use arco_proto::rpc::{AgentSettings, ErrorCode, Settings};
 use serde_json::json;
@@ -328,8 +328,8 @@ fn busy() -> AgentError {
 
 impl Core {
     pub async fn codex_cli_snapshot(self: &Arc<Self>, id: String) -> Result<Snapshot> {
-        if id != "codex" && !is_codex_profile(&id) {
-            return Err(bad_request("Unknown Codex profile"));
+        if !crate::history::is_codex(&id) {
+            return Err(bad_request("Unknown Codex agent"));
         }
         let agent = self.registry().get(&id)?;
         let settings = self.home.settings_snapshot();
@@ -354,7 +354,7 @@ impl Core {
             .get("CODEX_HOME")
             .map(PathBuf::from)
             .unwrap_or_else(|| {
-                crate::registry::default_codex_home(&settings, self.home.user_home())
+                crate::registry::own_folder(&settings, "codex", self.home.user_home())
             });
         let snapshot = Snapshot {
             current,
@@ -390,7 +390,8 @@ impl Core {
         action: Change,
     ) -> Result<Snapshot> {
         let guard = self.cli_switch.try_lock().map_err(|_| busy())?;
-        if self.sessions.agent_busy(&id) {
+        let ids = self.agents_on_program(&id);
+        if ids.iter().any(|id| self.sessions.agent_busy(id)) {
             return Err(busy());
         }
         let scan = self.codex_cli_snapshot(id.clone()).await?;
@@ -408,13 +409,14 @@ impl Core {
             });
         let (chosen, follow) = Self::select_cli(&scan, cfg, action)?;
         let config = cfg.clone();
-        let candidate = tokio::task::spawn_blocking(move || Registry::from_settings(&next))
+        let data = self.home.root().to_owned();
+        let candidate = tokio::task::spawn_blocking(move || Registry::from_settings(&next, &data))
             .await
             .map_err(internal)??;
         let agent = candidate.get(&id)?;
         let info = Self::verify_candidate(agent.as_ref(), &scan, chosen.as_ref()).await?;
         let result = self
-            .commit_codex_switch(&id, &old_settings, config, &scan, follow, &candidate, info)
+            .commit_codex_switch(&ids, &old_settings, config, &scan, follow, &candidate, info)
             .await;
         if let Err(e) = result {
             agent.shutdown().await;
@@ -427,7 +429,7 @@ impl Core {
     #[allow(clippy::too_many_arguments)]
     async fn commit_codex_switch(
         &self,
-        id: &str,
+        ids: &[String],
         old: &Settings,
         config: AgentSettings,
         scan: &Snapshot,
@@ -438,16 +440,27 @@ impl Core {
         if self.is_shutting_down() {
             return Err(bad_request("Arco is closing"));
         }
-        if !self.sessions.prepare_cli_switch(id).await? {
-            return Err(busy());
+        let id = ids[0].as_str();
+        for id in ids {
+            self.end_sign_in(id).await;
+            if !self.sessions.prepare_cli_switch(id).await? {
+                return Err(busy());
+            }
         }
         let _refresh = self.detection_refresh.lock().await;
         let registry = self.registry();
-        let _writer = registry.exclusive(id).ok_or_else(busy)?;
-        if self.is_shutting_down() || self.sessions.has_live(id) || self.sessions.agent_busy(id) {
+        let mut writers = Vec::new();
+        for id in ids {
+            writers.push(registry.exclusive(id).ok_or_else(busy)?);
+            if self.sessions.has_live(id) || self.sessions.agent_busy(id) {
+                return Err(busy());
+            }
+        }
+        if self.is_shutting_down() {
             return Err(busy());
         }
-        let (next, retired) = registry.replace_one(id, candidate);
+        let all: Vec<_> = ids.iter().map(String::as_str).collect();
+        let (next, retired) = registry.replace(&all, candidate);
         let mut patch = serde_json::to_value(&config).map_err(internal)?;
         if !config.env.contains_key(MODELS) {
             patch["env"][MODELS] = serde_json::Value::Null;
@@ -465,11 +478,8 @@ impl Core {
                 }
                 Ok(())
             })?;
-        self.retire_runtime(id, retired, next, info).await;
+        self.retire_runtime(&all, retired, next, info);
         if let Err(e) = self.home.change_state(|state| {
-            state.options.retain(|key, _| {
-                serde_json::from_str::<super::OptionKey>(key).is_ok_and(|(agent, ..)| agent != id)
-            });
             state.codex_cli.insert(
                 id.into(),
                 json!({"path":config.binary_path,"previous":previous,"follow":follow}),
@@ -483,24 +493,47 @@ impl Core {
         Ok(())
     }
 
-    async fn retire_runtime(
+    /// The agent itself, and the added agents that run on the same program.
+    fn agents_on_program(&self, id: &str) -> Vec<String> {
+        let settings = self.home.settings_snapshot();
+        let mut ids = vec![id.to_owned()];
+        if !arco_proto::is_added_agent(id) {
+            let registry = self.registry();
+            ids.extend(
+                registry
+                    .all()
+                    .map(|agent| agent.id())
+                    .filter(|other| *other != id && arco_proto::harness_of(other) == id)
+                    .filter(|other| {
+                        let config = settings.agents.get(*other);
+                        config.is_none_or(|config| config.binary_path.is_none())
+                    })
+                    .map(str::to_owned),
+            );
+        }
+        ids
+    }
+
+    /// `info` describes the first agent. The others now have the same program.
+    fn retire_runtime(
         &self,
-        id: &str,
+        ids: &[&str],
         retired: crate::registry::Registry,
         next: crate::registry::Registry,
         info: arco_proto::AgentInfo,
     ) {
-        self.sessions.forget_cli_options(id);
-        if let Err(e) = self.store.forget_cli_options(id) {
-            self.home
-                .log(&format!("Could not invalidate CLI options: {e}"));
-        }
+        self.forget_agent_options(ids);
         retired.retire();
         self.install_registry(next);
         {
             let mut detection = self.detection.write().unwrap();
             if let Some(agents) = &mut detection.agents {
-                if let Some(entry) = agents.iter_mut().find(|a| a.id == id) {
+                for agent in agents.iter_mut().filter(|a| ids.contains(&a.id.as_str())) {
+                    agent.path.clone_from(&info.path);
+                    agent.version.clone_from(&info.version);
+                    agent.installed = info.installed;
+                }
+                if let Some(entry) = agents.iter_mut().find(|a| a.id == info.id) {
                     *entry = info;
                 } else {
                     agents.push(info);

@@ -1,6 +1,6 @@
-import { isImageResult } from "./ImageResult";
+import { GroupImages, isImageStep } from "./ImageStep";
 import { foldedPreambleIds } from "./foldedPreambles";
-import { ArrowDownIcon, FilePenIcon, GlobeIcon, LayersIcon, TerminalIcon } from "~/components/icons";
+import { ArrowDownIcon } from "~/components/icons";
 import { Fragment, memo, type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ContentBlock, Item, ItemOf, RewindFilesResult } from "~/api/types";
 import { type MessageKey, type Translate, useT } from "~/i18n";
@@ -9,16 +9,18 @@ import { formatDuration } from "~/lib/format";
 import { turnRunning } from "~/lib/turnRunning";
 import { lowerBound } from "~/lib/lowerBound";
 import { cn } from "~/lib/utils";
-import { threadEvents, useLiveItem } from "~/state/liveText";
+import { streamText, threadEvents, useLiveItem } from "~/state/liveText";
 import { actions, isCatalogStub, itemListChanges, useStore } from "~/state/store";
 import { errorMessage, toast } from "~/state/toast";
 import { useNow } from "../hooks";
 import { editedFilesByTurn, TurnChangesCard } from "../drawer/ChangesPanel";
+import { LeftoverWarning } from "../LeftoverWarning";
 import { Button } from "../ui/button";
 import { Dialog, DialogDescription, DialogPopup, DialogTitle } from "../ui/overlay";
+import { WorkingMark } from "../ui/Activity";
 import { Spinner } from "../ui/primitives";
 import { ThreadCwdContext, UnobservedCallsContext } from "./threadContext";
-import { AnswerFooter, AgentMessage, NoticeRow, PlanCard, Reasoning, RequestItem, ToolCallRow, TurnEnd, UserMessage } from "./Items";
+import { AnswerFooter, AgentMessage, NoticeRow, PlanCard, Reasoning, reasoningPreview, RequestItem, ToolCallRow, toolTitle, TurnEnd, UserMessage } from "./Items";
 import { stripRefTagsToMarkdown } from "./math";
 import { useTimelineWindow } from "./timelineWindow";
 import { diffStats } from "./ToolDetails";
@@ -36,7 +38,8 @@ import {
   timelineScrollKeyDirection,
 } from "./timelineScroll";
 import { type FindOccurrence, FindRevealContext, ThreadFindBar, collectFindRanges, useFindHighlights, useFindReveal } from "./threadFind";
-import { WorkLogRow } from "./WorkLog";
+import { doneWords, isCarried, nowWords } from "./stepWords";
+import { StepRevealContext, StepsContext, useStepReveal, WorkLogRow } from "./WorkLog";
 import { TimelineRail, timelineMarkers, type TimelineMarker } from "./TimelineRail";
 import { AgentSelectionActions } from "./AgentSelectionActions";
 
@@ -100,7 +103,7 @@ function isFoldable(item: Item, preambles: Set<string>) {
     case "reasoning":
       return true;
     case "tool_call":
-      return !isImageResult(item) && item.childThreadIds.length === 0;
+      return item.childThreadIds.length === 0;
     case "notice":
       return item.level === "info" || (item.level === "warning" && isStartupConfigNotice(item.text));
     case "request":
@@ -405,132 +408,185 @@ const ItemView = memo(function ItemView({
   }
 });
 
+function Changes({ additions, deletions }: { additions: number; deletions: number }) {
+  return (
+    <span className="ms-1.5 tabular-nums">
+      <span className="text-diff-addition-foreground">+{additions}</span>{" "}
+      <span className="text-diff-deletion-foreground">−{deletions}</span>
+    </span>
+  );
+}
+
 function plural(t: Translate, n: number, one: MessageKey, many: MessageKey) {
   return n === 1 ? t(one) : t(many, { n });
 }
 
-function workSummary(items: Item[], live: boolean, t: Translate) {
-  const count = live ? items.length - 1 : items.length;
-  let failed = 0, read = 0, edits = 0, commands = 0, web = 0, additions = 0, deletions = 0;
-  for (let i = 0; i < count; i++) {
-    const tool = items[i]!;
+/** What a run of steps did, in words. A file or command that is the only one of its kind goes by its
+ *  name. */
+function workSummary(items: Item[], t: Translate): ReactNode[] {
+  let failed = 0, web = 0, images = 0, additions = 0, deletions = 0;
+  const read: ItemOf<"tool_call">[] = [], edits: ItemOf<"tool_call">[] = [], commands: ItemOf<"tool_call">[] = [];
+  for (const tool of items) {
     if (tool.type !== "tool_call") continue;
     if (tool.status === "failed") failed++;
-    if (tool.kind === "execute") commands++;
-    else if (tool.kind === "read" || tool.kind === "search") read++;
+    if (isImageStep(tool)) images += Number(tool.status === "completed");
+    else if (tool.kind === "execute") commands.push(tool);
+    else if (tool.kind === "read" || tool.kind === "search") read.push(tool);
     else if (tool.kind === "fetch" || tool.kind === "mcp") web++;
     else if (tool.kind === "edit" || tool.kind === "delete" || tool.kind === "move") {
-      edits++;
-      if (!live) {
-        const stats = diffStats(tool.content);
-        additions += stats.additions;
-        deletions += stats.deletions;
-      }
+      edits.push(tool);
+      const stats = diffStats(tool.content);
+      additions += stats.additions;
+      deletions += stats.deletions;
     }
   }
-  const Icon = commands ? TerminalIcon : edits ? FilePenIcon : web ? GlobeIcon : LayersIcon;
-  const parts: ReactNode[] = [live
-    ? plural(t, count, "group.completedOne", "group.completed")
-    : plural(t, count, "group.workedOne", "group.worked")];
+  const words = (tools: ItemOf<"tool_call">[], one: MessageKey, many: MessageKey) =>
+    (tools.length === 1 && doneWords(tools[0]!, toolTitle(tools[0]!, t), t)) || plural(t, tools.length, one, many);
+  const parts: ReactNode[] = [];
+  if (read.length) parts.push(words(read, "group.readOne", "group.read"));
+  if (edits.length) parts.push(
+    <span key="edits">
+      {words(edits, "group.editedOne", "group.edited")}
+      {additions + deletions > 0 ? <Changes additions={additions} deletions={deletions} /> : null}
+    </span>,
+  );
+  if (commands.length) parts.push(words(commands, "group.ranOne", "group.ran"));
+  if (web) parts.push(plural(t, web, "group.webOne", "group.web"));
+  if (images) parts.push(plural(t, images, "group.imagesOne", "group.images"));
+  if (!parts.length) parts.push(items.every((item) => item.type === "reasoning") ? t("item.thought")
+    : plural(t, items.length, "group.workedOne", "group.worked"));
   if (failed) parts.push(
     <span key="failed" className="text-destructive-foreground">
       {plural(t, failed, "group.failedOne", "group.failed")}
     </span>,
   );
-  if (!live) {
-    if (read) parts.push(plural(t, read, "group.readOne", "group.read"));
-    if (edits) parts.push(
-      <span key="edits">
-        {plural(t, edits, "group.editedOne", "group.edited")}
-        {additions + deletions > 0 ? (
-          <span className="ms-1 font-mono text-xs tabular-nums">
-            (<span className="text-diff-addition-foreground">+{additions}</span>{" "}
-            <span className="text-diff-deletion-foreground">−{deletions}</span>)
-          </span>
-        ) : null}
-      </span>,
-    );
-    if (commands) parts.push(plural(t, commands, "group.ranOne", "group.ran"));
-    if (web) parts.push(plural(t, web, "group.webOne", "group.web"));
-  }
-  return { Icon, failed, parts };
+  return parts;
 }
 
 function GroupItems({ items, threadId }: { items: Item[]; threadId: string }) {
   return (
-    <div className="ms-3 mt-0.5 mb-1 border-l border-border/70 ps-2">
-      {items.map((item) => (
-        <div
-          key={item.id}
-          data-item-id={item.id}
-          className={item.type === "agent_message" ? "py-1 [&_.chat-markdown]:text-xs [&_.chat-markdown]:text-muted-foreground" : undefined}
-        >
-          <ItemView item={item} threadId={threadId} />
-        </div>
-      ))}
-    </div>
+    <StepsContext value={true}>
+      <div className="work-steps mb-1">
+        {items.map((item) => {
+          const beside = item.type === "agent_message";
+          return (
+            <div
+              key={item.id}
+              data-item-id={item.id}
+              data-beside={beside || undefined}
+              className={beside ? "py-1 ps-6 [&_.chat-markdown]:text-xs [&_.chat-markdown]:text-muted-foreground" : undefined}
+            >
+              <ItemView item={item} threadId={threadId} />
+            </div>
+          );
+        })}
+      </div>
+    </StepsContext>
   );
 }
 
-const WorkGroup = memo(function WorkGroup({ items, live, threadId }: { items: Item[]; live: boolean; threadId: string }) {
+const WorkGroup = memo(function WorkGroup({ id, items, live, working, threadId, className }: {
+  id: string; items: Item[]; live: boolean; working: boolean; threadId: string; className: string;
+}) {
   const t = useT();
   const [open, setOpen] = useState(false);
-  useFindReveal(
-    (itemId) => items.some((item, index) => item.id === itemId && (!live || index < items.length - 1)),
-    () => setOpen(true),
+  const contains = (itemId: string) => items.some((item) => item.id === itemId);
+  useFindReveal(contains, () => setOpen(true));
+  useStepReveal(contains, () => setOpen(true));
+  const last = items.at(-1)!;
+  // The line at the end shows the step under way. Without that line, as while an approval waits,
+  // the step keeps a row of its own below the group.
+  const carried = live && working && isCarried(last);
+  const tail = live && !working && items.length > 1 ? last : undefined;
+  const row = (content: ReactNode) => (
+    <div data-row-id={`group:${id}`} data-work-group={live ? "live" : "done"} className={content ? className : undefined}>{content}</div>
   );
-  if (items.length === 1 && items[0]!.type !== "agent_message") {
-    return (
-      <div data-item-id={items[0]!.id}>
-        <ItemView item={items[0]!} threadId={threadId} />
+  if (items.length === 1 && last.type !== "agent_message") {
+    return row(carried && !open ? null : (
+      <div data-item-id={last.id}>
+        <ItemView item={last} threadId={threadId} />
       </div>
-    );
+    ));
   }
 
-  const { Icon, failed, parts } = workSummary(items, live, t);
-  const current = live ? items.at(-1) : undefined;
-  return (
-    <div data-work-group={live ? "live" : "done"}>
+  const done = carried || tail ? items.slice(0, -1) : items;
+  return row(
+    <>
       <WorkLogRow
-        summary
-        icon={<Icon className={cn("size-3.5", failed > 0 && "text-error")} />}
         expanded={open}
         onToggle={() => setOpen(!open)}
+        aside={open ? null : <GroupImages items={done} />}
         label={
-          <span className="text-secondary-label">
-            {parts.map((part, index) => (
+          <span title={plural(t, done.length, "group.workedOne", "group.worked")}>
+            {workSummary(done, t).map((part, index) => (
               <Fragment key={index}>
-                {index > 0 ? <span className="text-muted-foreground/60"> · </span> : null}
+                {index > 0 ? <span className="mx-1.5 text-muted-foreground/60">·</span> : null}
                 {part}
               </Fragment>
             ))}
           </span>
         }
       >
-        {open ? <GroupItems items={live ? items.slice(0, -1) : items} threadId={threadId} /> : null}
+        {open ? <GroupItems items={tail ? done : items} threadId={threadId} /> : null}
       </WorkLogRow>
-      {current && (
-        <div data-item-id={current.id}>
-          <ItemView item={current} threadId={threadId} />
+      {tail && (
+        <div data-item-id={tail.id}>
+          <ItemView item={tail} threadId={threadId} />
         </div>
       )}
-    </div>
+    </>,
   );
 });
 
-function WorkingRow({ threadId, turnKey, seedTs }: { threadId: string; turnKey: string; seedTs: number | null }) {
+/** The turn's own line: what the agent does now, and for how long the turn has run. Its mark is the
+ *  only one that moves in the conversation. */
+function WorkingRow({ threadId, turnKey, seedTs, step, onOpen }: {
+  threadId: string; turnKey: string; seedTs: number | null; step?: Item; onOpen?: (id: string) => void;
+}) {
   const t = useT();
   const remote = useStore((s) => !!s.app?.remoteClient);
   const now = useNow(1000);
   const [startedAt] = useState(() => resolveWorkingStart(threadId, turnKey, seedTs, remote));
   const elapsed = formatDuration(Math.max(0, now - startedAt));
   return (
-    <div className="mt-2">
-      <WorkLogRow
-        icon={<Spinner className="size-3.5" />}
-        label={<span className="live-tool-shine">{t("item.working", { duration: elapsed })}</span>}
-      />
+    <div className="mt-2.5">
+      {step ? <StepUnderWay threadId={threadId} step={step} elapsed={elapsed} onOpen={onOpen} />
+        : <NowLine text={t("now.work")} elapsed={elapsed} />}
     </div>
+  );
+}
+
+function StepUnderWay({ threadId, step, elapsed, onOpen }: {
+  threadId: string; step: Item; elapsed: string; onOpen?: (id: string) => void;
+}) {
+  const t = useT();
+  const item = useLiveItem(threadId, step);
+  if (item.type === "tool_call") {
+    return <NowLine text={nowWords(item, toolTitle(item, t), t)} elapsed={elapsed} onClick={isCarried(item) ? () => onOpen?.(item.id) : undefined} />;
+  }
+  if (item.type === "reasoning") {
+    const detail = reasoningPreview(streamText(item)?.tail ?? item.text.slice(-4096), true);
+    return <NowLine text={t("item.thinking")} detail={detail} elapsed={elapsed} onClick={detail ? () => onOpen?.(item.id) : undefined} />;
+  }
+  return <NowLine text={t("now.reply")} elapsed={elapsed} />;
+}
+
+function NowLine({ text, detail, elapsed, onClick }: { text: string; detail?: string; elapsed: string; onClick?: () => void }) {
+  const Row = onClick ? "button" : "div";
+  return (
+    <Row
+      type={onClick ? "button" : undefined}
+      onClick={onClick}
+      className={cn(
+        "flex min-h-7 w-full min-w-0 items-center gap-2 px-0.5 text-start text-[13px] leading-5 text-foreground/80",
+        onClick && "cursor-pointer rounded-md transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/70",
+      )}
+    >
+      <WorkingMark />
+      <span className="min-w-0 max-w-[70%] shrink-0 truncate font-medium">{text}</span>
+      {detail ? <span className="min-w-0 truncate text-muted-foreground">{detail}</span> : null}
+      <span className="shrink-0 tabular-nums text-muted-foreground">· {elapsed}</span>
+    </Row>
   );
 }
 
@@ -603,20 +659,21 @@ const TimelineRows = memo(function TimelineRows({ rows, previous, bottom, model,
     };
   }, [items]);
 
+  const [revealed, setRevealed] = useState<{ id: string; nonce: number } | null>(null);
+  // The last thing in the turn that has not ended. An approval has its own card.
+  const under = working ? items.findLast((item) => item.type !== "request" && isUnsettled(item)
+    && !(item.type === "tool_call" && item.status === "pending")) : undefined;
+
   return (
     <ThreadCwdContext value={cwd}>
+      <StepRevealContext value={revealed}>
       <UnobservedCallsContext value={unobservedBefore}>
         {segments.map((current, index) => {
           const preceding = segments[index - 1] ?? previous;
           if (current.kind !== "item") {
             return (
-              <div
-                key={`group:${current.id}`}
-                data-row-id={`group:${current.id}`}
-                className={spacing(preceding, current)}
-              >
-                <WorkGroup items={current.items} live={current.live} threadId={threadId} />
-              </div>
+              <WorkGroup key={`group:${current.id}`} id={current.id} items={current.items} live={current.live}
+                working={current.live && working} threadId={threadId} className={spacing(preceding, current)} />
             );
           }
           const isLastTurn = current.item.type === "turn_end" && current.item.id === lastTurnEndId;
@@ -659,8 +716,10 @@ const TimelineRows = memo(function TimelineRows({ rows, previous, bottom, model,
           );
         })}
       </UnobservedCallsContext>
+      </StepRevealContext>
       {bottom > 0 ? <div aria-hidden style={{ height: bottom }} /> : null}
-      {working ? <WorkingRow key={`${threadId}:${turnKey}`} threadId={threadId} turnKey={turnKey} seedTs={seedTs} /> : null}
+      {working ? <WorkingRow key={`${threadId}:${turnKey}`} threadId={threadId} turnKey={turnKey} seedTs={seedTs}
+        step={under} onOpen={(id) => setRevealed((last) => ({ id, nonce: (last?.nonce ?? 0) + 1 }))} /> : null}
       {historyEdit?.kind === "edit" ? (
         <EditDialog threadId={threadId} edit={historyEdit} onClose={() => setHistoryEdit(null)} />
       ) : historyEdit?.kind === "rewind" ? (
@@ -695,10 +754,12 @@ function turnOpeners(items: Item[], hasMore: boolean) {
 function EditDialog({ threadId, edit, onClose }: { threadId: string; edit: EditTarget; onClose: () => void }) {
   const t = useT();
   const [busy, setBusy] = useState(false);
+  const [leftover, setLeftover] = useState(false);
   const confirm = () => {
     setBusy(true);
-    void actions.rollbackThread(threadId, edit.turnId, edit.lastUserMessageId, edit.content).then(({ keepDraft, restoredImages }) => {
+    void actions.rollbackThread(threadId, edit.turnId, edit.lastUserMessageId, edit.content, leftover || undefined).then(({ keepDraft, restoredImages, leftover }) => {
       setBusy(false);
+      if (leftover) setLeftover(true);
       if (!keepDraft) return;
       if (!restoredImages) toast.info(t("history.imagesNotRestored"));
       onClose();
@@ -713,13 +774,14 @@ function EditDialog({ threadId, edit, onClose }: { threadId: string; edit: EditT
             <DialogTitle>{t("history.rollbackTitle")}</DialogTitle>
             <DialogDescription>{t("history.rollbackBody")}</DialogDescription>
           </div>
+          {leftover ? <LeftoverWarning /> : null}
           <div className="flex justify-end gap-2">
             <Button variant="ghost" disabled={busy} onClick={onClose}>
               {t("common.cancel")}
             </Button>
-            <Button disabled={busy} onClick={confirm}>
+            <Button variant={leftover ? "destructive" : undefined} disabled={busy} onClick={confirm}>
               {busy ? <Spinner className="size-3.5" /> : null}
-              {t("history.rollbackConfirm")}
+              {t(leftover ? "history.leftoverConfirm" : "history.rollbackConfirm")}
             </Button>
           </div>
         </div>

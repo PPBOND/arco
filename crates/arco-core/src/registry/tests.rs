@@ -4,8 +4,20 @@ use super::*;
 #[test]
 fn every_registered_agent_accepts_an_ordered_text_takeover() {
     let root = tempfile::tempdir().unwrap();
-    let profile = codex_profile_id(root.path()).unwrap();
     let mut settings = Settings::default();
+    let added: Vec<_> = accounts::HARNESSES
+        .iter()
+        .map(|harness| {
+            let folder = root.path().to_str().unwrap().to_owned();
+            let config = arco_proto::rpc::AgentSettings {
+                env: BTreeMap::from([(harness.variable.to_owned(), folder)]),
+                ..Default::default()
+            };
+            let id = harness.agent_id(root.path()).unwrap();
+            settings.agents.insert(id.clone(), config);
+            id
+        })
+        .collect();
     settings
         .custom_acp_agents
         .push(arco_proto::rpc::CustomAcpAgent {
@@ -15,12 +27,7 @@ fn every_registered_agent_accepts_an_ordered_text_takeover() {
             args: Vec::new(),
             env: BTreeMap::new(),
         });
-    let registry = Registry::new(built_ins(
-        &settings,
-        &[],
-        &BTreeMap::from([(profile.clone(), root.path().to_owned())]),
-    ))
-    .unwrap();
+    let registry = Registry::from_settings(&settings, std::path::Path::new("")).unwrap();
     let content = [
         arco_proto::ContentBlock::Text {
             text: format!(
@@ -32,17 +39,43 @@ fn every_registered_agent_accepts_an_ordered_text_takeover() {
             text: "Continue".into(),
         },
     ];
-    let expected = ["codex", &profile, "claude", "custom-fixture"]
+    let expected: Vec<_> = ["codex", "claude", "custom-fixture"]
         .into_iter()
-        .chain(ACP_BUILTINS.iter().map(|entry| entry.id));
-    for id in expected {
+        .chain(added.iter().map(String::as_str))
+        .chain(cfg!(feature = "pi").then_some("pi"))
+        .chain(ACP_BUILTINS.iter().map(|entry| entry.id))
+        .collect();
+    for id in &expected {
         registry
             .get(id)
             .unwrap()
             .validate_takeover(&content, root.path(), false)
             .unwrap_or_else(|error| panic!("{id} refused the handoff: {error:?}"));
     }
-    assert_eq!(registry.all().count(), ACP_BUILTINS.len() + 4);
+    assert_eq!(registry.all().count(), expected.len());
+}
+
+#[cfg(feature = "pi")]
+#[test]
+fn a_path_to_pis_old_adapter_no_longer_counts() {
+    let folder = tempfile::tempdir().unwrap();
+    let own = folder.path().join("my-pi.exe");
+    std::fs::write(&own, "").unwrap();
+    let path = |binary: &std::path::Path| {
+        let mut settings = Settings::default();
+        let config = arco_proto::rpc::AgentSettings {
+            enabled: true,
+            binary_path: Some(binary.to_str().unwrap().into()),
+            ..Default::default()
+        };
+        settings.agents.insert("pi".into(), config);
+        let registry = Registry::from_settings(&settings, std::path::Path::new("")).unwrap();
+        registry.get("pi").unwrap().snapshot().unwrap().path
+    };
+    assert_eq!(path(&own).as_deref(), own.to_str());
+    let adapter = folder.path().join("pi-acp.cmd");
+    std::fs::write(&adapter, "").unwrap();
+    assert_ne!(path(&adapter).as_deref(), adapter.to_str());
 }
 
 #[cfg(all(test, feature = "acp"))]
@@ -189,7 +222,7 @@ async fn kiro_is_registered_once_and_uses_builtin_overrides() {
             ..Default::default()
         },
     );
-    let registry = Registry::from_settings(&settings).unwrap();
+    let registry = Registry::from_settings(&settings, std::path::Path::new("")).unwrap();
     check_kiro_registration(registry).await
 }
 
@@ -234,7 +267,8 @@ async fn check_kiro_registration(registry: crate::registry::Registry) {
         args: vec!["--profile".into(), "acp".into()],
         env: BTreeMap::new(),
     });
-    let fallback_registry = Registry::from_settings(&fallback_settings).unwrap();
+    let fallback_registry =
+        Registry::from_settings(&fallback_settings, std::path::Path::new("")).unwrap();
     let gemini_info = fallback_registry.get("gemini").unwrap().info().await;
     if detection::acp("gemini").is_none() {
         assert!(gemini_info.installed);

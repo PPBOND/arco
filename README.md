@@ -38,7 +38,7 @@
 
 <br>
 
-<img src="docs/images/arco/workflow-parallel.png" width="100%" alt="Arco 可视化工作流画布与主工作台：左侧固定工作流入口并列出多个项目和代理会话，中间展示架构设计、并行实现、交叉评审（带回退连线）与最终人工确认画布，右侧展开所选步骤的模型、提示词和流向设置">
+<img src="docs/images/arco/workflow-parallel.png" width="100%" alt="Arco 可视化工作流画布与主工作台：左侧固定工作流入口并列出多个项目和智能体会话，中间展示架构设计、并行实现、交叉评审（带回退连线）与最终人工确认画布，右侧展开所选步骤的模型、提示词和流向设置">
 
 <p align="center">
   <sub>在原生 CPUI 工作台中编排多模型研发流：左侧管理工作流与多项目会话，画布配置并行分支与交叉评审，右侧细调每个步骤的模型和提示词。</sub>
@@ -53,7 +53,7 @@
       <p>侧栏常驻入口与 <strong>＋</strong> 快捷新建，支持串行、并行分支、独立 Git 工作树隔离、按点名退回和人工验收。<a href="#工作流编排">查看工作流</a></p>
     </td>
     <td width="50%" valign="top">
-      <h3>多代理会话、侧聊与跨模型切换</h3>
+      <h3>多智能体会话、侧聊与跨模型切换</h3>
       <p>长对话按需分页与 <kbd>Ctrl</kbd> + <kbd>K</kbd> 全文检索；用 <code>/btw</code> 边跑任务边侧聊，用 <code>@</code> 在同一时间线切换模型。<a href="#会话与侧聊">查看协作方式</a></p>
     </td>
   </tr>
@@ -70,7 +70,7 @@
   <tr>
     <td width="50%" valign="top">
       <h3>MCP 托管、多账户、语音与内置工具</h3>
-      <p>内置 MCP 市场与按代理隔离托管、Codex 多 Profile 与 CLI 版本管理、离线本地语音，Windows 另含 WebView2 浏览器与 SSH 远程目录。<a href="#工具生态与效率工具">查看效率工具</a></p>
+      <p>内置 MCP 市场与按智能体隔离托管、Claude Code、Codex 与 Antigravity 多账号、Harness 安装与更新、离线本地语音，Windows 另含 WebView2 浏览器与 SSH 远程目录。<a href="#工具生态与效率工具">查看效率工具</a></p>
     </td>
     <td width="50%" valign="top">
       <h3>手机与另一台电脑远程跟进</h3>
@@ -116,7 +116,7 @@
 | **模型步骤** | 填写「步骤提示词」，单独选择 Agent、模型与推理强度。运行时为该步骤创建带标签的独立子会话。 |
 | **人工决策** | 填写「决策问题」。流程走到此处自动暂停，等你批准放行，或附带修改意见退回指定上游步骤。 |
 | **修复并验证**（可编辑模板） | `定位问题` → `修复并测试` → `人工验收`。验收不通过时，把意见退回修复步骤继续迭代。 |
-| **并行评审**（可编辑模板） | `代码评审` 与 `测试评审` 并行执行，汇总到 `人工验收`，支持只退回其中一路。模板里的只读要求写在步骤提示词中，实际文件权限仍由对应步骤的代理配置决定。 |
+| **并行评审**（可编辑模板） | `代码评审` 与 `测试评审` 并行执行，汇总到 `人工验收`，支持只退回其中一路。模板里的只读要求写在步骤提示词中，实际文件权限仍由对应步骤的智能体配置决定。 |
 
 ### 画布编排、工作树隔离与运行控制
 
@@ -125,7 +125,7 @@
 - **仅本次运行的补充要求**：点击顶部「运行」并选定项目后，可填写**「本次运行的补充要求（可选）」**（例如限定排查某个模块或粘贴复现条件）。这段内容会自动附加到每个模型步骤的首条消息里，**仅本次运行生效，不会改写模板**；再次点击「运行」才会启动。
 - **并行工作树隔离与人工验收**：包含并行模型步骤时，桌面端可开启**「并行步骤各用独立 worktree」**。Arco 会为并行分支创建独立的游离 Git 工作树，同一分支内的串行后续步骤共享文件，互不干扰。**Arco 不会自动合并或删除这些工作树**，由你在人工验收步骤确认后再决定合并或清理。
 - **按点名退回与随时介入**：评审步骤可设置「最多回退次数」和「退回时附带意见」，按意见只退回被点名的分支；次数用尽暂停时，运行中可直接调高上限继续。点击画布卡片或侧栏展开的步骤行，可在弹窗或完整视图中查看该步骤的子会话，进行运行中引导（Steer）、打断并发送、停止或追问。
-- **标识与代理策略边界**：工作流自动发往子会话的指令和退回意见统一标注工作流与步骤名，你在子会话里自行输入的消息则原样发送。工作流模板与运行状态存于 `~/.arco/workflows`（或 `ARCO_HOME/workflows`）。按 Google 对消费者登录编排器的政策要求，**Antigravity 不可选作工作流步骤**（见 [Antigravity 说明](docs/agents/antigravity.md)），仍可正常用于常规交互会话。
+- **标识与智能体策略边界**：工作流自动发往子会话的指令和退回意见统一标注工作流与步骤名，你在子会话里自行输入的消息则原样发送。工作流模板与运行状态存于 `~/.arco/workflows`（或 `ARCO_HOME/workflows`）。按 Google 对消费者登录编排器的政策要求，**Antigravity 不可选作工作流步骤**（见 [Antigravity 说明](docs/agents/antigravity.md)），仍可正常用于常规交互会话。
 
 ---
 
@@ -243,24 +243,25 @@ Arco 按代码目录统一管理本机所有已接入工具的会话，保留原
 
 | 工具 | 连接方式 | 你可以继续使用 |
 | :--- | :--- | :--- |
-| [**Codex**](docs/agents/codex-notes.md) | `codex app-server` | 原有登录、多账户 Profile 隔离、`config.toml`、MCP、Skills、本地可恢复会话与官方限额 |
-| [**Claude Code**](docs/agents/claude-notes.md) | `claude -p` 与流式 JSON | `CLAUDE.md`、Hooks、技能、插件、MCP 与运行中引导 |
-| [**Antigravity**](docs/agents/antigravity.md) | `agy acp` | 本机登录、项目工具、CLI 配置与只读配额查询（仅交互会话，不可作工作流步骤） |
+| [**Codex**](docs/agents/codex-notes.md) | `codex app-server` | 原有登录、多账号隔离、`config.toml`、MCP、Skills、本地可恢复会话与官方限额 |
+| [**Claude Code**](docs/agents/claude-notes.md) | `claude -p` 与流式 JSON | 原有登录、多账号隔离、`CLAUDE.md`、Hooks、技能、插件、MCP 与运行中引导 |
+| [**Pi**](docs/agents/pi.md) | `pi --mode rpc` | 用地址和密钥接入自己的模型网关（无需登录）、各模型厂商的原有登录、扩展、斜杠命令与运行中引导 |
+| [**Antigravity**](docs/agents/antigravity.md) | `agy acp` | 本机登录、多账号隔离、项目工具、CLI 配置与只读配额查询（仅交互会话，不可作工作流步骤） |
 | [**其他 ACP 工具**](docs/agents/acp-notes.md) | 内置预设或社区适配器 | 由各自实现提供的模型选择、工具调用与审批请求 |
-| **自定义工具** | 「设置 → 代理 → 添加代理」 | 任意通过标准输入输出通信的 [ACP](https://agentclientprotocol.com) 命令与参数 |
+| **自定义工具** | 「设置 → Harness → 添加 Harness」 | 任意通过标准输入输出通信的 [ACP](https://agentclientprotocol.com) 命令与参数 |
 
 <details>
-<summary><strong>查看全部 20 种 ACP 预设</strong></summary>
+<summary><strong>查看全部 19 种 ACP 预设</strong></summary>
 
 | A – C | C – G | G – K | K – Q |
 | :--- | :--- | :--- | :--- |
 | Amp | Cursor | GitHub Copilot | Kiro |
 | Antigravity | DeepSeek Harness | Goose | Mistral Vibe |
 | Auggie | Devin | Grok | OpenCode |
-| Cline | Factory Droid | Kilo | Pi |
-| CodeBuddy / WorkBuddy | Gemini CLI | Kimi Code | Qwen Code |
+| Cline | Factory Droid | Kilo | Qwen Code |
+| CodeBuddy / WorkBuddy | Gemini CLI | Kimi Code | |
 
-部分工具需要额外安装适配器（例如 `amp-acp`、`pi-acp`）。请先在终端完成该工具的登录与配置，再回到 Arco 检查连接。
+Amp 需要另装 ACP 适配器：`npm install -g amp-acp`。只装 `amp` 本体时，Arco 会提示缺少适配器。工具提供登录方式时，可以直接在「设置 → 智能体」中登录；其余工具请先在终端完成登录与配置，再回到 Arco 重新检测。
 
 </details>
 
@@ -269,12 +270,12 @@ Arco 按代码目录统一管理本机所有已接入工具的会话，保留原
 <table width="100%">
   <tr>
     <td width="50%" valign="top">
-      <strong>MCP 市场与按代理独立托管</strong><br><br>
-      在「设置 → MCP」中可搜索公共 MCP Registry 或使用本地模板，为每个 Codex Profile 或 Claude Code 分别托管 stdio / Streamable HTTP 服务，并支持一键测试连接与列出工具。Arco 通过启动参数注入托管列表，不修改工具原有配置文件；密钥仅填写环境变量名。
+      <strong>MCP 市场与按智能体独立托管</strong><br><br>
+      在「设置 → MCP」中可搜索公共 MCP Registry 或使用本地模板，为每个 Codex 或 Claude Code 智能体分别托管 stdio / Streamable HTTP 服务，并支持一键测试连接与列出工具。Arco 通过启动参数注入托管列表，不修改工具原有配置文件；密钥仅填写环境变量名。
     </td>
     <td width="50%" valign="top">
-      <strong>Codex 多账户 Profile 与 CLI 版本管理</strong><br><br>
-      可发现并按目录隔离多个 <code>CODEX_HOME</code> Profile，各自维护独立的进程、会话历史与限额。Windows 上还可在「设置 → 代理 → Codex → CLI 与模型」中扫描本地安装、检查 npm 更新、SHA-512 校验安装并一键切换或回滚版本，支持刷新原生模型目录与补充模型 ID。
+      <strong>多账号与 Harness 管理</strong><br><br>
+      在「设置 → 智能体」中登录、切换和退出账号，全程由工具自己的程序完成。Claude Code、Codex 与 Antigravity 可以添加多个智能体，各用自己的账号目录，会话历史与限额互不影响。Pi 可以用地址和密钥接入自己的模型网关，不需要登录。「设置 → Harness」列出这些程序的版本与安装方式，按需检查更新、安装或更新。Windows 上的 Codex 还可扫描本地安装、SHA-512 校验并切换或回滚版本，支持刷新原生模型目录与补充模型 ID。
     </td>
   </tr>
   <tr>
@@ -292,7 +293,7 @@ Arco 按代码目录统一管理本机所有已接入工具的会话，保留原
 <details>
 <summary><strong>可选：通过 Arco Browser MCP 让 AI 操作内置浏览器（含授权边界）</strong></summary>
 
-Arco 默认不向任何代理注入浏览器工具。若要让 AI 操作内置浏览器中的网页，请按 [Arco Browser MCP 文档](apps/windows-cpui/README.md#optional-ai-control-over-mcp) 手动在可信客户端中配置 `arco-desktop.exe --browser-mcp`，访问目标网页后点击地址栏星光图标并用单次配对码确认授权。
+Arco 默认不向任何智能体注入浏览器工具。若要让 AI 操作内置浏览器中的网页，请按 [Arco Browser MCP 文档](apps/windows-cpui/README.md#optional-ai-control-over-mcp) 手动在可信客户端中配置 `arco-desktop.exe --browser-mcp`，访问目标网页后点击地址栏星光图标并用单次配对码确认授权。
 
 **仅对可信客户端允许脚本。** 授权后，AI 可在当前标签页读取内容、执行 JavaScript 并以登录身份提交表单。页面底部状态栏会显示当前操作者；点击「接管」暂停新调用，点击「交还」恢复。切换标签、跳转页面、收起面板、关闭网页或超时均会自动撤销授权（已发出的请求或已启动的脚本仍可能继续运行）。
 
@@ -333,7 +334,7 @@ Arco 采用工具上报的输出 Token 数。若同一条回复提供多次累�
    从 [GitHub Releases](https://github.com/PPBOND/arco/releases/latest) 下载 `*-windows-x64-setup.exe` 为当前 Windows 账户安装，或下载免安装版 `*-windows-x64-portable.zip` 解压运行。运行前建议先[核对 SHA-256 摘要](#常见问题)。macOS 与 Linux 用户可参考[桌面构建指南](docs/desktop.md#build)。
 
 2. **接入你在用的编程工具**
-   在终端完成 `codex`、`claude` 或[其他支持工具](#支持的编程工具)的登录。若工具安装在自定义路径，可在「设置 → 代理」中手动指定。
+   已在终端登录的 `codex`、`claude` 或[其他支持工具](#支持的编程工具)可以直接使用。尚未登录时，在「设置 → 智能体」中登录即可。若工具安装在自定义路径，可在「设置 → Harness」中手动指定。
 
 3. **打开项目，开启会话或工作流**
    在侧栏添加本地或远程代码目录，直接打开已有会话、新建对话，或点击侧栏「工作流」旁的 **＋** 编排多步任务。下次启动时，Arco 会自动恢复上次打开的主会话。
@@ -345,7 +346,7 @@ Arco 采用工具上报的输出 Token 数。若同一条回复提供多次累�
 
 ## 在手机上继续
 
-所有代理进程与项目文件始终运行在你的工作电脑上。手机、浏览器或其他 Windows 电脑配对后，可以实时查看输出、回答多选追问、处理审批请求、发起侧聊，并以只读方式浏览授权项目内的文件与代码差异。
+所有智能体进程与项目文件始终运行在你的工作电脑上。手机、浏览器或其他 Windows 电脑配对后，可以实时查看输出、回答多选追问、处理审批请求、发起侧聊，并以只读方式浏览授权项目内的文件与代码差异。
 
 **自建加密中继**　[Arco Relay](https://github.com/PPBOND/arco-relay) 支持独立部署，采用 X25519 + Noise 端到端加密与完整指纹核对。在主机填写中继地址与访问密钥并点击「添加设备」生成单次邀请后，远程电脑的项目与会话会直接挂载到主窗口侧栏中。使用中继时，请将中继服务、反向代理路由、主机和访问端同步更新至**通信协议 v3**。网页端需同时更新 Worker 和 WASM。
 
@@ -445,7 +446,7 @@ Arco 采用工具上报的输出 Token 数。若同一条回复提供多次累�
 | Markdown · 私有提交内存 | **50.89 MiB** | 1,501.56 MiB |
 | Markdown · 工作集总和 | **100.25 MiB** | 1,809.48 MiB |
 
-每轮连续向上、向下各滚动 30 格。CPU 取 3.5 秒内的平均占比，内存取结束时的进程树总量，表中列出 4 轮中位数。阅读已有回复时，Arco 可以释放代理进程，Codex 进程树包含本机 CXPalm 适配器等辅助程序。两端的后台任务和工具配置均会影响结果。
+每轮连续向上、向下各滚动 30 格。CPU 取 3.5 秒内的平均占比，内存取结束时的进程树总量，表中列出 4 轮中位数。阅读已有回复时，Arco 可以释放智能体进程，Codex 进程树包含本机 CXPalm 适配器等辅助程序。两端的后台任务和工具配置均会影响结果。
 
 <details>
 <summary><strong>两端如何使用相同的测试内容？</strong></summary>
@@ -471,8 +472,8 @@ Arco 采用工具上报的输出 Token 数。若同一条回复提供多次累�
 
 ## 隐私、安全与常见问题
 
-- **不提取或转发代理凭证**：各工具自行管理登录与配置；Arco 只读访问它们的原生历史数据库，不修改也不做 SQLite WAL checkpoint。Windows 上选择记住的 SSH 密码仅保存在 Windows 凭据管理器中，不写入配置文件或日志。
-- **本机数据边界**：Arco 的设置、搜索索引、草稿、工作流模板/运行记录、差异批注与原始通信环缓冲默认存放在 `~/.arco`（可通过 `ARCO_HOME` 更改）。文件预览对桌面与配对设备一律拒绝读取 `~/.arco`、代理登录凭证和 `~/.ssh`（详见 [SECURITY.md](SECURITY.md)）。
+- **不提取或转发智能体凭证**：各工具自行管理登录与配置；Arco 只读访问它们的原生历史数据库，不修改也不做 SQLite WAL checkpoint。Windows 上选择记住的 SSH 密码仅保存在 Windows 凭据管理器中，不写入配置文件或日志。你为 Pi 接入的模型服务密钥单独存放在 Arco 数据目录，Windows 上由系统加密，任何客户端都无法读回。
+- **本机数据边界**：Arco 的设置、搜索索引、草稿、工作流模板/运行记录、差异批注与原始通信环缓冲默认存放在 `~/.arco`（可通过 `ARCO_HOME` 更改）。文件预览对桌面与配对设备一律拒绝读取 `~/.arco`、智能体登录凭证和 `~/.ssh`（详见 [SECURITY.md](SECURITY.md)）。
 - **明确的用户授权**：普通会话不注入隐藏提示词，工作流写入子会话的指令带清晰步骤标识；远程访问与内置浏览器 AI 脚本控制均默认关闭、按需授权；应用内更新通过内置 Ed25519 公钥校验签名与版本。
 
 ### 常见问题
@@ -480,14 +481,14 @@ Arco 采用工具上报的输出 Token 数。若同一条回复提供多次累�
 <details>
 <summary><strong>终端能用的工具，为什么在桌面里找不到？</strong></summary>
 
-桌面快捷方式与终端可能读取不同的环境变量。请先在 PowerShell 中运行 `Get-Command codex` 或 `Get-Command claude` 确认实际程序路径，再到「设置 → 代理」核对。若命令仅在某个终端配置中生效，请直接指定可执行文件。
+桌面快捷方式与终端可能读取不同的环境变量。请先在 PowerShell 中运行 `Get-Command codex` 或 `Get-Command claude` 确认实际程序路径，再到「设置 → Harness」核对。若命令仅在某个终端配置中生效，请直接指定可执行文件。
 
 </details>
 
 <details>
 <summary><strong>原来的会话在哪里？多个账户会用错吗？</strong></summary>
 
-请先核对项目目录与工具使用的账户。以 Codex 为例，不同的 `CODEX_HOME` 各自保存历史；配置多个 Profile 时，Arco 会按来源目录区分会话并在恢复时沿用原目录。请勿通过删除原始会话来重建列表。部分工具只提供历史查看，能否续聊取决于工具本身。
+请先核对项目目录与工具使用的账户。以 Codex 为例，不同的 `CODEX_HOME` 各自保存历史；添加多个账号时，Arco 会按来源目录区分会话并在恢复时沿用原目录。请勿通过删除原始会话来重建列表。部分工具只提供历史查看，能否续聊取决于工具本身。
 
 </details>
 
@@ -521,7 +522,7 @@ Arco 使用内置公钥验证应用内更新的签名与版本。Windows 验证�
 | [**Rust 核心**](crates/arco-core) | 调度编程工具、工作流引擎、会话生命周期、只读历史索引、Git 查询与权限校验 |
 | [**通信协议**](docs/API.md) | 定义桌面、浏览器与核心之间的 JSON-RPC 方法和事件契约（`crates/arco-proto`） |
 | [**远程 Web 客户端**](apps/web) | 为配对浏览器提供 React 界面，构建产物嵌入核心提供静态资源 |
-| [**命令行工具**](crates/arco-cli) | 独立启动服务、检索会话、查看代理与关联状态 |
+| [**命令行工具**](crates/arco-cli) | 独立启动服务、检索会话、查看智能体与关联状态 |
 
 <details>
 <summary><strong>从源码构建桌面端与命令行工具</strong></summary>

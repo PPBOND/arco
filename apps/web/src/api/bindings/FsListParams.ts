@@ -4,4 +4,9 @@ export type FsListParams = {
 /**
  * Absolute directory. Omitted: the home directory.
  */
-path?: string, };
+path?: string, 
+/**
+ * Only folders, without the hidden ones, for choosing a project. A paired device then sees the
+ * folders on every drive of the host except its private places.
+ */
+folders?: boolean, };

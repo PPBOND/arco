@@ -45,15 +45,38 @@ impl Tool {
         if let Some(caption) = self.caption.get() {
             budget.string(caption)?;
         }
+        if let Some(picture) = &self.picture {
+            let picture = picture.try_borrow().ok()?;
+            // An encoded image is plain data and is counted as such: one above the first screen
+            // stays encoded until it is scrolled into view.
+            if picture.pending_decode() {
+                return None;
+            }
+            budget.add(picture.memory_usage())?;
+        }
         Some(budget.finish())
+    }
+
+    /// The page left images of this call out, and they have not been read since.
+    pub(crate) fn left_out_images(&self) -> bool {
+        self.picture.is_none()
+            && self.call.content.iter().enumerate().any(|(i, part)| {
+                matches!(part, ToolContent::Image { data, .. } if data.is_empty())
+                    && !self
+                        .view
+                        .as_ref()
+                        .is_some_and(|view| view.content.contains_key(&i))
+            })
     }
 
     pub(crate) fn new(call: ToolCall) -> Self {
         Self {
             call,
             revision: 0,
+            started: None,
             clock: None,
             duration: None,
+            picture: None,
             view: None,
             summary: std::cell::OnceCell::new(),
             caption: std::cell::OnceCell::new(),
@@ -262,8 +285,12 @@ impl Tool {
                 }
             }
             View::Image(image) => {
-                if crate::inline_images::thumbnail(ui, image, assets::t("native.previewImage")) {
-                    result.picture = Some(image.clone());
+                let label = assets::t("native.previewImage");
+                if let Some(act) = crate::inline_images::thumbnail(ui, image, label) {
+                    result.picture = Some(crate::inline_images::Opening {
+                        copy: act == crate::inline_images::Act::Copy,
+                        ..image.clone().into()
+                    });
                 }
             }
         }

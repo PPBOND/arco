@@ -526,7 +526,9 @@ fn texts(driver: &Driver<Page>) -> Vec<String> {
     driver
         .nodes()
         .iter()
-        .filter_map(|(_, node)| node.value().or(node.label()).map(str::to_owned))
+        .flat_map(|(_, node)| [node.value().or(node.label()), node.description()])
+        .flatten()
+        .map(str::to_owned)
         .collect()
 }
 
@@ -566,10 +568,7 @@ fn verify_streamed_progress(
 ) {
     let shown = texts(&driver);
     eprintln!("after user: {shown:?}");
-    assert!(
-        shown.iter().any(|text| text.starts_with("Working for ")),
-        "{shown:?}"
-    );
+    assert!(shown.iter().any(|text| text == "Working"), "{shown:?}");
     driver.app.conversation.event(
         2,
         ThreadEvent::ItemAdded {
@@ -592,8 +591,9 @@ fn verify_streamed_progress(
         shown.iter().any(|text| text.contains("Thinking")),
         "{shown:?}"
     );
+    // The turn's own line stays, with its time.
     assert!(
-        !shown.iter().any(|text| text.starts_with("Working for ")),
+        shown.iter().any(|text| text.starts_with("·  ")),
         "{shown:?}"
     );
     driver.app.conversation.event(

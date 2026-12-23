@@ -13,6 +13,7 @@ claude = ["dep:arco-agent-claude"]
 codex = ["dep:flate2", "dep:toml_edit", "dep:arco-agent-codex", "dep:arco-store-antigravity", "dep:zstd"]
 acp = ["dep:arco-agent-acp", "dep:winreg", "dep:zstd"]
 antigravity-store = ["acp", "dep:arco-store-antigravity"]
+pi = ["dep:arco-agent-pi"]
 
 [dependencies]
 anyhow = "1"
@@ -37,6 +38,7 @@ arco-agent-api = { path = "../arco-agent-api" }
 arco-agent-acp = { path = "../arco-agent-acp", optional = true }
 arco-agent-claude = { path = "../arco-agent-claude", optional = true }
 arco-agent-codex = { path = "../arco-agent-codex", optional = true }
+arco-agent-pi = { path = "../arco-agent-pi", optional = true }
 arco-proto = { path = "../arco-proto" }
 arco-store-antigravity = { path = "../arco-store-antigravity", optional = true }
 zstd = { version = "0.13", default-features = false, optional = true }
@@ -66,7 +68,7 @@ harness = false
 
 [target."cfg(windows)".dependencies]
 stellar-agent-windows-identity = "=0.2.0-alpha.2"
-windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_LibraryLoader", "Win32_System_Threading"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_LibraryLoader", "Win32_System_Threading"] }
 winreg = { version = "0.56", optional = true }
 
 [target."cfg(unix)".dependencies]

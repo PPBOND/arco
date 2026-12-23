@@ -22,6 +22,7 @@ pub(super) async fn devin_history_replay() {
     );
     devin.authenticate("devin-browser").await.unwrap();
     let transcript = devin.read("stored", Some(&cwd)).await.unwrap();
+    assert!(transcript.replayed);
     assert!(matches!(
         &transcript.items[0].kind,
         ItemKind::UserMessage { content } if *content == [text("old prompt")]
@@ -76,6 +77,16 @@ async fn unavailable_devin_agents(
         failed.read("stored", Some(cwd)).await.unwrap_err().code,
         ErrorCode::Internal
     );
+    // The agent starts although the session's folder is gone, and the error names the folder.
+    let moved = AcpAgent::new("devin", "Devin", spec.clone());
+    let gone = cwd.join("no-such-folder");
+    let error = moved.read("stored", Some(&gone)).await.unwrap_err();
+    assert!(
+        error.message.contains("no longer exists") && error.message.contains("no-such-folder"),
+        "{}",
+        error.message
+    );
+    moved.shutdown().await;
     spec.args[1] = "devin-list-error".into();
     let unlisted = AcpAgent::new("devin", "Devin", spec.clone());
     assert!(

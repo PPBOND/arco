@@ -168,6 +168,23 @@ pub(crate) fn stub(thread: &ThreadSummary) -> bool {
         .is_some_and(|origin| origin.starts_with("Codex desktop catalog ("))
 }
 
+/// The conversations that run in a project.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Running {
+    pub any: bool,
+    /// Those that no row below the project stands for: it is folded, or lists only its newest.
+    pub unlisted: Vec<String>,
+}
+
+/// The sidebar's rows, and what drawing and updating them needs to know.
+pub(crate) struct Built {
+    pub rows: Vec<Row>,
+    pub expiry: Option<i64>,
+    pub peers: HashSet<usize>,
+    /// Running child sessions by each session above them, which stands for them while folded.
+    pub busy_children: HashMap<String, Vec<String>>,
+}
+
 struct Group<'a> {
     path: String,
     name: String,
@@ -177,7 +194,7 @@ struct Group<'a> {
     latest: i64,
     page: Option<PageInfo>,
     state: Option<Mark>,
-    running: bool,
+    running: Vec<&'a str>,
     list: Vec<&'a ThreadSummary>,
 }
 
@@ -302,8 +319,8 @@ fn section_open(prefs: &Value, key: &str, selected: bool) -> bool {
 
 #[cfg(test)]
 fn build(app: &Conversation, now: i64) -> (Vec<Row>, Option<i64>) {
-    let (rows, expiry, _) = build_sidebar(app, now);
-    (rows, expiry)
+    let built = build_sidebar(app, now);
+    (built.rows, built.expiry)
 }
 
 #[path = "sidebar_model/tests.rs"]

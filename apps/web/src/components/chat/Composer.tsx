@@ -4,6 +4,7 @@ import { client } from "~/api/client";
 import { RpcFailure } from "~/api/protocol";
 import type { AgentInfo, ConfigOption, ContentBlock, MentionKind, MentionTarget, QueuedMessage, SlashCommand, ThreadSendMode, ThreadUsage } from "~/api/types";
 import { htmlLangTag, useLang, useT } from "~/i18n";
+import { harnessOf } from "~/lib/agents";
 import { basename, formatTokens } from "~/lib/format";
 import { pageVisible } from "~/lib/pageVisible";
 import { outputRate, outputSpeedHint } from "~/lib/outputSpeed";
@@ -16,7 +17,7 @@ import { errorMessage, toast } from "~/state/toast";
 import { Menu, MenuItem, MenuItemHint, MenuPopup, MenuTrigger, Popover, PopoverPopup, PopoverTrigger, Tip } from "../ui/overlay";
 import { Spinner } from "../ui/primitives";
 import { OptionPicker, composerControlClass } from "./OptionPicker";
-import { partitionOptions } from "./composerOptions";
+import { localizeOption, partitionOptions } from "./composerOptions";
 import { RateLimitBadge, type UsageTone, rateLimitSource, usageChipClass, usageValueClass } from "./RateLimits";
 import { VoiceButton } from "./VoiceButton";
 import { ComposerReplies } from "./ComposerReplies";
@@ -232,9 +233,10 @@ export function Composer(props: ComposerProps) {
 
   const agentId = props.agent?.id ?? null;
   const codexDraft = agentId === "codex" && props.agent?.installed === true;
-  const canTarget = !!agentId && !!props.agent?.capabilities.mentionTargets && (!!props.cwd || agentId === "antigravity") && !props.readOnly;
+  const agy = !!agentId && harnessOf(agentId) === "antigravity";
+  const canTarget = !!agentId && !!props.agent?.capabilities.mentionTargets && (!!props.cwd || agy) && !props.readOnly;
   const targetKey = canTarget ? `${agentId}\n${props.cwd ?? ""}` : "";
-  const targetsOpen = canTarget && trigger !== null && (agentId !== "antigravity" || trigger.kind === "command");
+  const targetsOpen = canTarget && trigger !== null && (!agy || trigger.kind === "command");
   const targetError = targetsOpen && targets.key === targetKey ? targets.error : undefined;
   useEffect(() => {
     if (!targetsOpen || !agentId) return;
@@ -254,7 +256,7 @@ export function Composer(props: ComposerProps) {
     const query = trigger.query.toLowerCase();
     const available = targets.key === targetKey && targetsOpen ? targets.list : [];
     const candidates = trigger.kind === "command" ? available.filter((target) => target.kind === "skill") : available;
-    const slash = agentId === "antigravity" && trigger.kind === "command";
+    const slash = agy && trigger.kind === "command";
     const native = slash ? new Map(props.commands.map((command) => [command.name.replace(/^\//, ""), command])) : null;
     const agentSuggestions = rankTargets(candidates, query, slash ? candidates.length : query ? 30 : 6).map(
       (target): Suggestion => ({
@@ -284,7 +286,7 @@ export function Composer(props: ComposerProps) {
         (path): Suggestion => ({ key: `file:${path}`, kind: "file", label: basename(path), detail: path, insert: `@${path} `, path }),
       ),
     ];
-  }, [trigger, props.commands, files, props.cwd, targets, targetKey, targetsOpen, agentId]);
+  }, [trigger, props.commands, files, props.cwd, targets, targetKey, targetsOpen, agy]);
   const highlight = Math.max(0, suggestions.findIndex((suggestion) => suggestion.key === highlightKey));
 
   const listRef = useRef<HTMLDivElement>(null);
@@ -781,7 +783,7 @@ export function Composer(props: ComposerProps) {
                   </PopoverTrigger>
                 </Tip>
                 <PopoverPopup side="top" align="start" className="w-80 p-1.5">
-                  {extra.map((option) => (
+                  {extra.map((option) => localizeOption(option, t)).map((option) => (
                     <div key={option.id} className="flex min-w-0 items-center justify-between gap-3 rounded-md ps-2">
                       <span className="min-w-0 truncate text-sm text-muted-foreground" title={option.description ?? option.name}>
                         {option.name}

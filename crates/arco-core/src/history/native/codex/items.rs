@@ -126,7 +126,7 @@ pub(super) fn projection_statement(
     const FROM: &str = " FROM thread_items WHERE thread_id=?1";
     const TYPES: &str = " AND (coalesce(item_type, '') IN ('userMessage', 'agentMessage',
         'reasoning', 'subAgentActivity', 'commandExecution', 'collabAgentToolCall',
-        'fileChange', 'FileChange', 'imageView', 'ImageView', '')
+        'dynamicToolCall', 'fileChange', 'FileChange', 'imageView', 'ImageView', '')
         OR (item_type IN ('imageGeneration','ImageGeneration') AND typeof(item_json)='text'))";
     let (hint, filter) = if has_typed_items(conn)? {
         (", item_type", TYPES)
@@ -463,6 +463,7 @@ pub(super) fn projected_item(
             streaming: false,
         },
         "subAgentActivity" => subagent_activity(&id, &raw)?,
+        "dynamicToolCall" => ItemKind::ToolCall(arco_agent_codex::recorded_child_call(&id, &raw)?),
         "commandExecution" | "collabAgentToolCall" => {
             projected_tool(&id, raw, item_type == "collabAgentToolCall")
         }

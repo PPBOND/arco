@@ -99,6 +99,58 @@ pub(super) async fn restricted_methods(
     shared_assets(path, remote).await;
 }
 
+/// A paired device chooses a folder on any drive and makes it a project. It sees the names of
+/// folders only, and never a private place of the host.
+pub(super) async fn chosen_projects(path: &Path, first: &mut Client, remote: &mut Client) {
+    let outside = tempfile::tempdir().unwrap();
+    let folder = outside.path().join("work");
+    fs::create_dir_all(folder.join("app")).unwrap();
+    fs::create_dir(folder.join(".cache")).unwrap();
+    fs::write(folder.join("notes.txt"), "not a project yet").unwrap();
+    let listed = remote
+        .call("fs.list", json!({"path": folder, "folders": true}))
+        .await;
+    assert_eq!(listed["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["entries"][0]["name"], "app");
+    assert!(listed["parent"].is_string());
+
+    let state = path.join(".arco");
+    for (method, params) in [
+        ("fs.list", json!({"path": folder})),
+        ("fs.list", json!({"path": state, "folders": true})),
+        ("projects.add", json!({"path": state})),
+        ("projects.add", json!({"path": state, "create": "inside"})),
+        ("projects.add", json!({"path": folder.ancestors().last()})),
+    ] {
+        let refused = remote.request(method, params.clone()).await;
+        assert_eq!(
+            refused["error"]["code"], "unauthorized",
+            "{method} {params}"
+        );
+    }
+    assert!(!state.join("inside").exists());
+    let named = json!({"path": folder, "create": "../site"});
+    let refused = remote.request("projects.add", named).await;
+    assert_eq!(refused["error"]["code"], "bad_request");
+
+    let added = remote
+        .call("projects.add", json!({"path": folder, "create": "site"}))
+        .await;
+    assert_eq!(added["name"], "site");
+    assert_eq!(added["added"], true);
+    // Its files open as in any other project. The folder around it did not become one.
+    let site = folder.join("site");
+    fs::write(site.join("index.html"), "<p>site</p>").unwrap();
+    let files = remote.call("fs.list", json!({"path": site})).await;
+    assert_eq!(files["entries"][0]["name"], "index.html");
+    let around = json!({"cwd": folder, "path": ""});
+    let refused = remote.request("workspace.listFiles", around).await;
+    assert_eq!(refused["error"]["code"], "unauthorized");
+    first
+        .call("projects.remove", json!({"path": added["path"]}))
+        .await;
+}
+
 /// A paired device loads a previewed page's assets from the page's folder anywhere on the host,
 /// except Arco's own state.
 async fn shared_assets(path: &Path, remote: &mut Client) {
@@ -158,6 +210,33 @@ async fn shared_previews(path: &Path, cwd: &Path, remote: &mut Client) {
     fs::remove_file(&state).unwrap();
 }
 
+/// Whoever reads the page or code of a sign-in could finish it with another account.
+pub(super) async fn sign_ins_stay_on_the_computer(first: &mut Client, remote: &mut Client) {
+    let method = json!({"agentId": "fake", "methodId": "fake-device-code"});
+    let answer = first.call("agents.authenticate", method).await;
+    assert_eq!(answer["code"], "TEST-CODE");
+    let local = first.call("agents.list", json!({})).await;
+    assert_eq!(local["signIns"][0]["code"], "TEST-CODE");
+    let seen = remote.call("agents.list", json!({})).await;
+    assert_eq!(seen["agents"], local["agents"]);
+    assert!(seen["signIns"].is_null());
+    first
+        .call("agents.cancelSignIn", json!({"agentId": "fake"}))
+        .await;
+    let harnesses = remote.call("harnesses.list", json!({})).await;
+    assert_eq!(harnesses["harnesses"][0]["agents"], json!(["fake"]));
+    first.call("projects.list", json!({})).await;
+    let told = |client: &Client| {
+        let events = client.events.iter();
+        let events = events.filter(|frame| frame["event"] == "agents.signIn");
+        events
+            .map(|frame| frame["data"]["signIn"]["code"].clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(told(first), [json!("TEST-CODE"), Value::Null]);
+    assert!(told(remote).is_empty());
+}
+
 fn denied_requests(
     settings: &Value,
     path: &Path,
@@ -176,7 +255,23 @@ fn denied_requests(
     .chain([
         ("agents.options", json!({"agentId": "fake", "cwd": path})),
         ("agents.authenticate", json!({})),
-        ("projects.add", json!({"path": cwd})),
+        (
+            "agents.sendSignInCode",
+            json!({"agentId": "fake", "code": "x"}),
+        ),
+        ("agents.cancelSignIn", json!({"agentId": "fake"})),
+        ("agents.signOut", json!({"agentId": "fake"})),
+        ("agents.accountFolders", json!({})),
+        ("agents.add", json!({"harness": "codex"})),
+        ("agents.remove", json!({"agentId": "fake"})),
+        ("harnesses.list", json!({"check": true})),
+        (
+            "harnesses.run",
+            json!({"harness": "codex", "action": "install"}),
+        ),
+        ("harnesses.cancel", json!({"harness": "codex"})),
+        ("projects.add", json!({"path": path})),
+        ("projects.remove", json!({"path": cwd})),
         (
             "threads.start",
             json!({"agentId": "fake", "cwd": path, "content": [], "options": {}}),

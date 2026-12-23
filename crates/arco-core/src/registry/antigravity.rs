@@ -9,10 +9,7 @@ use arco_agent_api::{
     Agent, AgentError, AgentOptions, EventSink, Result, Session, SessionPage, SessionRecord,
     StartRequest, Transcript, async_trait,
 };
-use arco_proto::{
-    AgentInfo, ThreadSource,
-    rpc::{AuthenticateResult, ErrorCode},
-};
+use arco_proto::{AgentInfo, ThreadSource, rpc::ErrorCode};
 use arco_store_antigravity::Store;
 
 use crate::{bad_request, internal};
@@ -21,16 +18,20 @@ pub(crate) struct Antigravity {
     acp: AcpAgent,
     skills: PathBuf,
     roots: [PathBuf; 2],
+    /// Kept, because a listing reads only what changed since the one before it.
+    stores: [Store; 2],
     acp_records: Mutex<Vec<SessionRecord>>,
 }
 
 impl Antigravity {
     pub(crate) fn new(acp: AcpAgent, home: PathBuf) -> Self {
         let gemini = home.join(".gemini");
+        let roots = [gemini.join("antigravity"), gemini.join("antigravity-cli")];
         Self {
             acp,
             skills: gemini.join("config/skills"),
-            roots: [gemini.join("antigravity"), gemini.join("antigravity-cli")],
+            stores: roots.clone().map(Store::open),
+            roots,
             acp_records: Mutex::default(),
         }
     }
@@ -56,9 +57,9 @@ impl Antigravity {
     }
 
     async fn list_combined(&self, use_acp: bool) -> Result<SessionPage> {
-        let roots = self.roots.clone();
+        let stores = self.stores.clone();
         let disk = arco_agent_api::blocking::run("antigravity.history.inventory", move || {
-            Ok(roots.map(|root| Store::open(root).list_with_native_activity()))
+            Ok(stores.map(|store| store.list_with_native_activity()))
         });
         let (disk, acp) = tokio::join!(disk, async {
             if use_acp {
@@ -221,8 +222,12 @@ impl Agent for Antigravity {
         .await
     }
 
-    async fn authenticate(&self, method_id: &str) -> Result<AuthenticateResult> {
+    async fn authenticate(&self, method_id: &str) -> Result<arco_agent_api::SignIn> {
         self.acp.authenticate(method_id).await
+    }
+
+    async fn sign_out(&self, method_id: Option<&str>) -> Result<Option<String>> {
+        self.acp.sign_out(method_id).await
     }
 
     fn options_need_session(&self) -> bool {

@@ -28,9 +28,7 @@ pub(super) fn quota_card(
     zh: bool,
     width: f32,
 ) -> Option<bool> {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |t| t.as_millis() as i64);
+    let now = crate::wall_time::now_ms();
     let mut groups = Vec::<(&str, Vec<(&str, &arco_proto::RateLimit)>)>::new();
     for limit in limits {
         let (group, span) = quota_parts(&limit.label);

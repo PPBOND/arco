@@ -11,11 +11,7 @@ struct RowColors {
 
 impl Conversation {
     pub(super) fn rebuild_sidebar(&mut self) {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis()
-            .min(i64::MAX as u128) as i64;
+        let now = crate::wall_time::now_ms();
         if !self.product.sidebar.dirty
             && self
                 .product
@@ -36,18 +32,23 @@ impl Conversation {
                 return;
             }
         }
-        let (rows, expiry, peers) = model::build_sidebar(self, now);
-        self.product.sidebar.peers = peers;
-        self.product.sidebar.rows = rows;
+        let built = model::build_sidebar(self, now);
+        self.product.sidebar.peers = built.peers;
+        self.product.sidebar.rows = built.rows;
+        self.product.sidebar.busy_children = built.busy_children;
         self.product.sidebar.selected.clone_from(&self.selected);
-        self.product.sidebar.expires = expiry;
+        self.product.sidebar.expires = built.expiry;
         self.product.sidebar.dirty = false;
     }
 
     pub(crate) fn sidebar(&mut self, ui: &mut Ui<'_>, collapsed: bool) {
         // The system's folder dialog runs beside the window, which keeps drawing; the folder
         // arrives in a later frame.
-        if let Some([path]) = ui.file_dialog_result(ADD_PROJECT) {
+        #[cfg(windows)]
+        let here = self.guest.is_none();
+        #[cfg(not(windows))]
+        let here = true;
+        if here && let Some([path]) = ui.file_dialog_result(ADD_PROJECT) {
             self.product.cwd = path.to_string_lossy().into_owned();
             self.action("projects.add", json!({"path":self.product.cwd}));
         }
@@ -67,11 +68,7 @@ impl Conversation {
         }
         self.rebuild_sidebar();
         if let Some(expiry) = self.product.sidebar.expires {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis()
-                .min(i64::MAX as u128) as i64;
+            let now = crate::wall_time::now_ms();
             ui.request_repaint_after(std::time::Duration::from_millis(
                 expiry.saturating_sub(now).clamp(1, 86_400_000) as u64,
             ));
@@ -268,7 +265,9 @@ impl Conversation {
         #[cfg(not(windows))]
         let (folded, remote) = (false, Vec::<(u64, ())>::new());
         let first = remote.len();
-        ui.list(first + if folded { 0 } else { rows.len() })
+        self.product.sidebar.marks.begin();
+        let list = ui
+            .list(first + if folded { 0 } else { rows.len() })
             .estimated_row_height(34)
             .fill()
             .row_key(|i| {
@@ -319,6 +318,7 @@ impl Conversation {
                     Row::LoadOlder => self.catalogue_history(ui),
                 }
             });
+        self.product.sidebar.marks.end(list.rect());
         self.product.sidebar.rows = rows;
     }
     fn sidebar_heading(&mut self, ui: &mut Ui<'_>, title: &str) {

@@ -154,8 +154,11 @@ pub struct Timeline {
     selection: Option<TrackedSelection>,
     selection_snapshot: Option<(cpui::SelectionRange, String)>,
     selection_detach: Option<cpui::SelectionRange>,
+    reveal: reveal::Reveal,
     #[cfg(test)]
     selection_snapshot_builds: usize,
+    #[cfg(test)]
+    pub(crate) paced: bool,
 }
 
 struct FinalMessage {
@@ -242,7 +245,24 @@ pub(crate) fn raw_position(rows: &Vector<Row>, ordinal: u64, part: usize) -> usi
 
 mod history;
 mod navigation;
+pub(crate) mod reveal;
 mod streaming;
+mod under_way;
+
+#[cfg(test)]
+impl Timeline {
+    /// What the last row shows, whatever its form.
+    pub(crate) fn last_text(&self) -> String {
+        let mut text = String::new();
+        let mut scratch = String::new();
+        if let Some(row) = self.rows.back() {
+            visit_cells(&row.block, false, &mut scratch, |_, cell| {
+                text.push_str(cell)
+            });
+        }
+        text
+    }
+}
 
 #[cfg(test)]
 mod tests;

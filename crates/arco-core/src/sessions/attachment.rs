@@ -250,6 +250,10 @@ impl Thread {
         change: Option<(&str, &str)>,
     ) -> BTreeMap<String, String> {
         let mut saved = core.home.saved_thread_options(&summary.id);
+        // This is a per-thread host grant. Codex persists the dynamic tool on the native thread.
+        if crate::history::is_codex(&summary.agent_id) {
+            saved.remove(arco_proto::CHILD_SESSIONS_OPTION);
+        }
         if crate::history::is_codex(&summary.agent_id) && saved.contains_key("permissions") {
             saved.remove("sandbox");
         }

@@ -369,7 +369,7 @@ impl Conversation {
                 (s.audio.started, s.audio.level())
             };
             if stopping {
-                ui.spinner().size(14);
+                crate::activity::loading(ui, 14.);
                 let cleaning = self
                     .voice
                     .session
@@ -419,7 +419,7 @@ impl Conversation {
             ui.text(format!("{}:{:02}", seconds / 60, seconds % 60))
                 .text_sm();
         } else {
-            ui.spinner().size(14);
+            crate::activity::loading(ui, 14.);
         }
         if assets::button(ui, "square", assets::t("voice.finish")) {
             self.stop_voice();

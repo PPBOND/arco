@@ -213,7 +213,8 @@ impl Conversation {
         let label = chip.label();
         let mut trigger = None;
         let width = if chip.loading {
-            ui.spinner().size(14);
+            // The chip beside it says what loads.
+            crate::activity::loading_as(ui, 14., "");
             width - 20.
         } else {
             width
@@ -354,7 +355,7 @@ impl Conversation {
         let look = menu.appearance(ui, &catalog, models);
         let mut changed = None;
         if enabled && self.product.continuity.switch_menu.page.is_some() {
-            self.switch_menu_ui(ui, direct, &look);
+            self.switch_menu_ui(ui, direct, &look, &options);
         } else {
             let mut lit = None;
             if let Some(option) = models {
@@ -421,7 +422,16 @@ impl Conversation {
         if chip.new {
             ui.separator();
             ui.column().w_fill().p(4).children(|ui| {
-                if ui.menu_item(assets::t("composer.loadOptions")).clicked() {
+                let label = if self.product.new_options.load_model_settings {
+                    if assets::current_language().starts_with("zh") {
+                        "加载此模型的推理设置"
+                    } else {
+                        "Load reasoning settings"
+                    }
+                } else {
+                    assets::t("composer.loadOptions")
+                };
+                if ui.menu_item(label).clicked() {
                     self.load_options(true);
                 }
                 let option_error = self.product.new_options.failure().map(str::to_owned);

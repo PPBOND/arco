@@ -2,35 +2,35 @@
 import type { WorkflowFeedback } from "./WorkflowFeedback";
 import type { WorkflowStepStatus } from "./WorkflowStepStatus";
 
-export type WorkflowStepState = { stepId: string, status: WorkflowStepStatus,
+export type WorkflowStepState = { stepId: string, status: WorkflowStepStatus, 
 /**
  * The step's session. One per step: later rounds continue it.
  */
-threadId: string | null,
+threadId: string | null, 
 /**
  * The step's own folder when it runs in a separate worktree.
  */
-cwd: string | null,
+cwd: string | null, 
 /**
  * How many times the step was started or continued.
  */
-rounds: number,
+rounds: number, 
 /**
  * How many times reviews sent work back to this step.
  */
-sentBack: number,
+sentBack: number, 
 /**
  * Rounds this step has sent work back, counted against its `sendBackLimit`.
  */
-sendBackUsed: number,
+sendBackUsed: number, 
 /**
  * Feedback the step must address in its next round.
  */
-feedback: Array<WorkflowFeedback>,
+feedback: Array<WorkflowFeedback>, 
 /**
  * Retain a rejected delivery until the user retries it.
  */
-pendingMessage?: string,
+pendingMessage?: string, 
 /**
  * The last answer of the step's session, cut to 4 KiB. Later steps receive it.
  */

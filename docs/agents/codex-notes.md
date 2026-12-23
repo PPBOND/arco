@@ -55,6 +55,60 @@ Trimmed handshake and history probe from the installed server:
   `account/rateLimits/read` returned a snapshot. Rolling notifications can omit
   previously observed fields, so the adapter merges snapshots by limit ID.
 
+## Child sessions
+
+In a new Codex conversation, select **Start child sessions → Allow** to give that
+thread four native dynamic tools. They act only on children that the same
+conversation started, and a child cannot start children of its own.
+
+| Tool | What it does |
+| --- | --- |
+| `arco_start_child` | Starts a child with a task, a short `title` in the user's language and optional `agent`, `model`, `effort` and `mode` |
+| `arco_read_child` | Returns the latest reply in parts of up to 8,000 characters, with `next_offset` when more follows |
+| `arco_message_child` | Starts another turn of the same child, after the running one |
+| `arco_stop_child` | Stops the child's turn |
+
+The default agent is Codex in the parent's profile, with the parent's effective
+sandbox, approval settings and workspace roots. `agent=antigravity` (or `agy`),
+`model=gemini-4-neon`, `effort=xhigh` starts an interactive AGY child in the
+parent's project, and `dario` works the same way over ACP. The target agent
+handles its own account and approvals. Cross-agent children support `default`
+and `plan` only. The adapter checks the requested settings before writing the
+first prompt. When an agent refuses a model, the error lists those it offers.
+
+**Results.** Every tool answers with the child's `id`, a `status` (`running`,
+`waiting_for_user`, `completed`, `stopped` or `failed`) and, once the turn has
+ended, its `reply`. With `wait: true` the call returns when the turn ends. With
+`wait: false` it returns at once, and Arco later sends the parent one message
+that names the children that ended and says how. That message enters the
+conversation as a user message, so it never quotes a child. It is not sent when
+the parent has read the reply, when the user stopped the parent, or after 20 of
+them without a message from the user. The code is in
+[hosted_children.rs](../../crates/arco-core/src/sessions/hosted_children.rs) and
+[child_reports.rs](../../crates/arco-core/src/sessions/child_reports.rs).
+
+**Access.** A parent writes to a child only while the child may do no more than
+the parent. A Codex child needs the parent's access settings. An ACP child needs
+`plan`, or `default` while the parent may edit. After the user gives the child
+more, only the user can write to it.
+
+**Definitions stay.** Codex saves the tool definitions on the thread, and
+`thread/resume` cannot replace them. A conversation keeps the tools of the
+version that created it. Early ones have neither `agent` nor `wait`. For those,
+a model that only another agent offers selects that agent, and its reply comes
+back with the call. Keep names and arguments of these tools compatible.
+
+`agy -p` run from a command is a separate CLI conversation. It cannot ask for
+permission: a tool that needs one is refused, and the run ends without a reply.
+Arco lists such a run as failed. A message in that session continues it, and
+then Arco can ask.
+
+For a native worker, Arco checks the owning app-server's
+`thread.canAcceptDirectInput`. A denied or unavailable capability keeps the
+worker read-only. Explicit steering requires a confirmed active native turn. Arco follows their native IDs and
+activity notifications. Opening a worker can read its status and inference
+settings from the parent's existing app-server without resuming the worker.
+
 ## Validation
 
 Desktop BTW requires Codex app-server 0.177.4 or later. Its `thread/fork` uses
@@ -144,13 +198,18 @@ after the user changes it.
 Arco sends in it. Run it after Codex updates; a new or missing field fails the check until it is
 recorded there.
 
+## Signing in and out
+
+`account/login/start` with `chatgpt` returns the page to open, and with
+`chatgptDeviceCode` the page and a one-time code. The app server keeps waiting
+until `account/login/completed` reports the result, and `account/login/cancel`
+gives it up. `account/logout` signs out. `account/read` names the email and plan.
+All of this happens in the app server of that agent's `CODEX_HOME`.
+
 ## Contract gaps
 
-- `Agent::authenticate` returns only success or error. The browser-based
-  ChatGPT flow fits this interface. Device-code login needs a way to show its
-  verification URL and one-time code. API key and externally managed token modes
-  require credentials supplied by the client, so those stay in Codex's own
-  sign-in flow.
+- API key and externally managed token modes of `account/login/start` require
+  credentials supplied by the client, so those stay in Codex's own sign-in flow.
 - `Question` carries the optional-field flag but has no secret marker or structured
   JSON schema field. The adapter supports ordinary user-input questions and primitive
   MCP form fields, and rejects requests for secret input. URL elicitations surface

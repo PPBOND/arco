@@ -5,11 +5,15 @@ use super::{
 
 impl Timeline {
     pub fn set(&mut self, item: Item) {
+        self.forget(&item.id);
         self.final_messages.remove(&item.id);
         self.set_inner(item, None);
     }
 
     pub(crate) fn set_live(&mut self, item: Item) {
+        let Some(item) = self.hold(item) else {
+            return;
+        };
         // Some providers repeat the entire growing answer. Reuse the parser
         // and laid-out prefix only for an exact extension of the live tail.
         if let ItemKind::AgentMessage {
@@ -29,7 +33,7 @@ impl Timeline {
             && let Some(suffix) = text.strip_prefix(prefix)
         {
             if !suffix.is_empty() {
-                self.delta(&item.id, suffix);
+                self.receive(&item.id, suffix);
             }
             return;
         }
@@ -406,21 +410,27 @@ impl Timeline {
     ) {
         use std::collections::hash_map::Entry;
         self.tool_revision += 1;
+        if let Some(title) = crate::child::tool_title(call.name.as_deref()) {
+            call.title = title.into();
+        }
         self.projection.observe_child_activity(ordinal, &call);
-        let block = if crate::inline_images::is_image_tool(&call)
+        let block = Block::Tool(call.title.clone());
+        let picture = if crate::inline_images::is_image_tool(&call)
             && let [arco_proto::ToolContent::Image { mime_type, data }] =
                 call.content.as_mut_slice()
             && !data.is_empty()
         {
-            crate::document::HistoryImage::generated(
+            Some(crate::document::HistoryImage::generated(
                 std::mem::take(mime_type),
                 std::mem::take(data),
-            )
+            ))
         } else {
-            Block::Tool(call.title.clone())
+            None
         };
         let mut tool = crate::tool_log::Tool::with_summary(call, summary);
-        tool.clock = ts.filter(|ts| *ts != 0).map(crate::tool_log::clock);
+        tool.picture = picture;
+        tool.started = ts.filter(|ts| *ts != 0);
+        tool.clock = tool.started.map(crate::tool_log::clock);
         tool.duration = crate::tool_terminal::duration(&tool.call, ts);
         match self.tools.entry(id) {
             Entry::Vacant(slot) => {

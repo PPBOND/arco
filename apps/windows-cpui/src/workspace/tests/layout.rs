@@ -142,6 +142,7 @@ fn file_preview_uses_the_serialized_core_content() {
     file.content = FilePreviewContent::Image {
         mime_type: "image/png".into(),
         base64: "data".into(),
+        full_size: None,
     };
     app.read_file("readme.md".into());
     app.receive_reply(app.product.next, json!(file));

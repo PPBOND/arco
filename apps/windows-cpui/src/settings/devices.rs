@@ -240,7 +240,7 @@ impl Conversation {
             return;
         }
         let mut action = None;
-        let now = unix_millis();
+        let now = crate::wall_time::now_ms();
         group(ui, |ui| {
             if devices.is_empty() {
                 ui.row().w_fill().p(16).children(|ui| {

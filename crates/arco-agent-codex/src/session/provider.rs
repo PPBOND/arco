@@ -10,6 +10,65 @@ impl Session for Live {
         &self.id
     }
 
+    fn child_request_current(&self, turn: &str) -> bool {
+        let state = self.state.lock().unwrap();
+        !state.closed && !state.cancelling && state.active.as_deref() == Some(turn)
+    }
+    fn allows_child_edits(&self, turn: &str) -> bool {
+        let state = self.state.lock().unwrap();
+        state.active.as_deref() == Some(turn)
+            && state.child_edits_at_start
+            && state.allows_child_edits()
+    }
+    async fn start_child(
+        &self,
+        turn: &str,
+        req: arco_agent_api::StartRequest,
+        sink: EventSink,
+    ) -> Result<Arc<dyn Session>> {
+        self.launch_child(turn, req, sink).await
+    }
+    async fn finish_child_request(&self, request: Id, result: Result<String>) {
+        let success = result.is_ok();
+        let text = result.unwrap_or_else(|error| error.message);
+        let _ = self
+            .app
+            .peer
+            .respond(
+                request,
+                Ok(json!({"success":success,"contentItems":[{"type":"inputText","text":text}]})),
+            )
+            .await;
+    }
+    async fn inspect_child(&self, native_id: &str) -> Option<arco_agent_api::ChildThreadState> {
+        let response = self
+            .app
+            .call(
+                "thread/read",
+                json!({
+                    "threadId": native_id, "includeTurns": false,
+                }),
+            )
+            .await
+            .ok()?;
+        let thread = &response["thread"];
+        if thread["id"] != native_id || thread["parentThreadId"] != self.id {
+            return None;
+        }
+        let mut app = self.app.state.lock().unwrap();
+        if let Some(owner) = app.threads.get(&self.id).and_then(std::sync::Weak::upgrade)
+            && std::ptr::eq(owner.as_ref(), self)
+        {
+            app.track_child(native_id, &owner);
+        }
+        Some(arco_agent_api::ChildThreadState {
+            direct_input: Some(thread["canAcceptDirectInput"].as_bool().unwrap_or(false)),
+            status: crate::runtime::reported_status(&thread["status"]),
+            model: string(thread, "model"),
+            effort: crate::runtime::reported_effort(thread, "reasoningEffort"),
+        })
+    }
+
     async fn fork_side_chat(
         &self,
         source: arco_agent_api::SideChatSource<'_>,
@@ -58,6 +117,10 @@ impl Session for Live {
 
     fn can_send_during_turn(&self, _: &[ContentBlock], awaiting_input: bool) -> bool {
         !awaiting_input && !self.state.lock().unwrap().recovery.uncertain()
+    }
+
+    fn has_active_turn(&self) -> bool {
+        self.state.lock().unwrap().active.is_some()
     }
 
     fn steerable_turn(&self) -> Option<String> {

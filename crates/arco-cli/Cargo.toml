@@ -13,6 +13,7 @@ claude = ["arco-core/claude"]
 codex = ["arco-core/codex"]
 acp = ["arco-core/acp"]
 antigravity-store = ["arco-core/antigravity-store"]
+pi = ["arco-core/pi"]
 
 [[bin]]
 name = "arco"

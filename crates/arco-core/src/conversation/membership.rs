@@ -14,6 +14,11 @@ pub(super) fn inference_option(o: &ConfigOption) -> bool {
 
 fn accepts(row: &ModelTarget, target: &Target) -> bool {
     row.target.same_model(target)
+        && target.permission_mode.as_ref().is_none_or(|value| {
+            row.access_mode
+                .as_ref()
+                .is_some_and(|mode| mode.choices.iter().any(|choice| &choice.value == value))
+        })
         && target.inference.iter().all(|(id, value)| {
             id != &target.option_id
                 && row.settings.iter().flatten().any(|o| {
@@ -72,6 +77,14 @@ impl Core {
                 let Some(account) = self.target_account(&agent_id) else {
                     continue;
                 };
+                let mode = (agent_id == "dario")
+                    .then(|| {
+                        entry
+                            .options
+                            .iter()
+                            .find(|o| o.category == ConfigCategory::Mode && o.id == "mode")
+                    })
+                    .flatten();
                 for option in &entry.options {
                     if option.category != ConfigCategory::Model {
                         continue;
@@ -80,6 +93,7 @@ impl Core {
                         if !choice.danger && !choice.value.is_empty() {
                             let current = option.current_value == choice.value;
                             targets.push(ModelTarget {
+                                access_mode: mode.cloned(),
                                 description: choice
                                     .description
                                     .clone()
@@ -95,6 +109,7 @@ impl Core {
                                 }),
                                 target: Target {
                                     inference: Default::default(),
+                                    permission_mode: None,
                                     agent_id: agent_id.clone(),
                                     account: account.clone(),
                                     option_id: option.id.clone(),

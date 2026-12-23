@@ -1,11 +1,14 @@
 use crate::{Conversation, assets};
 use cpui::Ui;
 use serde_json::{Value, json};
-#[path = "settings_agents.rs"]
+#[cfg(all(test, windows))]
+mod account_tests;
 pub(crate) mod agents;
 #[cfg(test)]
 #[path = "settings_gallery_tests.rs"]
 mod gallery_tests;
+pub(crate) mod harnesses;
+mod item;
 pub(crate) mod mcp;
 #[path = "theme_gallery.rs"]
 mod theme_gallery;
@@ -22,12 +25,13 @@ fn remote_url(status: &Value) -> Option<&str> {
 pub(crate) const CONTROL_WIDTH: f32 = 160.;
 
 // Route, localization key, and the glyph shared by navigation and detail.
-const CATEGORIES: [(&str, &str, &str, u32); 9] = [
+const CATEGORIES: [(&str, &str, &str, u32); 10] = [
     ("general", "settings.general", "settings", 0x687687),
     ("threads", "settings.threads", "message-square", 0x16a464),
     ("appearance", "settings.appearance", "palette", 0x7561df),
     ("notifications", "settings.notifications", "bell", 0xe34655),
     ("agents", "settings.agents", "bot", 0x237ce6),
+    ("harnesses", "harness.title", "square-terminal", 0x4b5bd6),
     ("mcp", "MCP", "plug", 0x087f78),
     ("voice", "settings.voice", "mic", 0xe18127),
     ("remote", "settings.remote", "broadcast", 0x1594a8),
@@ -347,13 +351,6 @@ fn labelled_row(
     );
 }
 
-fn unix_millis() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis()
-        .min(i64::MAX as u128) as i64
-}
 /// The pairing code still worth showing: unexpired and the one the core holds now, which it
 /// drops once a device uses it or the remote address changes.
 fn live_pairing(pairing: &Value, remote: &Value, now: i64) -> Value {

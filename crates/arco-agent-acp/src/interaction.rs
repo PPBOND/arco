@@ -7,7 +7,10 @@ use arco_proto::{
 };
 use serde_json::{Map, Number, Value, json};
 
-use crate::mapping::{array, string};
+use crate::{
+    dialect::Dialect,
+    mapping::{array, string},
+};
 
 const PERMISSION: &str = "session/request_permission";
 
@@ -37,9 +40,9 @@ impl Interaction {
         method: &str,
         params: &Value,
         request_id: String,
-        agent: &str,
+        dialect: Dialect,
     ) -> std::result::Result<(Self, InteractionRequest), RemoteError> {
-        let kiro = agent == "kiro";
+        let kiro = dialect == Dialect::Kiro;
         let (kind, call_id, title, detail, body) = if method == PERMISSION {
             let tool = &params["toolCall"];
             let context = &params["_meta"]["kiro"]["consent"];
@@ -70,7 +73,7 @@ impl Interaction {
                 fields.insert(id.clone(), field);
                 questions.push(question);
             }
-            if agent == "antigravity" {
+            if dialect == Dialect::Antigravity {
                 join_other_answers(schema, &mut fields, &mut questions);
             }
             (
@@ -179,7 +182,7 @@ impl Interaction {
 fn question_card_restores_acp_values_and_free_text() {
     let (form,req)=Interaction::parse("elicitation/create",&json!({"requestedSchema":{"type":"object",
         "properties":{"scope":{"type":"array","items":{"type":"string","enum":["a","b"],"enumNames":["First","Second"]}},
-            "notes":{"type":"string"}},"required":["scope"]}}),"q".into(),"fixture").unwrap();
+            "notes":{"type":"string"}},"required":["scope"]}}),"q".into(),Dialect::Standard).unwrap();
     let reply = RequestResolution::Answered {
         answers: BTreeMap::from([
             ("scope".into(), vec!["First".into(), "Second".into()]),
@@ -283,10 +286,10 @@ fn agy_pairs_write_ins_and_sends_only_the_chosen_alternative() {
         "q2":{"type":"string","title":"Second?","oneOf":[{"const":"1","title":"X"},{"const":"2","title":"Y"},{"const":"3","title":"Z"}]},
         "q2_other":{"type":"string","title":"Other","description":"Optional free-form answer to: Second?"}
     }}});
-    let parse = |p: &Value, agent: &str| {
-        Interaction::parse("elicitation/create", p, "q".into(), agent).unwrap()
+    let parse = |p: &Value, dialect: Dialect| {
+        Interaction::parse("elicitation/create", p, "q".into(), dialect).unwrap()
     };
-    let (form, request) = parse(&params, "antigravity");
+    let (form, request) = parse(&params, Dialect::Antigravity);
     let RequestBody::Questions { questions } = &request.body else {
         panic!()
     };
@@ -315,13 +318,13 @@ fn agy_pairs_write_ins_and_sends_only_the_chosen_alternative() {
     assert!(reply("q2", vec!["X".into(), "extra".into()]).is_err());
     assert!(reply("q2_other", vec!["x".into()]).is_err());
     assert!(
-        matches!(parse(&params,"custom").1.body,RequestBody::Questions{questions} if questions.len()==4)
+        matches!(parse(&params, Dialect::Standard).1.body,RequestBody::Questions{questions} if questions.len()==4)
     );
     params["requestedSchema"]["required"] = json!(["q1_other"]);
     params["requestedSchema"]["properties"]["q2_other"]["description"] =
         json!("Independent question");
     assert!(
-        matches!(parse(&params,"antigravity").1.body,RequestBody::Questions{questions} if questions.len()==4)
+        matches!(parse(&params, Dialect::Antigravity).1.body,RequestBody::Questions{questions} if questions.len()==4)
     );
 }
 
@@ -516,8 +519,10 @@ mod tests {
         let selection = |option_id: &str| RequestResolution::Selected {
             option_id: option_id.to_owned(),
         };
-        let (protocol, request) =
-            Interaction::parse(PERMISSION, &params, "p".into(), "kiro").unwrap();
+        let parse = |params: &Value| {
+            Interaction::parse(PERMISSION, params, "p".into(), Dialect::Kiro).unwrap()
+        };
+        let (protocol, request) = parse(&params);
         assert_eq!(request.detail.as_deref(), Some("npm run test"));
         assert_eq!(
             protocol
@@ -535,8 +540,7 @@ mod tests {
             json!({"outcome": {"outcome": "selected", "optionId": "accept"}})
         );
         params["_meta"]["kiro"]["consent"]["triggeringResource"] = Value::Null;
-        let (protocol, request) =
-            Interaction::parse(PERMISSION, &params, "p".into(), "kiro").unwrap();
+        let (protocol, request) = parse(&params);
         assert!(
             protocol
                 .reply(&request.body, &selection("always-accept"))

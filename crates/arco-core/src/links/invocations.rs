@@ -98,10 +98,33 @@ pub(super) fn collect_ids(value: &Value, keyed: bool, allow_bare: bool, ids: &mu
     }
 }
 
+/// Whether `text` can name an ID. Every label and JSON key that does ends in `id`, `ids` or
+/// `agent`, with a `:` or `=` after it. Most tool output has none, and this look copies nothing.
+fn names_ids(text: &str) -> bool {
+    memchr::memchr2_iter(b':', b'=', text.as_bytes()).any(|at| {
+        let name = text[..at]
+            .trim_end_matches(|ch: char| {
+                ch.is_whitespace() || matches!(ch, '"' | '\'' | '\\' | '_')
+            })
+            .as_bytes();
+        ["id", "ids", "agent"].iter().any(|end| {
+            name.len()
+                .checked_sub(end.len())
+                .is_some_and(|at| name[at..].eq_ignore_ascii_case(end.as_bytes()))
+        })
+    })
+}
+
 pub(super) fn text_ids(text: &str, allow_bare: bool, ids: &mut Vec<String>) {
+    if !allow_bare && !names_ids(text) {
+        return;
+    }
     for line in text.lines() {
         if arco_agent_api::blocking::cancelled() {
             return;
+        }
+        if !allow_bare && !names_ids(line) {
+            continue;
         }
         let trimmed = line.trim();
         if trimmed.starts_with('{')
@@ -219,7 +242,7 @@ pub(super) fn shell_words(command: &str) -> Vec<(String, bool)> {
 // A script may be the only command visible to the parent. Compare explicit
 // task arguments to the indexed prompt without opening files named by the agent.
 pub(super) fn task_file(command: &str) -> Option<String> {
-    if !command.contains('-') || command.len() > 32_768 {
+    if command.len() > 32_768 || !mentions(command, &["-out", "-prompt", "-task"]) {
         return None;
     }
     let words = shell_words(command);
@@ -295,7 +318,17 @@ pub(super) fn mentions_task_file(prompt: &str, name: &str) -> bool {
     })
 }
 
+/// Whether a command contains one of the lower-case `words` in any case. Few do, and splitting a
+/// command into words costs far more than this.
+fn mentions(command: &str, words: &[&str]) -> bool {
+    let command = command.to_ascii_lowercase();
+    words.iter().any(|word| command.contains(word))
+}
+
 pub(super) fn invocations(command: &str) -> Vec<String> {
+    if !mentions(command, &["agy", "claude", "codex", "devin", "kiro-cli"]) {
+        return Vec::new();
+    }
     let words = shell_words(command);
     let mut agents = Vec::new();
     let mut executable = true;

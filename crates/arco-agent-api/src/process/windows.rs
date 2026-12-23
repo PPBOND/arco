@@ -22,24 +22,28 @@ use windows_sys::Win32::{
     Globalization::{CSTR_EQUAL, CSTR_GREATER_THAN, CSTR_LESS_THAN, CompareStringOrdinal},
     System::{
         JobObjects::{
-            CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_BASIC_PROCESS_ID_LIST,
-            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectBasicProcessIdList,
-            JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
-            TerminateJobObject,
+            AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            JOBOBJECT_BASIC_PROCESS_ID_LIST, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+            JobObjectBasicProcessIdList, JobObjectExtendedLimitInformation,
+            QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
         },
         Threading::{
-            CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
+            CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
             DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess,
             GetProcessTimes, INFINITE, InitializeProcThreadAttributeList,
             LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcess, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
             PROC_THREAD_ATTRIBUTE_JOB_LIST, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
-            QueryFullProcessImageNameW, STARTF_USESTDHANDLES, STARTUPINFOEXW,
-            UpdateProcThreadAttribute, WaitForSingleObject,
+            QueryFullProcessImageNameW, ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW,
+            TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
         },
     },
 };
 
 use super::SpawnSpec;
+
+#[path = "windows/packaged.rs"]
+mod packaged;
+pub use packaged::handle_packaged_launch;
 
 static ROOT_JOB: OnceLock<Result<OwnedHandle, i32>> = OnceLock::new();
 
@@ -206,29 +210,62 @@ pub(super) struct Spawned<Wait> {
 pub(super) fn spawn(
     spec: SpawnSpec,
 ) -> io::Result<Spawned<impl Future<Output = io::Result<ExitStatus>>>> {
+    let job = create_job()?;
+    let (child_stdin, mut stdin) = io::pipe()?;
+    let (mut stdout, child_stdout) = io::pipe()?;
+    let (stderr, child_stderr) = io::pipe()?;
+    let (pid, process) = if packaged::is_packaged(&spec.program) {
+        packaged::launch(
+            spec,
+            &job,
+            child_stdin,
+            child_stdout,
+            child_stderr,
+            &mut stdin,
+            &mut stdout,
+        )?
+    } else {
+        let handles = [
+            child_stdin.as_raw_handle(),
+            child_stdout.as_raw_handle(),
+            child_stderr.as_raw_handle(),
+        ];
+        let (pid, process, _thread) = create(spec, handles, Some(&job))?;
+        (pid, process)
+    };
+    Ok(Spawned {
+        pid,
+        tree: Tree(job),
+        stdin: tokio::fs::File::from_std(File::from(OwnedHandle::from(stdin))),
+        stdout: tokio::fs::File::from_std(File::from(OwnedHandle::from(stdout))),
+        stderr: tokio::fs::File::from_std(File::from(OwnedHandle::from(stderr))),
+        wait: wait_for_exit(process),
+    })
+}
+
+fn create(
+    spec: SpawnSpec,
+    handles: [HANDLE; 3],
+    job: Option<&OwnedHandle>,
+) -> io::Result<(u32, OwnedHandle, OwnedHandle)> {
     let root = ROOT_JOB
         .get_or_init(|| create_job().map_err(|error| error.raw_os_error().unwrap()))
         .as_ref()
         .map_err(|code| io::Error::from_raw_os_error(*code))?;
-    let job = create_job()?;
     let (application, mut command) = launch_command(&spec)?;
     let cwd = spec
         .cwd
         .map(|path| terminated(path.as_os_str()))
         .transpose()?;
     let env = environment(spec.env.into_iter().collect())?;
-    let (child_stdin, stdin) = io::pipe()?;
-    let (stdout, child_stdout) = io::pipe()?;
-    let (stderr, child_stderr) = io::pipe()?;
-    let handles = [
-        child_stdin.as_raw_handle(),
-        child_stdout.as_raw_handle(),
-        child_stderr.as_raw_handle(),
-    ];
-    let jobs = [root.as_raw_handle(), job.as_raw_handle()];
-    let mut attrs = inherit_handles(&handles, &jobs)?;
+    let jobs = job.map(|job| [root.as_raw_handle(), job.as_raw_handle()]);
+    let mut attrs = inherit_handles(&handles, jobs.as_ref())?;
     let startup = startup_info(handles, &mut attrs);
     let mut info = PROCESS_INFORMATION::default();
+    let flags = EXTENDED_STARTUPINFO_PRESENT
+        | CREATE_NO_WINDOW
+        | CREATE_UNICODE_ENVIRONMENT
+        | if job.is_none() { CREATE_SUSPENDED } else { 0 };
     checked(unsafe {
         CreateProcessW(
             application.as_ref().map_or(null(), |app| app.as_ptr()),
@@ -236,25 +273,16 @@ pub(super) fn spawn(
             null(),
             null(),
             1,
-            EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
+            flags,
             env.as_ref().map_or(null(), |env| env.as_ptr().cast()),
             cwd.as_ref().map_or(null(), |cwd| cwd.as_ptr()),
             &startup.StartupInfo,
             &mut info,
         )
     })?;
-    drop((child_stdin, child_stdout, child_stderr));
     let process = unsafe { OwnedHandle::from_raw_handle(info.hProcess) };
-    drop(unsafe { OwnedHandle::from_raw_handle(info.hThread) });
-
-    Ok(Spawned {
-        pid: info.dwProcessId,
-        tree: Tree(job),
-        stdin: tokio::fs::File::from_std(File::from(OwnedHandle::from(stdin))),
-        stdout: tokio::fs::File::from_std(File::from(OwnedHandle::from(stdout))),
-        stderr: tokio::fs::File::from_std(File::from(OwnedHandle::from(stderr))),
-        wait: wait_for_exit(process),
-    })
+    let thread = unsafe { OwnedHandle::from_raw_handle(info.hThread) };
+    Ok((info.dwProcessId, process, thread))
 }
 
 fn launch_command(spec: &SpawnSpec) -> io::Result<(Option<Vec<u16>>, Vec<u16>)> {
@@ -269,13 +297,15 @@ fn launch_command(spec: &SpawnSpec) -> io::Result<(Option<Vec<u16>>, Vec<u16>)> 
     })
 }
 
-fn inherit_handles(handles: &[HANDLE; 3], jobs: &[HANDLE; 2]) -> io::Result<Attributes> {
+fn inherit_handles(handles: &[HANDLE; 3], jobs: Option<&[HANDLE; 2]>) -> io::Result<Attributes> {
     let mut attrs = Attributes::new()?;
     for &handle in handles {
         checked(unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) })?;
     }
     attrs.set(PROC_THREAD_ATTRIBUTE_HANDLE_LIST, handles)?;
-    attrs.set(PROC_THREAD_ATTRIBUTE_JOB_LIST, jobs)?;
+    if let Some(jobs) = jobs {
+        attrs.set(PROC_THREAD_ATTRIBUTE_JOB_LIST, jobs)?;
+    }
     Ok(attrs)
 }
 

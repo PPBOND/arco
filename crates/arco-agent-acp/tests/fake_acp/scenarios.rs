@@ -21,6 +21,7 @@ pub(super) async fn suites() {
     interleaved_messages().await;
 
     handshake_versions().await;
+    dario_catalogue_without_session().await;
 
     authenticated_session().await;
 
@@ -30,6 +31,7 @@ pub(super) async fn suites() {
 
     reactive_wakeup().await;
 
+    missing_adapter_names_the_installed_cli().await;
     ignore_startup_banner().await;
 
     println!("ACP fake-agent suites passed");
@@ -170,7 +172,51 @@ async fn recover_devin_login() {
     devin.shutdown().await;
 }
 
+async fn dario_catalogue_without_session() {
+    let mut spec = SpawnSpec::new(env::current_exe().unwrap());
+    spec.args = vec!["--agent".into(), "dario-options".into()];
+    let agent = AcpAgent::new("dario", "Dario", spec).with_handshake_version();
+    agent
+        .warm_draft(None, None, &BTreeMap::new())
+        .await
+        .unwrap();
+    assert!(agent.runtime_running());
+    assert!(agent.info().await.error.is_none());
+    assert_eq!(agent.process_auth(), Some(AuthState::Ok));
+    let catalog = agent.options_without_session(None).await.unwrap();
+    assert!(
+        catalog
+            .options
+            .iter()
+            .any(|o| o.id == "model" && o.choices.len() == 2)
+    );
+    assert!(
+        catalog
+            .options
+            .iter()
+            .any(|o| o.id == "mode" && o.current_value == "default")
+    );
+    let entries = agent.wire_log().await.unwrap().snapshot();
+    assert!(
+        !entries
+            .iter()
+            .any(|e| e.text.contains("session/new") || e.text.contains("session/prompt"))
+    );
+    agent.shutdown().await;
+    assert_eq!(agent.process_auth(), None);
+}
+
 async fn handshake_versions() {
+    for (scenario, expected) in [("handshake-version", Some("1.5.30")), ("auth", None)] {
+        let mut spec = SpawnSpec::new(env::current_exe().unwrap());
+        spec.args = vec!["--agent".into(), scenario.into()];
+        let wrapped = AcpAgent::new("dario", "Dario", spec).with_handshake_version();
+        let (one, two) = tokio::join!(wrapped.info(), wrapped.info());
+        assert!(one.error.is_none());
+        assert_eq!(one.version.as_deref(), expected);
+        assert_eq!(two.version, one.version);
+        wrapped.shutdown().await;
+    }
     for (scenario, expected) in [("handshake-version", "1.5.30"), ("auth", "fake-acp 1.0")] {
         let mut spec = SpawnSpec::new(env::current_exe().unwrap());
         spec.args = vec!["--agent".into(), scenario.into()];
@@ -233,6 +279,23 @@ async fn reactive_wakeup() {
     assert_eq!(third_reason, StopReason::EndTurn);
     wake_session.detach().await;
     reactive.shutdown().await;
+}
+
+async fn missing_adapter_names_the_installed_cli() {
+    // The system shell stands in for an installed CLI whose adapter is missing.
+    let agent =
+        |cli| AcpAgent::new("pi", "Pi", SpawnSpec::new("arco-missing-acp")).with_adapted_cli(cli);
+    let found = agent(if cfg!(windows) { "cmd" } else { "sh" });
+    let hint = "Pi is installed, but Arco also needs its ACP adapter. \
+                Run: npm install -g arco-missing-acp";
+    assert_eq!(found.snapshot().unwrap().error.as_deref(), Some(hint));
+    assert_eq!(found.info().await.error.as_deref(), Some(hint));
+    let absent = agent("arco-missing-cli").snapshot().unwrap();
+    assert!(!absent.installed);
+    assert_eq!(
+        absent.error.as_deref(),
+        Some("ACP binary not found: arco-missing-acp")
+    );
 }
 
 async fn ignore_startup_banner() {

@@ -22,6 +22,7 @@ pub(crate) struct State {
     pub list: Option<String>,
     pub sheet_opened: bool,
     pub(crate) queued: usize,
+    options: Vec<arco_proto::ConfigOption>,
     opening: bool,
     preparing: bool,
     replaying: bool,
@@ -115,7 +116,8 @@ impl State {
             ThreadEvent::ItemAdded { item } | ThreadEvent::ItemUpdated { item } => {
                 self.timeline.set_live(item)
             }
-            ThreadEvent::TextDelta { item_id, delta } => self.timeline.delta(&item_id, &delta),
+            ThreadEvent::TextDelta { item_id, delta } => self.timeline.receive(&item_id, &delta),
+            ThreadEvent::Options { options } => self.options = options,
             ThreadEvent::Queue { messages } => self.queued = messages.len(),
             _ => {}
         }
@@ -265,6 +267,13 @@ pub(crate) fn is_spawn(call: &ToolCall) -> bool {
             || matches!(call.title.as_str(), "spawnAgent" | "spawn_agent"))
 }
 
+/// A call that only starts a session. One that failed keeps its own row, which holds the reason.
+pub(crate) fn is_start(call: &ToolCall) -> bool {
+    !call.child_thread_ids.is_empty()
+        && call.status != ToolStatus::Failed
+        && (is_spawn(call) || call.name.as_deref() == Some(arco_proto::START_CHILD_TOOL))
+}
+
 fn background_receipt(call: &ToolCall) -> bool {
     let receipt = |text: &str| {
         text.trim_start()
@@ -287,26 +296,43 @@ pub(crate) enum Outcome {
     Failed,
     ChildError,
     Cancelled,
+    Waiting,
     Running,
     Completed,
+}
+impl Outcome {
+    pub(crate) fn of(status: ThreadStatus) -> Option<Self> {
+        match status {
+            ThreadStatus::Running => Some(Self::Running),
+            ThreadStatus::AwaitingInput => Some(Self::Waiting),
+            ThreadStatus::Error => Some(Self::ChildError),
+            ThreadStatus::Idle => None,
+        }
+    }
+    /// Work that the parent's records can only repeat, never settle.
+    fn unfinished(self) -> bool {
+        matches!(self, Self::Running | Self::Waiting)
+    }
 }
 fn outcome(
     status: Option<ThreadStatus>,
     call: Option<&ToolCall>,
     running: bool,
 ) -> Option<Outcome> {
+    // Stopping the parent ends its wait. The child that Arco hosts goes on.
+    let hosted = call.is_some_and(|c| c.name.as_deref() == Some(arco_proto::START_CHILD_TOOL));
+    if hosted && let Some(own) = status.and_then(Outcome::of).filter(|own| own.unfinished()) {
+        return Some(own);
+    }
     if call.is_some_and(|c| c.status == ToolStatus::Failed) {
         Some(Outcome::Failed)
     } else if status == Some(ThreadStatus::Error) {
         Some(Outcome::ChildError)
     } else if call.is_some_and(|c| c.status == ToolStatus::Cancelled) {
         Some(Outcome::Cancelled)
-    } else if running
-        || matches!(
-            status,
-            Some(ThreadStatus::Running | ThreadStatus::AwaitingInput)
-        )
-    {
+    } else if status == Some(ThreadStatus::AwaitingInput) {
+        Some(Outcome::Waiting)
+    } else if running || status == Some(ThreadStatus::Running) {
         Some(Outcome::Running)
     } else if call.is_some_and(|c| {
         c.status == ToolStatus::Completed
@@ -411,13 +437,23 @@ impl crate::work_projection::Projection {
             .map(|(_, value)| *value)
     }
 }
+pub(crate) fn reported_status(thread: &arco_proto::ThreadSummary) -> Option<ThreadStatus> {
+    (thread.live || thread.can_accept_direct_input.is_some() || thread.status != ThreadStatus::Idle)
+        .then_some(thread.status)
+}
+
 pub(crate) fn resolved_outcome(
     status: Option<ThreadStatus>,
     call: Option<&ToolCall>,
     running: bool,
     activity: Option<Outcome>,
 ) -> Option<Outcome> {
-    let current = outcome(status, call, running);
+    let current = outcome(status, call, running && status != Some(ThreadStatus::Idle));
+    if status == Some(ThreadStatus::Idle) {
+        return current
+            .filter(|v| !v.unfinished())
+            .or(activity.filter(|v| !v.unfinished()));
+    }
     if !matches!(status, None | Some(ThreadStatus::Idle))
         || running
         || matches!(
@@ -437,28 +473,34 @@ pub(crate) fn outcome_icon(
     running: bool,
     activity: Option<Outcome>,
 ) -> Option<&'static str> {
-    draw_outcome(ui, resolved_outcome(status, call, running, activity)?, call)
+    let outcome = resolved_outcome(status, call, running, activity)?;
+    draw_outcome(ui, outcome, call, false)
 }
 
+/// `still` for a session that runs while its parent's own mark moves beside it.
 pub(crate) fn draw_outcome(
     ui: &mut Ui<'_>,
     outcome: Outcome,
     call: Option<&ToolCall>,
+    still: bool,
 ) -> Option<&'static str> {
     if outcome == Outcome::Running {
-        let mut theme = ui.theme();
-        theme.muted_foreground = crate::work_header::token("infoForeground");
-        ui.with_theme(theme, |ui| {
-            ui.spinner()
-                .size(14.)
-                .aria_label(assets::t("status.running"));
-        });
+        if still {
+            crate::activity::still(ui, 14.);
+        } else {
+            crate::activity::working(ui, 14.);
+        }
         return Some(assets::t("status.running"));
     }
     let (icon, token, label) = match outcome {
         Outcome::Failed => ("circle-alert", "error", assets::t("item.launchFailed")),
         Outcome::ChildError => ("circle-alert", "error", assets::t("item.failed")),
         Outcome::Cancelled => ("ban", "mutedForeground", assets::t("item.stop.cancelled")),
+        Outcome::Waiting => (
+            "hand",
+            "warningForeground",
+            assets::t("status.awaiting_input"),
+        ),
         Outcome::Completed => ("circle-check", "success", assets::t("notify.finished")),
         Outcome::Running => unreachable!(),
     };
@@ -473,6 +515,49 @@ pub(crate) fn draw_outcome(
     let image = assets::icon_color_at(ui, icon, false, crate::work_header::token(token), 14.);
     ui.image(&image).size(14., 14.).aria_label(label);
     Some(description)
+}
+
+/// What Arco's own child tools do. The one that starts a child shows its task instead.
+pub(crate) fn tool_title(name: Option<&str>) -> Option<&'static str> {
+    Some(assets::t(match name? {
+        arco_proto::READ_CHILD_TOOL => "item.readChild",
+        arco_proto::MESSAGE_CHILD_TOOL => "item.messageChild",
+        arco_proto::STOP_CHILD_TOOL => "item.stopChild",
+        _ => return None,
+    }))
+}
+
+/// A run outside Arco that ended at a tool nobody could approve. Its history shows the refused
+/// tool, but not that the session can go on from there.
+pub(crate) fn refused(thread: &arco_proto::ThreadSummary) -> bool {
+    thread.source == arco_proto::ThreadSource::Exec
+        && thread.status == ThreadStatus::Error
+        && !thread.live
+        && thread.unseen_failure_id.is_none()
+}
+
+pub(crate) fn refused_note(ui: &mut Ui<'_>, thread: &arco_proto::ThreadSummary) {
+    let ink = crate::work_header::token("warningForeground");
+    let icon = assets::icon_color_at(ui, "hand", false, ink, 16.);
+    ui.row()
+        .w_fill()
+        .px(12)
+        .py(8)
+        .gap(8)
+        .rounded(10)
+        .bg(ink.alpha(0.08))
+        .children(|ui| {
+            ui.image(&icon).size(16, 16);
+            ui.column().w_fill().gap(2).children(|ui| {
+                ui.text(assets::t("thread.refused")).text_size(13.).w_fill();
+                if thread.resumable {
+                    ui.text(assets::t("thread.refusedContinue"))
+                        .text_size(13.)
+                        .muted()
+                        .w_fill();
+                }
+            });
+        });
 }
 
 pub(crate) fn drawer_width(window: f32, available: f32, saved: Option<f32>) -> f32 {

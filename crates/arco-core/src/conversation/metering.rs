@@ -132,7 +132,7 @@ pub(super) fn observe_counts(
             continue;
         };
         let key = item.turn_id.as_ref().unwrap_or(&item.id);
-        let breakdown = if s.thread.agent_id == "claude" {
+        let breakdown = if crate::history::is_claude(&s.thread.agent_id) {
             provider_counts(db, id, key)?
         } else {
             None
@@ -146,7 +146,7 @@ pub(super) fn observe_counts(
         } else if let Some(u) = usage {
             (
                 [u.input, u.cached_input, u.output, u.reasoning],
-                if s.thread.agent_id == "claude" {
+                if crate::history::is_claude(&s.thread.agent_id) {
                     "partialMainLoop"
                 } else {
                     "nativeTurn"

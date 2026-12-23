@@ -12,7 +12,11 @@ id: string, name: string, kind: AgentKind, installed: boolean,
 /**
  * Resolved absolute path of the binary Arco will launch.
  */
-path: string | null, version: string | null, auth: AgentAuth, capabilities: AgentCapabilities, 
+path: string | null, 
+/**
+ * The folder with the agent's sign-in, settings and conversations, when Arco knows it.
+ */
+folder?: string, version: string | null, auth: AgentAuth, capabilities: AgentCapabilities, 
 /**
  * Why the agent is unusable right now, if it is.
  */

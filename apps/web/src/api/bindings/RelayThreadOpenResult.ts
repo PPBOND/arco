@@ -7,11 +7,11 @@ import type { SlashCommand } from "./SlashCommand";
 import type { ThreadSummary } from "./ThreadSummary";
 import type { ThreadUsage } from "./ThreadUsage";
 
-export type RelayThreadOpenResult = { thread: ThreadSummary,
+export type RelayThreadOpenResult = { thread: ThreadSummary, 
 /**
  * Oldest first.
  */
-items: Array<Item>,
+items: Array<Item>, 
 /**
  * All unresolved requests, independent of the history page and its cursor.
  */

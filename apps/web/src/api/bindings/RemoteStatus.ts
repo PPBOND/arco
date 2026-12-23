@@ -3,7 +3,7 @@ import type { RelayPairing } from "./RelayPairing";
 import type { RemoteDevice } from "./RemoteDevice";
 import type { TailscaleStatus } from "./TailscaleStatus";
 
-export type RemoteStatus = { relaySavedId?: string, relayOrigin?: string, relayProfileId?: string, relayPairing?: RelayPairing, relayOnline: boolean, relayRegistrationMs?: number,
+export type RemoteStatus = { relaySavedId?: string, relayOrigin?: string, relayProfileId?: string, relayPairing?: RelayPairing, relayOnline: boolean, relayRegistrationMs?: number, 
 /**
  * Paired devices may connect. The server listens on loopback, plus this computer's
  * local network address while LAN access is on.

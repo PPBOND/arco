@@ -30,13 +30,8 @@ impl Agent for CodexAgent {
                 .as_ref()
                 .map(|spec| mapping::display_path(&spec.program.to_string_lossy())),
             version: None,
-            auth: AgentAuth {
-                state: AuthState::Unknown,
-                methods: Vec::new(),
-                account: None,
-                provider: None,
-                endpoint: None,
-            },
+            folder: self.folder(),
+            auth: AgentAuth::default(),
             capabilities: AgentCapabilities {
                 image_input: true,
                 mid_turn_input: true,
@@ -93,7 +88,7 @@ impl Agent for CodexAgent {
         info
     }
 
-    async fn authenticate(&self, method_id: &str) -> Result<AuthenticateResult> {
+    async fn authenticate(&self, method_id: &str) -> Result<SignIn> {
         let app = self.app().await?;
         if !auth_methods(&app.requirements().await)
             .iter()
@@ -101,35 +96,21 @@ impl Agent for CodexAgent {
         {
             return Err(bad_request("Unsupported Codex sign-in method"));
         }
-        let response = app
-            .call("account/login/start", json!({ "type": method_id }))
-            .await?;
-        if method_id == "chatgptDeviceCode" {
-            let url = mapping::string(&response, "verificationUrl")
-                .ok_or_else(|| unavailable("Codex did not return a verification URL"))?;
-            let code = mapping::string(&response, "userCode")
-                .ok_or_else(|| unavailable("Codex did not return a sign-in code"))?;
-            return Ok(AuthenticateResult {
-                message: Some("Enter the code in your browser to sign in with ChatGPT".into()),
-                url: Some(url),
-                code: Some(code),
-            });
+        app.sign_in(method_id).await
+    }
+
+    async fn sign_out(&self, _method_id: Option<&str>) -> Result<Option<String>> {
+        self.app().await?.call("account/logout", json!({})).await?;
+        Ok(None)
+    }
+
+    /// The app server signs in itself, and its threads follow.
+    async fn forget_account(&self) -> bool {
+        let apps: Vec<_> = self.apps.lock().await.values().cloned().collect();
+        for app in apps {
+            app.prepared_models.lock().await.take();
         }
-        let url = response["authUrl"]
-            .as_str()
-            .ok_or_else(|| unavailable("Codex did not return a browser sign-in URL"))?;
-        if let Err(error) = catalog::open_browser(url) {
-            if let Some(login_id) = response["loginId"].as_str() {
-                let _ = app
-                    .call("account/login/cancel", json!({ "loginId": login_id }))
-                    .await;
-            }
-            return Err(error);
-        }
-        Ok(AuthenticateResult {
-            message: Some("Finish signing in with ChatGPT in your browser".into()),
-            ..Default::default()
-        })
+        false
     }
 
     fn needs_runtime_warmup(&self) -> bool {
@@ -171,8 +152,10 @@ impl Agent for CodexAgent {
         selected: &BTreeMap<String, String>,
     ) -> Result<AgentOptions> {
         let app = self.app().await?;
+        let mut options = catalog::Catalog::load(&app, cwd).await?.options(selected);
+        options.push(crate::session::child_option(selected));
         Ok(AgentOptions {
-            options: catalog::Catalog::load(&app, cwd).await?.options(selected),
+            options,
             commands: Vec::new(),
         })
     }
@@ -226,51 +209,7 @@ impl Agent for CodexAgent {
 
     async fn start(&self, req: StartRequest, sink: EventSink) -> Result<Arc<dyn Session>> {
         arco_agent_api::preparing_prompt();
-        let content = mapping::without_file_hints(req.content);
-        let input = mapping::input(content.clone())?;
-        let app = self.app().await?;
-        let catalog = catalog::Catalog::load(&app, Some(&req.cwd)).await?;
-        let (params, turn_options) = catalog.start_params(&req.cwd, &req.options)?;
-        let response = app.call("thread/start", params).await?;
-        let id = mapping::string(&response["thread"], "id")
-            .ok_or_else(|| unavailable("Codex returned a thread without an id"))?;
-        let live = Live::register(app, id, sink, catalog)?;
-        if arco_agent_api::SINGLE_SUBMISSION.try_with(|_| ()).is_ok()
-            && req.options.get("model").is_some_and(|model| {
-                [
-                    response["model"].as_str(),
-                    response["thread"]["model"].as_str(),
-                ]
-                .into_iter()
-                .flatten()
-                .any(|actual| !actual.is_empty() && actual != model)
-            })
-        {
-            live.detach().await;
-            return Err(AgentError::new(
-                arco_proto::rpc::ErrorCode::BadRequest,
-                "Codex started a different model. Review the destination again.",
-            ));
-        }
-        live.hydrate(&response, 0, &req.options);
-        if let Err(error) = arco_agent_api::verify_reviewed_access(live.as_ref()) {
-            live.detach().await;
-            return Err(error);
-        }
-        if let Err(error) = live
-            .start_turn(
-                content,
-                input,
-                turn_options,
-                req.options.get("mode").map(String::as_str),
-                true,
-            )
-            .await
-        {
-            live.detach().await;
-            return Err(error);
-        }
-        Ok(live)
+        App::start_conversation(self.app().await?, req, sink, None).await
     }
 
     async fn attach(
@@ -284,6 +223,20 @@ impl Agent for CodexAgent {
         let live = Live::register(Arc::clone(&app), native_id.to_owned(), sink, catalog)?;
         match app.resume(native_id, true).await {
             Ok(response) => {
+                let thread = &response["thread"];
+                let native_worker = thread["parentThreadId"].is_string()
+                    || thread["source"]["subagent"]["thread_spawn"]["parent_thread_id"].is_string()
+                    || thread["source"]["subAgent"]["threadSpawn"]["parentThreadId"].is_string();
+                if !thread["canAcceptDirectInput"]
+                    .as_bool()
+                    .unwrap_or(!native_worker)
+                {
+                    live.detach().await;
+                    return Err(AgentError::new(
+                        ErrorCode::NotResumable,
+                        "Native Codex workers do not accept direct input",
+                    ));
+                }
                 live.hydrate(&response, 0, &BTreeMap::new());
                 Ok(live)
             }
@@ -413,5 +366,80 @@ impl Agent for CodexAgent {
             app.close(None);
             let _ = app.peer.stop().await;
         }
+    }
+}
+
+impl App {
+    pub(crate) async fn start_conversation(
+        app: Arc<Self>,
+        req: StartRequest,
+        sink: EventSink,
+        parent: Option<(&Live, &str, Value)>,
+    ) -> Result<Arc<dyn Session>> {
+        let content = mapping::without_file_hints(req.content);
+        let input = mapping::input(content.clone())?;
+        let catalog = catalog::Catalog::load(&app, Some(&req.cwd)).await?;
+        let (mut params, turn_options) = catalog.start_params(&req.cwd, &req.options)?;
+        if let Some((_, _, policy)) = &parent {
+            params["approvalsReviewer"] = policy["approvalsReviewer"].clone();
+            if !policy["environments"].is_null() {
+                params["environments"] = policy["environments"].clone();
+            }
+            params["runtimeWorkspaceRoots"] = policy["runtimeWorkspaceRoots"].clone();
+            params["modelProvider"] = policy["modelProvider"].clone();
+        }
+        let response = app.call("thread/start", params).await?;
+        let id = mapping::string(&response["thread"], "id")
+            .ok_or_else(|| unavailable("Codex returned a thread without an id"))?;
+        let live = Live::register(app, id, sink, catalog)?;
+        if arco_agent_api::SINGLE_SUBMISSION.try_with(|_| ()).is_ok()
+            && req.options.get("model").is_some_and(|model| {
+                [
+                    response["model"].as_str(),
+                    response["thread"]["model"].as_str(),
+                ]
+                .into_iter()
+                .flatten()
+                .any(|actual| !actual.is_empty() && actual != model)
+            })
+        {
+            live.detach().await;
+            return Err(AgentError::new(
+                arco_proto::rpc::ErrorCode::BadRequest,
+                "Codex started a different model. Review the destination again.",
+            ));
+        }
+        if let Some((parent, turn, expected)) = parent
+            && (!parent.child_policy_matches(turn, &expected)
+                || crate::session::launch_policy(&response, "sandbox").as_ref() != Some(&expected)
+                || req
+                    .options
+                    .get("model")
+                    .is_some_and(|model| response["model"].as_str() != Some(model)))
+        {
+            live.detach().await;
+            return Err(bad_request(
+                "Codex could not confirm the parent access and requested child model",
+            ));
+        }
+        live.hydrate(&response, 0, &req.options);
+        if let Err(error) = arco_agent_api::verify_reviewed_access(live.as_ref()) {
+            live.detach().await;
+            return Err(error);
+        }
+        if let Err(error) = live
+            .start_turn(
+                content,
+                input,
+                turn_options,
+                req.options.get("mode").map(String::as_str),
+                true,
+            )
+            .await
+        {
+            live.detach().await;
+            return Err(error);
+        }
+        Ok(live)
     }
 }

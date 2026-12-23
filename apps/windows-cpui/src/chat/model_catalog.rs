@@ -24,7 +24,8 @@ pub(crate) struct ModelCatalog {
 }
 
 impl crate::application::Product {
-    pub(crate) fn replace_options(&mut self, options: Vec<arco_proto::ConfigOption>) {
+    pub(crate) fn replace_options(&mut self, mut options: Vec<arco_proto::ConfigOption>) {
+        crate::options::localize(&mut options);
         self.model_catalog = ModelCatalog::default();
         self.options = options;
         self.options_snapshot_revision += 1;

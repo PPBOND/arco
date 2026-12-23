@@ -303,3 +303,68 @@ fn changing_memory_scope_or_agent_version_discards_old_overrides() {
     assert!(draft.selected.is_empty());
     assert!(draft.loading());
 }
+
+#[test]
+fn only_the_option_that_arco_adds_is_translated() {
+    let choices = ["disabled", "enabled"];
+    let mut options = vec![
+        option(
+            "arcoChildSessions",
+            ConfigCategory::Other,
+            "enabled",
+            &choices,
+        ),
+        option("features", ConfigCategory::Other, "enabled", &choices),
+    ];
+    let own = options[1].clone();
+    localize(&mut options);
+    let grant = &options[0];
+    assert_eq!(grant.name, crate::assets::t("option.childSessions"));
+    assert_eq!(grant.current_value, "enabled");
+    let names: Vec<_> = grant.choices.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            crate::assets::t("option.childSessionsOff"),
+            crate::assets::t("option.childSessionsOn")
+        ]
+    );
+    assert!(grant.choices[0].description.is_none());
+    assert!(grant.choices[1].description.is_some());
+    assert_eq!(options[1], own);
+}
+
+#[test]
+fn child_grant_is_only_submitted_for_the_draft_that_selected_it() {
+    let grant = option(
+        "arcoChildSessions",
+        ConfigCategory::Other,
+        "disabled",
+        &["disabled", "enabled"],
+    );
+    let remembered = remember(
+        &json!({}),
+        "codex",
+        "project-a",
+        &grant,
+        "enabled",
+        Some("disabled"),
+        "",
+    );
+    assert!(remembered["codex"]["options"]["arcoChildSessions"].is_null());
+    let stale = json!({"agentOptions":{"codex":{"options":{"arcoChildSessions":"enabled"}}}});
+    for (project, explicit) in [("project-a", true), ("project-b", false)] {
+        let mut draft = Draft::default();
+        draft.begin("codex", project, None, false);
+        let mut options = vec![grant.clone()];
+        draft.accept(&stale, "codex", project, &mut options, false);
+        if explicit {
+            draft.change(&options[0], "enabled", &options);
+            draft.accept(&stale, "codex", project, &mut options, false);
+        }
+        assert_eq!(
+            draft.submitted(&options).contains_key("arcoChildSessions"),
+            explicit
+        );
+    }
+}

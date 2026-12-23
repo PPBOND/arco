@@ -32,6 +32,9 @@ impl Thread {
             let Some(session) = state.session.clone() else {
                 return;
             };
+            if session.has_active_turn() {
+                return;
+            }
             let Some(queued) = state.queue.pop_front() else {
                 return;
             };
@@ -61,7 +64,7 @@ impl Thread {
                 trace.clone(),
                 arco_agent_api::SUBMISSION_REPLY.scope(
                     tx,
-                    self.send_now(core, session, queued.content.clone(), false),
+                    self.send_next_turn(core, session, queued.content.clone()),
                 ),
             )
             .await
@@ -261,7 +264,7 @@ impl Thread {
             .await?
             .capabilities
             .mid_turn_input;
-        let (session, content, managed) = {
+        let (session, content, managed, codex_turn) = {
             let mut state = self.state.lock().unwrap();
             let Some(entry) = state.queue.iter().find(|item| item.id == queue_id) else {
                 return Ok(());
@@ -280,6 +283,7 @@ impl Thread {
             }
             let Some(session) = state.session.as_ref().filter(|session| {
                 steer
+                    && state.summary.resumable
                     && state.active()
                     && !state.queue_held
                     && session.can_send_during_turn(&entry.content, state.blocking_input())
@@ -301,7 +305,16 @@ impl Thread {
             } else {
                 None
             };
-            let send = (session.clone(), entry.content.clone(), managed);
+            let codex_turn = if managed.is_none() && crate::history::is_codex(&summary.agent_id) {
+                Some(
+                    session
+                        .steerable_turn()
+                        .ok_or_else(crate::conversation::busy)?,
+                )
+            } else {
+                None
+            };
+            let send = (session.clone(), entry.content.clone(), managed, codex_turn);
             state.steering_queue = Some(queue_id.to_owned());
             send
         };
@@ -312,6 +325,9 @@ impl Thread {
                 .await?
                 .ok_or_else(crate::conversation::busy)?;
             self.steer_once(seq, expected, session, turn, content, true)
+                .await
+        } else if let Some(turn) = codex_turn {
+            self.steer_current(&core, &summary.agent_id, session, turn, content)
                 .await
         } else {
             self.send_now(&core, session, content, false).await

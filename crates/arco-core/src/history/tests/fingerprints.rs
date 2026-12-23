@@ -96,7 +96,7 @@ async fn fingerprint_marks_share_failure_cache_and_indexed_equality_without_rein
     let registry = core.registry();
     core.remember_created_here("kiro:fingerprint");
     let mut first = core
-        .scan(&registry, &erased, true, true, &HashMap::new())
+        .scan(&registry, &erased, true, true, &PastReads::default())
         .await
         .unwrap();
     assert_eq!(first.queue.len(), 1);
@@ -106,10 +106,11 @@ async fn fingerprint_marks_share_failure_cache_and_indexed_equality_without_rein
         .await
         .unwrap();
     assert_eq!((agent.reads(), first.failed), (1, 1));
-    let failed: HashMap<_, _> = first.failures.into_iter().collect();
-    assert_eq!(failed["kiro:fingerprint"], original);
+    let mut past = PastReads::default();
+    past.record(&mut first);
+    assert_eq!(past.failed["kiro:fingerprint"], original);
     let same = core
-        .scan(&registry, &erased, true, true, &failed)
+        .scan(&registry, &erased, true, true, &past)
         .await
         .unwrap();
     assert!(same.queue.is_empty());
@@ -117,7 +118,7 @@ async fn fingerprint_marks_share_failure_cache_and_indexed_equality_without_rein
     agent.listing.lock().unwrap()[0].title.push_str(" changed");
     agent.read_error.store(false, Ordering::SeqCst);
     let mut changed = core
-        .scan(&registry, &erased, true, true, &failed)
+        .scan(&registry, &erased, true, true, &past)
         .await
         .unwrap();
     assert_eq!(changed.queue.len(), 1);
@@ -132,7 +133,7 @@ async fn fingerprint_marks_share_failure_cache_and_indexed_equality_without_rein
     assert_eq!(stored[0].1.as_deref(), Some(next.as_str()));
     assert_eq!(stored[0].2, stored[0].1);
     let again = core
-        .scan(&registry, &erased, true, true, &failed)
+        .scan(&registry, &erased, true, true, &past)
         .await
         .unwrap();
     assert!(again.queue.is_empty());
@@ -206,7 +207,7 @@ async fn compact_unreadable_native_marks_retry_only_after_source_change() {
             .and_then(|(_, mark, _)| mark)
     };
     let broken = core
-        .scan(&registry, &agent, true, true, &HashMap::new())
+        .scan(&registry, &agent, true, true, &PastReads::default())
         .await
         .unwrap();
     assert_eq!(broken.failed, 1);
@@ -222,7 +223,7 @@ async fn compact_unreadable_native_marks_retry_only_after_source_change() {
         64
     );
     let same = core
-        .scan(&registry, &agent, true, true, &HashMap::new())
+        .scan(&registry, &agent, true, true, &PastReads::default())
         .await
         .unwrap();
     assert_eq!(same.failed, 0);
@@ -235,7 +236,7 @@ async fn compact_unreadable_native_marks_retry_only_after_source_change() {
     )
     .unwrap();
     let fixed = core
-        .scan(&registry, &agent, true, true, &HashMap::new())
+        .scan(&registry, &agent, true, true, &PastReads::default())
         .await
         .unwrap();
     assert_eq!(fixed.failed, 0);
@@ -296,7 +297,7 @@ async fn purge_cleans_local_records_only_after_the_agent_deletes_the_session() {
         .unwrap();
     let actor = core.thread(&thread.id).await.unwrap();
 
-    assert!(actor.purge().await.is_err());
+    assert!(actor.purge(false).await.is_err());
     assert!(!core.thread_deleted(&thread.id));
     assert_eq!(core.home.read_raw(&thread.id).unwrap().len(), 1);
 
@@ -304,7 +305,7 @@ async fn purge_cleans_local_records_only_after_the_agent_deletes_the_session() {
         sessions: vec![native],
         ..Default::default()
     });
-    actor.purge().await.unwrap();
+    actor.purge(false).await.unwrap();
     assert!(agent.list(None).await.unwrap().sessions.is_empty());
     assert!(core.store.get(&thread.id).unwrap().is_none());
     assert!(core.home.read_raw(&thread.id).unwrap().is_empty());
@@ -331,6 +332,7 @@ async fn verify_purge(core: Arc<crate::service::Core>, thread: arco_proto::Threa
             thread_id: thread.id,
             deleted: false,
             purge: None,
+            force: None,
         })
         .is_err()
     );

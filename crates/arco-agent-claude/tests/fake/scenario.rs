@@ -13,6 +13,7 @@ pub(super) async fn test() {
     );
     let agent = ClaudeAgent::from_spec(Some(spec), temp.path());
     let info = check_options(&agent, temp.path()).await;
+    account::exercise(&agent, temp.path()).await;
     startup::failed_auth(&temp).await;
     let (reserved, initialization) = prepare_session(&agent, &temp).await;
     let started = std::time::Instant::now();

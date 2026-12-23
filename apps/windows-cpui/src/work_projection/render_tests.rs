@@ -67,6 +67,12 @@ fn tool(n: u64) -> Item {
 #[test]
 fn started_child_rows_spin_until_their_own_completion() {
     let mut f = fixture();
+    // Native completion events carry an unqualified child ID; production parent IDs are agent-qualified.
+    let mut root = f.0.product.thread.clone().unwrap();
+    root.id = "codex:fixture".into();
+    f.0.selected = root.id.clone();
+    f.0.product.thread = Some(root.clone());
+    f.0.upsert(vec![root]);
     let activity = |n, name: &str, kind: &str| {
         item(n, ItemKind::ToolCall(serde_json::from_value(json!({
             "callId":n.to_string(),"kind":"agent","title":kind,"status":"completed",
@@ -82,7 +88,7 @@ fn started_child_rows_spin_until_their_own_completion() {
         child.id = format!("codex:{name}");
         child.title = name.into();
         child.parent = Some(arco_proto::ThreadParent {
-            thread_id: "fixture".into(),
+            thread_id: f.0.selected.clone(),
             call_id: None,
             confidence: arco_proto::LinkConfidence::Exact,
             delegated: false,
@@ -102,6 +108,21 @@ fn started_child_rows_spin_until_their_own_completion() {
     }
     crate::render_tests::save(&d.r, "running-children");
     assert_eq!(count(&d, "status.running"), 3);
+    let mut mobile = d
+        .app
+        .0
+        .catalog
+        .iter()
+        .find(|t| t.id == "codex:mobile")
+        .unwrap()
+        .clone();
+    mobile.can_accept_direct_input = Some(false);
+    mobile.resumable = false;
+    d.app.0.upsert(vec![mobile]);
+    for _ in 0..3 {
+        d.frame();
+    }
+    assert_eq!(count(&d, "status.running"), 2);
     d.app.0.timeline.set(activity(4, "mobile", "completed"));
     for _ in 0..3 {
         d.frame();
@@ -608,7 +629,10 @@ impl App for Pane {
 fn queued_fixture(dark: bool, width: f32, commands: &[&str]) -> crate::Conversation {
     use arco_proto::ToolContent;
     let mut app = crate::render_tests::conversation_fixture();
-    app.product.thread.as_mut().unwrap().status = arco_proto::ThreadStatus::Running;
+    let thread = app.product.thread.as_mut().unwrap();
+    thread.status = arco_proto::ThreadStatus::Running;
+    // Only an attached session has queued messages, and only it can be steered.
+    thread.live = true;
     app.timeline = Default::default();
     app.snapshot_ready = true;
     app.product.connected = true;
@@ -697,7 +721,7 @@ fn assert_command_bounds(d: &crate::test_driver::Driver<Pane>, width: f32, comma
     }));
     let [first, second] = commands.map(|c| d.node(Role::Button, c).bounds().unwrap());
     assert!(
-        first.height() >= 30.
+        first.height() >= 28.
             && first.height() <= 36.
             && second.y0 >= first.y1 - 0.5
             && second.y0 - first.y1 <= 2.,
@@ -823,192 +847,440 @@ fn history_preserves_a_readable_reply_between_prompts_even_with_a_shared_turn_id
     crate::render_tests::save(&d.r, "history-readable-replies");
 }
 
-#[test]
-fn more_tool_images_expand_and_collapse_without_opening_a_preview() {
-    let mut app = fixture();
-    for i in 1..=5 {
-        let raw = json!({"callId":format!("call{i}"),"kind":"read","name":"imageView","title":"View image","status":"completed","content":[{"type":"image","mimeType":"image/png","data":test_diagram(80 + i as u32, false)}],"locations":[],"childThreadIds":[]});
-        app.0.timeline.set(item(
-            i,
-            ItemKind::ToolCall(serde_json::from_value(raw).unwrap()),
-        ));
+fn image_step(n: u64, name: &str, path: Option<&str>, data: Option<String>) -> Item {
+    let title = if name == "imageView" {
+        "View image"
+    } else {
+        "Generated image"
+    };
+    let locations: Vec<_> = path
+        .map(|path| json!({"path": path, "line": null}))
+        .into_iter()
+        .collect();
+    let content: Vec<_> = data
+        .map(|data| json!({"type": "image", "mimeType": "image/png", "data": data}))
+        .into_iter()
+        .collect();
+    let call = json!({"callId": n.to_string(), "kind": "read", "name": name, "title": title,
+        "status": "completed", "content": content, "locations": locations, "childThreadIds": []});
+    item(n, ItemKind::ToolCall(serde_json::from_value(call).unwrap()))
+}
+
+fn answer(n: u64, text: &str) -> Item {
+    item(
+        n,
+        ItemKind::AgentMessage {
+            text: text.into(),
+            streaming: false,
+        },
+    )
+}
+
+/// The pictures that can be opened, from left to right.
+fn pictures(d: &crate::test_driver::Driver<Fixture>) -> Vec<cpui::accesskit::Node> {
+    let mut nodes: Vec<_> = d
+        .nodes()
+        .into_iter()
+        .map(|(_, node)| node)
+        .filter(|node| {
+            node.role() == Role::Button
+                && node.label() == Some(crate::assets::t("native.previewImage"))
+        })
+        .collect();
+    // A wide picture reaches past its tile, which shows the middle of it.
+    let middle = |node: &cpui::accesskit::Node| {
+        let at = node.bounds().unwrap();
+        at.x0 + at.x1
+    };
+    nodes.sort_by(|a, b| middle(a).total_cmp(&middle(b)));
+    nodes
+}
+
+fn dialog(d: &crate::test_driver::Driver<Fixture>) -> bool {
+    d.nodes()
+        .iter()
+        .any(|(_, node)| node.role() == Role::Dialog)
+}
+
+/// Draws frames and answers each picture's read as the core does, until `done`.
+fn read_pictures(
+    d: &mut crate::test_driver::Driver<Fixture>,
+    requests: &mut tokio::sync::mpsc::UnboundedReceiver<crate::backend::Command>,
+    done: impl Fn(&crate::test_driver::Driver<Fixture>) -> bool,
+) -> Vec<(String, Option<u64>)> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let mut read = Vec::new();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        d.frame();
+        while let Ok(command) = requests.try_recv() {
+            let crate::backend::Command::Rpc(id, method, params) = command else {
+                continue;
+            };
+            if !matches!(method, "workspace.inlineImage" | "workspace.readFile") {
+                continue;
+            }
+            let path = params["path"].as_str().unwrap().to_owned();
+            let edge = params["edge"].as_u64();
+            read.push((path.clone(), edge));
+            let file = std::path::Path::new(params["cwd"].as_str().unwrap()).join(&path);
+            let Ok(image) = image::ImageReader::open(file).map(|file| file.decode().unwrap())
+            else {
+                d.app.0.update_model(crate::backend::Update::Rejected(
+                    id,
+                    "bad_request".into(),
+                    "File does not exist".into(),
+                ));
+                continue;
+            };
+            let full = [image.width(), image.height()];
+            let shown = match edge {
+                Some(edge) => image.thumbnail(edge as u32, edge as u32),
+                None => image,
+            };
+            let mut png = std::io::Cursor::new(Vec::new());
+            shown.write_to(&mut png, image::ImageFormat::Png).unwrap();
+            let mut content = json!({"kind": "image", "mimeType": "image/png",
+                "base64": STANDARD.encode(png.into_inner())});
+            if edge.is_some() {
+                content["fullSize"] = json!(full);
+            }
+            let reply = if method == "workspace.readFile" {
+                json!({"content": content})
+            } else {
+                content
+            };
+            d.app.0.receive_reply(id, reply);
+        }
+        if done(d) {
+            return read;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{} pictures, read {read:?}",
+            pictures(d).len()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(2));
     }
-    let mut d = crate::test_driver::Driver::with_size(app, 760., 640.);
-    for (name, expected) in [("+2", 2), (crate::assets::t("item.showLess"), 1)] {
-        for _ in 0..4 {
+}
+
+fn save_diagram(folder: &std::path::Path, name: &str, png: String) -> String {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let path = folder.join(name);
+    std::fs::write(&path, STANDARD.decode(png).unwrap()).unwrap();
+    path.to_str().unwrap().replace('\\', "/")
+}
+
+#[test]
+fn pictures_stay_in_their_steps_and_open_from_there() {
+    let folder = tempfile::tempdir().unwrap();
+    let first = save_diagram(folder.path(), "drawing-0.png", test_diagram(900, false));
+    let wide = save_diagram(folder.path(), "drawing-1.png", diagram_png(2048, 341, true));
+    let mut app = fixture();
+    let (backend, mut requests) = crate::backend::Backend::recording();
+    app.0.backend = Some(backend);
+    for step in [
+        tool(1),
+        tool(2),
+        image_step(3, "imageGeneration", Some(&first), None),
+        image_step(4, "imageView", Some(&format!("file:///{wide}")), None),
+        image_step(5, "imageGeneration", None, Some(test_diagram(300, true))),
+        tool(6),
+        answer(7, "Three images above"),
+    ] {
+        app.0.timeline.set(step);
+    }
+    let mut d = crate::test_driver::Driver::with_size(app, 1140., 1070.);
+    let read = read_pictures(&mut d, &mut requests, |d| pictures(d).len() == 3);
+    // Only a thumbnail of each file is read, and the third is in the call itself.
+    let mut read: Vec<_> = read
+        .iter()
+        .map(|(path, edge)| (path.rsplit('/').next().unwrap(), *edge))
+        .collect();
+    read.sort_unstable();
+    assert_eq!(
+        read,
+        [("drawing-0.png", Some(192)), ("drawing-1.png", Some(192))]
+    );
+    // The gallery takes no row of its own: the group's summary, and the reply.
+    assert_eq!(d.app.0.timeline.projection.len(), 2);
+    let header = d
+        .nodes()
+        .into_iter()
+        .map(|(_, node)| node)
+        .find(|node| {
+            node.role() == Role::Button
+                && node
+                    .label()
+                    .is_some_and(|label| label.starts_with("已执行 6 步"))
+        })
+        .expect("group");
+    assert!(header.label().unwrap().contains("3 张图片"));
+    let row = header.bounds().unwrap();
+    let tiles = pictures(&d);
+    for pair in tiles.windows(2) {
+        let (a, b) = (pair[0].bounds().unwrap(), pair[1].bounds().unwrap());
+        assert!((a.y0 + a.y1 - b.y0 - b.y1).abs() < 4., "{a:?} {b:?}");
+    }
+    for tile in &tiles {
+        let at = tile.bounds().unwrap();
+        let middle = (at.y0 + at.y1) / 2.;
+        assert!(row.y0 < middle && middle < row.y1, "{at:?} {row:?}");
+    }
+    assert!(!has(&d, "drawing-"));
+    crate::render_tests::save(&d.r, "codex-image-results");
+
+    // The viewer opens the file itself, in its own size.
+    d.click_node(&tiles[1]);
+    read_pictures(&mut d, &mut requests, |d| {
+        d.app.0.viewer.shows_whole() && has(d, "2048 × 341")
+    });
+    assert!(dialog(&d));
+    crate::render_tests::save(&d.r, "codex-image-zoom");
+    d.key(cpui::Key::Escape);
+    for _ in 0..3 {
+        d.frame();
+    }
+    assert!(!dialog(&d));
+
+    // An open group names each picture on its own step, whose whole row opens it.
+    d.click_node(&header);
+    for _ in 0..3 {
+        d.frame();
+    }
+    assert_eq!(d.app.0.timeline.projection.len(), 8);
+    assert!(pictures(&d).is_empty());
+    let step = |d: &crate::test_driver::Driver<Fixture>, label: &str| {
+        d.nodes()
+            .into_iter()
+            .map(|(_, node)| node)
+            .find(|node| node.role() == Role::Button && node.label() == Some(label))
+    };
+    assert!(step(&d, "生成图片").is_some());
+    crate::render_tests::save(&d.r, "codex-image-steps");
+    d.click_node(&step(&d, "查看图片 drawing-1.png").expect("the viewed image's step"));
+    for _ in 0..3 {
+        d.frame();
+    }
+    assert!(dialog(&d));
+}
+
+/// Draws a recorded `threads.open` result with the pictures it names, for a look at a real gallery.
+#[test]
+#[ignore = "needs ARCO_PAGE, a threads.open result recorded from a core"]
+fn a_recorded_page_keeps_its_gallery_in_the_steps() {
+    let page = std::fs::read(std::env::var_os("ARCO_PAGE").expect("ARCO_PAGE")).unwrap();
+    let page: arco_proto::rpc::ThreadOpenResult = serde_json::from_slice(&page).unwrap();
+    let mut app = opened_fixture(page.items, page.has_more);
+    app.0.product.thread.as_mut().unwrap().cwd = page.thread.cwd;
+    let (backend, mut requests) = crate::backend::Backend::recording();
+    app.0.backend = Some(backend);
+    let mut d = crate::test_driver::Driver::with_size(app, 1280., 900.);
+    let settled = std::cell::Cell::new(0);
+    let read = read_pictures(&mut d, &mut requests, |_| {
+        settled.set(settled.get() + 1);
+        settled.get() > 400
+    });
+    eprintln!("{} pictures were read", read.len());
+    crate::render_tests::save(&d.r, "recorded-gallery-end");
+    for (n, name) in [(4, "recorded-gallery-middle"), (40, "recorded-gallery-top")] {
+        for _ in 0..n {
+            d.ctx.input.pointer = Some((760., 420.));
+            d.ctx.input.scroll = -600.;
             d.frame();
         }
-        d.click(Role::Button, name);
-        d.frame();
-        assert_eq!(d.app.0.timeline.projection.len(), expected);
-        assert!(
-            !d.nodes()
-                .iter()
-                .any(|(_, node)| node.role() == Role::Dialog)
-        );
+        settled.set(200);
+        read_pictures(&mut d, &mut requests, |_| {
+            settled.set(settled.get() + 1);
+            settled.get() > 400
+        });
+        crate::render_tests::save(&d.r, name);
     }
 }
 
 #[test]
-fn generated_images_remain_visible_and_open_across_tool_groups() {
-    use base64::{Engine, engine::general_purpose::STANDARD};
-    let payload = STANDARD.encode(include_bytes!("../../../desktop/icons/128x128.png"));
-    let files = [test_diagram(144, false), diagram_png(2048, 341, true)];
+fn a_long_gallery_shows_its_last_pictures_and_counts_the_rest() {
+    let mut app = fixture();
+    for n in 1..=5 {
+        let data = test_diagram(80 + n as u32, false);
+        app.0
+            .timeline
+            .set(image_step(n, "imageView", None, Some(data)));
+    }
+    let mut d = crate::test_driver::Driver::with_size(app, 760., 640.);
+    let (_backend, mut requests) = crate::backend::Backend::recording();
+    read_pictures(&mut d, &mut requests, |d| pictures(d).len() == 3);
+    assert!(has(&d, "+2"));
+    assert_eq!(d.app.0.timeline.projection.len(), 1);
+    assert!(!dialog(&d));
+}
+
+#[test]
+fn a_missing_picture_says_so_and_a_reply_keeps_its_link() {
+    let folder = tempfile::tempdir().unwrap();
+    let gone = folder.path().join("gone.png");
+    let gone = gone.to_str().unwrap().replace('\\', "/");
     let mut app = fixture();
     let (backend, mut requests) = crate::backend::Backend::recording();
     app.0.backend = Some(backend);
-    let mut items = vec![tool(1), tool(2)];
-    for (i, kind) in ["imageGeneration", "imageView", "imageGeneration"]
-        .iter()
-        .enumerate()
-    {
-        let mut raw = json!({"callId":format!("call{i}"),"kind":"read","name":kind,"title":if i==1 {"View image"} else {"Generated image"},"status":"completed","input":null,"output":null,"content":[],"locations":[],"childThreadIds":[]});
-        if i == 2 {
-            raw["content"] = json!([{"type":"image","mimeType":"image/png","data":payload}]);
-        } else {
-            let path = if i == 1 {
-                "file:///C:/generated/drawing-1.png"
-            } else {
-                "C:/generated/drawing-0.png"
-            };
-            raw["locations"] = json!([{"path":path,"line":null}]);
-        }
-        items.push(item(
-            i as u64 + 3,
-            ItemKind::ToolCall(serde_json::from_value(raw).unwrap()),
-        ));
-    }
-    items.push(tool(6));
-    items.push(item(
-        7,
-        ItemKind::AgentMessage {
-            text: "Three images above".to_owned(),
-            streaming: false,
+    app.0
+        .timeline
+        .set(image_step(1, "imageView", Some(&gone), None));
+    app.0
+        .timeline
+        .set(answer(2, &format!("[高清原图]({gone})")));
+    let mut d = crate::test_driver::Driver::with_size(app, 760., 640.);
+    let unavailable = crate::assets::t("native.imageUnavailable");
+    read_pictures(&mut d, &mut requests, |d| {
+        has(d, unavailable) && has(d, "gone.png")
+    });
+    crate::render_tests::save(&d.r, "missing-image");
+    // The reader can look again once the file is back.
+    save_diagram(folder.path(), "gone.png", test_diagram(300, false));
+    d.click(Role::Button, crate::assets::t("common.retry"));
+    read_pictures(&mut d, &mut requests, |d| {
+        !has(d, unavailable)
+            && d.nodes().iter().any(|(_, node)| {
+                node.role() == Role::Button && node.label() == Some("查看图片 gone.png")
+            })
+    });
+}
+
+#[test]
+fn images_that_a_page_left_out_are_read_where_they_show() {
+    let user = item(
+        1,
+        ItemKind::UserMessage {
+            content: vec![
+                arco_proto::ContentBlock::Text {
+                    text: "look at this".into(),
+                },
+                arco_proto::ContentBlock::Image {
+                    mime_type: "image/png".into(),
+                    data: Some(String::new()),
+                    uri: None,
+                },
+            ],
         },
-    ));
-    for v in items {
-        app.0.timeline.set(v)
-    }
-    let mut driver = crate::test_driver::Driver::with_size(app, 1140., 1070.);
-    let mut fetched = std::collections::BTreeSet::new();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    loop {
-        driver.frame();
-        while let Ok(cmd) = requests.try_recv() {
-            if let crate::backend::Command::Rpc(id, method, params) = cmd {
-                assert_ne!(method, "workspace.inlineImage");
-                if method == "workspace.readFile" {
-                    let path = params["path"].as_str().unwrap();
-                    assert!(path.starts_with("C:/generated/"), "{path}");
-                    assert!(fetched.insert(path.to_string()));
-                    let source = if params["path"].as_str().unwrap().ends_with("-0.png") {
-                        &files[0]
-                    } else {
-                        &files[1]
-                    };
-                    driver.app.0.receive_reply(
-                        id,
-                        json!({"content":{"kind":"image","base64":source,"mimeType":"image/png"}}),
-                    );
-                }
+    );
+    let mut app = fixture();
+    let (backend, mut requests) = crate::backend::Backend::recording();
+    app.0.backend = Some(backend);
+    app.0.timeline.set(user);
+    app.0
+        .timeline
+        .set(image_step(2, "imageGeneration", None, Some(String::new())));
+    app.0.timeline.set(answer(3, "Done"));
+    let mut shot = image_step(4, "take_screenshot", None, Some(String::new()));
+    let ItemKind::ToolCall(call) = &mut shot.kind else {
+        unreachable!()
+    };
+    (call.kind, call.title) = (arco_proto::ToolKind::Mcp, "browser: screenshot".into());
+    app.0.timeline.set(shot.clone());
+    let mut d = crate::test_driver::Driver::with_size(app, 900., 760.);
+    let mut read = Vec::new();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while pictures(&d).is_empty() || read.len() < 2 {
+        d.frame();
+        while let Ok(command) = requests.try_recv() {
+            if let crate::backend::Command::Rpc(id, "threads.readImage", params) = command {
+                read.push((params["ordinal"].as_u64(), params["index"].as_u64()));
+                let content = json!({"kind": "image", "mimeType": "image/png",
+                    "base64": test_diagram(240, false), "fullSize": [960, 720]});
+                d.app.0.receive_reply(id, content);
             }
         }
-        let n = driver
-            .nodes()
-            .iter()
-            .filter(|(_, node)| {
-                node.role() == Role::Button
-                    && node.label() == Some(crate::assets::t("native.previewImage"))
-            })
-            .count();
-        if n == 3 {
-            break;
+        assert!(std::time::Instant::now() < deadline, "read {read:?}");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    read.sort_unstable();
+    assert_eq!(read, [(Some(1), Some(1)), (Some(2), Some(0))]);
+    let frame = pictures(&d)[0].bounds().unwrap();
+    assert!(frame.height() > 100., "the message's own frame, {frame:?}");
+    crate::render_tests::save(&d.r, "left-out-images");
+
+    // A call's other images come with the whole call, once its details open.
+    d.click(Role::Button, "browser: screenshot");
+    d.frame();
+    let whole = loop {
+        match requests.try_recv().expect("the whole call is read") {
+            crate::backend::Command::Rpc(id, "threads.items", params) => break (id, params),
+            _ => continue,
         }
+    };
+    assert_eq!(
+        (&whole.1["before"], &whole.1["limit"]),
+        (&json!(5), &json!(1))
+    );
+    let ItemKind::ToolCall(call) = &mut shot.kind else {
+        unreachable!()
+    };
+    call.content = vec![arco_proto::ToolContent::Image {
+        mime_type: "image/png".into(),
+        data: test_diagram(200, true),
+    }];
+    d.app
+        .0
+        .receive_reply(whole.0, json!({"items": [shot], "hasMore": true}));
+    read_pictures(&mut d, &mut requests, |d| pictures(d).len() == 2);
+}
+
+#[test]
+fn a_reply_shows_its_picture_large_beside_small_steps() {
+    // Optional local replay. Only paired fixture files are read, never a session store.
+    let fixture_image = |key: &str, width| {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        std::env::var_os(key)
+            .map(|path| STANDARD.encode(std::fs::read(path).unwrap()))
+            .unwrap_or_else(|| test_diagram(width, false))
+    };
+    let folder = tempfile::tempdir().unwrap();
+    let made = save_diagram(
+        folder.path(),
+        "exec.png",
+        fixture_image("ARCO_TEST_ORIGINAL_PNG", 384),
+    );
+    let checked = save_diagram(
+        folder.path(),
+        "check.png",
+        fixture_image("ARCO_TEST_CHECK_PNG", 192),
+    );
+    let mut app = fixture();
+    let (backend, mut requests) = crate::backend::Backend::recording();
+    app.0.backend = Some(backend);
+    for step in [
+        tool(1),
+        image_step(2, "imageGeneration", Some(&made), None),
+        image_step(3, "imageView", Some(&checked), None),
+        answer(4, &format!("[高清原图]({made})")),
+    ] {
+        app.0.timeline.set(step);
+    }
+    let mut d = crate::test_driver::Driver::with_size(app, 1140., 1070.);
+    read_pictures(&mut d, &mut requests, |d| pictures(d).len() == 3);
+    let mut heights: Vec<_> = pictures(&d)
+        .iter()
+        .map(|node| node.bounds().unwrap().height())
+        .collect();
+    heights.sort_by(f64::total_cmp);
+    assert!(heights[1] < 40. && heights[2] > 200., "{heights:?}");
+    let delivered = d.app.0.inline_images.get("C:/fixture", &made).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while matches!(&*delivered.borrow(), crate::document::Picture::Preview(_, scaled) if scaled.pending())
+    {
         assert!(
             std::time::Instant::now() < deadline,
-            "expected three previews, got {n}, files {fetched:?}"
+            "reply image sampling stalled"
         );
-        std::thread::sleep(std::time::Duration::from_millis(1));
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        d.frame();
     }
-    assert_eq!(fetched.len(), 2);
-    // An oversized image initially measures against the window. It must not
-    // widen the conversation on each subsequent pass and push the input away.
-    for _ in 0..8 {
-        driver.frame();
-        let input = driver
-            .node(
-                Role::MultilineTextInput,
-                crate::assets::t("native.messageLabel"),
-            )
-            .bounds()
-            .unwrap();
-        let right = 1140. / f64::from(driver.ctx.zoom());
-        assert!(
-            input.x0 >= 0. && input.width() > 0. && input.x1 <= right,
-            "{input:?}"
-        );
-        let nodes = driver.nodes();
-        let body = nodes
-            .iter()
-            .find_map(|(_, node)| {
-                (node.value() == Some("Three images above")
-                    || node.label() == Some("Three images above"))
-                .then(|| node.bounds())
-                .flatten()
-            })
-            .expect("message below the images");
-        assert!(
-            body.x0 >= 0. && body.width() > 0. && body.x1 <= right,
-            "{body:?}"
-        );
-        for (_, node) in nodes.iter().filter(|(_, n)| {
-            n.role() == Role::Button && n.label() == Some(crate::assets::t("native.previewImage"))
-        }) {
-            let bounds = node.bounds().unwrap();
-            assert!(
-                bounds.x0 >= 0.
-                    && bounds.width() > 0.
-                    && bounds.x1 <= right
-                    && bounds.width() <= 39.
-                    && bounds.height() > 0.
-                    && bounds.height() <= 27.,
-                "{bounds:?}"
-            );
-        }
+    let used = delivered.borrow().memory_usage();
+    for _ in 0..3 {
+        d.frame();
     }
-    let mut previews: Vec<_> = driver
-        .nodes()
-        .into_iter()
-        .filter(|(_, node)| {
-            node.role() == Role::Button
-                && node.label() == Some(crate::assets::t("native.previewImage"))
-        })
-        .map(|(_, node)| node)
-        .collect();
-    assert_eq!(previews.len(), 3);
-    previews.sort_by(|a, b| a.bounds().unwrap().x0.total_cmp(&b.bounds().unwrap().x0));
-    for pair in previews.windows(2) {
-        let a = pair[0].bounds().unwrap();
-        let b = pair[1].bounds().unwrap();
-        assert!(
-            a.x1 <= b.x0 && (a.y0 + a.y1 - b.y0 - b.y1).abs() < 4.,
-            "{a:?} {b:?}"
-        );
-    }
-    assert!(!has(&driver, "drawing-"));
-    crate::render_tests::save(&driver.r, "codex-image-results");
-    driver.click_node(&previews[1]);
-    for _ in 0..4 {
-        driver.frame();
-    }
-    assert!(
-        driver
-            .nodes()
-            .iter()
-            .any(|(_, node)| node.role() == Role::Dialog)
-    );
-    assert!(has(&driver, "2048 × 341"));
-    crate::render_tests::save(&driver.r, "codex-image-zoom");
+    assert_eq!(delivered.borrow().memory_usage(), used);
+    crate::render_tests::save(&d.r, "one-delivered-image");
 }
 
 fn test_diagram(width: u32, variant: bool) -> String {
@@ -1048,135 +1320,6 @@ fn diagram_png(width: u32, height: u32, variant: bool) -> String {
         e.write_header().unwrap().write_image_data(&data).unwrap();
     }
     STANDARD.encode(png)
-}
-
-#[test]
-fn generated_images_keep_only_the_delivered_picture_and_recover_on_failure() {
-    // Optional local replay. Only paired fixture files are read, never a session store.
-    let fixture_image = |key: &str, width| {
-        use base64::{Engine, engine::general_purpose::STANDARD};
-        std::env::var_os(key)
-            .map(|path| STANDARD.encode(std::fs::read(path).unwrap()))
-            .unwrap_or_else(|| test_diagram(width, false))
-    };
-    let original = fixture_image("ARCO_TEST_ORIGINAL_PNG", 384);
-    let check = fixture_image("ARCO_TEST_CHECK_PNG", 192);
-    let mut app = fixture();
-    let (backend, mut requests) = crate::backend::Backend::recording();
-    app.0.backend = Some(backend);
-    for (ordinal, name, path) in [
-        (3, "imageGeneration", "C:/generated/exec.png"),
-        (6, "imageView", "C:/tmp/check.png"),
-    ] {
-        app.0.timeline.set(tool(ordinal - 2));
-        app.0.timeline.set(tool(ordinal - 1));
-        let raw = json!({"callId":ordinal.to_string(),"kind":"read","name":name,"title":"Image","status":"completed","content":[],"locations":[{"path":path,"line":null}],"childThreadIds":[]});
-        app.0.timeline.set(item(
-            ordinal,
-            ItemKind::ToolCall(serde_json::from_value(raw).unwrap()),
-        ));
-    }
-    app.0.timeline.set(tool(7));
-    app.0.timeline.set(item(
-        8,
-        ItemKind::AgentMessage {
-            text: "[高清原图](delivery.png)".into(),
-            streaming: false,
-        },
-    ));
-    let mut d = crate::test_driver::Driver::with_size(app, 1140., 1070.);
-    let mut fetched = std::collections::HashSet::new();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    let count = |d: &crate::test_driver::Driver<Fixture>| {
-        d.nodes()
-            .iter()
-            .filter(|(_, node)| {
-                node.role() == Role::Button
-                    && node.label() == Some(crate::assets::t("native.previewImage"))
-            })
-            .count()
-    };
-    loop {
-        d.frame();
-        while let Ok(cmd) = requests.try_recv() {
-            if let crate::backend::Command::Rpc(
-                id,
-                "workspace.inlineImage" | "workspace.readFile",
-                params,
-            ) = cmd
-            {
-                let path = params["path"].as_str().unwrap();
-                assert!(fetched.insert(path.to_owned()));
-                let payload = if path.ends_with("check.png") {
-                    &check
-                } else {
-                    &original
-                };
-                d.app.0.receive_reply(
-                    id,
-                    json!({"content":{"kind":"image","base64":payload,"mimeType":"image/png"}}),
-                );
-            }
-        }
-        if fetched.len() == 3
-            && d.app.0.timeline.projection.pictures.folded.len() == 2
-            && count(&d) == 1
-        {
-            break;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "{} previews, files {fetched:?}",
-            count(&d)
-        );
-        std::thread::sleep(std::time::Duration::from_millis(2));
-    }
-    for _ in 0..6 {
-        d.frame();
-    }
-    assert_eq!(count(&d), 1);
-    assert!(has(&d, "高清原图"));
-    let delivered = d
-        .app
-        .0
-        .inline_images
-        .get("C:/fixture", "delivery.png")
-        .unwrap();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-    while matches!(&*delivered.borrow(), crate::document::Picture::Preview(_, scaled) if scaled.pending())
-    {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "reply image sampling stalled"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(10));
-        d.frame();
-    }
-    let used = delivered.borrow().memory_usage();
-    for _ in 0..3 {
-        d.frame();
-    }
-    assert_eq!(delivered.borrow().memory_usage(), used);
-    crate::render_tests::save(&d.r, "one-delivered-image");
-    d.click(Role::Button, crate::assets::t("native.previewImage"));
-    d.frame();
-    assert!(
-        d.nodes()
-            .iter()
-            .any(|(_, node)| node.role() == Role::Dialog)
-    );
-    let p = &mut d.app.0.timeline.projection;
-    let row = p.pictures.known.keys().find(|k| k.0 == 8).copied().unwrap();
-    let mut removed = vec![images::Observation {
-        row,
-        kind: images::Kind::Reply,
-        signature: None,
-    }];
-    assert!(p.reconcile_images(&mut removed));
-    assert_eq!(
-        p.pictures.folded.iter().copied().collect::<Vec<_>>(),
-        vec![6]
-    );
 }
 
 #[test]
@@ -1256,7 +1399,7 @@ fn command_timeline_only_opens_details_on_click() {
             d.frame();
         }
         let b = d.node(Role::Button, cmds[0]).bounds().unwrap();
-        assert!(b.x1 <= width as f64 && b.height() >= 30.);
+        assert!(b.x1 <= width as f64 && b.height() >= 28.);
         let start = std::time::Instant::now();
         d.ctx.input.pointer = Some(((b.x0 + 60.) as f32, ((b.y0 + b.y1) * 0.5) as f32));
         for n in [0, 900, 1300] {

@@ -14,6 +14,7 @@ fn open_terminal_footer_uses_the_original_accent_fill_in_every_palette_and_mode(
                 serde_json::json!({"themeId":palette["id"],"theme":mode,"language":"zh"});
             app.ssh.open = true;
             app.ssh.tabs.push(tab(1));
+            let app = crate::render_tests::unscaled(app);
             let mut d = crate::test_driver::Driver::with_size(Page(app), 1152., 720.);
             d.frame();
             let button = d.node(Role::Button, "SSH 终端");
@@ -50,7 +51,7 @@ fn terminal_footer_keeps_the_original_right_hand_entry_and_first_connection_flow
             self.0.render(ui);
         }
     }
-    let app = crate::Conversation::default();
+    let app = crate::render_tests::unscaled(crate::Conversation::default());
     let label = assets::text(&app.product.prefs, "ssh.title");
     let mut d = crate::test_driver::Driver::with_size(Page(app), 1152., 720.);
     d.frame();
@@ -164,7 +165,7 @@ fn search_keeps_its_own_toggle_shortcut_while_other_overlays_block_application_k
 #[test]
 fn a_loaded_conversation_keeps_its_composer_beside_ssh_and_a_narrow_workspace() {
     use cpui::accesskit::Role;
-    let mut app = crate::render_tests::conversation_fixture();
+    let mut app = crate::render_tests::unscaled(crate::render_tests::conversation_fixture());
     app.product.prefs["chatFontSize"] = serde_json::json!(15.5);
     app.ssh.open = true;
     app.ssh.height = 364.;

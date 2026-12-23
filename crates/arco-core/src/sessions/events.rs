@@ -1,3 +1,4 @@
+use super::hosted_children::STARTING_CHILDREN;
 use super::{
     Arc, AuthState, Core, Instant, ItemDraft, ItemKind, NoticeLevel, ServerEvent, Session,
     SessionEvent, StopReason, Thread, ThreadEvent, ThreadStatus, Timeline, mpsc, now,
@@ -30,11 +31,42 @@ impl Thread {
         tokio::spawn(async move {
             let mut events = incoming::Events::new(events, consumer);
             let mut breakdown = None;
+            let starting = Arc::new(tokio::sync::Semaphore::new(STARTING_CHILDREN));
             while let Some(event) = events.recv().await {
                 let Some(thread) = thread.upgrade() else {
                     return;
                 };
                 match event {
+                    SessionEvent::ChildTool {
+                        request,
+                        turn,
+                        call,
+                    } => {
+                        if !thread.answer_child_tool(generation, &starting, request, turn, call) {
+                            return;
+                        }
+                    }
+                    SessionEvent::ChildState {
+                        native_id,
+                        state: update,
+                    } => {
+                        let changed = {
+                            let mut state = thread.state.lock().unwrap();
+                            if state.generation != generation || state.session.is_none() {
+                                return;
+                            }
+                            state.observe_child(native_id, update)
+                        };
+                        if let Some((id, settings_changed)) = changed
+                            && let Some(core) = thread.core.upgrade()
+                        {
+                            // Preserve lifecycle order and bound outstanding database reads.
+                            let _ = tokio::task::spawn_blocking(move || {
+                                core.publish_child_activity(&id, settings_changed)
+                            })
+                            .await;
+                        }
+                    }
                     SessionEvent::TurnBreakdown {
                         turn,
                         models,
@@ -65,9 +97,7 @@ impl Thread {
                         }
                     }
                     closed @ SessionEvent::Closed { .. } => {
-                        let _ =
-                            tokio::task::spawn_blocking(move || thread.handle(generation, closed))
-                                .await;
+                        thread.close_session(generation, closed).await;
                         return;
                     }
                     event => {
@@ -78,12 +108,18 @@ impl Thread {
                 }
             }
             if let Some(thread) = thread.upgrade() {
-                let _ = tokio::task::spawn_blocking(move || {
-                    thread.handle(generation, SessionEvent::Closed { error: None })
-                })
-                .await;
+                let closed = SessionEvent::Closed { error: None };
+                thread.close_session(generation, closed).await;
             }
         });
+    }
+
+    async fn close_session(self: Arc<Self>, generation: u64, closed: SessionEvent) {
+        let _ = tokio::task::spawn_blocking(move || {
+            self.handle(generation, closed);
+            self.report_turn_end(true);
+        })
+        .await;
     }
 
     fn live_id(
@@ -105,9 +141,13 @@ impl Thread {
             SessionEvent::TurnConfirmed { end_item_id } => Some(end_item_id.clone()),
             _ => None,
         };
+        let streaming = matches!(&event, SessionEvent::TextDelta { .. });
         let delivery = self.apply_event(generation, event);
         if delivery == Delivery::Closed {
             return false;
+        }
+        if !streaming {
+            self.report_turn_end(false);
         }
         if let Some(end) = proof {
             self.reconcile_confirmation(end, breakdown);
@@ -363,7 +403,9 @@ impl Timeline {
             }
             SessionEvent::AuthRequired | SessionEvent::TurnBreakdown { .. } => None,
             SessionEvent::Closed { error } => self.disconnect(core, error, effects),
-            SessionEvent::TextDelta { .. }
+            SessionEvent::ChildTool { .. }
+            | SessionEvent::ChildState { .. }
+            | SessionEvent::TextDelta { .. }
             | SessionEvent::TurnConfirmed { .. }
             | SessionEvent::AutonomousEnd { .. } => {
                 unreachable!("processed before snapshot")
@@ -430,8 +472,7 @@ impl Timeline {
         self.relay = Default::default();
         self.queue_held = !self.queue.is_empty();
         self.cancel_pending(core, |_| true);
-        let codex = self.summary.agent_id == "codex"
-            || crate::registry::is_codex_profile(&self.summary.agent_id);
+        let codex = crate::history::is_codex(&self.summary.agent_id);
         if was_active && !shutting_down && (error.is_some() || codex) {
             self.status = ThreadStatus::Error;
             effects.diagnostic = Some("connection closed during active work".into());

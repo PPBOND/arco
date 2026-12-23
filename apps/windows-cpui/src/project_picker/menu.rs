@@ -37,7 +37,11 @@ impl Conversation {
             #[cfg(not(windows))]
             ui.show_file_dialog(ADD_FOLDER, cpui::FileDialog::open_folder());
         }
-        if let Some([path]) = ui.file_dialog_result(ADD_FOLDER) {
+        #[cfg(windows)]
+        let here = self.guest.is_none();
+        #[cfg(not(windows))]
+        let here = true;
+        if here && let Some([path]) = ui.file_dialog_result(ADD_FOLDER) {
             let path = path.to_string_lossy().into_owned();
             self.action("projects.add", json!({"path":path}));
             self.select_new_cwd(path);

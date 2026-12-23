@@ -1,55 +1,7 @@
 use super::*;
 
-/// Which CLI conversations were created by which kind of `agy` run, from the CLI's own logs.
-pub(super) fn cli_modes(root: &Path) -> HashMap<String, CliMode> {
-    let mut out = HashMap::new();
-    let Ok(dir) = fs::read_dir(root.join("log")) else {
-        return out;
-    };
-    for entry in dir.flatten() {
-        if arco_agent_api::blocking::cancelled() {
-            return out;
-        }
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if !name.ends_with(".log") {
-            continue;
-        }
-        let Ok(file) = fs::File::open(entry.path()) else {
-            continue;
-        };
-        let mut bytes = Vec::new();
-        if arco_agent_api::blocking::Reader(file)
-            .read_to_end(&mut bytes)
-            .is_err()
-        {
-            continue;
-        }
-        let text = String::from_utf8_lossy(&bytes);
-        let mode = if name.starts_with("acp-server") {
-            CliMode::Acp
-        } else if text.contains("printmode.go") || text.contains("Print mode:") {
-            CliMode::Print
-        } else {
-            CliMode::Interactive
-        };
-        for (pos, _) in text.match_indices("Created conversation ") {
-            if arco_agent_api::blocking::cancelled() {
-                return out;
-            }
-            let id: String = text[pos + 21..]
-                .chars()
-                .take_while(|c| c.is_ascii_hexdigit() || *c == '-')
-                .collect();
-            if !id.is_empty() {
-                out.entry(id).or_insert(mode);
-            }
-        }
-    }
-    out
-}
-
-/// The decoded items and the number of saved steps they came from.
-pub(super) fn read_steps(path: &Path) -> rusqlite::Result<(Vec<arco_agent_api::ItemDraft>, usize)> {
+/// The decoded transcript and the number of saved steps it came from.
+pub(super) fn read_steps(path: &Path) -> rusqlite::Result<(Transcript, usize)> {
     let conn = open_readonly(path)?;
     let mut builder = steps::Builder::default();
     let mut saved = 0;
@@ -76,7 +28,13 @@ pub(super) fn read_steps(path: &Path) -> rusqlite::Result<(Vec<arco_agent_api::I
             builder.step(idx, kind, status, &payload, error.as_deref());
         },
     )?;
-    Ok((builder.finish(), saved))
+    let transcript = Transcript {
+        refused: builder.refused(),
+        items: builder.finish(),
+        store_ids: true,
+        ..Transcript::default()
+    };
+    Ok((transcript, saved))
 }
 
 /// The saved transcript of a conversation from whichever root has it, preferring one with items.

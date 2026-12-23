@@ -453,6 +453,7 @@ async fn newest_page_uses_fifty_items_and_older_pages_keep_snapshot_cursor_and_t
     let open = driver.request().await;
     assert_eq!(open["params"]["limit"], OPEN_PAGE_LIMIT);
     assert_eq!(open["params"]["deferTerminalOutput"], true);
+    assert!(open["params"].get("deferImages").is_none());
     let items = |range: std::ops::RangeInclusive<u64>| -> Vec<arco_proto::Item> {
         range
             .map(|ordinal| arco_proto::Item {

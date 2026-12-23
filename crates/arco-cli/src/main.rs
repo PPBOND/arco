@@ -1,7 +1,7 @@
 use std::{path::PathBuf, process::ExitCode};
 
 use arco_core::{Core, home::Home, registry::Registry, server::Server};
-use arco_proto::rpc::{AuthenticateParams, SearchParams, ThreadsListParams};
+use arco_proto::rpc::{SearchParams, ThreadsListParams};
 use clap::{Parser, Subcommand};
 
 mod probe;
@@ -51,6 +51,8 @@ enum Command {
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 fn main() -> ExitCode {
+    #[cfg(windows)]
+    arco_agent_api::process::handle_packaged_launch();
     start(Cli::parse())
 }
 
@@ -80,7 +82,7 @@ async fn run(cli: Cli) -> Result<()> {
     let started = std::time::Instant::now();
     let home = Home::discover()?;
     let started = startup_phase("home", started);
-    let registry = Registry::from_settings(&home.settings())?;
+    let registry = Registry::from_settings(&home.settings(), home.root())?;
     let started = startup_phase("registry", started);
     let core = Core::new(home, registry);
     let started = startup_phase("core", started);
@@ -164,24 +166,7 @@ async fn show_thread(
         let (agent, _) = id
             .split_once(':')
             .ok_or("Expected a thread id of the form agent:native-id")?;
-        let method = match auth.flatten() {
-            Some(method) => method,
-            None => core
-                .agents(false)
-                .await
-                .into_iter()
-                .find(|info| info.id == agent)
-                .and_then(|info| info.auth.methods.into_iter().next())
-                .map(|method| method.id)
-                .ok_or("No authentication methods available")?,
-        };
-        probe::show_auth(
-            core.authenticate(AuthenticateParams {
-                agent_id: agent.into(),
-                method_id: method,
-            })
-            .await?,
-        );
+        probe::authenticate(core.registry().get(agent)?.as_ref(), auth).await?;
     }
     core.refresh_history().await;
     let thread = core.open_thread(id, limit).await?;

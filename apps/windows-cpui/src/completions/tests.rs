@@ -146,6 +146,124 @@ fn antigravity_default_switch_sends_once_and_preserves_rejected_draft() {
 
 #[cfg(windows)]
 #[test]
+fn dario_switch_requires_the_exact_reviewed_permission() {
+    let target = serde_json::from_value(json!({
+        "agentId":"dario","account":null,"optionId":"model","model":"opus","label":"Opus","version":"fixture"
+    })).unwrap();
+    let mut route = Selection::new(target, 0, String::new());
+    let mut preview: arco_proto::conversation::Preview = serde_json::from_value(json!({
+        "source":"codex · User","destination":"dario · ?","digest":"checked",
+        "text":"context","tokens":4,"available":2000,"spent":0,"warning":false,
+        "truncated":false,"resume":false,"requiresAccess":true,"enrolls":true,
+        "access":["Source · approvalPolicy=","Source · mode=default","Source · permissions=","Target inherited · mode=default"],
+        "omissions":[],"sections":[]
+    })).unwrap();
+    assert!(route.can_send_without_review(&preview));
+    preview.access[3] = "Target updated · mode=default".into();
+    assert!(!route.can_send_without_review(&preview));
+    assert!(route.can_confirm_review(&preview));
+    preview.access[3] = "Target updated · mode=auto".into();
+    assert!(!route.can_confirm_review(&preview));
+    for mode in [
+        "default",
+        "plan",
+        "acceptEdits",
+        "auto",
+        "bypassPermissions",
+    ] {
+        route.target.permission_mode = Some(mode.into());
+        preview.access[3] = format!(
+            "Target selected · mode={mode}{}",
+            if mode == "bypassPermissions" {
+                " (elevated)"
+            } else {
+                ""
+            }
+        );
+        assert_eq!(
+            route.can_send_without_review(&preview),
+            matches!(mode, "default" | "plan")
+        );
+        assert!(route.can_confirm_review(&preview));
+        preview.access.push("Target selected · access=other".into());
+        assert!(!route.can_confirm_review(&preview));
+        preview.access.pop();
+        route.target.permission_mode = None;
+        assert!(!route.can_confirm_review(&preview));
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn goose_switch_accepts_only_the_reviewed_mode_and_preserves_the_draft() {
+    use crate::application::Pending;
+    for (label, direct, confirm) in [
+        ("Target inherited · mode=approve", true, true),
+        ("Target default · mode=approve", true, true),
+        ("Target · mode=approve", true, true),
+        ("Target updated · mode=approve", false, true),
+        ("Target inherited · mode=auto (elevated)", true, true),
+        ("Target default · mode=auto (elevated)", false, false),
+        ("Target inherited · mode=auto", false, false),
+        ("Target default · mode=smart_approve", false, false),
+        ("Target permissions unknown", false, false),
+    ] {
+        let mut app = crate::render_tests::conversation_fixture();
+        let (backend, _commands) = crate::backend::Backend::recording();
+        app.backend = Some(backend);
+        app.product.connected = true;
+        let id = app.selected.clone();
+        let target = serde_json::from_value(json!({
+            "agentId":"goose", "account":null, "optionId":"model",
+            "model":"opus","label":"Claude Opus 5.6","version":"fixture"
+        }))
+        .unwrap();
+        let mut route = Selection::new(target, 0, String::new());
+        route.notice_shown = true;
+        let preview: arco_proto::conversation::Preview = serde_json::from_value(json!({
+            "source":"codex · User","destination":"goose · ?","digest":"checked",
+            "text":"context","tokens":4,"available":2000,"spent":0,"warning":false,
+            "truncated":false,"resume":false,"requiresAccess":true,"enrolls":true,
+            "access":["Source · approvalPolicy=","Source · mode=default","Source · permissions=",label],
+            "omissions":[],"sections":[]
+        })).unwrap();
+        assert_eq!(route.can_send_without_review(&preview), direct, "{label}");
+        assert_eq!(route.can_confirm_review(&preview), confirm, "{label}");
+        for extra in ["Target updated · access=other", "Earlier source · Other"] {
+            let mut changed = preview.clone();
+            changed.access.push(extra.into());
+            assert!(!route.can_send_without_review(&changed));
+            assert!(!route.can_confirm_review(&changed));
+        }
+        app.product.continuity.routes.insert(id.clone(), route);
+        app.drafts.insert(id.clone(), "继续优化".into());
+        app.send_draft();
+        let request = app.product.next;
+        app.receive_reply(request, json!(preview));
+        let sends: Vec<_> = app
+            .product
+            .pending
+            .values()
+            .filter_map(|item| match item {
+                Pending::Sent {
+                    method: "conversations.submit",
+                    params,
+                    ..
+                } => Some(params),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sends.len(), usize::from(direct), "{label}");
+        if let Some(params) = sends.first() {
+            assert_eq!(params["target"]["agentId"], "goose");
+            assert_eq!(params["target"]["model"], "opus");
+            assert_eq!(params["content"][0]["text"], "继续优化");
+        }
+    }
+}
+
+#[cfg(windows)]
+#[test]
 fn ordinary_switch_sends_once_only_for_the_original_visible_draft() {
     use crate::application::Pending;
     for case in [
@@ -241,6 +359,7 @@ fn request_preview(app: &mut Conversation, id: String, body: &str) -> String {
     use crate::application::Pending;
     let target = arco_proto::conversation::Target {
         inference: Default::default(),
+        permission_mode: None,
         agent_id: "claude".into(),
         account: Some("Fixture".into()),
         option_id: "model".into(),
@@ -410,7 +529,13 @@ fn failed_model_catalogue_releases_literal_mentions() {
         crate::application::Pending::Suggestions(SuggestionsRequest::Models(4)),
     );
     app.reject_reply(12, "internal".into(), "offline".into());
-    assert_eq!(app.product.completions.models, Some(Vec::new()));
+    assert!(
+        app.product
+            .completions
+            .models
+            .as_ref()
+            .is_some_and(Vec::is_empty)
+    );
 }
 #[test]
 fn stale_model_catalogue_cannot_change_new_owner() {

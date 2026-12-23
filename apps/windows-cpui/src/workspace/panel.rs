@@ -165,7 +165,7 @@ impl Conversation {
                 let refreshing = self.workspace.files.status_pending();
                 if refreshing {
                     ui.row().w(28).h(28).center().children(|ui| {
-                        ui.spinner().size(16);
+                        crate::activity::loading(ui, 16.);
                     });
                 } else if assets::button(ui, "refresh-cw", assets::t("changes.refresh")) {
                     self.refresh_git();
@@ -398,13 +398,15 @@ impl Conversation {
                     .is_some_and(|n| n > 4 * 1024 * 1024)
             {
                 let mut picture = image.borrow_mut();
-                if let crate::document::Picture::Preview(preview, _) = &*picture
-                    && arco_core::workspace::may_be_reduced(preview.bitmap.size())
-                {
-                    *picture = crate::document::Picture::Original(
-                        (self.workspace.cwd.clone(), self.workspace.path.clone()),
-                        preview.bitmap.clone(),
-                    );
+                // The preview of such a file is a smaller copy.
+                if let crate::document::Picture::Preview(shown, _) = &*picture {
+                    let shown = Some(shown.clone());
+                    let file = crate::document::LocalFile {
+                        cwd: self.workspace.cwd.clone(),
+                        path: self.workspace.path.clone(),
+                        named_by_tool: true,
+                    };
+                    *picture = crate::document::Picture::File(file, shown);
                 }
             }
             // Web: centered in `p-4`, `max-h-[75vh] rounded-lg border`.
@@ -423,14 +425,25 @@ impl Conversation {
                         .border(1, border)
                         .clip_children()
                         .children(|ui| {
-                            if crate::draw_picture(
+                            let act = crate::draw_picture(
                                 ui,
                                 image,
                                 self.workspace.actual,
                                 height,
                                 Some(width),
-                            ) {
-                                self.workspace.actual = !self.workspace.actual;
+                            );
+                            match act {
+                                Some(crate::inline_images::Act::Open) => {
+                                    self.workspace.actual = !self.workspace.actual;
+                                }
+                                Some(crate::inline_images::Act::Copy) => {
+                                    let copy = crate::inline_images::Opening {
+                                        copy: true,
+                                        ..image.clone().into()
+                                    };
+                                    self.viewer.open(ui, copy);
+                                }
+                                None => {}
                             }
                         });
                 });

@@ -107,9 +107,16 @@ impl Socket {
 }
 
 impl Command {
-    fn request(&self, id: u64, open_limit: u32) -> Request<'_> {
+    /// `remote` when the host is another computer. A page from there leaves out the images that
+    /// messages embed, and each is read once it is shown.
+    fn request(&self, id: u64, remote: bool) -> Request<'_> {
         use Cow::{Borrowed, Owned};
-        let (method, params) = match self {
+        let open_limit = if remote {
+            REMOTE_OPEN_PAGE_LIMIT
+        } else {
+            OPEN_PAGE_LIMIT
+        };
+        let (method, mut params) = match self {
             Self::Catalog(params) | Self::More(params) => ("threads.list", Borrowed(params)),
             Self::Open(_, thread) => (
                 "threads.open",
@@ -132,6 +139,13 @@ impl Command {
             Self::Rpc(_, method, params) => (*method, Borrowed(params)),
             Self::Subscriptions(_) => unreachable!("subscriptions bypass RPC admission"),
         };
+        // A read of one whole item defers nothing.
+        if remote
+            && matches!(method, "threads.open" | "threads.items")
+            && params["deferTerminalOutput"] == true
+        {
+            params.to_mut()["deferImages"] = json!(true);
+        }
         Request { id, method, params }
     }
 
@@ -483,12 +497,7 @@ impl Client<'_> {
         }
         self.next += 1;
         let id = self.next;
-        let open_limit = if self.remote_history || self.relay.is_some() {
-            REMOTE_OPEN_PAGE_LIMIT
-        } else {
-            OPEN_PAGE_LIMIT
-        };
-        let request = command.request(id, open_limit);
+        let request = command.request(id, self.remote_history || self.relay.is_some());
         let method = request.method;
         crate::startup_trace::step(format_args!("send {method} id={id}"));
         let message = self.socket.encode_request(&request)?;

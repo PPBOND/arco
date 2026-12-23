@@ -1,3 +1,4 @@
+use super::hosted_children::HostedCall;
 use super::{
     AgentError, Arc, ContentBlock, Core, ErrorCode, Item, ItemDraft, ItemKind, Path, Result,
     Session, SessionEvent, SlashCommand, StartRequest, Thread, ThreadForkParams, ThreadStartParams,
@@ -27,10 +28,35 @@ impl Core {
         managed: bool,
         waiter: std::sync::Weak<tokio::sync::Notify>,
     ) -> Result<(ThreadSummary, Arc<Thread>)> {
+        self.start_in_project(params, managed, waiter, None, None)
+            .await
+    }
+
+    pub(super) async fn start_in_project(
+        self: &Arc<Self>,
+        params: ThreadStartParams,
+        managed: bool,
+        waiter: std::sync::Weak<tokio::sync::Notify>,
+        owner: Option<(&dyn Session, &str)>,
+        hosted: Option<HostedCall>,
+    ) -> Result<(ThreadSummary, Arc<Thread>)> {
         self.check_agent_enabled(&params.agent_id)?;
         let registry = self.registry();
         let agent = registry.get(&params.agent_id)?;
-        let title = Self::initial_title(&params.content, managed);
+        let (child_title, call_id) =
+            hosted.map_or((None, None), |call| (call.title, Some(call.call_id)));
+        let title = if params.parent_id.is_some() {
+            child_title
+                .or_else(|| {
+                    params.content.iter().find_map(|block| match block {
+                        ContentBlock::Text { text } => arco_agent_api::child_task_title(text),
+                        _ => None,
+                    })
+                })
+                .unwrap_or_else(|| "New thread".into())
+        } else {
+            Self::initial_title(&params.content, managed)
+        };
         let path = params.cwd.clone();
         let parent_id = params.parent_id.clone();
         let scratch_title = title.clone();
@@ -76,7 +102,17 @@ impl Core {
         };
         // Keep the registry lease until the session is visible to the busy check.
         let _lease = registry.enter(&params.agent_id, true).await?;
-        let session = if managed {
+        let session = if let Some((owner, turn)) = owner {
+            let req = StartRequest {
+                cwd: cwd.clone(),
+                content: params.content.clone(),
+                options: params.options.clone(),
+            };
+            self.submit_guarded(&params.agent_id, || {
+                owner.start_child(turn, req, sink.clone())
+            })
+            .await?
+        } else if managed || arco_agent_api::HOSTED_PARENT.try_with(|_| ()).is_ok() {
             self.submit_guarded(&params.agent_id, start).await?
         } else {
             self.call_guarded(&registry, &params.agent_id, start)
@@ -100,7 +136,10 @@ impl Core {
                 session.detach().await;
                 return Err(internal("Agent reused the parent session id"));
             }
-            summary.parent = Some(arco_proto::ThreadParent::delegated(parent.clone()));
+            summary.parent = Some(arco_proto::ThreadParent {
+                call_id,
+                ..arco_proto::ThreadParent::delegated(parent.clone())
+            });
         }
         self.remember_start(params, &summary, &cwd, session.as_ref())
             .await;
@@ -140,6 +179,10 @@ impl Core {
             overlay.created_here = true;
             if params.parent_id.is_some() {
                 overlay.delegated_parent = params.parent_id;
+                overlay.delegated_call = summary.parent.as_ref().and_then(|p| p.call_id.clone());
+                if summary.title != "New thread" {
+                    overlay.title.get_or_insert_with(|| summary.title.clone());
+                }
             }
             if !params.options.is_empty() {
                 overlay.options = params.options;

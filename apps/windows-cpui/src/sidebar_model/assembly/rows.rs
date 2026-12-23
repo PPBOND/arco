@@ -140,23 +140,61 @@ impl RowBuilder<'_, '_> {
 
     fn add_group(&mut self, out: &mut Vec<Row>, group: &Group<'_>, default_open: bool) {
         let prefs = &self.catalog.app.product.prefs;
-        let internal = self.catalog.filters.internal;
         let key = path_key(&group.path);
         let open = prefs["projectExpanded"][&group.path]
             .as_bool()
             .or_else(|| prefs["projectExpanded"][&key].as_bool())
             .unwrap_or(default_open);
+        let at = out.len();
         out.push(Row::Project(
             group.path.clone(),
             group.name.clone(),
             open,
             group.list.len(),
             group.state,
-            group.running,
+            Running {
+                any: !group.running.is_empty(),
+                unlisted: Vec::new(),
+            },
         ));
-        if !open {
+        if open {
+            self.project_rows(out, group);
+        }
+        if group.running.is_empty() {
             return;
         }
+        let listed: HashSet<&str> = out[at + 1..]
+            .iter()
+            .filter_map(|row| match row {
+                Row::Thread(thread, ..) => Some(thread.id.as_str()),
+                _ => None,
+            })
+            .collect();
+        let app = self.catalog.app;
+        let stood_for = |id: &str| {
+            listed.contains(id)
+                || app
+                    .product
+                    .catalogue
+                    .ids
+                    .get(id)
+                    .and_then(|&at| app.catalog.get(at))
+                    .is_some_and(|thread| ancestors(app, thread).any(|id| listed.contains(id)))
+        };
+        let hidden: Vec<String> = group
+            .running
+            .iter()
+            .filter(|id| !stood_for(id))
+            .map(|id| (*id).to_owned())
+            .collect();
+        if let Row::Project(.., running) = &mut out[at] {
+            running.unlisted = hidden;
+        }
+    }
+
+    fn project_rows(&mut self, out: &mut Vec<Row>, group: &Group<'_>) {
+        let prefs = &self.catalog.app.product.prefs;
+        let internal = self.catalog.filters.internal;
         let split;
         let (automated, normal) = if internal {
             split = group

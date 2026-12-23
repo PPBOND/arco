@@ -311,6 +311,48 @@ impl PathIndex {
     }
 }
 
+/// npm starts a program on Windows through a batch file. The Node.js and the script behind it can
+/// run without the command interpreter, which would rewrite some arguments.
+pub fn npm_script(program: &Path) -> Option<(PathBuf, PathBuf)> {
+    if !cfg!(windows) || !program.extension()?.eq_ignore_ascii_case("cmd") {
+        return None;
+    }
+    let folder = program.parent()?;
+    let text = std::fs::read_to_string(program).ok()?;
+    let script = text.split('"').find_map(|part| {
+        let part = part.strip_prefix(r"%dp0%\")?;
+        part.ends_with(".js").then(|| folder.join(part))
+    })?;
+    let node = std::iter::once(folder.join("node.exe"))
+        .chain(
+            search_directories()
+                .into_iter()
+                .map(|folder| folder.join("node.exe")),
+        )
+        .find(|node| node.is_file())?;
+    script.is_file().then_some((node, script))
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn an_npm_batch_file_leads_to_its_script() {
+    let folder = tempfile::tempdir().unwrap();
+    let program = folder.path().join("pi.cmd");
+    let script = folder.path().join(r"node_modules\pi\cli.js");
+    std::fs::create_dir_all(script.parent().unwrap()).unwrap();
+    std::fs::write(&script, "").unwrap();
+    std::fs::write(folder.path().join("node.exe"), "").unwrap();
+    std::fs::write(
+        &program,
+        "@ECHO off\r\nIF EXIST \"%dp0%\\node.exe\" (\r\n  SET \"_prog=%dp0%\\node.exe\"\r\n)\r\n\"%_prog%\"  \"%dp0%\\node_modules\\pi\\cli.js\" %*\r\n",
+    )
+    .unwrap();
+    let (node, found) = npm_script(&program).unwrap();
+    assert_eq!((node, found), (folder.path().join("node.exe"), script));
+    std::fs::write(&program, "@echo off\r\nother.exe %*\r\n").unwrap();
+    assert_eq!(npm_script(&program), None);
+}
+
 pub fn usable(path: &Path) -> bool {
     let Ok(meta) = path.metadata() else {
         return false;

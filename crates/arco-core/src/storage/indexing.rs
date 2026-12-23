@@ -1,9 +1,9 @@
 use super::{
     Changes, HashSet, Index, IndexedHistory, Mark, NativeMark, OptionalExtension, Projection,
-    Relinks, Result, ThreadParent, ThreadSource, ThreadSummary, Transaction, call_rows,
-    cancellable_transaction, classified, collect, decode, delete_thread_messages, dependents, get,
-    internal, json, params, parent, patch_calls, patch_messages, relink, save, set_title,
-    stored_call_rows, stored_history_usage, update_messages,
+    Relinks, Result, ThreadParent, ThreadSource, ThreadStatus, ThreadSummary, Transaction,
+    call_rows, cancellable_transaction, classified, collect, decode, delete_thread_messages,
+    dependents, get, internal, json, params, parent, patch_calls, patch_messages, relink, save,
+    set_title, stored_call_rows, stored_history_usage, update_messages,
 };
 
 impl Index {
@@ -109,6 +109,46 @@ impl Index {
         stored_history_usage(&conn, id)
     }
 
+    /// Keeps the packed history of an indexed conversation. An unchanged one is not written.
+    #[cfg(feature = "acp")]
+    pub fn keep_history(&self, id: &str, data: &[u8]) -> Result<()> {
+        self.0
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO histories SELECT id,?2 FROM threads WHERE id=?1
+                 ON CONFLICT(thread) DO UPDATE SET data=excluded.data
+                 WHERE data IS NOT excluded.data",
+                params![id, data],
+            )
+            .map_err(internal)?;
+        Ok(())
+    }
+
+    #[cfg(feature = "acp")]
+    pub fn forget_histories(&self, agents: &[String]) -> Result<()> {
+        let conn = self.0.lock().unwrap();
+        for agent in agents {
+            // ';' follows ':', so these are the threads of this agent alone.
+            conn.execute(
+                "DELETE FROM histories WHERE thread>=?1 AND thread<?2",
+                [format!("{agent}:"), format!("{agent};")],
+            )
+            .map_err(internal)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "acp")]
+    pub fn kept_history(&self, id: &str) -> Result<Option<Vec<u8>>> {
+        self.foreground()
+            .query_row("SELECT data FROM histories WHERE thread=?1", [id], |row| {
+                row.get(0)
+            })
+            .optional()
+            .map_err(internal)
+    }
+
     #[cfg(feature = "codex")]
     pub fn remember_history_usage(
         &self,
@@ -203,7 +243,15 @@ impl Index {
         let internal_flag = chosen.source != ThreadSource::Arco
             && (classified(chosen)
                 || (chosen.live && (classified(thread) || old.as_ref().is_some_and(classified))));
-        save(tx, chosen, internal_flag)?;
+        // Only reading the transcript again can clear a refusal. A listing knows too little.
+        let refused = !chosen.live
+            && match projection {
+                Some((Some(_), projection, _)) => projection.refused,
+                _ => old
+                    .as_ref()
+                    .is_some_and(|old| !old.live && old.status == ThreadStatus::Error),
+            };
+        save(tx, chosen, internal_flag, refused)?;
         if native.is_none() && projection.is_none() {
             Self::update_attachment(thread, tx)?;
         }
@@ -374,6 +422,7 @@ impl Index {
                     "DELETE FROM links WHERE child=?1 OR parent=?1",
                     "DELETE FROM thread_options WHERE thread=?1",
                     "DELETE FROM thread_usage WHERE thread=?1",
+                    "DELETE FROM histories WHERE thread=?1",
                 ] {
                     tx.execute(sql, [&id]).map_err(internal)?;
                 }

@@ -21,13 +21,17 @@ Both roots have the same layout:
 
 - `conversation_summaries.db`: one row per conversation **of both stores** (each app mirrors the other's list). A store only lists conversations whose file is in its own `conversations/` directory; the rest belong to the sibling store.
 - `conversations/<id>.db`: one SQLite file per conversation.
-- `log/cli-*.log`, `log/acp-server-*.log`: the CLI's own logs. They are the only place that says whether a CLI conversation came from `agy -p`: a log containing `printmode.go` / `Print mode:` and `Created conversation <id>` marks `<id>` as `Exec` (origin `... print`); an `acp-server-*` log marks it as an ACP session (origin `... acp`). Nothing in the databases distinguishes the modes.
+- `log/cli-*.log`, `log/acp-server-*.log`: the CLI's own logs. They are the only place that says whether a CLI conversation came from `agy -p`: a log containing `printmode.go` / `Print mode:` and `Created conversation <id>` marks `<id>` as `Exec` (origin `... print`); an `acp-server-*` log marks it as an ACP session (origin `... acp`). Nothing in the databases distinguishes the modes. The CLI starts a new log for every run and keeps the old ones, so a listing remembers what it read and reads only logs that grew. Windows shows an old size in the folder while a run keeps its log open. Until a new conversation is named in a log, the listing therefore asks each log for its real size.
 
 All files are in WAL mode. The app opens them briefly and deletes `-wal`/`-shm` on close, so most of the time there is no `-wal`.
 
 `agy` creates the conversation file at ACP `session/new`, before any prompt, so a session that was created and left without a message (for example one created only to read the model options) keeps a file with an empty `steps` table (about 420 KB of schema and free pages). `read_saved` returns such a conversation as an empty transcript, so opening or indexing it never starts the agent. A conversation whose saved steps decode to nothing in some root is left to the agent's ACP replay, even when the other root holds an empty copy. A file without a `steps` table is an unknown or half-created store, not an empty conversation: reading it fails and opening it falls back to the ACP replay as well.
 
 An ACP-created CLI file is listed under internal sessions when its `steps` table is confirmed empty and it has no title, preview, role or parent. The next scan shows it normally after a step or title appears. The registry also keeps resumable sessions and desktop copies visible. This filter never removes a file or treats an unreadable database as empty.
+
+## Refused runs
+
+`agy -p` has no way to ask for permission. A tool that needs one is recorded as a failed step with `permission check failed … user denied permission`, and the run ends there. The reader sets `Transcript.refused` when a conversation ends that way without an answer. The core shows it as failed for `Exec` conversations only, because in an interactive session the user made that decision.
 
 ## Read-only access
 

@@ -103,6 +103,16 @@ pub fn user_content(input: &Value) -> Option<ContentBlock> {
     })
 }
 
+pub(crate) fn worker_title(thread: &Value, tasks: &[Option<&str>]) -> Option<String> {
+    let names = arco_agent_api::codex_worker_names(
+        &thread["source"],
+        thread["agentPath"].as_str(),
+        thread["agentRole"].as_str(),
+        thread["agentNickname"].as_str(),
+    );
+    arco_agent_api::codex_worker_title(thread["name"].as_str(), tasks, names)
+}
+
 pub(crate) fn record(thread: &Value) -> Option<SessionRecord> {
     let source = &thread["source"];
     if arco_agent_api::codex_web_source(source) {
@@ -134,19 +144,20 @@ pub(crate) fn record(thread: &Value) -> Option<SessionRecord> {
         .or_else(|| string(&source["subAgent"]["threadSpawn"], "parentThreadId"));
     let record = SessionRecord {
         native_id: string(thread, "id")?,
-        title: string(thread, "name")
-            .filter(|value| !value.trim().is_empty())
-            .or_else(|| preview.clone())
-            .or_else(|| {
-                parent_native_id.as_ref()?;
-                arco_agent_api::codex_child_label(
-                    source,
-                    thread["agentPath"].as_str(),
-                    thread["agentRole"].as_str(),
-                    thread["agentNickname"].as_str(),
-                )
-            })
-            .unwrap_or_else(|| "Codex thread".into()),
+        title: if parent_native_id.is_some() {
+            let label = arco_agent_api::codex_child_label(
+                source,
+                thread["agentPath"].as_str(),
+                thread["agentRole"].as_str(),
+                thread["agentNickname"].as_str(),
+            );
+            worker_title(thread, &[preview.as_deref()]).or(label)
+        } else {
+            string(thread, "name")
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| preview.clone())
+        }
+        .unwrap_or_else(|| "Codex thread".into()),
         preview,
         cwd: thread["cwd"].as_str().map(display_path).map(PathBuf::from),
         created_at: millis(&thread["createdAt"]),
@@ -154,7 +165,10 @@ pub(crate) fn record(thread: &Value) -> Option<SessionRecord> {
         source: source_kind,
         origin,
         model: string(thread, "model"),
-        resumable: thread["ephemeral"] != true,
+        resumable: thread["ephemeral"] != true
+            && thread["canAcceptDirectInput"]
+                .as_bool()
+                .unwrap_or(parent_native_id.is_none()),
         parent_native_id,
         internal: codex_internal_source(source),
     };

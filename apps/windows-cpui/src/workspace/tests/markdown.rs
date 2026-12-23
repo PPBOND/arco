@@ -241,7 +241,7 @@ fn markdown_workspace_images_zoom_without_a_selected_chat_and_links_keep_the_wor
                 },
             ),
         );
-        app.inline_images.begin(true);
+        app.inline_images.begin(true, false, 1.);
         app.inline_images.get("C:/work", "pic.png");
         let key = app.inline_images.requests().pop().unwrap();
         app.inline_images.finish(
@@ -249,6 +249,7 @@ fn markdown_workspace_images_zoom_without_a_selected_chat_and_links_keep_the_wor
             Some(FilePreviewContent::Image {
                 mime_type: "image/png".into(),
                 base64: String::new(),
+                full_size: None,
             }),
         );
         let picture = app.inline_images.get("C:/work", "pic.png").unwrap();

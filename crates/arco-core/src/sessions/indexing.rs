@@ -1,7 +1,39 @@
 use super::{
-    Arc, INDEX_TEXT_IDLE, ItemKind, Result, Thread, ThreadEvent, ThreadSummary, Timeline,
-    Transcript,
+    Arc, INDEX_TEXT_IDLE, ItemKind, Result, Sessions, Thread, ThreadEvent, ThreadSummary, Timeline,
+    ToolKind, ToolStatus, Transcript,
 };
+
+impl Sessions {
+    /// Marks running commands for another look at their processes. A script that prints nothing
+    /// until it ends gives no other chance to see the agent it started.
+    pub(crate) fn observe_launches(&self) -> bool {
+        const RECENT_ITEMS: usize = 256;
+        let mut found = false;
+        for thread in self.snapshot() {
+            let mut state = thread.state.lock().unwrap();
+            if state.session.is_none() {
+                continue;
+            }
+            let running: Vec<_> = state
+                .items
+                .iter()
+                .enumerate()
+                .rev()
+                .take(RECENT_ITEMS)
+                .filter(|(_, item)| {
+                    matches!(&item.kind, ItemKind::ToolCall(call)
+                        if call.kind == ToolKind::Execute && call.status == ToolStatus::InProgress)
+                })
+                .map(|(index, _)| index)
+                .collect();
+            for index in running {
+                state.index_pending.item(index, true);
+                found = true;
+            }
+        }
+        found
+    }
+}
 
 impl Thread {
     pub(crate) fn flush_index(&self, force: bool) -> Result<crate::storage::Changes> {
@@ -125,7 +157,7 @@ impl Thread {
         let Ok(children) = core.store.children(&summary.id) else {
             return;
         };
-        let mut state = self.state.lock().unwrap();
+        let (mut state, activity) = self.state_for_summary(&core, Some(&summary));
         if state.session.is_some()
             || state.index_pending.has_body()
             || state.history_reload_needed
@@ -138,31 +170,34 @@ impl Thread {
             summary.created_at = state.summary.created_at;
         }
         let old = state.summary.clone();
-        let usage_before = state.usage.clone();
         state.status = summary.status;
+        if let Some(report) = &activity {
+            summary.resumable = report.direct_input;
+            summary.can_accept_direct_input = Some(report.direct_input);
+        }
         summary.unseen_failure_id.clone_from(&old.unseen_failure_id);
         state.summary = summary;
         if std::mem::take(&mut state.paged_history) || (transcript.store_ids && state.session_items)
         {
             state.rebuild(transcript);
-            let thread = core.overlay(state.summary.clone());
+            let thread = core.overlay_observed(state.summary.clone(), activity.as_ref());
             state.emit(&core, ThreadEvent::Summary { thread });
             return;
         }
         // Native indexing has replaced the stored rows. Reconcile IDs from the full
         // timeline on the next live write, including aliases reused by merge_history.
         state.index_source += 1;
-        for event in state.merge_history(transcript.items) {
+        let changes = if state.unconfirmed {
+            state.confirm(transcript)
+        } else {
+            Some(state.absorb(transcript))
+        };
+        let rebuilt = changes.is_none();
+        for event in changes.unwrap_or_default() {
             state.emit(&core, event);
         }
-        state.merge_history_usage(transcript.usage);
-        if state.usage != usage_before {
-            let usage = state.usage.clone();
-            state.emit(&core, ThreadEvent::Usage { usage });
-        }
-        state.update_status();
-        if state.summary != old {
-            let thread = core.overlay(state.summary.clone());
+        if rebuilt || state.summary != old {
+            let thread = core.overlay_observed(state.summary.clone(), activity.as_ref());
             state.emit(&core, ThreadEvent::Summary { thread });
         }
     }
@@ -172,7 +207,7 @@ impl Thread {
         let Ok(children) = core.store.children(&summary.id) else {
             return;
         };
-        let mut state = self.state.lock().unwrap();
+        let (mut state, activity) = self.state_for_summary(&core, Some(summary));
         let summary_changed = state.summary.parent != summary.parent
             || state.summary.child_count != summary.child_count
             || state.summary.internal != summary.internal
@@ -182,7 +217,7 @@ impl Thread {
         state.summary.child_count = summary.child_count;
         state.summary.internal = summary.internal;
         if summary_changed {
-            let thread = core.overlay(state.summary.clone());
+            let thread = core.overlay_observed(state.summary.clone(), activity.as_ref());
             state.emit(&core, ThreadEvent::Summary { thread });
         }
         let previous = std::mem::take(&mut state.children);

@@ -70,6 +70,7 @@ impl Conversation {
         };
         route.target.version.clone_from(&row.target.version);
         route.target.label.clone_from(&row.target.label);
+        route.update_access_mode(&rows, self.product.thread.as_ref(), &self.product.options);
         intent["target"] = json!(route.target);
         self.product.continuity.switch_menu.targets = rows;
         self.mark_draft(&thread);

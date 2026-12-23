@@ -203,6 +203,7 @@ async fn source_notes_share_workspace_identity_across_absolute_and_relative_open
     let params = |cwd: &str, path: &str| WorkspaceFileParams {
         cwd: cwd.into(),
         path: path.into(),
+        edge: None,
     };
     let core = Core::new(
         Home::open(home_path.clone(), root.clone()).unwrap(),
@@ -210,6 +211,7 @@ async fn source_notes_share_workspace_identity_across_absolute_and_relative_open
     );
     core.add_project(ProjectAddParams {
         path: workspace_path.clone(),
+        create: None,
     })
     .unwrap();
     let snapshot = core
@@ -300,11 +302,13 @@ async fn links_outside_the_workspace_open_on_the_desktop_and_paired_devices() {
     let workspace_path = workspace.to_string_lossy().into_owned();
     core.add_project(ProjectAddParams {
         path: workspace_path.clone(),
+        create: None,
     })
     .unwrap();
     let params = |cwd: &str, path: &Path| WorkspaceFileParams {
         cwd: cwd.into(),
         path: path.to_string_lossy().into_owned(),
+        edge: None,
     };
 
     // A link the agent wrote opens where it points, from the thread's workspace or from none.

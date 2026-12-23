@@ -172,7 +172,10 @@ async fn send_frame(
     let send = async {
         if let Socket::Relay(relay) = socket {
             let label = session.trace.map(|_| relay_trace::label(&frame));
-            let packet = relay::encoding::frame(frame, relay.budget.as_ref())?;
+            let mut packet = relay::encoding::frame(frame, relay.budget.as_ref())?;
+            if session.connection.deflate {
+                packet = relay::encoding::shrink(packet).await?;
+            }
             if let (Some(trace), Some(label)) = (session.trace, label) {
                 trace.writing(label, packet.data.len());
             }

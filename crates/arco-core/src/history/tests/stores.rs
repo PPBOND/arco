@@ -399,3 +399,59 @@ async fn verify_profile_isolation(
         assert_eq!(local.items[0].id, text);
     }
 }
+
+#[cfg(feature = "pi")]
+#[tokio::test]
+async fn pi_conversations_are_listed_and_opened_without_pi() {
+    let root = tempfile::tempdir().unwrap();
+    let sessions = root.path().join("sessions");
+    let project = sessions.join("--C--work--");
+    fs::create_dir_all(&project).unwrap();
+    let file = |id: &str| project.join(format!("2025-12-23T14-26-40-000Z_{id}.jsonl"));
+    let head = r#"{"type":"session","version":3,"id":"x","timestamp":"2025-12-23T14:26:40.000Z","cwd":"C:/work"}"#;
+    let asked = r#"{"type":"message","id":"a","parentId":null,"timestamp":"2025-12-23T14:26:41.000Z","message":{"role":"user","content":"Tidy the shelf","timestamp":1766500001000}}"#;
+    let said = r#"{"type":"message","id":"b","parentId":"a","timestamp":"2025-12-23T14:26:42.000Z","message":{"role":"assistant","content":[{"type":"text","text":"All tidy"}],"model":"opus","stopReason":"stop","timestamp":1766500001500}}"#;
+    fs::write(file("used"), format!("{head}\n{asked}\n{said}\n")).unwrap();
+    fs::write(file("other"), format!("{head}\n{asked}\n")).unwrap();
+    fs::write(file("empty"), format!("{head}\n")).unwrap();
+
+    let home = Home::open(root.path().join(".arco"), root.path().into()).unwrap();
+    let program = arco_agent_api::process::SpawnSpec::new("no-such-pi");
+    let agent: Arc<dyn Agent> = Arc::new(arco_agent_pi::PiAgent::new(program, sessions.clone()));
+    let registry = Registry::new([agent.clone()])
+        .unwrap()
+        .watch_history("pi", vec![sessions]);
+    let core = Core::new(home, registry);
+    let registry = core.registry();
+    let past = PastReads::default();
+    let mut synced = core
+        .scan(&registry, &agent, false, true, &past)
+        .await
+        .unwrap();
+    assert_eq!(synced.failed, 0);
+    core.drain(&registry, &agent, &mut synced, None)
+        .await
+        .unwrap();
+    let listed = core.threads(ThreadsListParams::default()).unwrap().threads;
+    let names: Vec<_> = listed
+        .iter()
+        .map(|thread| (thread.id.as_str(), thread.title.as_str()))
+        .collect();
+    let title = "Tidy the shelf";
+    assert_eq!(names, [("pi:used", title), ("pi:other", title)]);
+    let opened = core.open_thread("pi:used", None).await.unwrap();
+    assert_eq!(opened.items.len(), 3);
+    assert_eq!(opened.thread.model.as_deref(), Some("opus"));
+    let found = core
+        .search(serde_json::from_value(json!({"query":"tidy"})).unwrap())
+        .unwrap();
+    assert_eq!(found.hits.len(), 2);
+
+    // A session that Pi deleted leaves the list.
+    fs::remove_file(file("other")).unwrap();
+    core.scan(&registry, &agent, false, true, &past)
+        .await
+        .unwrap();
+    let left = core.threads(ThreadsListParams::default()).unwrap().threads;
+    assert_eq!(left.len(), 1);
+}

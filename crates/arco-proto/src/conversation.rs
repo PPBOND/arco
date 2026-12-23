@@ -13,6 +13,9 @@ pub struct Target {
     pub version: String,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub inference: std::collections::BTreeMap<String, String>,
+    /// Explicit destination permission choice, bound to the preview digest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_mode: Option<String>,
 }
 
 /// Display metadata is not part of a saved selection or its approval digest.
@@ -22,6 +25,12 @@ pub struct ModelTarget {
     pub target: Target,
     pub description: Option<String>,
     pub settings: Option<Vec<crate::ConfigOption>>,
+    #[serde(
+        default,
+        rename = "accessMode",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub access_mode: Option<crate::ConfigOption>,
     #[serde(default)]
     pub active: bool,
 }

@@ -90,7 +90,7 @@ impl Suggestions<'_> {
             }
             ui.spacer();
             if loading {
-                ui.spinner().size(12);
+                crate::activity::loading(ui, 12.);
             }
             let icon = assets::icon_color_at(ui, "x", false, muted, 13.);
             let close = tr("关闭候选", "Close suggestions");

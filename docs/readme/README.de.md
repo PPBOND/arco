@@ -56,15 +56,16 @@ Arco startet direkt das offizielle CLI-Protokoll des jeweiligen Agenten mit dein
 |---|---|---|
 | **Claude Code** | `claude -p` (`stream-json`) | `CLAUDE.md`, Hooks, Skills, Plugins, MCP, Anmeldung |
 | **Codex** | `codex app-server` | `config.toml`, ChatGPT-/API-Login, eigene Provider, MCP |
-| **20 integrierte ACP-Agenten** | Offizielles ACP (`acp` / `--acp` / `--profile acp`) und Community-ACP-Adapter (`amp-acp`, `pi-acp`) | Eigene Tools, Einstellungen und Anmeldung des Agenten |
-| **Eigenes ACP** | Beliebiger stdio-ACP-Befehl | Unter **Einstellungen → Agenten** hinzufügen |
+| **Pi** | `pi --mode rpc` | Eigenes Modell-Gateway mit Adresse und Schlüssel, Anmeldungen bei Anbietern, Erweiterungen, Slash-Befehle |
+| **19 integrierte ACP-Agenten** | Offizielles ACP (`acp` / `--acp` / `--profile acp`) und Community-ACP-Adapter (`amp-acp`) | Eigene Tools, Einstellungen und Anmeldung des Agenten |
+| **Eigenes ACP** | Beliebiger stdio-ACP-Befehl | Unter **Einstellungen → Harness** hinzufügen |
 
 <details>
-<summary><strong>20 integrierte ACP-Agenten</strong></summary>
+<summary><strong>19 integrierte ACP-Agenten</strong></summary>
 
 Cursor · Antigravity · Gemini CLI · GitHub Copilot · DeepSeek Harness<br>
 Grok · OpenCode · Cline · CodeBuddy / WorkBuddy · Qwen Code<br>
-Kimi Code · Kiro · Devin · Pi · Goose<br>
+Kimi Code · Kiro · Devin · Goose<br>
 Factory Droid · Amp · Auggie · Mistral Vibe · Kilo
 
 </details>

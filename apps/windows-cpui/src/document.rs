@@ -437,12 +437,23 @@ fn settle_markup<I>(blocks: &mut [Block<I>]) {
     }
 }
 
+#[derive(Clone)]
+pub struct LocalFile {
+    pub cwd: String,
+    pub path: String,
+    pub named_by_tool: bool,
+}
+
 pub enum Picture {
     History(history_images::HistoryImage),
-    Encoded { mime: String, data: String },
+    Encoded {
+        mime: String,
+        data: String,
+    },
     Still(Bitmap),
-    Preview(std::sync::Arc<image_worker::Preview>, Box<Scaled>),
-    Original(crate::inline_images::Key, Bitmap),
+    Preview(Bitmap, Box<Scaled>),
+    /// A file on this computer, which opens whole, and what shows until then.
+    File(LocalFile, Option<Bitmap>),
     Playing(Box<AnimatedGif>, Instant),
     Loading(image_worker::Pending, Option<Bitmap>),
     Invalid,
@@ -508,6 +519,9 @@ pub(crate) use code::toggle_code;
 mod preparation;
 pub(crate) use preparation::resolved_request;
 pub(crate) use preparation::{prepare, prepare_answer, prepare_history_user};
+#[path = "document/unfinished.rs"]
+mod unfinished;
+pub(crate) use unfinished::{closed, table_rule, unfinished, unfinished_row};
 #[path = "document/markdown_parser.rs"]
 mod markdown_parser;
 pub(crate) use markdown_parser::history_markdown;

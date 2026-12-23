@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import type { ThreadSendMode, ThreadSource } from "~/api/types";
+import { CHILD_SESSIONS_OPTION } from "~/lib/childSessions";
 import { cssFontFamilies, DEFAULT_MONO_FONT_STACK, DEFAULT_SANS_FONT_STACK } from "~/lib/fonts";
 import {
   type CustomTheme,
@@ -761,7 +762,7 @@ export function resolveSavedAgentOptions(
   const projectKey = normCwd(cwd);
   const dangerSource = scope === "global" ? memory.danger : projectKey ? memory.dangerByProject?.[projectKey] : undefined;
   for (const option of options) {
-    if (option.category === "model") continue;
+    if (option.category === "model" || option.id === CHILD_SESSIONS_OPTION) continue;
     let candidate: string | undefined;
     if (option.category === "thought_level" && activeModel) {
       candidate = memory.byModel?.[activeModel]?.[option.id];
@@ -787,6 +788,7 @@ export function rememberAgentOption(
   activeModel: string | undefined,
   scope: BypassMemoryScope,
 ) {
+  if (option.id === CHILD_SESSIONS_OPTION) return;
   const all = { ...(data.agentOptions ?? {}) };
   const prev = all[agentId] ?? {};
   const next: AgentOptionMemory = {

@@ -29,10 +29,11 @@ import {
   WrenchIcon,
   XIcon,
 } from "~/components/icons";
-import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { memo, use, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { client } from "~/api/client";
 import type { ItemOf, Question, ToolKind } from "~/api/types";
 import { htmlLangTag, type Translate, useLang, useT } from "~/i18n";
+import { CHILD_TOOL_TITLES } from "~/lib/childSessions";
 import { clockTime, formatDuration, formatTokens } from "~/lib/format";
 import { cn, copyText } from "~/lib/utils";
 import { streamText } from "~/state/liveText";
@@ -41,15 +42,16 @@ import { AgentIcon } from "../AgentIcon";
 import { Button } from "../ui/button";
 import { Tip } from "../ui/overlay";
 import { Kbd, Spinner } from "../ui/primitives";
-import { ImageResult, isImageResult } from "./ImageResult";
+import { ImageStep, isImageStep } from "./ImageStep";
 import { ZoomableImage } from "../ui/ZoomableImage";
 import { ChildResultIcon } from "./ChildOutcome";
-import { childActivity, childDuration, childResult, childTaskDescription, childTaskTitle, exitCodeOf } from "./childActivity";
+import { childActivity, childDuration, childResult, childTaskDescription, childTaskTitle, exitCodeOf, isStart } from "./childActivity";
 import { Markdown, StreamingMarkdown } from "./Markdown";
 import { useUnobservedBefore } from "./threadContext";
 import { useFindReveal } from "./threadFind";
 import { DiffBlock, JsonBlock, TerminalBlock, TextBlock, diffStats } from "./ToolDetails";
-import { WorkLogDetails, WorkLogRow } from "./WorkLog";
+import { doneWords, nowWords } from "./stepWords";
+import { StepsContext, useStepReveal, WorkLogDetails, WorkLogRow } from "./WorkLog";
 
 const toolIcons: Record<ToolKind, typeof WrenchIcon> = {
   read: FileTextIcon,
@@ -252,7 +254,7 @@ export const AgentMessage = memo(function AgentMessage({ item, source }: { item:
 });
 
 /** While thinking streams, the newest heading (or sentence) shows progress; afterwards the start. */
-function reasoningPreview(text: string, streaming: boolean) {
+export function reasoningPreview(text: string, streaming: boolean) {
   const flat = (value: string) => value.replace(/\*\*/g, "").replace(/\s+/g, " ").trim();
   if (!streaming) return flat(text);
   const heading = [...text.matchAll(/^[ \t]*\*\*(.+?)\*\*[ \t]*$/gm)].at(-1)?.[1];
@@ -276,6 +278,7 @@ export const Reasoning = memo(function Reasoning({ item, source }: { item: ItemO
   const [open, setOpen] = useState(false);
   const detailsRef = useRef<HTMLDivElement>(null);
   const following = useRef(true);
+  useStepReveal((id) => id === item.id, () => setOpen(true));
   const append = item.streaming ? streamText(item) : undefined;
   const preview = reasoningPreview(item.streaming ? append?.tail ?? item.text.slice(-4096) : item.text, item.streaming);
   useLayoutEffect(() => {
@@ -296,7 +299,7 @@ export const Reasoning = memo(function Reasoning({ item, source }: { item: ItemO
       }
       label={
         <span className="flex min-w-0 items-baseline gap-1.5">
-          <span className={cn("shrink-0 text-foreground/80", item.streaming && "live-tool-shine")}>
+          <span className="shrink-0">
             {item.streaming ? t("item.thinking") : t("item.thought")}
           </span>
           {!open && preview ? <span className="min-w-0 truncate text-muted-foreground">{preview}</span> : null}
@@ -334,7 +337,9 @@ export function unwrapShell(command: string) {
   return (quote === '"' || quote === "'") && inner.endsWith(quote) && inner.length > 1 ? inner.slice(1, -1) : inner;
 }
 
-function toolTitle(item: ItemOf<"tool_call">) {
+export function toolTitle(item: ItemOf<"tool_call">, t: Translate) {
+  const own = item.name && CHILD_TOOL_TITLES[item.name];
+  if (own) return t(own);
   if (item.kind === "execute") {
     const lines = unwrapShell(item.title).split("\n").filter((line) => line.trim());
     return lines.length > 1 ? `${lines[0]} …` : (lines[0] ?? item.title);
@@ -351,7 +356,7 @@ function toolSummary(item: ItemOf<"tool_call">) {
   const stats = diffStats(item.content);
   if (stats.additions + stats.deletions === 0) return null;
   return (
-    <span className="shrink-0 font-mono text-xs tabular-nums">
+    <span className="shrink-0 tabular-nums">
       <span className="text-diff-addition-foreground">+{stats.additions}</span>{" "}
       <span className="text-diff-deletion-foreground">−{stats.deletions}</span>
     </span>
@@ -413,32 +418,45 @@ export const ToolCallRow = memo(function ToolCallRow({ item, threadId }: { item:
   const t = useT();
   const [open, setOpen] = useState(false);
   const [showRaw, setShowRaw] = useState(false);
+  const step = use(StepsContext);
+  useStepReveal((id) => id === item.id, () => setOpen(true));
   const Icon = toolIcons[item.kind] ?? WrenchIcon;
   const unobservedBefore = useUnobservedBefore();
   const running = item.status === "in_progress" && item.ordinal > unobservedBefore;
-  if (isImageResult(item)) return <ImageResult item={item} />;
   const failed = item.status === "failed";
   const exitCode = failed ? exitCodeOf(item) : null;
+  const outcome = (
+    <>
+      {item.status === "pending" ? <span className="shrink-0 text-xs text-warning-foreground">{t("item.pending")}</span> : null}
+      {item.status === "cancelled" ? <span className="shrink-0 text-xs text-muted-foreground">{t("item.stop.cancelled")}</span> : null}
+      {exitCode !== null ? <span className="shrink-0 text-xs tabular-nums text-error-foreground">{t("item.exitCode", { code: exitCode })}</span> : null}
+      {failed ? <XIcon className="size-3 shrink-0 text-error" aria-label={t("item.failed")} /> : null}
+      <Timestamp ts={item.ts} />
+    </>
+  );
+  if (isImageStep(item)) return <ImageStep item={item} running={running} trailing={outcome} />;
   const expandable = item.content.length > 0 || item.input !== null || item.output !== null;
+  const title = toolTitle(item, t);
+  // An icon says what kind of step it is. Without one the words do.
+  const words = running ? nowWords(item, title, t) : step ? title : doneWords(item, title, t) ?? title;
+  // The session that a step starts has the step's name, and its own line says how it goes.
+  const children = item.childThreadIds.map((childId) => (
+    <ChildSessionCapsule key={childId} parentId={threadId} threadId={childId} call={item} callRunning={running} />
+  ));
+  if (isStart(item)) return <div>{children}</div>;
   return (
     <div>
       <WorkLogRow
-        icon={running ? <Spinner className="size-3.5" /> : <Icon className={cn("size-4", failed && "text-error")} />}
+        icon={<Icon className={cn(failed ? "text-error" : running && "text-info-foreground")} />}
         expanded={open}
         onToggle={expandable ? () => setOpen(!open) : undefined}
         label={
-          <span title={item.title} className={cn(failed ? "text-destructive-foreground" : "text-secondary-label", running && "live-tool-shine")}>
-            {toolTitle(item)}
-          </span>
+          <span title={item.title} className={cn(failed && "text-destructive-foreground")}>{words}</span>
         }
         trailing={
           <>
             {toolSummary(item)}
-            {item.status === "pending" ? <span className="shrink-0 text-xs text-warning-foreground">{t("item.pending")}</span> : null}
-            {item.status === "cancelled" ? <span className="shrink-0 text-xs text-muted-foreground">{t("item.stop.cancelled")}</span> : null}
-            {exitCode !== null ? <span className="shrink-0 text-xs tabular-nums text-error-foreground">{t("item.exitCode", { code: exitCode })}</span> : null}
-            {failed ? <XIcon className="size-3 shrink-0 text-error" aria-label={t("item.failed")} /> : null}
-            <Timestamp ts={item.ts} />
+            {outcome}
           </>
         }
       >
@@ -460,9 +478,7 @@ export const ToolCallRow = memo(function ToolCallRow({ item, threadId }: { item:
           </WorkLogDetails>
         ) : null}
       </WorkLogRow>
-      {item.childThreadIds.map((childId) => (
-        <ChildSessionCapsule key={childId} parentId={threadId} threadId={childId} call={item} callRunning={running} />
-      ))}
+      {children}
     </div>
   );
 });
@@ -479,14 +495,15 @@ function ChildSessionCapsule({ parentId, threadId, call, callRunning }: { parent
   const title = childTaskTitle(summary, call) || t("drawer.child");
   const description = childTaskDescription(call);
   const label = result === "completed" ? t("notify.finished") : result === "failed" ? t("item.failed")
-    : result === "cancelled" ? t("item.stop.cancelled") : result === "running" ? t("status.running") : null;
+    : result === "cancelled" ? t("item.stop.cancelled") : result === "running" ? t("status.running")
+    : result === "waiting" ? t("status.awaiting_input") : null;
   const duration = childDuration(call);
   const elapsed = result !== "completed" ? null :
     duration > 0 ? formatDuration(duration) :
     summary?.source === "exec" && summary.createdAt && summary.updatedAt > summary.createdAt
       ? `≈${formatDuration(summary.updatedAt - summary.createdAt)}` : null;
   return (
-    <div className="my-1 ms-5 flex min-w-0 items-center gap-1">
+    <div className="flex min-w-0 items-center gap-1 px-0.5">
       <button
         type="button"
         data-child-capsule={threadId}
@@ -494,21 +511,20 @@ function ChildSessionCapsule({ parentId, threadId, call, callRunning }: { parent
         title={[title, name, label].filter(Boolean).join(" · ")}
         onClick={() => actions.navigate({ view: "thread", threadId })}
         className={cn(
-          "group/capsule flex min-w-0 flex-1 cursor-pointer items-center gap-2 rounded-lg border bg-card/60 px-2.5 py-1.5 text-left text-sm transition-colors hover:bg-accent/60 dark:bg-white/[0.015]",
-          active && "border-ring/50 bg-accent/70 ring-1 ring-ring/25",
+          "group/capsule flex min-h-7 min-w-0 flex-1 cursor-pointer items-center gap-2 rounded-md text-left text-[13px] leading-5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/70",
+          active && "bg-accent/70",
         )}
       >
-        <ChildResultIcon activity={result} call={call} />
         <AgentIcon agentId={agentId} className="size-4 shrink-0" />
-        <span className="flex min-w-0 flex-1 flex-col">
-          <span className="truncate font-medium text-info-foreground group-hover/capsule:underline">{title}</span>
-          {description && description !== title && <span className="truncate text-xs text-muted-foreground">{description}</span>}
-        </span>
-        <ExternalLinkIcon className="size-3.5 shrink-0 text-muted-foreground" />
+        <span className="min-w-0 max-w-[60%] shrink-0 truncate font-medium text-info-foreground group-hover/capsule:underline">{title}</span>
+        <ChildResultIcon activity={result} call={call} still />
+        {label && result !== "completed" ? <span className="shrink-0 text-xs text-muted-foreground">{label}</span> : null}
         {elapsed && <span className="shrink-0 text-xs tabular-nums text-muted-foreground">{elapsed}</span>}
+        {description && description !== title && <span className="min-w-0 truncate text-xs text-muted-foreground">{description}</span>}
+        <ExternalLinkIcon className="size-3.5 shrink-0 text-muted-foreground opacity-0 transition-opacity group-hover/capsule:opacity-100 group-focus-visible/capsule:opacity-100" />
       </button>
       <button type="button" aria-pressed={active} title={t("item.inspect")} aria-label={`${t("item.inspect")} · ${title}`}
-        onClick={() => actions.openChildDrawer(threadId, undefined, parentId)} className="cursor-pointer rounded-lg p-2 text-muted-foreground hover:bg-accent hover:text-foreground">
+        onClick={() => actions.openChildDrawer(threadId, undefined, parentId)} className="cursor-pointer rounded-lg p-1.5 text-muted-foreground hover:bg-accent hover:text-foreground">
         <EyeIcon className="size-4" />
       </button>
     </div>
@@ -731,7 +747,7 @@ export const NoticeRow = memo(function NoticeRow({ item }: { item: ItemOf<"notic
   const Icon = item.level === "error" ? CircleAlertIcon : item.level === "warning" ? TriangleAlertIcon : InfoIcon;
   return (
     <WorkLogRow
-      icon={<Icon className={cn("size-4", item.level === "error" ? "text-error" : item.level === "warning" ? "text-warning" : "text-info")} />}
+      icon={{ always: <Icon className={cn(item.level === "error" ? "text-error" : item.level === "warning" ? "text-warning" : "text-info")} /> }}
       label={
         <span className={cn(item.level === "error" ? "text-error-foreground" : item.level === "warning" ? "text-warning-foreground" : "text-secondary-label")}>
           {item.text}

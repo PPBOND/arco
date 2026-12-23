@@ -416,21 +416,6 @@ fn resolved_history_does_not_accumulate_in_the_pending_request_index() {
 }
 
 #[test]
-fn only_the_streamed_line_the_text_arrives_at_keeps_the_caret() {
-    use crate::CodeLine;
-    let live = |text: &str| Block::Live(text.into());
-    let line = |previous: Option<&str>, current: &str, next: Option<&str>| {
-        let (previous, next) = (previous.map(live), next.map(live));
-        CodeLine::of(previous.as_ref(), &live(current), next.as_ref(), None)
-    };
-    assert!(line(None, "alpha\n", Some("b\n")) == CodeLine::Quiet);
-    assert!(line(Some("alpha\n"), "b\n", Some("")) == CodeLine::Quiet);
-    assert!(line(Some("b\n"), "", None) == CodeLine::Last);
-    assert!(line(None, "Hel", Some("")) == CodeLine::Last);
-    assert!(line(Some("Hel"), "", None) == CodeLine::Quiet);
-}
-
-#[test]
 fn find_skips_previous_code_bodies_once_and_opens_only_the_matching_fold() {
     let mut timeline = Timeline::default();
     timeline.set(item(1, false, &"earlier\n\n".repeat(256)));

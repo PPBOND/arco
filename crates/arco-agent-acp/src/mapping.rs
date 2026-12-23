@@ -288,6 +288,18 @@ impl Config {
         self.set_current(&id, value)
     }
 
+    pub fn needs_anthropic_effort(&self) -> bool {
+        let value = |id: &str| {
+            self.modern
+                .iter()
+                .find(|o| o.id == id)
+                .map(|o| o.current_value.as_str())
+        };
+        value("provider") == Some("anthropic")
+            && value("model").is_some_and(|m| m.starts_with("claude-"))
+            && value("thinking_effort").is_some_and(|level| !matches!(level, "" | "off"))
+    }
+
     pub fn mode_option(&self) -> Option<&ConfigOption> {
         self.modern
             .iter()

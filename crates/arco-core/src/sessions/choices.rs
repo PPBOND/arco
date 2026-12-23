@@ -403,7 +403,7 @@ impl Timeline {
         let Some(question) = final_question(
             prior,
             last.turn_id.as_deref(),
-            self.summary.agent_id == "claude",
+            crate::history::is_claude(&self.summary.agent_id),
             &self.no_suggestion,
         ) else {
             return;

@@ -4,21 +4,22 @@ use crate::Conversation;
 use cpui::{App, Context, Offscreen, Theme, Ui};
 use serde_json::{Value, json};
 
-const PAGES: [&str; 9] = [
+const PAGES: [&str; 10] = [
     "general",
     "threads",
     "appearance",
     "notifications",
     "agents",
+    "harnesses",
     "mcp",
     "voice",
     "remote",
     "about",
 ];
 
-struct Gallery {
-    app: Conversation,
-    open: Vec<&'static str>,
+pub(super) struct Gallery {
+    pub app: Conversation,
+    pub open: Vec<&'static str>,
 }
 impl App for Gallery {
     fn ui(&mut self, ui: &mut Ui<'_>) {
@@ -103,7 +104,7 @@ pub(super) fn app(language: &str, dark: bool, zoom: f64) -> Conversation {
     app
 }
 
-fn shoot(gallery: &mut Gallery, width: f32, height: f32, name: &str) {
+pub(super) fn shoot(gallery: &mut Gallery, width: f32, height: f32, name: &str) {
     let fonts = crate::assets::fonts(&gallery.app.product.prefs);
     let mut target = Offscreen::with_fonts(width, height, 1.25, &fonts).unwrap();
     let mut context = Context::new(Theme::light());
@@ -173,7 +174,7 @@ fn shoot(gallery: &mut Gallery, width: f32, height: f32, name: &str) {
 fn relay_device_list_displays_platforms_and_keeps_actions_bound_to_the_right_device() {
     use cpui::accesskit::Role;
     let home = tempfile::tempdir().unwrap();
-    let now = super::unix_millis();
+    let now = crate::wall_time::now_ms();
     let setup = |lang, dark| {
         let mut app = app(lang, dark, 1.);
         app.product.host.app_info.as_mut().unwrap().data_dir = home.path().to_string_lossy().into();
@@ -592,19 +593,11 @@ fn dialog_gallery() {
 }
 
 type Setup = fn(&mut Conversation) -> Vec<&'static str>;
-fn dialog_fixtures() -> [(&'static str, Setup); 9] {
+fn dialog_fixtures() -> [(&'static str, Setup); 8] {
     [
         ("confirm", |app| {
             app.product.dialogs.confirm =
                 Some(("remote.revokeDevice", json!({}), "撤销设备访问？".into()));
-            vec![]
-        }),
-        ("auth", |app| {
-            app.product.authentication.result = Some(arco_proto::rpc::AuthenticateResult {
-                message: Some("Open the page and enter the code to sign in.".into()),
-                url: Some("https://example.invalid/device".into()),
-                code: Some("WXYZ-1234".into()),
-            });
             vec![]
         }),
         ("recover", |app| {
@@ -801,14 +794,17 @@ fn settings_navigation_uses_one_sidebar_and_preserves_chat_preferences() {
         for _ in 0..6 {
             d.frame();
         }
-        let nav = d.node(Role::Link, "代理").bounds().unwrap();
-        let control = d.node(Role::Switch, "Claude Code").bounds().unwrap();
+        let nav = d.node(Role::Link, "智能体").bounds().unwrap();
+        let control = d
+            .node(Role::Button, "Claude Code · 1.2.3")
+            .bounds()
+            .unwrap();
         let room = f64::from(width) / zoom;
         for page in PAGES {
-            let label = if page == "mcp" {
-                "MCP".to_owned()
-            } else {
-                crate::assets::text(&before, &format!("settings.{page}"))
+            let label = match page {
+                "mcp" => "MCP".to_owned(),
+                "harnesses" => crate::assets::text(&before, "harness.title"),
+                _ => crate::assets::text(&before, &format!("settings.{page}")),
             };
             let bounds = d.node(Role::Link, &label).bounds().unwrap();
             assert!(bounds.x0 >= 0. && bounds.x1 <= room, "{page}: {bounds:?}");

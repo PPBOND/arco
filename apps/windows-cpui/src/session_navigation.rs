@@ -187,7 +187,10 @@ impl Conversation {
             return;
         }
         let mut state = hot_sessions::State {
-            timeline: std::mem::take(&mut self.timeline),
+            timeline: {
+                self.timeline.settle();
+                std::mem::take(&mut self.timeline)
+            },
             thread: self.product.thread.take(),
             options: std::mem::take(&mut self.product.options),
             commands: std::mem::take(&mut self.product.commands),

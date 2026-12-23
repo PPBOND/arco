@@ -63,6 +63,14 @@ impl Conversation {
             if self.child.list.is_some() {
                 self.child_directory(ui, &mut action);
             } else {
+                if let Some(thread) = summary_for(&self.product, &self.catalog, &self.child.id)
+                    && crate::child::refused(thread)
+                {
+                    ui.column()
+                        .w_fill()
+                        .p(8)
+                        .children(|ui| crate::child::refused_note(ui, thread));
+                }
                 self.child_history_view(ui, &mut action);
             }
         });
@@ -109,13 +117,39 @@ impl Conversation {
                     .truncate()
                     .font_medium()
                     .text_size(14.);
+                if self.child.list.is_none() {
+                    for category in [
+                        arco_proto::ConfigCategory::Model,
+                        arco_proto::ConfigCategory::ThoughtLevel,
+                    ] {
+                        if let Some(option) = self
+                            .child
+                            .options
+                            .iter()
+                            .find(|o| o.category == category && !o.current_value.is_empty())
+                        {
+                            let label = option
+                                .choices
+                                .iter()
+                                .find(|c| c.value == option.current_value)
+                                .map_or(option.current_value.as_str(), |c| c.name.as_str());
+                            ui.text(label).truncate().text_size(12.);
+                        }
+                    }
+                }
                 if let Some(launch) = self.nested_launch(summary) {
-                    outcome_icon(ui, summary.map(|t| t.status), None, false, launch.outcome);
+                    outcome_icon(
+                        ui,
+                        summary.and_then(crate::child::reported_status),
+                        None,
+                        false,
+                        launch.outcome,
+                    );
                 } else if self.child.list.is_none() && self.child.nested.is_none() {
                     let (call, running) = self.child_launch(id);
                     outcome_icon(
                         ui,
-                        summary.map(|t| t.status),
+                        summary.and_then(crate::child::reported_status),
                         call,
                         running,
                         self.timeline
@@ -198,11 +232,7 @@ impl Conversation {
         })
     }
     fn child_directory(&self, ui: &mut Ui<'_>, action: &mut DrawerAction) {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis()
-            .min(i64::MAX as u128) as i64;
+        let now = crate::wall_time::now_ms();
         ui.request_repaint_after(std::time::Duration::from_secs(30));
         let directory = &self.child.directory;
         let loading = self.child.loading;
@@ -222,7 +252,7 @@ impl Conversation {
                 ui.column().w_fill().px(8).children(|ui| {
                     if at == count {
                         if loading {
-                            ui.spinner();
+                            crate::activity::loading(ui, 16.);
                         } else if self.child.error_kind == Some(ErrorKind::Directory) {
                             // The header owns the retry. Don't also claim the list is empty.
                             return;
@@ -289,7 +319,7 @@ impl Conversation {
                     Self::child_label(ui, child, title);
                     state = outcome_icon(
                         ui,
-                        Some(child.status),
+                        crate::child::reported_status(child),
                         call,
                         running,
                         self.timeline

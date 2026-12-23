@@ -171,10 +171,8 @@ pub(super) fn cached_icon(
     color: Color,
     size: f32,
 ) -> Bitmap {
-    let name = if matches!(kind, IconKind::Agent | IconKind::SidebarAgent)
-        && arco_core::registry::is_codex_profile(name)
-    {
-        "codex"
+    let name = if matches!(kind, IconKind::Agent | IconKind::SidebarAgent) {
+        arco_proto::harness_of(name)
     } else {
         name
     };

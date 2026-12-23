@@ -135,6 +135,7 @@ fn file_and_image_origins_return_after_commit_details_and_ignore_late_replies() 
             FilePreviewContent::Image {
                 mime_type: "image/png".into(),
                 base64: "opaque".into(),
+                full_size: None,
             },
         ),
     ] {

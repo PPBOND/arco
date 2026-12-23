@@ -80,7 +80,7 @@ Arco 原样发送你输入的消息，不注入隐藏提示词，也不会擅自
    从 [GitHub Releases](https://github.com/PPBOND/arco/releases/latest) 下载 `*-setup.exe` 为当前 Windows 账户安装。若希望直接运行，选择便携版 `*-windows-x64.exe`。运行前请先[核对文件摘要](#常见问题)。
 
 2. **接入你在用的工具**
-   在终端完成 `codex`、`claude` 或[其他支持工具](#支持的编程工具)的登录。若工具安装在自定义路径，可在「设置 → 代理」中手动指定。
+   已在终端登录的 `codex`、`claude` 或[其他支持工具](#支持的编程工具)可以直接使用。尚未登录时，在「设置 → 智能体」中登录即可。若工具安装在自定义路径，可在「设置 → Harness」中手动指定。
 
 3. **打开一个项目**
    在侧栏选择代码目录，打开已有会话或新建对话。按 <kbd>Ctrl</kbd> + <kbd>K</kbd> 搜索消息正文。下次启动时，Arco 会尝试恢复上次打开的会话。
@@ -185,22 +185,23 @@ Arco 原样发送你输入的消息，不注入隐藏提示词，也不会擅自
 | :--- | :--- | :--- |
 | [**Codex**](../../docs/agents/codex-notes.md) | `codex app-server` | 原有登录、模型提供方、`config.toml`、MCP 和可恢复的本地会话 |
 | [**Claude Code**](../../docs/agents/claude-notes.md) | `claude -p` 与流式 JSON | `CLAUDE.md`、Hooks、技能、插件和 MCP |
+| [**Pi**](../../docs/agents/pi.md) | `pi --mode rpc` | 用地址和密钥接入自己的模型网关、各模型厂商的原有登录、扩展和斜杠命令 |
 | [**Antigravity**](../../docs/agents/antigravity.md) | `agy acp` | 本机登录、项目工具和 CLI 提供的配置项 |
 | [**其他 ACP 工具**](../../docs/agents/acp-notes.md) | 内置启动命令或社区适配器 | 由各自实现提供的模型选择、工具调用和审批请求 |
-| **自定义工具** | 「设置 → 代理 → 添加代理」 | 通过标准输入输出通信的 [ACP](https://agentclientprotocol.com) 命令及其启动参数 |
+| **自定义工具** | 「设置 → Harness → 添加 Harness」 | 通过标准输入输出通信的 [ACP](https://agentclientprotocol.com) 命令及其启动参数 |
 
 <details>
-<summary><strong>查看全部 20 种 ACP 预设</strong></summary>
+<summary><strong>查看全部 19 种 ACP 预设</strong></summary>
 
 | A – C | C – G | G – K | K – Q |
 | :--- | :--- | :--- | :--- |
 | Amp | Cursor | GitHub Copilot | Kiro |
 | Antigravity | DeepSeek Harness | Goose | Mistral Vibe |
 | Auggie | Devin | Grok | OpenCode |
-| Cline | Factory Droid | Kilo | Pi |
-| CodeBuddy / WorkBuddy | Gemini CLI | Kimi Code | Qwen Code |
+| Cline | Factory Droid | Kilo | Qwen Code |
+| CodeBuddy / WorkBuddy | Gemini CLI | Kimi Code | |
 
-部分工具需要额外安装适配器，例如 `amp-acp` 和 `pi-acp`。请先在终端完成该工具的登录与配置，再回到 Arco 检查连接。
+部分工具需要额外安装适配器，例如 `amp-acp`。工具提供登录方式时，可以直接在「设置 → 智能体」中登录；其余工具请先在终端完成登录与配置，再回到 Arco 重新检测。
 
 </details>
 
@@ -356,7 +357,7 @@ Arco 采用工具上报的输出 Token 数。若同一条回复提供多次累�
 | Markdown · 私有提交内存 | **50.89 MiB** | 1,501.56 MiB |
 | Markdown · 工作集总和 | **100.25 MiB** | 1,809.48 MiB |
 
-每轮连续向上、向下各滚动 30 格。CPU 取 3.5 秒内的平均占比，内存取结束时的进程树总量，表中列出 4 轮中位数。阅读已有回复时，Arco 可以释放代理进程，Codex 进程树包含本机 CXPalm 适配器等辅助程序。两端的后台任务和工具配置均会影响结果。
+每轮连续向上、向下各滚动 30 格。CPU 取 3.5 秒内的平均占比，内存取结束时的进程树总量，表中列出 4 轮中位数。阅读已有回复时，Arco 可以释放智能体进程，Codex 进程树包含本机 CXPalm 适配器等辅助程序。两端的后台任务和工具配置均会影响结果。
 
 <details>
 <summary><strong>两端如何使用相同的测试内容？</strong></summary>
@@ -385,7 +386,7 @@ Arco 采用工具上报的输出 Token 数。若同一条回复提供多次累�
 <details>
 <summary><strong>终端能用的工具，为什么在桌面里找不到？</strong></summary>
 
-桌面快捷方式与终端可能读取不同的环境变量。请先在 PowerShell 中运行 `Get-Command codex` 或 `Get-Command claude` 确认实际运行的程序路径，再到「设置 → 代理」核对。若命令仅在某个终端配置中生效，请直接指定可执行文件。
+桌面快捷方式与终端可能读取不同的环境变量。请先在 PowerShell 中运行 `Get-Command codex` 或 `Get-Command claude` 确认实际运行的程序路径，再到「设置 → Harness」核对。若命令仅在某个终端配置中生效，请直接指定可执行文件。
 
 </details>
 

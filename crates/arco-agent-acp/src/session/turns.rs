@@ -121,6 +121,9 @@ impl State {
                 mode.current_value = mapping::ANTIGRAVITY_TURBO.into();
             }
         }
+        if self.goose {
+            arco_agent_api::normalize_goose_modes(&mut options);
+        }
         options.extend(self.permission_preset.clone());
         options
     }
@@ -306,10 +309,23 @@ impl State {
                 None
             };
             let id = echoed_id.unwrap_or_else(|| {
-                native_id
-                    .as_ref()
-                    .map(|id| role.message_id(id))
-                    .unwrap_or_else(|| self.id("message"))
+                let Some(id) = &native_id else {
+                    return self.id("message");
+                };
+                // Goose forwards provider response IDs. Some endpoints reuse them across
+                // prompts, while interleaved chunks within one turn still belong together.
+                if self.goose && role != Role::User {
+                    let kind = if role == Role::Thought {
+                        "thought"
+                    } else {
+                        "agent"
+                    };
+                    if let Some(turn) = &self.turn {
+                        return format!("goose:{}:{kind}:{id}", turn.id);
+                    }
+                    return format!("goose:replay:{}:{kind}:{id}", self.replay_turn);
+                }
+                role.message_id(id)
             });
             if role == Role::User && self.replay.is_some() && !self.ended_messages.contains_key(&id)
             {

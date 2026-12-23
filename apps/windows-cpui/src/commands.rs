@@ -268,7 +268,11 @@ impl Conversation {
         }
         #[cfg(windows)]
         self.voice_tick(ui);
-        self.inline_images.begin(self.product.connected);
+        self.inline_images.begin(
+            self.product.connected,
+            self.remote_files(),
+            ui.scale_factor(),
+        );
         self.configure_frame(ui);
         let collapsed = self.sidebar_collapsed(ui);
         self.navigation_panels(ui, collapsed);
@@ -428,11 +432,8 @@ impl Conversation {
         let requests = self.inline_images.requests();
         if self.product.connected {
             for key in requests {
-                self.rpc(
-                    self.inline_images.method(&key),
-                    serde_json::json!({"cwd":key.0,"path":key.1}),
-                    application::Pending::InlineImage(key),
-                );
+                let (method, params) = self.inline_images.request(&key);
+                self.rpc(method, params, application::Pending::InlineImage(key));
             }
             if let Some(delay) = self.inline_images.retry_after() {
                 ui.request_repaint_after(delay);
@@ -510,7 +511,7 @@ impl Conversation {
             && self.product.settings_page.is_some()
             && ui.shortcut_pressed(cpui::Shortcut::new(cpui::Key::Escape))
         {
-            self.product.settings_page = None;
+            self.settings_back();
             ui.request_repaint_after(std::time::Duration::ZERO);
         }
     }

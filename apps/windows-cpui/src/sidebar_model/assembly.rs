@@ -10,7 +10,7 @@ struct Catalog<'a> {
     parents: Parents,
     home: String,
     data: String,
-    stats: HashMap<String, ProjectStats>,
+    stats: HashMap<String, ProjectStats<'a>>,
     selected_path: String,
     selected_parent: Option<&'a str>,
     filters: Filters<'a>,
@@ -28,8 +28,8 @@ struct Filters<'a> {
 }
 
 #[derive(Default)]
-struct ProjectStats {
-    running: bool,
+struct ProjectStats<'a> {
+    running: Vec<&'a str>,
     total: usize,
     loaded: usize,
     has_next: bool,
@@ -50,18 +50,21 @@ struct Groups<'a> {
     missing: Vec<Group<'a>>,
     quick: Threads<'a>,
     unknown: Threads<'a>,
+    busy_children: HashMap<String, Vec<String>>,
     expiry: Option<i64>,
 }
 
-pub(crate) fn build_sidebar(
-    app: &Conversation,
-    now: i64,
-) -> (Vec<Row>, Option<i64>, HashSet<usize>) {
+pub(crate) fn build_sidebar(app: &Conversation, now: i64) -> Built {
     let mut catalog = Catalog::new(app);
     let mut groups = catalog.partition();
     catalog.group_projects(&mut groups, now);
     let (rows, peers) = catalog.rows(&groups);
-    (rows, groups.expiry, peers)
+    Built {
+        rows,
+        expiry: groups.expiry,
+        peers,
+        busy_children: groups.busy_children,
+    }
 }
 
 impl<'a> Filters<'a> {
@@ -225,9 +228,17 @@ impl<'a> Catalog<'a> {
             if thread.status == ThreadStatus::Running
                 && !thread.archived
                 && self.filters.accepts(thread)
-                && let Some(stats) = self.stats.get_mut(key)
             {
-                stats.running = true;
+                if let Some(stats) = self.stats.get_mut(key) {
+                    stats.running.push(&thread.id);
+                }
+                for above in ancestors(app, thread) {
+                    groups
+                        .busy_children
+                        .entry(above.to_owned())
+                        .or_default()
+                        .push(thread.id.clone());
+                }
             }
             if let Some(parent) = &thread.parent {
                 groups
@@ -359,7 +370,7 @@ impl<'a> Catalog<'a> {
             latest,
             page,
             state,
-            running: stats.running,
+            running: stats.running.clone(),
             list,
         }
     }
@@ -372,7 +383,7 @@ impl<'a> Catalog<'a> {
         manual: bool,
     ) {
         let selected = group.selected;
-        let busy = group.running || group.state.is_some();
+        let busy = !group.running.is_empty() || group.state.is_some();
         let latest = group.latest;
         if group.list.is_empty() && !manual && !busy && !selected && group.page.is_none() {
             return;
@@ -397,11 +408,25 @@ impl<'a> Catalog<'a> {
     }
 }
 
-fn project_stats(
+/// The sessions above a child session, its parent first.
+fn ancestors<'a>(
+    app: &'a Conversation,
+    thread: &'a ThreadSummary,
+) -> impl Iterator<Item = &'a str> {
+    let parent = |thread: &'a ThreadSummary| thread.parent.as_ref().map(|p| p.thread_id.as_str());
+    std::iter::successors(parent(thread), move |id| {
+        let at = *app.product.catalogue.ids.get(*id)?;
+        parent(app.catalog.get(at)?)
+    })
+    // A damaged link can make a loop.
+    .take(8)
+}
+
+fn project_stats<'a>(
     app: &Conversation,
     parents: &Parents,
     internal: bool,
-) -> HashMap<String, ProjectStats> {
+) -> HashMap<String, ProjectStats<'a>> {
     let mut stats = HashMap::<String, ProjectStats>::new();
     for project in &app.product.catalogue.projects {
         let key = path_key(&project.path);

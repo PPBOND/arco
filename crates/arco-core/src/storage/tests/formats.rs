@@ -131,13 +131,13 @@ fn lists_hide_unregistered_codex_profiles_until_they_return() {
     };
     // An index no core has configured lists everything.
     assert_eq!(visible(&index).0, ["custom", "default", "kept", "orphan"]);
-    assert!(index.list_codex_profiles(["codex", kept, "claude"]));
-    assert!(!index.list_codex_profiles(["claude", kept, "codex"]));
+    assert!(index.list_added_agents(["codex", kept, "claude"]));
+    assert!(!index.list_added_agents(["claude", kept, "codex"]));
     let shown = ["custom", "default", "kept"].map(String::from).to_vec();
     assert_eq!(visible(&index), (shown.clone(), shown, 3, 1));
     // Opening reports the missing agent instead of an unknown thread.
     assert!(index.get(&format!("{orphan}:orphan")).unwrap().is_some());
-    assert!(index.list_codex_profiles([orphan]));
+    assert!(index.list_added_agents([orphan]));
     let shown = ["custom", "default", "orphan"].map(String::from).to_vec();
     assert_eq!(visible(&index), (shown.clone(), shown, 3, 1));
 }

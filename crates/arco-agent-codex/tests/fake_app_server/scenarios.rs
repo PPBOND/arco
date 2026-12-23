@@ -125,9 +125,25 @@ async fn authenticate(agent: &CodexAgent) {
     assert_eq!(info.auth.provider.as_deref(), Some("magpie"));
     assert_eq!(info.auth.endpoint.as_deref(), Some("http://127.0.0.1:3425"));
     assert_eq!(info.auth.methods[0].id, "chatgpt");
-    let auth = agent.authenticate("chatgptDeviceCode").await.unwrap();
-    assert_eq!(auth.code.as_deref(), Some("fake-code"));
-    assert_eq!(auth.url.as_deref(), Some("https://example.test/device"));
+    assert_eq!(info.auth.email.as_deref(), Some("me@example.test"));
+    assert!(info.auth.can_sign_out);
+
+    let sign_in = agent.authenticate("chatgptDeviceCode").await.unwrap();
+    let answer = sign_in.answer();
+    assert_eq!(answer.code.as_deref(), Some("fake-code"));
+    assert_eq!(answer.url.as_deref(), Some("https://example.test/device"));
+    // The user gives up, and Codex is told.
+    drop(sign_in);
+
+    let sign_in = agent.authenticate("chatgpt").await.unwrap();
+    let page = sign_in.answer().url;
+    assert_eq!(page.as_deref(), Some("https://example.test/auth"));
+    sign_in.wait().await.unwrap();
+    let refused = agent.authenticate("chatgpt").await.unwrap();
+    let error = refused.wait().await.unwrap_err();
+    assert_eq!(error.message, "This workspace is not allowed");
+    assert!(agent.authenticate("apiKey").await.is_err());
+    assert_eq!(agent.sign_out(None).await.unwrap(), None);
 }
 
 async fn check_catalog(agent: &CodexAgent) {
@@ -666,4 +682,159 @@ pub(super) async fn recv(events: &mut mpsc::UnboundedReceiver<SessionEvent>) -> 
         .await
         .unwrap()
         .unwrap()
+}
+
+pub(super) async fn test_child_activity() {
+    let mut spec = SpawnSpec::new(env::current_exe().unwrap());
+    spec.args.push("child-activity".into());
+    let agent = CodexAgent::from_spec(Some(spec));
+    let (sink, mut events) = mpsc::unbounded_channel();
+    let parent = agent.attach("parent", None, sink).await.unwrap();
+    assert!(parent.inspect_child("other").await.is_none());
+    assert_eq!(
+        parent.inspect_child("allowed").await.unwrap().direct_input,
+        Some(true)
+    );
+    let child = parent.inspect_child("worker").await.unwrap();
+    assert_eq!(child.direct_input, Some(false));
+    assert_eq!(child.status, Some(ThreadStatus::Idle));
+    assert_eq!(child.model.as_deref(), Some("chosen"));
+    assert_eq!(
+        child.effort.as_ref().and_then(|e| e.as_deref()),
+        Some("persistent")
+    );
+    let mut observed = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        if let SessionEvent::ChildState { native_id, state } = event {
+            assert_eq!(native_id, "worker");
+            observed.push((state.status, state.model, state.effort));
+        }
+    }
+    assert_eq!(
+        observed,
+        [
+            (
+                Some(ThreadStatus::Running),
+                Some("chosen".into()),
+                Some(Some("high".into()))
+            ),
+            (Some(ThreadStatus::Idle), None, None),
+            (None, Some("next".into()), Some(None)),
+            (Some(ThreadStatus::Running), None, None),
+        ]
+    );
+    let (sink, mut worker_events) = mpsc::unbounded_channel();
+    let refused = agent
+        .attach("worker", None, sink.clone())
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(refused.code, arco_proto::rpc::ErrorCode::NotResumable);
+    let accepted = agent.attach("allowed", None, sink).await.unwrap();
+    while let Ok(event) = worker_events.try_recv() {
+        assert!(
+            !matches!(event, SessionEvent::Title(_)),
+            "resuming must preserve the existing assignment title"
+        );
+    }
+    assert!(
+        accepted
+            .steer("stale-turn", vec![text("keep draft")])
+            .await
+            .is_err()
+    );
+    accepted
+        .steer("native-turn", vec![text("direct follow-up")])
+        .await
+        .unwrap();
+    accepted.detach().await;
+    parent.detach().await;
+    agent.shutdown().await;
+    println!("Codex child activity fixture passed");
+}
+
+pub(super) async fn test_host_child() {
+    let mut spec = SpawnSpec::new(env::current_exe().unwrap());
+    spec.args.push("host-child".into());
+    let agent = CodexAgent::from_spec(Some(spec));
+    let (sink, mut events) = mpsc::unbounded_channel();
+    let parent = agent
+        .start(
+            StartRequest {
+                cwd: "scratch".into(),
+                content: vec![text("Delegate this task")],
+                options: BTreeMap::from([("arcoChildSessions".into(), "enabled".into())]),
+            },
+            sink,
+        )
+        .await
+        .unwrap();
+    let (request, turn, req) = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let SessionEvent::ChildTool {
+                request,
+                turn,
+                call:
+                    ChildCall::Start {
+                        title,
+                        call_id: _,
+                        prompt,
+                        options,
+                        wait,
+                    },
+            } = events.recv().await.unwrap()
+            {
+                assert_eq!(title.as_deref(), Some("Verify worker startup"));
+                assert_eq!(wait, None, "this call uses a definition without the choice");
+                break (
+                    request,
+                    turn,
+                    StartRequest {
+                        cwd: "scratch".into(),
+                        content: vec![text(&prompt)],
+                        options,
+                    },
+                );
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let (sink, _events) = mpsc::unbounded_channel();
+    let child = parent
+        .start_child(&turn, req.clone(), sink.clone())
+        .await
+        .unwrap();
+    parent
+        .finish_child_request(request, Ok(child.native_id().into()))
+        .await;
+    let request = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let SessionEvent::ChildTool {
+                request,
+                turn,
+                call: ChildCall::Read { id, wait, .. },
+            } = events.recv().await.unwrap()
+            {
+                assert_eq!((turn.as_str(), id.as_str()), ("turn-1", "codex:host-2"));
+                assert!(wait);
+                break request;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    parent
+        .finish_child_request(request, Ok("report".into()))
+        .await;
+    child
+        .steer("turn-2", vec![text("Keep the patch small")])
+        .await
+        .unwrap();
+    let refused = parent.start_child(&turn, req, sink).await.err().unwrap();
+    assert!(refused.message.contains("access"));
+    child.detach().await;
+    parent.detach().await;
+    agent.shutdown().await;
+    println!("Host-created Codex child accepted direct steering");
 }

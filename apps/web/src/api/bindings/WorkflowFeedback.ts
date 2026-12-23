@@ -3,7 +3,7 @@
 /**
  * Comments a review gave one step it sent back.
  */
-export type WorkflowFeedback = { fromStep: string, comments: Array<string>,
+export type WorkflowFeedback = { fromStep: string, comments: Array<string>, 
 /**
  * Which send-back round of `from_step` this is, from 1.
  */

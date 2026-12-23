@@ -56,15 +56,16 @@ Arco는 각 에이전트의 공식 CLI 인터페이스를 기존 설정과 로�
 |---|---|---|
 | **Claude Code** | `claude -p` (양방향 `stream-json`) | `CLAUDE.md`, hooks, skills, 플러그인, MCP, 로그인 상태 |
 | **Codex** | `codex app-server` | `config.toml`, ChatGPT / API 로그인, 사용자 지정 공급자, MCP |
-| **20개 기본 내장 ACP 에이전트** | 공식 ACP (`acp` / `--acp` / `--profile acp`) 및 커뮤니티 ACP 어댑터 (`amp-acp`, `pi-acp`) | 각 에이전트 고유의 도구·설정·인증 |
-| **사용자 지정 ACP** | 모든 stdio ACP 명령 | **설정 → 에이전트**에서 추가 |
+| **Pi** | `pi --mode rpc` | 주소와 키로 연결하는 자체 모델 게이트웨이, 모델 공급자 로그인, 확장, 슬래시 명령 |
+| **19개 기본 내장 ACP 에이전트** | 공식 ACP (`acp` / `--acp` / `--profile acp`) 및 커뮤니티 ACP 어댑터 (`amp-acp`) | 각 에이전트 고유의 도구·설정·인증 |
+| **사용자 지정 ACP** | 모든 stdio ACP 명령 | **설정 → Harness**에서 추가 |
 
 <details>
-<summary><strong>20개 기본 내장 ACP 에이전트</strong></summary>
+<summary><strong>19개 기본 내장 ACP 에이전트</strong></summary>
 
 Cursor · Antigravity · Gemini CLI · GitHub Copilot · DeepSeek Harness<br>
 Grok · OpenCode · Cline · CodeBuddy / WorkBuddy · Qwen Code<br>
-Kimi Code · Kiro · Devin · Pi · Goose<br>
+Kimi Code · Kiro · Devin · Goose<br>
 Factory Droid · Amp · Auggie · Mistral Vibe · Kilo
 
 </details>

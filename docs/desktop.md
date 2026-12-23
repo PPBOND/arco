@@ -14,7 +14,7 @@ To attach to a separately running development core, set `ARCO_DESKTOP_URL` to it
 
 The embedded desktop overlaps agent startup with typing a nonempty draft. The hint includes the active agent, the working directory, a saved thread ID when relevant and Claude launch choices. It contains no prompt or attachment. The desktop limits repeated hints for the same target to one per 30 seconds and bounds preparation to 10 seconds. The send button shows progress while the request is outstanding. Existing draft persistence, delivery receipts and recovery still govern submission.
 
-- Codex starts the app server for the correct profile and prefetches a single model list for up to 30 seconds. Permission profiles, requirements and project configuration are read again at use.
+- Codex starts the app server for the correct account folder and prefetches a single model list for up to 30 seconds. Permission profiles, requirements and project configuration are read again at use.
 - Antigravity initializes the ACP connection. This hint never requests a new session.
 - Claude Code can prepare one unsent process for a new conversation in a known directory. A send can claim the pending handshake for up to 60 seconds if the working directory and all selected options match. Saved conversations, new worktrees and scratch directories wait for explicit submission. Unclaimed processes expire during maintenance.
 
@@ -22,11 +22,12 @@ The adapters fall back to the usual launch path if preparation is unavailable. A
 
 ## Codex versions on Windows
 
-With the embedded core, open **Settings → Agents → Codex → CLI & models**. The version next to the agent comes from the running app server. The list under **Versions and advanced settings** shows paths and local package metadata. A CXPalm build number identifies its distribution, not a Codex CLI version.
+With the embedded core, open **Settings → Harness → Codex**. The version at the top comes from the running app server. The list under **Versions and advanced settings** shows paths and local package metadata. A CXPalm build number identifies its distribution, not a Codex CLI version.
 
 - **Scan** looks for local installations. **Follow newer local versions** is opt-in. It considers the system resolver and Arco-managed installs. Other detected executables require an explicit selection. Choosing an installation or rolling back pins it for that agent.
 - **Check for updates** requests the stable platform version from npm. **Install & switch** downloads the official platform package and checks its SHA-512 before extracting it into a per-version directory under `ARCO_HOME/codex-cli`. Existing versions and the system PATH are preserved.
-- **Refresh models** probes a new app server and requires a native model list. If the probe fails, the old selection remains in place. Busy profiles defer activation until their turns, requests, queues and background work finish. Waiting can be cancelled and is local to the running desktop. Idle threads resume on demand after activation.
+- A change of version applies to every Codex agent that runs this program.
+- **Refresh models** probes a new app server and requires a native model list. If the probe fails, the old selection remains in place. Busy agents defer activation until their turns, requests, queues and background work finish. Waiting can be cancelled and is local to the running desktop. Idle threads resume on demand after activation.
 - **Additional model IDs** accepts up to 32 identifiers separated by commas. Arco stores these in the agent's `ARCO_CODEX_MODELS` override and removes the override before starting the CLI. Native choices win duplicates. Manual entries grant no access and add no synthetic reasoning or speed choices.
 - The desktop checks for local changes about every two minutes. A changed binary, root `config.toml` or referenced `model_catalog_json` triggers revalidation. A catalog older than the executable is a hint, not proof of missing models. Arco leaves the original TOML and catalog files intact.
 
@@ -90,7 +91,7 @@ The [multi-platform workflow](../.github/workflows/release.yml) has its own buil
 
 Windows remembers the last successfully displayed main conversation in
 `native-drafts-v1/last-thread` under the active Arco home. The background
-writer stores only the full thread ID, including its agent profile. On the
+writer stores only the full thread ID, including its agent. On the
 first visible launch, Arco requests its newest history page directly.
 An explicit navigation or a new chat takes priority. Deleted conversations
 return to the empty view. The browser keeps its own per-client selection.

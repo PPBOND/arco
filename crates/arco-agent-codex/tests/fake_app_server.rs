@@ -7,7 +7,7 @@ use std::{
     time::Duration,
 };
 
-use arco_agent_api::{Agent, SessionEvent, StartRequest, process::SpawnSpec};
+use arco_agent_api::{Agent, ChildCall, SessionEvent, StartRequest, process::SpawnSpec};
 use arco_agent_codex::CodexAgent;
 use arco_proto::{
     AuthState, ContentBlock, ItemKind, RateLimit, RequestBody, RequestResolution, StopReason,
@@ -25,7 +25,10 @@ fn main() {
             .build()
             .unwrap()
             .block_on(async {
-                if env::args().any(|arg| arg == "refresh-live-models") {
+                if env::args().any(|arg| arg == "child-activity") {
+                    test_child_activity().await;
+                    test_host_child().await;
+                } else if env::args().any(|arg| arg == "refresh-live-models") {
                     test_live_model_refresh().await;
                 } else if env::args().any(|arg| arg == "side-chat-lifecycle") {
                     side_chat::exercise().await;

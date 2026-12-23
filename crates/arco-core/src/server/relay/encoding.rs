@@ -279,6 +279,23 @@ pub(in crate::server) fn asset(asset: Asset) -> Result<Output> {
     })
 }
 
+/// Deflates a packet for a client that reads such packets. A large one leaves the task of its
+/// connection free meanwhile.
+pub(in crate::server) async fn shrink(mut packet: Packet) -> std::result::Result<Packet, String> {
+    const INLINE: usize = 32 * 1024;
+    if packet.data.len() <= INLINE {
+        if let Some(small) = packet::deflate(&packet.data) {
+            packet.data = small;
+        }
+        return Ok(packet);
+    }
+    let data = std::mem::take(&mut packet.data);
+    packet.data = tokio::task::spawn_blocking(move || packet::deflate(&data).unwrap_or(data))
+        .await
+        .map_err(|_| "Encoding failed".to_owned())?;
+    Ok(packet)
+}
+
 pub(in crate::server) fn frame(
     frame: DesktopFrame,
     budget: Option<&Budget>,

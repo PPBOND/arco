@@ -2,7 +2,7 @@ import { BrainIcon, CheckIcon, ChevronDownIcon, GaugeIcon, HandIcon, LightbulbIc
 import { useMemo, useRef, useState } from "react";
 import type { ConfigOption } from "~/api/types";
 import { useT } from "~/i18n";
-import { isDangerChoice, isSpeedOption } from "./composerOptions";
+import { isDangerChoice, isSpeedOption, localizeOption } from "./composerOptions";
 import { cn } from "~/lib/utils";
 import {
   Menu,
@@ -59,7 +59,7 @@ function sections(choices: Choice[]) {
 
 /** Renders any agent-reported setting the same way: the agent decides which ones exist. */
 export function OptionPicker({
-  option,
+  option: reported,
   onChange,
   defaultValue,
   disabled,
@@ -72,6 +72,7 @@ export function OptionPicker({
   compact?: boolean;
 }) {
   const t = useT();
+  const option = useMemo(() => localizeOption(reported, t), [reported, t]);
   const name = option.category === "model" ? t("composer.model")
     : option.category === "thought_level" ? t("composer.effort")
     : isSpeedOption(option) ? t("composer.speed")

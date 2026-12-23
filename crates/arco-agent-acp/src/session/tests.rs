@@ -129,6 +129,72 @@ fn assert_tool_activity(state: &mut State) {
 }
 
 #[test]
+fn goose_response_ids_are_local_to_each_turn_in_live_and_replayed_history() {
+    for replay in [false, true] {
+        let (mut state, mut events) = autonomous_state();
+        state.goose = true;
+        state.replay = replay.then(Replay::default);
+        for label in ["first", "second"] {
+            if replay {
+                state.message(
+                    Role::User,
+                    &json!({"messageId":label, "content":{"type":"text","text":label}}),
+                    "goose",
+                );
+            } else {
+                state.start_autonomous_turn();
+            }
+            for (role, text) in [
+                (Role::Agent, label),
+                (Role::Thought, "checking"),
+                (Role::Agent, " answer"),
+            ] {
+                state.message(
+                    role,
+                    &json!({"messageId":"reused","content":{"type":"text","text":text}}),
+                    "goose",
+                );
+            }
+            if replay {
+                state.end_message();
+            } else {
+                AcpSession::finish_prompt(&mut state, StopReason::EndTurn);
+            }
+        }
+        let items = if let Some(replay) = state.replay {
+            replay.transcript.items
+        } else {
+            let mut by_id = HashMap::new();
+            while let Ok(event) = events.try_recv() {
+                if let SessionEvent::Item(item) = event {
+                    by_id.insert(item.id.clone(), item);
+                }
+            }
+            by_id.into_values().collect()
+        };
+        let mut replies: Vec<_> = items
+            .iter()
+            .filter_map(|item| match &item.kind {
+                ItemKind::AgentMessage {
+                    text,
+                    streaming: false,
+                } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        replies.sort();
+        assert_eq!(replies, ["first answer", "second answer"]);
+        assert_eq!(
+            items
+                .iter()
+                .filter(|i| matches!(i.kind, ItemKind::Reasoning { .. }))
+                .count(),
+            2
+        );
+    }
+}
+
+#[test]
 fn acp_shared_native_id_keeps_thought_and_answer_separate() {
     let (mut state, mut events) = autonomous_state();
     state.replay = Some(Replay::default());

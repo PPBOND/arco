@@ -55,6 +55,9 @@ struct RolloutTimestamp {
 
 mod cache;
 pub(crate) use cache::ProjectionCache;
+mod resume;
+pub(crate) use resume::StoreCache;
+use resume::*;
 
 #[derive(serde::Deserialize)]
 struct SearchHeader<'a> {
@@ -83,7 +86,7 @@ struct UsagePayload {
 
 // Both history readers already walk the same events. Track one turn alongside
 // that pass so reopening a thread never needs a second scan or a wall clock.
-#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 struct RolloutMeter {
     usage: ThreadUsage,
     previous: Option<u64>,

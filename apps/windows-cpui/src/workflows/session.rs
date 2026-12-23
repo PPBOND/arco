@@ -202,10 +202,13 @@ impl Conversation {
         let read_only = summary.is_some_and(|s| !s.live && !s.resumable);
         let steer = busy
             && summary.is_some_and(|s| {
-                self.product
-                    .agents
-                    .iter()
-                    .any(|a| a.id == s.agent_id && a.capabilities.mid_turn_input)
+                s.can_accept_direct_input.unwrap_or(s.live)
+                    && s.resumable
+                    && self
+                        .product
+                        .agents
+                        .iter()
+                        .any(|a| a.id == s.agent_id && a.capabilities.mid_turn_input)
             });
         let pending = self.product.pending_sends.contains(&thread);
         let ready = self.child.ready_to_send()
@@ -372,7 +375,7 @@ impl Conversation {
                                         .w_fill();
                                 }
                                 if pending {
-                                    ui.spinner().size(14.);
+                                    crate::activity::loading(ui, 14.);
                                 }
                                 if !self.product.connected {
                                     ui.text(assets::t("native.reconnecting"))

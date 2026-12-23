@@ -71,27 +71,4 @@ impl CodeLine {
             _ => Self::Last,
         }
     }
-
-    /// The place of `current` among the rows of its message around it. Of the streamed lines
-    /// waiting to be parsed, only the one the text arrives at keeps the caret: the unfinished
-    /// last line, or else the empty row after the last finished one.
-    pub(crate) fn of(
-        previous: Option<&Block>,
-        current: &Block,
-        next: Option<&Block>,
-        after: Option<&Block>,
-    ) -> Self {
-        let Block::Live(text) = current.content() else {
-            return Self::before(next);
-        };
-        let unfinished = |block: Option<&Block>| matches!(block.map(Block::content), Some(Block::Live(text)) if !text.is_empty() && !text.ends_with('\n'));
-        let caret = match next.map(Block::content) {
-            None => !text.is_empty() || !unfinished(previous),
-            Some(Block::Live(next)) => {
-                next.is_empty() && after.is_none() && unfinished(Some(current))
-            }
-            Some(_) => false,
-        };
-        if caret { Self::Last } else { Self::Quiet }
-    }
 }

@@ -49,6 +49,9 @@ pub struct SearchResult {
 pub struct FsListParams {
     /// Absolute directory. Omitted: the home directory.
     pub path: Option<String>,
+    /// Only folders, without the hidden ones, for choosing a project. A paired device then sees the
+    /// folders on every drive of the host except its private places.
+    pub folders: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -100,10 +103,13 @@ pub struct WorkspacePathParams {
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
-#[ts(export)]
+#[ts(export, optional_fields)]
 pub struct WorkspaceFileParams {
     pub cwd: String,
     pub path: String,
+    /// The longest side in pixels that an image is shown at. A larger one is scaled down on the
+    /// host, so that a thumbnail does not carry the whole picture.
+    pub edge: Option<u32>,
 }
 
 /// An explicit download from a paired computer. The destination is local to the caller.
@@ -176,6 +182,10 @@ pub enum FilePreviewContent {
     Image {
         mime_type: String,
         base64: String,
+        /// Width and height of the image itself, when this is a smaller copy.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        full_size: Option<(u32, u32)>,
     },
     Unsupported {
         reason: String,

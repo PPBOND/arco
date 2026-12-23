@@ -136,7 +136,7 @@ impl Conversation {
                     self.request_shutdown();
                 }
             } else {
-                ui.spinner().size(20);
+                crate::activity::loading(ui, 20.);
                 ui.text(format!("{}…", assets::t(key))).muted();
                 if let Some(error) = self.draft_error() {
                     ui.text(error).w(480).selectable();

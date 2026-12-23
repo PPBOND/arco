@@ -89,6 +89,65 @@ pub fn list(path: &Path) -> Result<FsListResult> {
     })
 }
 
+/// The folders in a folder, or the drives, for choosing a project. Hidden folders are left out.
+pub(crate) fn folders(path: &Path) -> Result<FsListResult> {
+    let mut result = list(path)?;
+    // Windows marks the root of every drive as hidden.
+    let drives = result.path.is_empty();
+    result
+        .entries
+        .retain(|entry| entry.is_dir && (drives || !hidden(Path::new(&entry.path))));
+    Ok(result)
+}
+
+fn hidden(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const HIDDEN_OR_SYSTEM: u32 = 0x2 | 0x4;
+        if fs::symlink_metadata(path)
+            .is_ok_and(|meta| meta.file_attributes() & HIDDEN_OR_SYSTEM != 0)
+        {
+            return true;
+        }
+    }
+    path.file_name()
+        .is_some_and(|name| name.to_string_lossy().starts_with('.'))
+}
+
+/// Refuses a path that is not on a drive of this computer, before anything opens it. Windows signs
+/// in to the server that a network path names.
+pub(crate) fn check_on_drive(path: &Path) -> Result<()> {
+    #[cfg(windows)]
+    let on_drive = {
+        use std::path::{Component, Prefix};
+        matches!(path.components().next(), Some(Component::Prefix(prefix))
+            if matches!(prefix.kind(), Prefix::Disk(_)))
+    };
+    #[cfg(not(windows))]
+    let on_drive = path.is_absolute();
+    if on_drive {
+        return Ok(());
+    }
+    Err(bad_request(format!(
+        "Expected an existing absolute directory: {}",
+        path.display()
+    )))
+}
+
+/// The path of a new folder in `parent`. The name works on every system.
+pub(crate) fn new_folder(parent: &Path, name: &str) -> Result<PathBuf> {
+    let name = name.trim();
+    let valid = !name.is_empty()
+        && name.len() <= 255
+        && !name.ends_with('.')
+        && !name.contains(|c: char| c.is_control() || r#"<>:"/\|?*"#.contains(c));
+    if !valid {
+        return Err(bad_request("Invalid folder name"));
+    }
+    Ok(parent.join(name))
+}
+
 pub(crate) fn workspace_entries(root: &Path, raw: &str) -> Result<Vec<FsEntry>> {
     let path = crate::workspace::review::tree_directory(root, raw)?;
     let in_repository = root.ancestors().any(|dir| dir.join(".git").exists());
@@ -151,6 +210,42 @@ fn file_search_keeps_backslashes_inside_posix_file_names() {
     })
     .unwrap();
     assert_eq!(result.paths, [r"a\b.txt"]);
+}
+
+#[cfg(test)]
+#[test]
+fn a_project_is_chosen_among_visible_folders_on_a_drive() {
+    let temp = tempfile::tempdir().unwrap();
+    for dir in ["app", "Docs", ".cache"] {
+        fs::create_dir(temp.path().join(dir)).unwrap();
+    }
+    fs::write(temp.path().join("notes.txt"), "").unwrap();
+    let result = folders(temp.path()).unwrap();
+    let names: Vec<_> = result.entries.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(names, ["app", "Docs"]);
+    assert!(result.parent.is_some());
+    assert!(check_on_drive(temp.path()).is_ok());
+    for path in [
+        "",
+        "app",
+        r"\\server\share\app",
+        r"\\?\UNC\server\share",
+        r"\\.\pipe\x",
+    ] {
+        assert!(check_on_drive(Path::new(path)).is_err(), "{path}");
+    }
+    #[cfg(windows)]
+    assert!(!folders(Path::new("")).unwrap().entries.is_empty());
+
+    assert_eq!(
+        new_folder(temp.path(), " 新项目 ").unwrap(),
+        temp.path().join("新项目")
+    );
+    for name in [
+        "", " ", ".", "..", "a/b", r"a\b", "C:x", "what?", "end.", "a\nb",
+    ] {
+        assert!(new_folder(temp.path(), name).is_err(), "{name:?}");
+    }
 }
 
 #[cfg(test)]

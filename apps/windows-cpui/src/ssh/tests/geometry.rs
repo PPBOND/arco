@@ -9,7 +9,7 @@ fn a_short_terminal_window_keeps_the_minimum_pane_inside_the_viewport() {
             self.0.render(ui);
         }
     }
-    let mut app = crate::Conversation::default();
+    let mut app = crate::render_tests::unscaled(crate::Conversation::default());
     app.ssh.open = true;
     app.ssh.tabs.push(tab(1));
     let mut d = crate::test_driver::Driver::with_size(Page(app), 900., 350.);
@@ -32,7 +32,7 @@ fn terminal_height_keys_match_original_steps_bounds_and_accessible_values() {
             self.0.render(ui);
         }
     }
-    let mut app = crate::Conversation::default();
+    let mut app = crate::render_tests::unscaled(crate::Conversation::default());
     app.ssh.open = true;
     app.ssh.tabs.push(tab(1));
     let label = assets::text(&app.product.prefs, "ssh.resize");
@@ -109,7 +109,7 @@ fn terminal_geometry_keeps_original_header_actions_and_screen_insets() {
             self.0.render(ui);
         }
     }
-    let mut app = crate::Conversation::default();
+    let mut app = crate::render_tests::unscaled(crate::Conversation::default());
     app.ssh.open = true;
     app.ssh.tabs.push(tab(1));
     let mut d = crate::test_driver::Driver::with_size(Page(app), 1152., 720.);

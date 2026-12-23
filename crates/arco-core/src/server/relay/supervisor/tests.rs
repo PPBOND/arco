@@ -300,13 +300,27 @@ async fn paired_session(scenario: Scenario) -> Result<()> {
         &mut client,
         1,
         "app.hello",
-        json!({"clientName":"arco-mobile/1","devicePlatform":"android","deviceModel":"Pixel 9","protocolVersion":arco_proto::PROTOCOL_VERSION}),
+        json!({"clientName":"arco-mobile/1","devicePlatform":"android","deviceModel":"Pixel 9",
+            "protocolVersion":arco_proto::PROTOCOL_VERSION,
+            "deflate":matches!(scenario, Scenario::Normal)}),
     )
     .await?;
     assert_eq!(hello["result"]["remoteClient"], true);
     assert_eq!(hello["result"]["relayActionsV1"], true);
     let status = call(&mut client, 2, "remote.status", json!({})).await?;
     if matches!(scenario, Scenario::Normal) {
+        // This client said that it reads deflated packets, so repeated words take little room.
+        use arco_relay_client::packet;
+        let words = "the same words ".repeat(4096);
+        state.core.prefs_set(&device_id, json!({"fixture":words}))?;
+        client
+            .send_bytes(&packet::request(15, "prefs.get", &json!({}))?)
+            .await?;
+        let wire = timeout(Duration::from_secs(5), client.recv_bytes()).await??;
+        assert!(wire.len() * 50 < words.len(), "{} bytes", wire.len());
+        let (kind, id, body) = packet::split(wire)?;
+        assert_eq!((kind, id), (packet::Kind::Reply, 15));
+        assert!(packet::decode::<Value>(&body)?["prefs"]["fixture"] == words);
         let active = call(&mut client, 6, "threads.active", json!({})).await?;
         assert!(active["result"]["threads"].is_array());
         let catalog = call(&mut client, 7, "threads.list", json!({"limit":10})).await?;
@@ -343,6 +357,7 @@ async fn paired_session(scenario: Scenario) -> Result<()> {
         assert!(denied.get("error").is_some());
         state.core.add_project(arco_proto::rpc::ProjectAddParams {
             path: page.to_string_lossy().into_owned(),
+            create: None,
         })?;
         let mut downloaded = Vec::new();
         for id in 92..94 {

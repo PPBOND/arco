@@ -67,7 +67,7 @@ async fn cold_scan_marks_threads_in_batches_and_indexes_every_one() {
     let registry = core.registry();
     let mut events = core.events.subscribe();
     let mut synced = core
-        .scan(&registry, &erased, true, true, &HashMap::new())
+        .scan(&registry, &erased, true, true, &PastReads::default())
         .await
         .unwrap();
     verify_published_threads(&mut events);
@@ -94,11 +94,45 @@ async fn cold_scan_marks_threads_in_batches_and_indexes_every_one() {
             .all(|(_, mark, indexed)| mark.is_some() && indexed == mark)
     );
     let again = core
-        .scan(&registry, &erased, true, true, &HashMap::new())
+        .scan(&registry, &erased, true, true, &PastReads::default())
         .await
         .unwrap();
     assert!(again.queue.is_empty());
     assert_eq!(agent.reads(), 100);
+}
+
+/// Some agents report a session as updated because Arco loaded it. Reading it again each time
+/// would never end.
+#[tokio::test]
+async fn a_load_that_touches_its_session_is_not_repeated_forever() {
+    let root = tempfile::tempdir().unwrap();
+    let agent = CountingAgent::new("dario", vec![record("touched")]);
+    let erased: Arc<dyn Agent> = agent.clone();
+    let home = Home::open(root.path().join(".arco"), root.path().into()).unwrap();
+    let core = Core::new(home, Registry::new([erased.clone()]).unwrap());
+    let registry = core.registry();
+    let mut past = PastReads::default();
+    let mut round = async |updated_at: i64| {
+        agent.listing.lock().unwrap()[0].updated_at = updated_at;
+        let mut synced = core
+            .scan(&registry, &erased, true, true, &past)
+            .await
+            .unwrap();
+        core.drain(&registry, &erased, &mut synced, None)
+            .await
+            .unwrap();
+        past.record(&mut synced);
+        agent.reads()
+    };
+    assert_eq!(round(1).await, 1);
+    // Only a second load with the same messages shows that loading is what updated the session.
+    assert_eq!(round(crate::now()).await, 2);
+    for _ in 0..3 {
+        assert_eq!(round(crate::now()).await, 2);
+    }
+    let later = crate::now() + 60_000;
+    assert_eq!(round(later).await, 3, "someone else updated the session");
+    assert_eq!(round(later).await, 3);
 }
 
 fn verify_published_threads(

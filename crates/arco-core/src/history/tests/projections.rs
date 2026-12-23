@@ -64,6 +64,7 @@ async fn check_materialization(core: Arc<crate::service::Core>) {
             before: opened.items[0].ordinal,
             limit: Some(2),
             defer_terminal_output: None,
+            defer_images: None,
             snapshot_seq: Some(opened.seq),
         })
         .await
@@ -108,6 +109,7 @@ async fn open_indexed_history(
             before: opened.items[0].ordinal,
             limit: Some(2),
             defer_terminal_output: None,
+            defer_images: None,
             snapshot_seq: Some(opened.seq),
         })
         .await
@@ -332,6 +334,7 @@ async fn claude_pages_have_stable_ordinals_and_reject_stale_cursors() {
         limit: Some(5),
         snapshot_seq: Some(first.seq),
         defer_terminal_output: None,
+        defer_images: None,
     };
     let previous = core.thread_page(params()).await.unwrap();
     assert_eq!(previous.items[0].ordinal, 439);

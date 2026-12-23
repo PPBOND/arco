@@ -59,7 +59,8 @@ impl Core {
         if let Some(actor) = self.sessions.get(&thread.id) {
             actor.live_overlay_into(&mut thread);
         }
-        self.overlay(thread)
+        let activity = self.child_activity(&thread);
+        self.overlay_observed(thread, activity.as_ref())
     }
 
     pub(crate) fn thread_changed(&self, thread: ThreadSummary) {
@@ -196,7 +197,7 @@ impl Core {
         if let Some(actor) = actor {
             return Ok(actor.overlay_changed());
         }
-        let thread = self.overlay(existing.unwrap());
+        let thread = self.overlay_with_live(existing.unwrap());
         self.publish(ServerEvent::ThreadsUpserted {
             threads: vec![thread.clone()],
         });
@@ -285,7 +286,7 @@ impl Core {
                     if let Some(actor) = self.sessions.get(&thread.id) {
                         actor.overlay_changed();
                     } else {
-                        updates.push(self.overlay(thread.clone()));
+                        updates.push(self.overlay_with_live(thread.clone()));
                     }
                 }
                 if !updates.is_empty() {
@@ -331,7 +332,7 @@ impl Core {
             actor.overlay_changed();
         } else if let Ok(Some(existing)) = self.store.get(thread_id) {
             self.publish(ServerEvent::ThreadsUpserted {
-                threads: vec![self.overlay(existing)],
+                threads: vec![self.overlay_with_live(existing)],
             });
         }
     }

@@ -79,6 +79,8 @@ fn dragging_the_scrollbar_to_the_top_loads_older_history() {
     let mut page = fixture(false, 1.);
     let c = &mut page.conversation;
     (c.has_more, c.history_before, c.snapshot_ready) = (true, Some(0), true);
+    // Nothing is asked of a host that is gone.
+    c.product.connected = true;
     let mut d = driver(page, 900., 900.);
     assert!(
         !d.app.conversation.loading,

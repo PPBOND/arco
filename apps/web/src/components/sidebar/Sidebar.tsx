@@ -19,7 +19,6 @@ import {
   FolderPlusIcon,
   FolderXIcon,
   ListFilterIcon,
-  LoaderCircleIcon,
   MoreHorizontalIcon,
   PanelLeftCloseIcon,
   PencilIcon,
@@ -68,6 +67,7 @@ import {
   MenuTrigger,
   Tip,
 } from "../ui/overlay";
+import { WorkingMark } from "../ui/Activity";
 import { Spinner } from "../ui/primitives";
 import { ArcoMark } from "../ArcoMark";
 
@@ -77,21 +77,24 @@ const QUICK_KEY = "\u0000quick";
 const rowBase =
   "group/sidebar-row relative flex w-full cursor-pointer select-none items-center gap-2.5 overflow-hidden rounded-md text-left outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring";
 
-function StatusLabel({ thread, iconOnly }: { thread: ThreadSummary; iconOnly?: boolean }) {
+/** A running session has its mark in the first row that lists it. A later one says it in words. */
+function StatusLabel({ thread, iconOnly, repeated }: { thread: ThreadSummary; iconOnly?: boolean; repeated?: boolean }) {
   const t = useT();
+  if (thread.status === "running") {
+    return repeated ? <span className="text-xs font-medium text-info-foreground">{t("status.running")}</span>
+      : <span title={t("status.running")}><WorkingMark className="size-3.5" /></span>;
+  }
   const status =
-    thread.status === "running"
-      ? { Icon: LoaderCircleIcon, className: "text-info-foreground", spin: true }
-      : thread.status === "awaiting_input"
-        ? { Icon: CircleHelpIcon, className: "text-warning-foreground", spin: false }
+    thread.status === "awaiting_input"
+        ? { Icon: CircleHelpIcon, className: "text-warning-foreground" }
         : hasUnseenFailure(thread)
-          ? { Icon: CircleAlertIcon, className: "text-error-foreground", spin: false }
+          ? { Icon: CircleAlertIcon, className: "text-error-foreground" }
           : null;
   if (!status || thread.status === "idle") return null;
   const label = t(`status.${thread.status}`);
   return (
     <span className={cn("inline-flex items-center gap-1 text-xs font-medium", status.className)} title={iconOnly ? label : undefined}>
-      <status.Icon className={cn(iconOnly ? "size-3.5" : "size-3", status.spin && "animate-spin")} aria-label={iconOnly ? label : undefined} />
+      <status.Icon className={iconOnly ? "size-3.5" : "size-3"} aria-label={iconOnly ? label : undefined} />
       {iconOnly ? null : label}
     </span>
   );
@@ -103,7 +106,7 @@ type Heading = "active" | "pinned" | "quick" | "projects";
 
 type SidebarRow =
   | { kind: "project"; key: string; project: Pick<Project, "path" | "name" | "exists" | "pinned" | "hidden">; suffix?: string; count: number; archivable: number; collapsed: boolean; attention: string | null }
-  | { kind: "thread"; key: string; thread: ThreadSummary; context?: string; childrenOpen?: boolean; parentId?: string }
+  | { kind: "thread"; key: string; thread: ThreadSummary; context?: string; childrenOpen?: boolean; parentId?: string; repeated?: boolean }
   | { kind: "more"; key: string; path: string; hidden: number; remote: number; expanded: boolean; flat?: boolean }
   | { kind: "section"; key: string; group: SectionGroup; count: number; open: boolean }
   | { kind: "subgroup"; key: string; group: string; count: number; open: boolean }
@@ -289,6 +292,7 @@ const ThreadRow = memo(function ThreadRow({
   childrenOpen,
   onToggleChildren,
   parentId,
+  repeated,
 }: {
   thread: ThreadSummary;
   active: boolean;
@@ -298,6 +302,8 @@ const ThreadRow = memo(function ThreadRow({
   onToggleChildren?: (threadId: string) => void;
   /** Set for a linked child listed under its parent: opening it shows the parent with the child in the drawer. */
   parentId?: string;
+  /** Another row above lists the same session. */
+  repeated?: boolean;
 }) {
   const t = useT();
   const busy = needsThreadAttention(thread);
@@ -377,7 +383,7 @@ const ThreadRow = memo(function ThreadRow({
         ) : null}
         <span className="ml-auto flex h-6 shrink-0 items-center justify-end gap-1.5 tabular-nums text-secondary-label text-xs">
           {busy ? (
-            <StatusLabel thread={thread} iconOnly={!!context} />
+            <StatusLabel thread={thread} iconOnly={!!context} repeated={repeated} />
           ) : (
             <>
               {!parentId ? (
@@ -701,9 +707,7 @@ function HeadingRow({ row }: { row: Extract<SidebarRow, { kind: "heading" }> }) 
 
 function AddProjectButton() {
   const t = useT();
-  const local = useIsLocalDesktop();
   const [open, setOpen] = useState(false);
-  if (!local) return null;
   return (
     <>
       <Tip label={t("sidebar.addProject")}>
@@ -805,6 +809,7 @@ function VirtualRows({
                   childrenOpen={row.childrenOpen}
                   onToggleChildren={row.parentId ? undefined : onToggleChildren}
                   parentId={row.parentId}
+                  repeated={row.repeated}
                 />
               ) : row.kind === "more" ? (
                 <MoreRow row={row} onToggle={onToggleMore} />
@@ -1297,15 +1302,17 @@ export function SidebarContent() {
     const explicit = (path: string): boolean | undefined => projectExpanded[path] ?? projectExpanded[normalize(path)];
     const activeThread = activeId ? (threads[activeId] ?? openSummary) : undefined;
 
+    const listedAbove = new Set<string>();
+    const repeated = (thread: ThreadSummary) => listedAbove.has(thread.id) || !listedAbove.add(thread.id);
     const pushThread = (thread: ThreadSummary, prefix: string, context?: string) => {
       const open = thread.childCount > 0 && !!childrenOpen[thread.id];
-      out.push({ kind: "thread", key: `${prefix}:${thread.id}`, thread, context, childrenOpen: open });
+      out.push({ kind: "thread", key: `${prefix}:${thread.id}`, thread, context, childrenOpen: open, repeated: repeated(thread) });
       if (!open) return;
       const children = childrenOf.get(thread.id) ?? [];
       if (children.length === 0) {
         out.push({ kind: "empty", key: `ce:${prefix}:${thread.id}`, text: childrenLoading[thread.id] || t("drawer.noChildren"), nested: true });
       }
-      for (const child of children) out.push({ kind: "thread", key: `c:${prefix}:${thread.id}:${child.id}`, thread: child, parentId: thread.id });
+      for (const child of children) out.push({ kind: "thread", key: `c:${prefix}:${thread.id}:${child.id}`, thread: child, parentId: thread.id, repeated: repeated(child) });
     };
 
     if (groups.attention.length > 0) {

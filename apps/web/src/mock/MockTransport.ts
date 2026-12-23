@@ -1,3 +1,5 @@
+import type { HarnessInfo } from "~/api/bindings/HarnessInfo";
+import type { SignIn } from "~/api/bindings/SignIn";
 import { MockWorkflows } from "./workflows";
 import type {
   AgentInfo,
@@ -29,7 +31,7 @@ import {
   HOME,
   type MockThread,
   agentOptions,
-  agents as agentFixtures,
+  agents as agentFixtures, harnesses as harnessFixtures,
   buildThreads,
   fileTree,
   projectFiles,
@@ -99,6 +101,40 @@ function textOf(item: Item): string {
 const remoteClient = new URLSearchParams(location.search).has("remote");
 /** `?setup` starts with remote access off, on a tailnet without HTTPS certificates. */
 const tailscaleSetup = new URLSearchParams(location.search).has("setup");
+/** Every agent leaves a process running, so deleting or editing a conversation asks first. */
+const leftover = new URLSearchParams(location.search).has("leftover");
+
+/** A drawing for any image path, no larger than the size it is asked for. */
+async function mockImage(path: string, edge?: number): Promise<{ base64: string; fullSize?: [number, number] }> {
+  const wide = /wide/.test(path);
+  const [width, height] = wide ? [2048, 420] : [1536, 1024];
+  const scale = Math.min(1, (edge ?? Infinity) / width);
+  const canvas = new OffscreenCanvas(Math.round(width * scale), Math.round(height * scale));
+  const ink = canvas.getContext("2d")!;
+  ink.scale(scale, scale);
+  const hue = [...path].reduce((sum, letter) => (sum * 31 + letter.charCodeAt(0)) % 360, 7);
+  const sky = ink.createLinearGradient(0, 0, width, height);
+  sky.addColorStop(0, `hsl(${hue} 70% 72%)`);
+  sky.addColorStop(1, `hsl(${(hue + 70) % 360} 60% 40%)`);
+  ink.fillStyle = sky;
+  ink.fillRect(0, 0, width, height);
+  ink.fillStyle = `hsl(${(hue + 180) % 360} 80% 88%)`;
+  ink.beginPath();
+  ink.arc(width * 0.68, height * 0.36, height * 0.17, 0, Math.PI * 2);
+  ink.fill();
+  ink.fillStyle = `hsl(${hue} 45% 22%)`;
+  ink.beginPath();
+  ink.moveTo(0, height);
+  ink.lineTo(width * 0.3, height * 0.42);
+  ink.lineTo(width * 0.52, height * 0.76);
+  ink.lineTo(width * 0.7, height * 0.55);
+  ink.lineTo(width, height);
+  ink.fill();
+  const bytes = new Uint8Array(await (await canvas.convertToBlob({ type: "image/png" })).arrayBuffer());
+  let binary = "";
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return { base64: btoa(binary), ...(scale < 1 ? { fullSize: [width, height] } : {}) };
+}
 /** Agents that report options only from a live session, like ACP agents without a cache. */
 const SESSION_OPTIONS = new Set(["devin"]);
 
@@ -132,6 +168,8 @@ export class MockTransport implements Transport {
   private seq = new Map<string, number>();
   private opened = new Set<string>();
   private agents: AgentInfo[] = structuredClone(agentFixtures);
+  private harnesses = structuredClone(harnessFixtures);
+  private signIns = new Map<string, SignIn>();
   private projects: Project[] = structuredClone(projectFixtures);
   private settings = structuredClone(settingsFixture);
   private remote = structuredClone(
@@ -613,7 +651,7 @@ export class MockTransport implements Transport {
       .sort((a, b) => Number(b.isDir) - Number(a.isDir) || a.name.localeCompare(b.name));
     const parts = key.replace(/\\$/, "").split("\\");
     const parent = key === "" ? null : parts.length <= 1 ? "" : parts.length === 2 ? `${parts[0]}\\` : parts.slice(0, -1).join("\\");
-    return { path: key, parent, entries };
+    return { path: key, parent, entries: params.folders ? entries.filter((entry) => entry.isDir) : entries };
   }
 
   private find(params: Params<"fs.find">): Result<"fs.find"> {
@@ -645,6 +683,29 @@ export class MockTransport implements Transport {
     },
   });
 
+  private signIn(agentId: string, signIn: SignIn | null) {
+    if (signIn) this.signIns.set(agentId, signIn);
+    else this.signIns.delete(agentId);
+    this.emit({ event: "agents.signIn", data: { agentId, signIn } });
+  }
+
+  private signedIn(agentId: string, methodId: string) {
+    const agent = this.agents.find((a) => a.id === agentId);
+    if (!agent) return;
+    const methods = agent.auth.methods.map((m) => (m.id === methodId && m.signedIn !== undefined ? { ...m, signedIn: true } : m));
+    agent.auth = { ...agent.auth, methods, state: "ok", account: "Pro", email: "work@example.com", canSignOut: !methods.some((m) => m.signedIn !== undefined) };
+    this.emit({ event: "agents.updated", data: { agents: structuredClone(this.agents) } });
+    this.signIn(agentId, null);
+  }
+
+  /** Pi has models from the providers it is signed in to and from its connected services. */
+  private piChanged(pi: AgentInfo) {
+    const { methods, services = [] } = pi.auth;
+    const names = [...methods.filter((m) => m.signedIn), ...services.filter((s) => s.ready)].map(({ name }) => name);
+    pi.auth = { ...pi.auth, state: names.length > 0 ? "ok" : "required", account: names.join(" · ") || null };
+    this.emit({ event: "agents.updated", data: { agents: structuredClone(this.agents) } });
+  }
+
   private handlers: { [M in Method]: (params: Params<M>) => Result<M> | Promise<Result<M>> } = {
     ...this.workflows.handlers(),
     "app.hello": () => ({
@@ -662,21 +723,128 @@ export class MockTransport implements Transport {
       this.emit({ event: "agents.updated", data: { agents: this.agents } });
       return { agents: this.agents };
     },
-    "agents.authenticate": async (params) => {
+    "agents.authenticate": async ({ agentId, methodId }) => {
       this.desktopOnly();
-      await sleep(1200);
-      const agent = this.agents.find((a) => a.id === params.agentId);
+      await sleep(700);
+      const agent = this.agents.find((a) => a.id === agentId);
+      const method = agent?.auth.methods.find((m) => m.id === methodId);
+      if (!agent || !method) throw new RpcFailure("not_found", "Unknown agent or method");
+      const device = methodId === "device-code" || methodId === "chatgptDeviceCode";
+      const claude = agent.kind === "claude";
+      this.signIn(agentId, {
+        agentId, methodId, error: null, terminal: !!method.terminal,
+        url: method.terminal ? null : "https://accounts.example.com/device", code: device ? "WDJB-MJHT" : null, takesCode: claude,
+      });
+      // Claude waits for a code. The others finish by themselves after a while.
+      if (!claude) setTimeout(() => { if (this.signIns.has(agentId)) this.signedIn(agentId, methodId); }, 6000);
+      return { message: null, url: null, code: device ? "WDJB-MJHT" : null };
+    },
+    "agents.sendSignInCode": async ({ agentId, code }) => {
+      this.desktopOnly();
+      const running = this.signIns.get(agentId);
+      if (!running) throw new RpcFailure("bad_request", "No sign-in is waiting for a code");
+      await sleep(600);
+      if (code === "bad") this.signIn(agentId, { ...running, url: null, takesCode: false, error: "Couldn't log in: That code wasn't accepted." });
+      else this.signedIn(agentId, running.methodId);
+      return {};
+    },
+    "agents.cancelSignIn": ({ agentId }) => {
+      this.desktopOnly();
+      this.signIn(agentId, null);
+      return {};
+    },
+    "agents.signOut": async ({ agentId, methodId }) => {
+      this.desktopOnly();
+      await sleep(400);
+      const agent = this.agents.find((a) => a.id === agentId);
       if (!agent) throw new RpcFailure("not_found", "Unknown agent");
-      if (params.methodId === "device-code") {
-        setTimeout(() => {
-          agent.auth = { ...agent.auth, state: "ok", account: "Google AI Pro" };
-          this.emit({ event: "agents.updated", data: { agents: this.agents } });
-        }, 6000);
-        return { message: "Open the link on any device and enter the code.", url: "https://accounts.example.com/device", code: "WDJB-MJHT" };
+      const methods = agent.auth.methods.map((m) => (m.id === methodId ? { ...m, signedIn: false } : m));
+      if (agent.auth.services) {
+        agent.auth = { ...agent.auth, methods };
+        this.piChanged(agent);
+        return { message: null, url: null, code: null };
       }
-      agent.auth = { ...agent.auth, state: "ok", account: "Google AI Pro" };
+      agent.auth = { state: methods.some((m) => m.signedIn) ? "ok" : "required", methods, account: null };
+      agent.rateLimits = [];
       this.emit({ event: "agents.updated", data: { agents: this.agents } });
       return { message: null, url: null, code: null };
+    },
+    "agents.accountFolders": () => ({ folders: [{ harness: "codex", folder: `${HOME}\\.codex-team`, name: "Codex · .codex-team" }] }),
+    "agents.add": async ({ harness, name, folder }) => {
+      this.desktopOnly();
+      await sleep(500);
+      const base = this.agents.find((a) => a.id === harness);
+      if (!base) throw new RpcFailure("bad_request", "This harness runs a single agent");
+      const agentId = `${harness}-${(0x1000000000000 + this.agents.length).toString(16).padStart(16, "0")}`;
+      const added: AgentInfo = { ...structuredClone(base), id: agentId, name: name ?? `${base.name} · account`, folder: folder ?? `${HOME}\\.arco\\agents\\${harness}-account`, rateLimits: [], auth: { state: "required", methods: base.auth.methods, account: null } };
+      this.agents.push(added);
+      this.emit({ event: "agents.updated", data: { agents: this.agents } });
+      return { agentId };
+    },
+    "agents.remove": ({ agentId }) => {
+      this.desktopOnly();
+      this.agents = this.agents.filter((a) => a.id !== agentId);
+      this.emit({ event: "agents.updated", data: { agents: this.agents } });
+      return {};
+    },
+    // The key `bad`, and addresses with `down` or `unlisted`, show what can go wrong.
+    "agents.connectService": async ({ agentId, id, name, baseUrl, api, key, models }) => {
+      this.desktopOnly();
+      await sleep(900);
+      const pi = this.agents.find((a) => a.id === agentId);
+      if (!pi?.auth.services) throw new RpcFailure("bad_request", "Only Pi takes model services");
+      if (baseUrl.startsWith("http://") && !/^http:\/\/(localhost|127\.|10\.|192\.168\.)/.test(baseUrl)) throw new RpcFailure("bad_request", "Use https for a service on the internet. Others could read the key otherwise.");
+      if (baseUrl.includes("down")) throw new RpcFailure("agent_unavailable", "The service did not answer: connection refused");
+      if (key === "bad") throw new RpcFailure("auth_required", "The service did not accept the key");
+      if (baseUrl.includes("unlisted") && !models) throw new RpcFailure("not_found", "The service does not list its models. Enter their names.");
+      const old = pi.auth.services.find((service) => service.id === id);
+      const service = { id: id ?? name.toLowerCase(), name, baseUrl: baseUrl.includes("://") ? baseUrl : `https://${baseUrl}`, api, models: models?.length ?? 18, ready: true, conversations: old?.conversations ?? 0 };
+      pi.auth.services = [...pi.auth.services.filter((entry) => entry.id !== service.id), service].sort((a, b) => Number(!a.baseUrl) - Number(!b.baseUrl));
+      this.piChanged(pi);
+      return { id: service.id, models: service.models };
+    },
+    "agents.disconnectService": async ({ agentId, id }) => {
+      this.desktopOnly();
+      await sleep(400);
+      const pi = this.agents.find((a) => a.id === agentId);
+      const service = pi?.auth.services?.find((entry) => entry.id === id);
+      if (!pi || !service) throw new RpcFailure("not_found", "This model service is not connected");
+      const rest = pi.auth.services!.filter((entry) => entry !== service);
+      // Conversations still name it.
+      pi.auth.services = service.conversations > 0 ? [...rest, { ...service, baseUrl: null, models: 0, ready: false }] : rest;
+      this.piChanged(pi);
+      return {};
+    },
+    "harnesses.list": async ({ check }) => {
+      if (check) {
+        await sleep(900);
+        for (const harness of this.harnesses) if (harness.installed) harness.checkedAt = Date.now();
+      }
+      return { harnesses: this.harnesses };
+    },
+    "harnesses.run": async ({ harness: id, action }) => {
+      this.desktopOnly();
+      const harness = this.harnesses.find((h) => h.id === id);
+      if (!harness) throw new RpcFailure("not_found", "Unknown harness");
+      const show = (change: Partial<HarnessInfo>) => {
+        Object.assign(harness, change);
+        this.emit({ event: "harnesses.updated", data: { harnesses: structuredClone(this.harnesses) } });
+      };
+      show({ task: { action, output: null, error: null } });
+      setTimeout(() => { if (harness.task) show({ task: { action, output: "added 214 packages in 31s", error: null } }); }, 1500);
+      setTimeout(() => {
+        if (!harness.task) return;
+        if (action === "install") show({ task: { action, output: null, error: "The window closed before the installation was done" } });
+        else show({ task: null, version: harness.latest, outdated: false });
+      }, 4500);
+      return {};
+    },
+    "harnesses.cancel": ({ harness: id }) => {
+      this.desktopOnly();
+      const harness = this.harnesses.find((h) => h.id === id);
+      if (harness) harness.task = null;
+      this.emit({ event: "harnesses.updated", data: { harnesses: structuredClone(this.harnesses) } });
+      return {};
     },
     "agents.warmCodex": () => ({}),
     "agents.options": (params) => {
@@ -704,7 +872,6 @@ export class MockTransport implements Transport {
       };
     },    "projects.list": () => ({ projects: this.projects }),
     "projects.add": (params) => {
-      this.desktopOnly();
       const existing = this.projects.find((p) => p.path.toLowerCase() === params.path.toLowerCase());
       if (existing) return existing;
       const name = params.path.split(/[\\/]/).filter(Boolean).at(-1) ?? params.path;
@@ -869,8 +1036,9 @@ export class MockTransport implements Transport {
       this.emit({ event: "threads.upserted", data: { threads: [thread.summary] } });
       return { thread: thread.summary };
     },
-    "threads.setDeleted": ({ threadId, deleted, purge }) => {
+    "threads.setDeleted": ({ threadId, deleted, purge, force }) => {
       if (purge && (remoteClient || !deleted)) throw new RpcFailure("bad_request", "Permanent deletion requires a local delete request");
+      if (purge && leftover && !force) throw new RpcFailure("background_work", "1 background process(es) are still running");
       if (deleted) {
         if (this.deletedThreads.has(threadId)) return {};
         const thread = this.thread(threadId);
@@ -919,6 +1087,7 @@ export class MockTransport implements Transport {
         throw new RpcFailure("bad_request", "The conversation changed. Reopen the message and try again");
       const index = thread.items.findIndex((item) => item.turnId === params.beforeTurnId);
       if (index < 0) throw new RpcFailure("not_found", "No such turn");
+      if (leftover && !params.force) throw new RpcFailure("background_work", "1 background process(es) are still running");
       thread.items = thread.items.slice(0, index);
       this.updateSummary(thread, {});
       return this.handlers["threads.open"]({ threadId: params.threadId, limit: 200 }) as Result<"threads.open">;
@@ -991,8 +1160,8 @@ export class MockTransport implements Transport {
     "workspace.gitCommitDiff": (params) => ({
       ...mockGitCommitDiff(params), notes: this.reviews.get(`commit:${params.id}:${params.path}`) ?? [],
     }),
-    "workspace.gitBlame": (params) => {
-      const file = this.handlers["workspace.readFile"]({ cwd: params.cwd, path: params.path }) as Result<"workspace.readFile">;
+    "workspace.gitBlame": async (params) => {
+      const file = await this.handlers["workspace.readFile"]({ cwd: params.cwd, path: params.path });
       if (file.content.kind !== "text") throw new RpcFailure("bad_request", "Binary files cannot be blamed");
       const { text } = file.content;
       return mockGitBlame(params, text.split("\n").length - (text.endsWith("\n") ? 1 : 0), file.review?.snapshot);
@@ -1005,13 +1174,17 @@ export class MockTransport implements Transport {
       this.reviews.set(key, [...notes.filter((existing) => existing.id !== id), note]);
       return note;
     },
-    "workspace.inlineImage": async (params) => (await this.handlers["workspace.readFile"](params)).content,
-    "workspace.readFile": (params) => {
+    "workspace.inlineImage": async (params) => {
+      if (remoteClient) throw new RpcFailure("unauthorized", "Local authentication required");
+      return (await this.handlers["workspace.readFile"](params)).content;
+    },
+    "workspace.readFile": async (params) => {
       const path = params.path.replace(/\\/g, "/");
       const resolvedPath = /^(?:[a-z]:|\/)/i.test(path) || !params.cwd ? path : `${params.cwd}\\${path.replace(/\//g, "\\")}`;
       if (/\.(?:png|jpe?g|gif|webp)$/i.test(path)) {
-        const base64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
-        return { path, resolvedPath, sizeBytes: 68, content: { kind: "image", mimeType: "image/png", base64 }, review: null };
+        if (/missing/.test(path)) throw new RpcFailure("bad_request", "File does not exist or cannot be opened");
+        const image = await mockImage(path, params.edge);
+        return { path, resolvedPath, sizeBytes: image.base64.length, content: { kind: "image", mimeType: "image/png", ...image }, review: null };
       }
       if (/\.(?:pdf|bin|woff2?)$/i.test(path)) {
         return { path, resolvedPath, sizeBytes: 4096, content: { kind: "unsupported", reason: "Binary file" }, review: null };

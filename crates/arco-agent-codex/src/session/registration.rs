@@ -62,14 +62,33 @@ impl Live {
             return;
         }
         let thread = &response["thread"];
+        state.child_policy = super::launch_policy(response, "sandbox");
         state.selected.clone_from(options);
         state.inference.observe(response, "reasoningEffort");
+        let child = thread["parentThreadId"].is_string() && options.is_empty();
+        if child {
+            state.inference.observe(thread, "reasoningEffort");
+        }
         if state.inference.model.is_none() {
             state.inference.model = options.get("model").cloned();
         }
         for (id, value) in [
-            ("model", &response["model"]),
-            ("effort", &response["reasoningEffort"]),
+            (
+                "model",
+                if child && thread["model"].is_string() {
+                    &thread["model"]
+                } else {
+                    &response["model"]
+                },
+            ),
+            (
+                "effort",
+                if child && thread["reasoningEffort"].is_string() {
+                    &thread["reasoningEffort"]
+                } else {
+                    &response["reasoningEffort"]
+                },
+            ),
             ("serviceTier", &response["serviceTier"]),
             ("mode", &response["collaborationMode"]["mode"]),
         ] {
@@ -92,7 +111,18 @@ impl Live {
             }
             self.emit(SessionEvent::Status(status(&state, &thread["status"])));
         }
-        if let Some(title) = string(thread, "name").filter(|title| !title.is_empty()) {
+        let source = &thread["source"];
+        let title = if thread["parentThreadId"].is_string()
+            || source["subagent"]["thread_spawn"].is_object()
+            || source["subAgent"]["threadSpawn"].is_object()
+        {
+            // Resume can report a later follow-up as the preview. Only an explicit name supersedes the indexed task.
+            mapping::worker_title(thread, &[])
+                .filter(|name| Some(name.as_str()) != thread["preview"].as_str())
+        } else {
+            string(thread, "name").filter(|title| !title.is_empty())
+        };
+        if let Some(title) = title {
             self.emit(SessionEvent::Title(title));
         }
         self.emit(SessionEvent::Model(state.selected.get("model").cloned()));
@@ -192,7 +222,7 @@ impl Live {
                         timing.id = Some(id.clone());
                     }
                     state.recovery.progress(Instant::now());
-                    state.active = Some(id);
+                    state.activate_child_policy(id);
                     live.emit(SessionEvent::Status(status(&state, &Value::Null)));
                 }
             }
@@ -227,7 +257,7 @@ impl Live {
         Ok(user)
     }
 
-    pub(super) fn emit(&self, event: SessionEvent) {
+    pub(crate) fn emit(&self, event: SessionEvent) {
         self.flow.send(&self.sink, event);
     }
 
@@ -259,6 +289,9 @@ impl Live {
     }
 
     pub(crate) async fn request(&self, id: Id, method: &str, params: &Value) -> bool {
+        if method == "item/tool/call" && super::is_child_tool(params) {
+            return self.request_child(id, params).await;
+        }
         let Some(mut pending) = Pending::new(id, method, params) else {
             return false;
         };

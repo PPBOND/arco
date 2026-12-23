@@ -343,9 +343,7 @@ fn diff_legend(ui: &mut Ui<'_>) {
 // Web Spinner: muted and centered, `pad` above and below.
 fn loading_spinner(ui: &mut Ui<'_>, pad: f32, size: f32) {
     ui.row().w_fill().py(pad).justify_center().children(|ui| {
-        ui.spinner()
-            .size(size)
-            .aria_label(assets::t("common.loading"));
+        crate::activity::loading(ui, size);
     });
 }
 // Web `Button size="xs" variant="ghost"`: 24 px with the arrow and "back".

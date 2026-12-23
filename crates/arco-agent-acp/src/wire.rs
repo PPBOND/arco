@@ -17,7 +17,7 @@ use crossbeam_utils::atomic::AtomicCell;
 use serde_json::{Value, json};
 use tokio::sync::{Mutex as AsyncMutex, oneshot};
 
-use crate::session::AcpSession;
+use crate::{dialect::Dialect, session::AcpSession};
 
 pub(crate) type Reply = std::result::Result<Value, Error>;
 type Completion = Box<dyn FnOnce(Reply) + Send>;
@@ -31,6 +31,7 @@ struct Dispatch {
 
 pub(crate) struct Connection {
     pub agent_id: String,
+    pub dialect: Dialect,
     process: Process,
     next_id: AtomicU64,
     dead: AtomicBool,
@@ -40,6 +41,7 @@ pub(crate) struct Connection {
     previous_method: Option<Arc<Mutex<Option<String>>>>,
     attempted_auth: AsyncMutex<bool>,
     signed_in: AtomicBool,
+    goose_anthropic_catalog: tokio::sync::OnceCell<()>,
 }
 
 const _: () = assert!(AtomicCell::<AuthState>::is_lock_free());
@@ -54,6 +56,7 @@ impl Connection {
             .await
             .map_err(|error| AgentError::new(ErrorCode::AgentUnavailable, error.to_string()))?;
         let connection = Arc::new(Self {
+            dialect: Dialect::of(&agent_id),
             agent_id,
             process,
             next_id: AtomicU64::new(1),
@@ -64,6 +67,7 @@ impl Connection {
             previous_method,
             attempted_auth: AsyncMutex::new(false),
             signed_in: AtomicBool::new(false),
+            goose_anthropic_catalog: Default::default(),
         });
         tokio::spawn(drain(Arc::downgrade(&connection), stdout));
         Ok(connection)
@@ -220,6 +224,21 @@ impl Connection {
             .map_err(agent_error)
     }
 
+    // Goose can advertise effort before its online Claude metadata is ready. Its own
+    // inventory refresh waits for that metadata. Older ACP servers lack this extension.
+    pub async fn prepare_goose_anthropic(&self) {
+        self.goose_anthropic_catalog
+            .get_or_init(|| async {
+                let _ = self
+                    .call(
+                        "_goose/unstable/providers/inventory/refresh",
+                        json!({"providerIds":["anthropic"]}),
+                    )
+                    .await;
+            })
+            .await;
+    }
+
     pub async fn call(&self, method: &str, params: Value) -> Reply {
         self.call_ordered(method, params, |_| {}).await
     }
@@ -272,6 +291,19 @@ impl Connection {
 
     pub fn auth_state(&self) -> AuthState {
         self.auth.load()
+    }
+
+    pub fn set_auth(&self, state: AuthState) {
+        self.auth.store(state);
+    }
+
+    /// No conversation is open here.
+    pub fn unused(&self) -> bool {
+        let dispatch = self.dispatch.lock().unwrap();
+        dispatch
+            .sessions
+            .values()
+            .all(|session| session.strong_count() == 0)
     }
 
     pub fn observe_auth(&self, method: &str, reply: &Reply) {
@@ -380,6 +412,8 @@ async fn drain(connection: Weak<Connection>, mut stdout: Stdout) {
                     .await;
             } else if method == "session/update" {
                 connection.update(params);
+            } else if method == "auth/status_update" {
+                connection.set_auth(crate::account::state_of(params));
             }
         } else if let Some(id) = message["id"].as_u64() {
             dispatch_response(&connection, id, message);
@@ -442,9 +476,10 @@ pub(crate) fn agent_error(error: Error) -> AgentError {
     AgentError::new(code, error.to_string())
 }
 
-pub(crate) fn session_error(error: Error, agent: &str, id: &str) -> AgentError {
+pub(crate) fn session_error(error: Error, dialect: Dialect, id: &str) -> AgentError {
     if let Error::Remote(remote) = &error
-        && let Some(data) = remote.data.as_ref().filter(|_| agent == "devin")
+        && dialect == Dialect::Devin
+        && let Some(data) = &remote.data
     {
         let kind = data.get("cognition.ai/errorKind").and_then(Value::as_str);
         let code = match (remote.code, kind) {
@@ -469,6 +504,25 @@ pub(crate) fn session_error(error: Error, agent: &str, id: &str) -> AgentError {
         }
     }
     agent_error(error)
+}
+
+/// Why a stored session could not be loaded. Without the session's folder an agent can blame
+/// something else, such as a program it tried to start there.
+pub(crate) fn load_error(
+    error: Error,
+    dialect: Dialect,
+    id: &str,
+    cwd: &std::path::Path,
+) -> AgentError {
+    let mut error = session_error(error, dialect, id);
+    if error.code == ErrorCode::Internal && !cwd.is_dir() {
+        error.message = format!(
+            "The folder of this conversation no longer exists: {} ({})",
+            cwd.display(),
+            error.message
+        );
+    }
+    error
 }
 
 #[cfg(test)]

@@ -1,7 +1,7 @@
 use super::{
     Agent, Arc, BATCH_BYTES, BATCH_ITEMS, BATCH_THREADS, Core, Duration, ErrorCode, IndexedHistory,
-    Instant, Projection, QueuedRead, ReadBatch, Registry, Result, Synced, ThreadSummary, blocking,
-    job, time, transcript_bytes,
+    Instant, Load, Projection, QueuedRead, ReadBatch, Registry, Result, Synced, ThreadSummary,
+    blocking, job, time, transcript_bytes,
 };
 
 enum DrainStep {
@@ -123,9 +123,16 @@ impl Core {
             Some((read_id, read, generation)) if read_id == thread.id => (read, generation),
             _ => {
                 let generation = self.read_generation(guarded).await;
+                let began = crate::now();
                 let read = self
                     .read_queued(registry, agent, &thread, synced.protocol)
                     .await?;
+                if synced.protocol
+                    && let Ok(Ok(Some(transcript))) = &read
+                {
+                    let load = Load::new(transcript, began);
+                    synced.loads.push((thread.id.clone(), load));
+                }
                 (read, generation)
             }
         };
@@ -292,7 +299,8 @@ impl Core {
             let mut indexed = Vec::with_capacity(histories.len());
             let mut refreshed = Vec::new();
             for ((thread, mark, transcript), (title, open)) in histories.into_iter().zip(prepared) {
-                let projection = Projection::try_from_history(&thread, &transcript.items)?;
+                let mut projection = Projection::try_from_history(&thread, &transcript.items)?;
+                projection.refused = super::stopped_by_refusal(&thread, &transcript);
                 let usage = transcript.usage.clone();
                 if open {
                     refreshed.push((thread.clone(), transcript));

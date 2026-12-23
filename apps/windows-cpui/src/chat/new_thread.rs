@@ -19,11 +19,21 @@ impl Conversation {
     pub(crate) fn can_steer(&self) -> bool {
         self.main_turn_running()
             && self
+                .product
+                .thread
+                .as_ref()
+                .is_some_and(|t| t.resumable && t.can_accept_direct_input.unwrap_or(t.live))
+            && self
                 .composer_agent()
                 .is_some_and(|agent| agent.capabilities.mid_turn_input)
     }
     pub(crate) fn can_stop_and_send(&self) -> bool {
         self.main_turn_running()
+            && self
+                .product
+                .thread
+                .as_ref()
+                .is_some_and(|t| t.live && t.resumable)
             && self.timeline.requests.is_empty()
             && self
                 .composer_agent()
@@ -141,43 +151,20 @@ impl Conversation {
     }
 
     fn sign_in_hint(&mut self, ui: &mut Ui<'_>, inset: f32) {
-        let mut selected = None;
-        if let Some(agent) = self.product.agents.iter().find(|agent| {
+        let chosen = self.product.agents.iter().find(|agent| {
             agent.id == self.product.agent && agent.auth.state == arco_proto::AuthState::Required
-        }) {
-            ui.column().w_fill().px(inset).children(|ui| {
-                let warning = ui.theme().warning;
-                ui.column()
-                    .w_fill()
-                    .p(12)
-                    .gap(8)
-                    .rounded(12)
-                    .border(1, warning.alpha(0.4))
-                    .children(|ui| {
-                        ui.text(assets::t("composer.needsSignIn")).font_medium();
-                        ui.text(assets::t("composer.signInHint").replace("{agent}", &agent.name))
-                            .text_sm()
-                            .muted()
-                            .w_fill();
-                        ui.row().w_fill().gap(6).flex_wrap().children(|ui| {
-                            for method in &agent.auth.methods {
-                                if ui
-                                    .button(&method.name)
-                                    .small()
-                                    .disabled(!self.product.connected)
-                                    .clicked()
-                                {
-                                    selected =
-                                        Some(json!({"agentId":agent.id,"methodId":method.id}));
-                                }
-                            }
-                        });
-                    });
-            });
-        }
-        if let Some(params) = selected {
-            self.action("agents.authenticate", params);
-        }
+        });
+        let Some(agent) = chosen.cloned() else { return };
+        let warning = ui.theme().warning;
+        ui.column().w_fill().px(inset).children(|ui| {
+            ui.column()
+                .w_fill()
+                .p(14)
+                .gap(8)
+                .rounded(12)
+                .border(1, warning.alpha(0.4))
+                .children(|ui| self.sign_in_card(ui, &agent));
+        });
     }
 
     fn model_warning(&mut self, ui: &mut Ui<'_>, inset: f32) {
@@ -240,12 +227,41 @@ impl Conversation {
         let name = self
             .composer_agent()
             .map_or(thread.agent_id.as_str(), |agent| &agent.name);
-        let hint = assets::t("thread.readOnlyHint").replace("{agent}", name);
-        let project = self.header_place().and_then(|(_, name)| name);
-        let label = project
+        let parent = thread
+            .parent
             .as_ref()
-            .map(|name| assets::t("sidebar.newThreadIn").replace("{name}", name))
-            .unwrap_or_else(|| assets::t("sidebar.newThread").to_owned());
+            .filter(|_| {
+                arco_proto::harness_of(&thread.agent_id) == "antigravity"
+                    && thread.source == arco_proto::ThreadSource::Exec
+            })
+            .and_then(|link| self.product.catalogue.ids.get(&link.thread_id))
+            .and_then(|i| self.catalog.get(*i))
+            .and_then(|p| Some((p.id.clone(), p.cwd.clone()?)));
+        let zh = assets::language(&self.product.prefs).starts_with("zh");
+        let hint = if parent.is_some() {
+            if zh {
+                "这是 AGY 命令行的一次性记录。可在主会话的项目中新建可继续对话的子会话。"
+            } else {
+                "This AGY command ran once. Start an interactive child in the parent project."
+            }
+            .to_owned()
+        } else {
+            assets::t("thread.readOnlyHint").replace("{agent}", name)
+        };
+        let project = self.header_place().and_then(|(_, name)| name);
+        let label = if parent.is_some() {
+            if zh {
+                "新建 AGY 子会话"
+            } else {
+                "New AGY child"
+            }
+            .to_owned()
+        } else {
+            project
+                .as_ref()
+                .map(|name| assets::t("sidebar.newThreadIn").replace("{name}", name))
+                .unwrap_or_else(|| assets::t("sidebar.newThread").to_owned())
+        };
         let theme = ui.theme();
         let width = (ui.available_width() - 2. * inset - 32.).max(80.);
         let lock = assets::icon_color_at(ui, "lock", false, theme.muted_foreground, 16.);
@@ -262,6 +278,31 @@ impl Conversation {
                         ui.image(&lock).size(16, 16);
                         ui.text(assets::t("composer.readOnly")).font_medium();
                     });
+                    if thread.can_accept_direct_input.is_some() {
+                        ui.row().gap(6).children(|ui| {
+                            if let Some(key) = match thread.status {
+                                arco_proto::ThreadStatus::Running => Some("status.running"),
+                                arco_proto::ThreadStatus::Idle => None,
+                                arco_proto::ThreadStatus::Error => Some("status.error"),
+                                arco_proto::ThreadStatus::AwaitingInput => {
+                                    Some("status.awaiting_input")
+                                }
+                            } {
+                                ui.text(assets::t(key)).text_sm();
+                            }
+                            for o in self.product.options.iter().filter(|o| {
+                                matches!(
+                                    o.category,
+                                    arco_proto::ConfigCategory::Model
+                                        | arco_proto::ConfigCategory::ThoughtLevel
+                                ) && !o.current_value.is_empty()
+                            }) {
+                                ui.text(super::composer_style::label(o))
+                                    .text_sm()
+                                    .truncate();
+                            }
+                        });
+                    }
                     ui.text(&hint).text_sm().muted().w_fill();
                     let natural = ui
                         .font_system()
@@ -283,6 +324,23 @@ impl Conversation {
                 });
         });
         if start {
+            if let Some((id, cwd)) = parent {
+                let agent = thread.agent_id.clone();
+                if !self.product.usable_agents().any(|a| a.id == agent) {
+                    self.report(assets::t("composer.unavailable").to_owned());
+                    return;
+                }
+                self.new_child(&id, cwd);
+                if self
+                    .drafts
+                    .get(self.draft_owner())
+                    .is_none_or(String::is_empty)
+                    && self.product.agent != agent
+                {
+                    self.select_new_agent(agent);
+                }
+                return;
+            }
             self.start_editable_thread(
                 thread.agent_id.clone(),
                 thread.cwd.clone().unwrap_or_default(),
@@ -304,6 +362,7 @@ impl Conversation {
     pub(crate) fn composer_enabled(&self) -> bool {
         let owner = self.draft_owner();
         let sending = self.product.pending_sends.contains(owner)
+            || (self.native_dario_selection(owner) && self.product.option_edits.keys().any(|(id,_)| id == owner))
             || self.product.recovery.contains_key(owner)
             || self.product.continuity.routes.get(owner)
                 .and_then(|route| route.preview.as_ref())

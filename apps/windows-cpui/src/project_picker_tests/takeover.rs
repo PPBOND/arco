@@ -1,37 +1,93 @@
 use super::*;
 
+type Window = crate::test_driver::Driver<crate::project_picker_tests::Page>;
+type Requests = tokio::sync::mpsc::UnboundedReceiver<crate::backend::Command>;
+
+/// The window with a conversation in the sidebar and the open child below it.
+fn family(
+    dark: bool,
+) -> (
+    Window,
+    Requests,
+    arco_proto::ThreadSummary,
+    arco_proto::ThreadSummary,
+) {
+    let mut app = crate::render_tests::conversation_fixture();
+    let (backend, rx) = crate::backend::Backend::recording();
+    app.backend = Some(backend);
+    app.product.connected = true;
+    let cwd = "C:/fixture/workspace";
+    app.product.prefs["theme"] = json!(if dark { "dark" } else { "light" });
+    app.product.prefs["projectExpanded"] = json!({(cwd):true});
+    app.product.catalogue.projects =
+        serde_json::from_value(json!([project(cwd, "workspace", 2, 0, false)])).unwrap();
+    let mut root = app.product.thread.clone().unwrap();
+    root.updated_at = now();
+    root.title = "会话接管与用量控制".into();
+    let mut child = root.clone();
+    child.id = "codex:child".into();
+    child.native_id = "child".into();
+    child.child_count = 0;
+    child.title = "检查切换逻辑".into();
+    child.parent = Some(arco_proto::ThreadParent {
+        delegated: false,
+        thread_id: root.id.clone(),
+        call_id: None,
+        confidence: arco_proto::LinkConfidence::Exact,
+    });
+    app.product.sidebar.children_open.insert(root.id.clone());
+    app.upsert(vec![root.clone(), child.clone()]);
+    app.selected = child.id.clone();
+    app.product.thread = Some(child.clone());
+    app.product.catalogue.loaded = true;
+    (driver(app, 1000., 740.), rx, root, child)
+}
+
+#[test]
+fn the_id_of_a_session_is_copied_from_its_row_and_from_the_conversation_menu() {
+    fn copy(d: &mut Window) -> Option<String> {
+        let item = d.node(Role::MenuItem, t("thread.copyId"));
+        let clicked = d.click_at(crate::test_driver::center(&item)).clipboard;
+        let copied = clicked.or_else(|| d.frame().clipboard);
+        settle(d);
+        assert!(!has(d, Role::MenuItem, t("thread.copyId")), "it closes");
+        let told = |(_, node): &(_, cpui::accesskit::Node)| {
+            [node.label(), node.value()].contains(&Some(t("common.copied")))
+        };
+        assert!(d.nodes().iter().any(told));
+        copied
+    }
+    let (mut d, _rx, root, child) = family(false);
+    let native = root.id.split_once(':').unwrap().1;
+    for (thread, id) in [(&root, native), (&child, "child")] {
+        open_context_menu(&mut d, &thread.title);
+        assert_eq!(copy(&mut d).as_deref(), Some(id));
+    }
+    let more = d.node(Role::Button, t("thread.more"));
+    d.click_node(&more);
+    settle(&mut d);
+    assert_eq!(copy(&mut d).as_deref(), Some("child"));
+
+    // After a change of model the row opens the new agent's session, and copies its ID.
+    d.app
+        .0
+        .product
+        .continuity
+        .logical
+        .apply(arco_proto::conversation::Binding {
+            root: root.id.clone(),
+            active: "claude:later".into(),
+            revision: 1,
+            members: vec![root.id.clone(), "claude:later".into()],
+        });
+    open_context_menu(&mut d, &root.title);
+    assert_eq!(copy(&mut d).as_deref(), Some("later"));
+}
+
 #[test]
 fn secondary_click_opens_real_sidebar_menus_and_delete_still_requires_confirmation() {
     for dark in [false, true] {
-        let mut app = crate::render_tests::conversation_fixture();
-        let (backend, mut rx) = crate::backend::Backend::recording();
-        app.backend = Some(backend);
-        app.product.connected = true;
-        let cwd = "C:/fixture/workspace";
-        app.product.prefs["theme"] = json!(if dark { "dark" } else { "light" });
-        app.product.prefs["projectExpanded"] = json!({(cwd):true});
-        app.product.catalogue.projects =
-            serde_json::from_value(json!([project(cwd, "workspace", 2, 0, false)])).unwrap();
-        let mut root = app.product.thread.clone().unwrap();
-        root.updated_at = now();
-        root.title = "会话接管与用量控制".into();
-        let mut child = root.clone();
-        child.id = "codex:child".into();
-        child.native_id = "child".into();
-        child.child_count = 0;
-        child.title = "检查切换逻辑".into();
-        child.parent = Some(arco_proto::ThreadParent {
-            delegated: false,
-            thread_id: root.id.clone(),
-            call_id: None,
-            confidence: arco_proto::LinkConfidence::Exact,
-        });
-        app.product.sidebar.children_open.insert(root.id.clone());
-        app.upsert(vec![root.clone(), child.clone()]);
-        app.selected = child.id.clone();
-        app.product.thread = Some(child.clone());
-        app.product.catalogue.loaded = true;
-        let mut d = driver(app, 1000., 740.);
+        let (mut d, mut rx, root, child) = family(dark);
         for (key, title) in [
             ("project", "workspace"),
             ("child", child.title.as_str()),
@@ -50,12 +106,7 @@ fn secondary_click_opens_real_sidebar_menus_and_delete_still_requires_confirmati
     }
 }
 
-fn verify_context_menu(
-    d: &mut crate::test_driver::Driver<crate::project_picker_tests::Page>,
-    title: &str,
-    key: &str,
-    dark: bool,
-) {
+fn open_context_menu(d: &mut Window, title: &str) {
     let nodes = d.nodes();
     let row = nodes
         .iter()
@@ -64,7 +115,7 @@ fn verify_context_menu(
         .find(|b| b.x0 < 220. && b.y0 > 60.)
         .unwrap_or_else(|| {
             panic!(
-                "missing {key} {:?}",
+                "missing {title} {:?}",
                 nodes
                     .iter()
                     .filter_map(|(_, n)| n.label())
@@ -79,6 +130,10 @@ fn verify_context_menu(
     d.frame();
     d.ctx.input.secondary = true;
     settle(d);
+}
+
+fn verify_context_menu(d: &mut Window, title: &str, key: &str, dark: bool) {
+    open_context_menu(d, title);
     assert!(has(d, Role::MenuItem, t("thread.rename")), "{key}");
     if key == "child" {
         assert!(has(d, Role::MenuItem, t("thread.parent")));
@@ -467,6 +522,120 @@ fn selected_target_keeps_the_editor_clean_and_cancellation_restores_the_menu() {
         assert!(!rpcs(&mut rx).iter().any(|(_, m, _)| matches!(
             *m,
             "threads.send" | "conversations.submit" | "threads.start"
+        )));
+    }
+}
+
+#[test]
+fn cached_dario_picker_does_not_prepare_another_session_on_reopen() {
+    let (mut d, mut rx) = existing_picker(true);
+    let agent = d.app.0.product.agents.last_mut().unwrap();
+    agent.id = "dario".into();
+    agent.name = "Dario".into();
+    agent.auth.account = None;
+    d.click(Role::Button, "GPT-6.1-Sol High");
+    settle(&mut d);
+    d.click(Role::Button, "切换智能体");
+    settle(&mut d);
+    let request = rpcs(&mut rx)
+        .into_iter()
+        .find(|(_, m, _)| *m == "conversations.targets")
+        .unwrap()
+        .0;
+    d.app.0.receive_reply(request, json!([{
+        "agentId":"dario","account":null,"optionId":"model","model":"opus","label":"Opus","version":"fixture",
+        "active":true,"settings":[],"accessMode":{"id":"mode","category":"mode","name":"Mode","currentValue":"default",
+            "choices":[{"name":"Manual","value":"default"}]}
+    },{"agentId":"dario","account":null,"optionId":"model","model":"sonnet","label":"Sonnet","version":"fixture"}]));
+    settle(&mut d);
+    for _ in 0..2 {
+        d.click(Role::Button, "Dario");
+        settle(&mut d);
+        assert!(has(&d, Role::ListBoxOption, "Opus"));
+        assert!(!rpcs(&mut rx).iter().any(|(_, m, _)| *m == "agents.options"));
+        d.click(Role::Button, "返回智能体");
+        settle(&mut d);
+    }
+    d.click(Role::Button, "Dario");
+    settle(&mut d);
+    d.click(Role::ListBoxOption, "Sonnet");
+    settle(&mut d);
+    assert!(!rpcs(&mut rx).iter().any(|(_, m, _)| *m == "agents.options"));
+}
+
+#[test]
+fn dario_native_switch_updates_the_live_mode_before_sending() {
+    let (mut d, mut rx) = existing_picker(true);
+    let app = &mut d.app.0;
+    app.product.thread.as_mut().unwrap().agent_id = "dario".into();
+    app.product.options = serde_json::from_value(json!([
+        {"id":"mode","name":"Mode","category":"mode","currentValue":"default","choices":[
+            {"value":"default","name":"Manual"},{"value":"acceptEdits","name":"Accept edits"}]}
+    ]))
+    .unwrap();
+    let id = app.selected.clone();
+    let target=serde_json::from_value(json!({"agentId":"dario","optionId":"model","model":"opus","label":"Opus","account":null,"version":"fixture"})).unwrap();
+    app.product.continuity.routes.insert(
+        id.clone(),
+        crate::completions::Selection::new(target, 0, String::new()),
+    );
+    settle(&mut d);
+    d.click(Role::Button, "Manual");
+    settle(&mut d);
+    d.click(Role::ListBoxOption, "Accept edits");
+    settle(&mut d);
+    d.app.0.send_draft();
+    let calls = rpcs(&mut rx);
+    assert!(calls.iter().any(|(_, m, p)| *m == "threads.setOption"
+        && p["optionId"] == "mode"
+        && p["value"] == "acceptEdits"));
+    assert!(!calls.iter().any(|(_, m, _)| *m == "conversations.preview"));
+    assert!(
+        d.app.0.product.continuity.routes[&id]
+            .target
+            .permission_mode
+            .is_none()
+    );
+}
+
+#[test]
+fn dario_switch_shows_permissions_and_keeps_the_source_untouched() {
+    for width in [1152., 408.] {
+        let (host, mut rx) = existing_picker(true);
+        let mut app = host.app.0;
+        let id = app.selected.clone();
+        let rows: Vec<arco_proto::conversation::ModelTarget> = serde_json::from_value(json!([{
+            "agentId":"dario","optionId":"model","model":"opus","label":"Claude Opus 5.6","account":null,"version":"fixture",
+            "accessMode":{"id":"mode","name":"Mode","category":"mode","currentValue":"default","choices":[
+                {"value":"default","name":"Manual"},{"value":"acceptEdits","name":"Accept edits"},
+                {"value":"plan","name":"Plan"},{"value":"auto","name":"Auto"},
+                {"value":"bypassPermissions","name":"Bypass permissions","danger":true}
+            ]}
+        }])).unwrap();
+        let mut route =
+            crate::completions::Selection::new(rows[0].target.clone(), 0, String::new());
+        route.update_access_mode(&rows, app.product.thread.as_ref(), &app.product.options);
+        app.product.continuity.routes.insert(id.clone(), route);
+        app.drafts.insert(id.clone(), "继续优化".into());
+        let mut d = driver(app, width, 760.);
+        settle(&mut d);
+        save(&mut d, &format!("dario-switch-{width}"));
+        d.click(Role::Button, "Manual");
+        settle(&mut d);
+        save(&mut d, &format!("dario-menu-{width}"));
+        d.click(Role::ListBoxOption, "Accept edits");
+        settle(&mut d);
+        assert_eq!(
+            d.app.0.product.continuity.routes[&id]
+                .target
+                .permission_mode
+                .as_deref(),
+            Some("acceptEdits")
+        );
+        assert_eq!(d.app.0.drafts[&id], "继续优化");
+        assert!(!rpcs(&mut rx).iter().any(|(_, m, _)| matches!(
+            *m,
+            "threads.setOption" | "threads.send" | "conversations.submit" | "threads.start"
         )));
     }
 }

@@ -4,6 +4,7 @@ import { useT } from "~/i18n";
 import { actions, useIsLocalDesktop, useStore } from "~/state/store";
 import { toast } from "~/state/toast";
 import { Button } from "../ui/button";
+import { LeftoverWarning } from "../LeftoverWarning";
 import { Dialog, DialogDescription, DialogPopup, DialogTitle } from "../ui/overlay";
 
 export function DeleteThreadDialog({ thread, onClose }: { thread: ThreadSummary; onClose: () => void }) {
@@ -14,13 +15,18 @@ export function DeleteThreadDialog({ thread, onClose }: { thread: ThreadSummary;
   )) && local;
   const [purge, setPurge] = useState(false);
   const [pending, setPending] = useState(false);
+  const [leftover, setLeftover] = useState(false);
   const present = useStore((s) => !!s.threads[thread.id]);
 
   async function confirm() {
     setPending(true);
     const wasUnread = !!useStore.getState().unreadCompleted[thread.id];
-    const deleted = await actions.setThreadDeleted(thread.id, true, purge ? true : undefined);
+    const deleted = await actions.setThreadDeleted(thread.id, true, purge || undefined, leftover || undefined);
     setPending(false);
+    if (deleted === "leftover") {
+      setLeftover(true);
+      return;
+    }
     if (!deleted) {
       if (!useStore.getState().threads[thread.id]) onClose();
       return;
@@ -48,7 +54,7 @@ export function DeleteThreadDialog({ thread, onClose }: { thread: ThreadSummary;
           </div>
           <div className="flex flex-col gap-3 text-sm" role="radiogroup" aria-label={t("thread.delete")}>
             <label className="flex items-center gap-2">
-              <input type="radio" name="thread-delete-mode" checked={!purge} disabled={pending} onChange={() => setPurge(false)} />
+              <input type="radio" name="thread-delete-mode" checked={!purge} disabled={pending} onChange={() => { setPurge(false); setLeftover(false); }} />
               {t("thread.deleteKeepFiles")}
             </label>
             <label className="flex items-center gap-2 has-disabled:opacity-50" title={canPurge ? undefined : t("thread.deleteAllUnavailable")}>
@@ -57,6 +63,7 @@ export function DeleteThreadDialog({ thread, onClose }: { thread: ThreadSummary;
             </label>
           </div>
           {purge ? <p className="text-sm text-muted-foreground">{t("thread.deleteAllDescription")}</p> : null}
+          {leftover ? <LeftoverWarning /> : null}
           <div className="flex flex-wrap justify-end gap-2">
             <Button variant="ghost" disabled={pending} onClick={onClose}>{t("common.cancel")}</Button>
             <Button
@@ -64,7 +71,7 @@ export function DeleteThreadDialog({ thread, onClose }: { thread: ThreadSummary;
               disabled={pending || !present || (purge && !canPurge)}
               onClick={() => void confirm()}
             >
-              {t("thread.confirmDelete")}
+              {t(leftover ? "thread.leftoverConfirm" : "thread.confirmDelete")}
             </Button>
           </div>
         </div>

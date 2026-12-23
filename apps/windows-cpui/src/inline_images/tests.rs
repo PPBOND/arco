@@ -1,5 +1,53 @@
 use super::*;
 
+impl Images {
+    /// A frame of a conversation on this computer.
+    fn frame(&mut self) {
+        self.begin(true, false, 1.);
+    }
+
+    pub(crate) fn get(&mut self, cwd: &str, path: &str) -> Option<Rc<RefCell<Picture>>> {
+        match self.reply(cwd, path).0 {
+            Preview::Picture(picture) => Some(picture),
+            _ => None,
+        }
+    }
+
+    fn expire(&mut self, key: &Key) {
+        self.cache.get_mut(key).unwrap().expires = Instant::now() - Duration::from_millis(1);
+    }
+}
+
+fn shown(path: &str) -> Key {
+    Key {
+        cwd: "C:/work".into(),
+        source: Source::Reply(path.into()),
+        size: Size::Reply,
+    }
+}
+
+fn png(base64: impl Into<String>) -> Option<FilePreviewContent> {
+    Some(FilePreviewContent::Image {
+        mime_type: "image/png".into(),
+        base64: base64.into(),
+        full_size: None,
+    })
+}
+
+/// Waits for the image worker.
+fn decoded(picture: &RefCell<Picture>) -> cpui::Bitmap {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let mut picture = picture.borrow_mut();
+        if let Some((bitmap, _)) = picture.frame(Instant::now(), cpui::Waker::new(|| {})) {
+            return bitmap;
+        }
+        assert!(picture.loading() && Instant::now() < deadline);
+        drop(picture);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
 #[test]
 fn asynchronously_loaded_images_keep_fit_and_actual_size_in_real_frames() {
     use base64::{Engine, engine::general_purpose::STANDARD};
@@ -12,7 +60,7 @@ fn asynchronously_loaded_images_keep_fit_and_actual_size_in_real_frames() {
         fn ui(&mut self, ui: &mut cpui::Ui<'_>) {
             crate::assets::set_current(&serde_json::json!({"language":"en"}), false);
             ui.column().fill().children(|ui| {
-                if crate::draw_picture(ui, &self.picture, self.actual, 64., Some(64.)) {
+                if crate::draw_picture(ui, &self.picture, self.actual, 64., Some(64.)).is_some() {
                     self.actual = !self.actual;
                 }
             });
@@ -53,61 +101,6 @@ fn asynchronously_loaded_images_keep_fit_and_actual_size_in_real_frames() {
 }
 
 #[test]
-fn a_due_retry_keeps_its_attempt_while_other_reads_fill_both_slots() {
-    let mut images = Images::default();
-    images.begin(true);
-    images.get("C:/work", "a.png");
-    let key = images.requests().pop().unwrap();
-    images.failed(key.clone(), true);
-    images.cache.get_mut(&key).unwrap().expires = Instant::now() - Duration::from_millis(1);
-    images.active.insert(("C:/work".into(), "b.png".into()), 0);
-    images.active.insert(("C:/work".into(), "c.png".into()), 0);
-    images.get("C:/work", "a.png");
-    assert!(images.requests().is_empty());
-    assert!(images.retry_after().is_none());
-    images.finish(("C:/work".into(), "b.png".into()), None);
-    images.begin(true);
-    images.get("C:/work", "a.png");
-    assert_eq!(images.requests(), vec![key.clone()]);
-    images.failed(key.clone(), true);
-    assert_eq!(images.cache[&key].retry, None);
-}
-#[test]
-fn a_visible_picture_survives_cache_ttl_and_an_idle_picture_expires() {
-    let mut images = Images::default();
-    images.begin(true);
-    images.get("C:/work", "a.gif");
-    let key = images.requests().pop().unwrap();
-    images.finish(
-        key.clone(),
-        Some(FilePreviewContent::Image {
-            mime_type: "image/gif".into(),
-            base64: "encoded".into(),
-        }),
-    );
-    let original = images.get("C:/work", "a.gif").unwrap();
-    images.cache.get_mut(&key).unwrap().expires = Instant::now() - Duration::from_millis(1);
-    images.begin(true);
-    let current = images.get("C:/work", "a.gif").unwrap();
-    assert!(Rc::ptr_eq(&original, &current));
-    assert!(images.requests().is_empty());
-    images.begin(true);
-    images.requests();
-    assert!(!images.cache.contains_key(&key));
-}
-#[test]
-fn a_visible_failed_picture_can_be_read_again_after_its_negative_ttl() {
-    let mut images = Images::default();
-    images.begin(true);
-    images.get("C:/work", "a.png");
-    let key = images.requests().pop().unwrap();
-    images.finish(key.clone(), None);
-    images.cache.get_mut(&key).unwrap().expires = Instant::now() - Duration::from_millis(1);
-    images.begin(true);
-    images.get("C:/work", "a.png");
-    assert_eq!(images.requests(), vec![key]);
-}
-#[test]
 fn image_captions_keep_surrounding_format_and_outer_links() {
     use crate::document::{Block, markdown};
     let blocks = markdown("**before ![art](a.png) after**");
@@ -124,152 +117,7 @@ fn image_captions_keep_surrounding_format_and_outer_links() {
     );
     assert_eq!(blocks.len(), 1);
 }
-#[test]
-fn opening_a_large_local_preview_recovers_pixels_without_growing_the_timeline_cache() {
-    use base64::{Engine, engine::general_purpose::STANDARD};
-    use image::codecs::png::{CompressionType, FilterType, PngEncoder};
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path().to_str().unwrap();
-    let path = temp.path().join("diagram.png");
-    let original = image::RgbaImage::from_pixel(2304, 512, image::Rgba([31, 72, 99, 255]));
-    let thumbnail = image::DynamicImage::ImageRgba8(original.clone()).thumbnail(2048, 512);
-    let mut data = std::io::Cursor::new(Vec::new());
-    thumbnail
-        .write_to(&mut data, image::ImageFormat::Png)
-        .unwrap();
-    original
-        .write_with_encoder(PngEncoder::new_with_quality(
-            std::fs::File::create(&path).unwrap(),
-            CompressionType::Uncompressed,
-            FilterType::NoFilter,
-        ))
-        .unwrap();
-    let mut images = Images::default();
-    images.begin(true);
-    images.get(root, "diagram.png");
-    let key = images.requests().pop().unwrap();
-    images.finish(
-        key,
-        Some(FilePreviewContent::Image {
-            mime_type: "image/png".into(),
-            base64: STANDARD.encode(data.into_inner()),
-        }),
-    );
-    let picture = images.get(root, "diagram.png").unwrap();
-    let frame = |picture: &mut Picture| {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            if let Some((bitmap, _)) = picture.frame(Instant::now(), cpui::Waker::new(|| {})) {
-                return bitmap;
-            }
-            assert!(picture.loading() && Instant::now() < deadline);
-            std::thread::sleep(Duration::from_millis(1));
-        }
-    };
-    let small = frame(&mut picture.borrow_mut());
-    assert_eq!(small.size().0, 2048);
-    let full = frame(&mut images.original(&picture).unwrap());
-    assert_eq!(full.size(), original.dimensions());
-    assert_eq!(full.rgba(), original.as_raw());
-    assert_eq!(frame(&mut picture.borrow_mut()).size(), small.size());
-    std::fs::remove_file(path).unwrap();
-    assert_eq!(frame(&mut images.original(&picture).unwrap()), small);
-}
 
-#[test]
-fn background_decoded_pixels_are_charged_before_idle_lru_reclaims_them() {
-    use base64::{Engine, engine::general_purpose::STANDARD};
-    let mut png = Vec::new();
-    {
-        let mut encoder = png::Encoder::new(&mut png, 2048, 2048);
-        encoder.set_color(png::ColorType::Rgba);
-        encoder.set_depth(png::BitDepth::Eight);
-        encoder
-            .write_header()
-            .unwrap()
-            .write_image_data(&vec![0; 2048 * 2048 * 4])
-            .unwrap();
-    }
-    let mut images = Images::default();
-    images.begin(true);
-    images.get("C:/work", "async.png");
-    let key = images.requests().pop().unwrap();
-    images.finish(
-        key.clone(),
-        Some(FilePreviewContent::Image {
-            mime_type: "image/png".into(),
-            base64: STANDARD.encode(png),
-        }),
-    );
-    let picture = images.get("C:/work", "async.png").unwrap();
-    let waker = cpui::Waker::new(|| {});
-    assert!(
-        picture
-            .borrow_mut()
-            .frame(Instant::now(), waker.clone())
-            .is_none()
-    );
-    assert!(picture.borrow().loading());
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        if let Some((bitmap, _)) = picture.borrow_mut().frame(Instant::now(), waker.clone()) {
-            assert_eq!(bitmap.size(), (2048, 2048));
-            break;
-        }
-        assert!(Instant::now() < deadline, "Background PNG did not complete");
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    images.requests();
-    assert!(images.bytes >= 2048 * 2048 * 4);
-    drop(picture);
-    images.begin(true);
-    images.requests();
-    assert!(images.bytes <= BUDGET && !images.cache.contains_key(&key));
-}
-
-#[test]
-fn decoded_working_images_are_charged_and_reclaimed_when_they_leave_the_view() {
-    let mut images = Images::default();
-    images.begin(true);
-    images.get("C:/work", "big.png");
-    let key = images.requests().pop().unwrap();
-    images.finish(
-        key.clone(),
-        Some(FilePreviewContent::Image {
-            mime_type: "image/png".into(),
-            base64: "small encoded source".into(),
-        }),
-    );
-    let picture = images.get("C:/work", "big.png").unwrap();
-    *picture.borrow_mut() =
-        Picture::Still(cpui::Bitmap::from_rgba(2048, 2048, vec![0; 2048 * 2048 * 4]).unwrap());
-    images.requests();
-    assert!(images.bytes >= 2048 * 2048 * 4);
-    drop(picture);
-    images.begin(true);
-    images.requests();
-    assert!(images.bytes <= BUDGET && !images.cache.contains_key(&key));
-}
-#[test]
-fn transient_reads_retry_once_after_a_delay_and_wait_while_disconnected() {
-    let mut images = Images::default();
-    images.begin(true);
-    images.get("C:/work", "a.png");
-    let key = images.requests().pop().unwrap();
-    images.failed(key.clone(), true);
-    assert!(images.retry_after().is_some());
-    images.cache.get_mut(&key).unwrap().expires = Instant::now() - Duration::from_millis(1);
-    images.begin(false);
-    images.get("C:/work", "a.png");
-    assert!(images.requests().is_empty());
-    images.begin(true);
-    images.get("C:/work", "a.png");
-    assert_eq!(images.requests(), vec![key.clone()]);
-    images.failed(key.clone(), true);
-    assert!(images.retry_after().is_none());
-    images.get("C:/work", "a.png");
-    assert!(images.requests().is_empty());
-}
 #[test]
 fn a_label_that_only_repeats_the_image_path_leaves_the_preview_alone() {
     use crate::document::{Block, markdown};
@@ -376,72 +224,6 @@ fn local_candidates_include_agent_output_but_reject_network_paths() {
         assert!(local_path("C:/work", href).is_none(), "{href}");
     }
 }
-#[test]
-fn expanded_thumbnail_viewport_stops_reading_when_full() {
-    let mut images = Images::default();
-    let mut loads = 0;
-    for _ in 0..85 {
-        images.begin(true);
-        for i in 0..66 {
-            images.get("C:/work", &format!("{i}.png"));
-        }
-        for key in images.requests() {
-            loads += 1;
-            images.finish(
-                key,
-                Some(FilePreviewContent::Image {
-                    mime_type: "image/png".into(),
-                    base64: "encoded".into(),
-                }),
-            );
-        }
-    }
-    assert_eq!(loads, ENTRY_LIMIT);
-    let extra = ("C:/work".to_owned(), "65.png".to_owned());
-    images.tool_paths.insert(extra.clone());
-    images.preferred = Some(extra.clone());
-    images.requests();
-    images.begin(true);
-    for i in 0..66 {
-        images.get("C:/work", &format!("{i}.png"));
-    }
-    assert_eq!(images.requests(), vec![extra.clone()]);
-    images.finish(extra, None);
-    images.begin(true);
-    images.get("C:/work", "64.png");
-    assert_eq!(images.requests().len(), 1);
-}
-
-#[test]
-fn only_visible_candidates_are_requested_with_two_active_reads_and_bounded_cache() {
-    let mut images = Images::default();
-    images.begin(true);
-    for i in 0..100 {
-        images.get("C:/work", &format!("{i}.png"));
-    }
-    let requests = images.requests();
-    assert_eq!(requests.len(), 2);
-    assert!(images.requests().is_empty());
-    images.begin(true);
-    images.get("C:/work", "new.png");
-    images.finish(requests[0].clone(), None);
-    assert_eq!(
-        images.requests(),
-        vec![("C:/work".into(), "new.png".into())]
-    );
-    for i in 0..10 {
-        let key = ("C:/work".into(), format!("loaded{i}.png"));
-        images.active.insert(key.clone(), 0);
-        images.finish(
-            key,
-            Some(FilePreviewContent::Image {
-                mime_type: "image/png".into(),
-                base64: "a".repeat(2 * 1024 * 1024),
-            }),
-        );
-        assert!(images.bytes <= BUDGET);
-    }
-}
 
 #[test]
 fn tool_file_urls_keep_absolute_paths_but_reject_network_locations() {
@@ -482,14 +264,292 @@ fn only_raster_tool_paths_can_request_host_previews() {
 }
 
 #[test]
+fn a_due_retry_keeps_its_attempt_while_other_reads_fill_the_slots() {
+    let mut images = Images::default();
+    images.frame();
+    images.get("C:/work", "a.png");
+    let key = images.requests().pop().unwrap();
+    images.failed(key.clone(), true);
+    images.expire(&key);
+    for path in ["b.png", "c.png", "d.png", "e.png"] {
+        images.active.insert(shown(path), 0);
+    }
+    images.get("C:/work", "a.png");
+    assert!(images.requests().is_empty());
+    assert!(images.retry_after().is_none());
+    images.finish(shown("b.png"), None);
+    images.frame();
+    images.get("C:/work", "a.png");
+    assert_eq!(images.requests(), vec![key.clone()]);
+    images.failed(key.clone(), true);
+    assert_eq!(images.cache[&key].retry, None);
+}
+
+#[test]
+fn an_old_picture_stays_on_show_while_its_file_is_read_again() {
+    let mut images = Images::default();
+    images.frame();
+    images.get("C:/work", "a.gif");
+    let key = images.requests().pop().unwrap();
+    images.finish(key.clone(), png("first"));
+    let first = images.get("C:/work", "a.gif").unwrap();
+    images.expire(&key);
+    // Nothing is read while the reader looks at it.
+    images.frame();
+    assert!(Rc::ptr_eq(&first, &images.get("C:/work", "a.gif").unwrap()));
+    assert!(images.requests().is_empty());
+
+    let back = |images: &mut Images| {
+        images.frame();
+        images.frame();
+        images.get("C:/work", "a.gif").unwrap()
+    };
+    assert!(Rc::ptr_eq(&first, &back(&mut images)));
+    assert_eq!(images.requests(), vec![key.clone()]);
+    // The same bytes leave the picture alone, and so does a failed look.
+    images.finish(key.clone(), png("first"));
+    assert!(Rc::ptr_eq(&first, &back(&mut images)));
+    assert!(images.requests().is_empty());
+    images.expire(&key);
+    back(&mut images);
+    images.requests();
+    images.read_error(key.clone(), false, "gone".into());
+    assert!(Rc::ptr_eq(&first, &back(&mut images)));
+
+    images.expire(&key);
+    back(&mut images);
+    images.requests();
+    images.finish(key, png("second"));
+    assert!(!Rc::ptr_eq(&first, &back(&mut images)));
+}
+
+#[test]
+fn a_visible_failed_picture_can_be_read_again_after_its_negative_ttl() {
+    let mut images = Images::default();
+    images.frame();
+    images.get("C:/work", "a.png");
+    let key = images.requests().pop().unwrap();
+    images.finish(key.clone(), None);
+    assert!(matches!(images.look(&key), Preview::Failed(_)));
+    images.expire(&key);
+    images.frame();
+    assert!(matches!(images.look(&key), Preview::Failed(_)));
+    assert_eq!(images.requests(), vec![key]);
+}
+
+#[test]
+fn a_smaller_copy_opens_as_the_whole_picture_from_the_disk() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().to_str().unwrap();
+    let path = temp.path().join("diagram.png");
+    let original = image::RgbaImage::from_pixel(900, 200, image::Rgba([31, 72, 99, 255]));
+    original.save(&path).unwrap();
+    let mut small = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgba8(original.clone())
+        .thumbnail(192, 192)
+        .write_to(&mut small, image::ImageFormat::Png)
+        .unwrap();
+    let key = Key {
+        cwd: root.into(),
+        source: Source::Tool(path.to_str().unwrap().into()),
+        size: Size::Thumbnail,
+    };
+    let mut images = Images::default();
+    images.frame();
+    images.look(&key);
+    let (method, params) = images.request(&key);
+    assert_eq!(
+        (method, params["edge"].as_u64()),
+        ("workspace.readFile", Some(192))
+    );
+    images.requests();
+    images.finish(
+        key.clone(),
+        Some(FilePreviewContent::Image {
+            mime_type: "image/png".into(),
+            base64: STANDARD.encode(small.into_inner()),
+            full_size: Some((900, 200)),
+        }),
+    );
+    let Preview::Picture(tile) = images.look(&key) else {
+        panic!("expected the thumbnail")
+    };
+    assert_eq!(decoded(&tile).size().0, 192);
+    let (whole, size) = images.opening(&key, tile, Act::Open).whole.unwrap();
+    assert_eq!(size, (900, 200));
+    let read = |images: &mut Images| match images.whole(&whole) {
+        Preview::Picture(picture) => picture,
+        _ => panic!("expected a file"),
+    };
+    let picture = decoded(&read(&mut images));
+    assert_eq!(picture.size(), original.dimensions());
+    assert_eq!(picture.rgba(), original.as_raw());
+    assert!(images.requests().is_empty(), "nothing crosses for it");
+    std::fs::remove_file(path).unwrap();
+    let gone = read(&mut images);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while gone.borrow().loading() {
+        gone.borrow_mut()
+            .frame(Instant::now(), cpui::Waker::new(|| {}));
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(matches!(&*gone.borrow(), Picture::Invalid));
+}
+
+#[test]
+fn another_computer_sends_each_picture_in_the_size_it_shows() {
+    let mut images = Images::default();
+    let key = |source, size| Key {
+        cwd: "C:/work".into(),
+        source,
+        size,
+    };
+    let reply = || Source::Reply("a.png".into());
+    let tool = || Source::Tool("C:/work/a.png".into());
+    images.frame();
+    let edge = |images: &Images, key: &Key| {
+        let (method, params) = images.request(key);
+        (method, params["edge"].as_u64())
+    };
+    // A picture that stays on this computer comes as it is, except for a thumbnail.
+    let local = key(reply(), Size::Reply);
+    assert_eq!(edge(&images, &local), ("workspace.inlineImage", None));
+    images.begin(true, true, 1.5);
+    for (source, size, expected) in [
+        (tool(), Size::Thumbnail, 192),
+        (reply(), Size::Reply, 1280),
+        (reply(), Size::Whole, 4096),
+    ] {
+        let expected = ("workspace.readFile", Some(expected));
+        assert_eq!(edge(&images, &key(source, size)), expected);
+    }
+    let embedded = Source::Embedded {
+        thread: "codex:1".into(),
+        ordinal: 7,
+        index: 2,
+    };
+    let (method, params) = images.request(&key(embedded, Size::Attachment));
+    assert_eq!(method, "threads.readImage");
+    assert_eq!(
+        params,
+        json!({"threadId": "codex:1", "ordinal": 7, "index": 2, "edge": 480})
+    );
+    images.begin(true, true, 2.5);
+    assert_eq!(edge(&images, &key(reply(), Size::Reply)).1, Some(1920));
+
+    // The whole transfer is not repeated because the reader scrolls back after a minute.
+    let remote = key(reply(), Size::Reply);
+    images.look(&remote);
+    images.requests();
+    images.finish(remote.clone(), png("copy"));
+    let fresh = images.cache[&remote].expires - Instant::now();
+    assert!(fresh > Duration::from_secs(500), "{fresh:?}");
+    // The viewer reads the picture itself from there, before anything else.
+    images.look(&key(tool(), Size::Thumbnail));
+    let whole = key(reply(), Size::Whole);
+    assert!(matches!(images.whole(&whole), Preview::Loading(None)));
+    assert_eq!(images.requests()[0], whole);
+}
+
+#[test]
+fn a_picture_that_left_the_cache_keeps_its_place() {
+    let mut images = Images::default();
+    images.frame();
+    images.get("C:/work", "big.png");
+    let key = images.requests().pop().unwrap();
+    images.finish(key.clone(), png("small encoded source"));
+    let picture = images.get("C:/work", "big.png").unwrap();
+    let pixels = vec![0; 2560 * 2560 * 4];
+    *picture.borrow_mut() = Picture::Still(cpui::Bitmap::from_rgba(2560, 2560, pixels).unwrap());
+    images.requests();
+    assert!(images.bytes >= 2560 * 2560 * 4, "decoded pixels count");
+    drop(picture);
+    images.frame();
+    images.requests();
+    assert!(images.bytes <= BUDGET && !images.cache.contains_key(&key));
+    images.frame();
+    let size = Some((2560, 2560));
+    assert!(matches!(images.look(&key), Preview::Loading(known) if known == size));
+}
+
+#[test]
+fn transient_reads_retry_once_after_a_delay_and_wait_while_disconnected() {
+    let mut images = Images::default();
+    images.frame();
+    images.get("C:/work", "a.png");
+    let key = images.requests().pop().unwrap();
+    images.failed(key.clone(), true);
+    assert!(images.retry_after().is_some());
+    images.expire(&key);
+    images.begin(false, false, 1.);
+    images.get("C:/work", "a.png");
+    assert!(images.requests().is_empty());
+    images.frame();
+    images.get("C:/work", "a.png");
+    assert_eq!(images.requests(), vec![key.clone()]);
+    images.failed(key.clone(), true);
+    assert!(images.retry_after().is_none());
+    images.get("C:/work", "a.png");
+    assert!(images.requests().is_empty());
+}
+
+#[test]
+fn a_gallery_reads_what_fits_the_cache_a_few_at_a_time() {
+    let mut images = Images::default();
+    let mut loads = 0;
+    for _ in 0..ENTRY_LIMIT / READS + 8 {
+        images.frame();
+        for i in 0..ENTRY_LIMIT + 2 {
+            images.get("C:/work", &format!("{i}.png"));
+        }
+        let requests = images.requests();
+        assert!(requests.len() <= READS && images.requests().is_empty());
+        for key in requests {
+            loads += 1;
+            images.finish(key, png("encoded"));
+        }
+    }
+    assert_eq!(loads, ENTRY_LIMIT);
+    let extra = format!("{}.png", ENTRY_LIMIT + 1);
+    images.frame();
+    for i in 0..ENTRY_LIMIT + 2 {
+        images.get("C:/work", &format!("{i}.png"));
+    }
+    assert!(matches!(images.look(&shown(&extra)), Preview::Link));
+}
+
+#[test]
+fn only_what_is_in_view_is_requested_and_the_cache_stays_in_its_budget() {
+    let mut images = Images::default();
+    images.frame();
+    for i in 0..100 {
+        images.get("C:/work", &format!("{i}.png"));
+    }
+    let requests = images.requests();
+    assert_eq!(requests.len(), READS);
+    images.frame();
+    images.get("C:/work", "new.png");
+    images.finish(requests[0].clone(), None);
+    assert_eq!(images.requests(), vec![shown("new.png")]);
+    for i in 0..20 {
+        let key = shown(&format!("loaded{i}.png"));
+        images.active.insert(key.clone(), 0);
+        images.finish(key, png("a".repeat(2 * 1024 * 1024)));
+        assert!(images.bytes <= BUDGET);
+    }
+}
+
+#[test]
 fn an_expired_retry_leaves_with_the_viewport() {
     let mut images = Images::default();
-    images.begin(true);
+    images.frame();
     images.get("C:/work", "old.png");
     let key = images.requests().pop().unwrap();
     images.failed(key.clone(), true);
-    images.cache.get_mut(&key).unwrap().expires = Instant::now() - Duration::from_millis(1);
-    images.begin(true);
+    images.expire(&key);
+    images.frame();
     assert!(images.requests().is_empty());
     assert!(images.cache.is_empty());
     assert!(images.retry_after().is_none());

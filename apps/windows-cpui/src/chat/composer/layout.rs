@@ -108,7 +108,7 @@ impl Conversation {
             Pending::Attachment { thread, .. } if thread == selected)
         }) {
             ui.row().w_fill().mx(inset).gap(4).children(|ui| {
-                ui.spinner().size(12);
+                crate::activity::loading(ui, 12.);
                 ui.text(assets::t("common.loading")).text_sm().muted();
             });
         }

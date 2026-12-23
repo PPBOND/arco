@@ -35,15 +35,37 @@ pub(super) struct NativeFile {
     pub record: Option<SessionRecord>,
     pub paths: Vec<PathBuf>,
     pub mark: String,
+    /// What `file_mark` says of the first path.
+    pub stamp: String,
     pub archived: bool,
 }
 
-pub(super) fn inventory(agent: &str, roots: &[PathBuf]) -> Result<Inventory> {
+/// What one read of the agents' own stores leaves in memory for the next.
+#[derive(Default)]
+pub(crate) struct ReadCache {
+    #[cfg(feature = "codex")]
+    pub(super) codex: codex::StoreCache,
+}
+
+pub(super) fn inventory(
+    agent: &str,
+    roots: &[PathBuf],
+    #[cfg_attr(not(feature = "codex"), expect(unused_variables))] cache: &ReadCache,
+) -> Result<Inventory> {
     arco_agent_api::blocking::check()?;
     let mut inventory = Inventory::default();
-    match agent {
+    match arco_proto::harness_of(agent) {
         "claude" if !roots.is_empty() => {
             add_profile_roots(roots, &mut inventory)?;
+            inventory.authoritative = true;
+        }
+        #[cfg(feature = "pi")]
+        "pi" if !roots.is_empty() => {
+            for path in arco_agent_pi::session_files(&roots[0]).map_err(internal)? {
+                if let Some(id) = arco_agent_pi::session_id(&path).map(str::to_owned) {
+                    insert_file(&mut inventory.files, id, vec![path], String::new(), false);
+                }
+            }
             inventory.authoritative = true;
         }
         "antigravity" => {
@@ -53,11 +75,11 @@ pub(super) fn inventory(agent: &str, roots: &[PathBuf]) -> Result<Inventory> {
         #[cfg(feature = "acp")]
         "deepseek" if !roots.is_empty() => deepseek::inventory(&roots[0], &mut inventory),
         #[cfg(feature = "codex")]
-        agent if super::is_codex(agent) && !roots.is_empty() => {
-            let profile = crate::registry::is_codex_profile(agent);
-            inventory = codex::inventory(&roots[0], profile)?;
+        "codex" if !roots.is_empty() => {
+            let profile = arco_proto::is_added_agent(agent);
+            inventory = codex::inventory(&roots[0], profile, &cache.codex)?;
             for (index, root) in roots.iter().enumerate().skip(1) {
-                let extra = codex::inventory(root, profile)?;
+                let extra = codex::inventory(root, profile, &cache.codex)?;
                 inventory.authoritative &= extra.authoritative;
                 inventory.errors.extend(extra.errors);
                 for (id, file) in extra.files {
@@ -132,11 +154,13 @@ fn add_native_roots(
                 continue;
             };
             let wal = file_mark(&path.with_extension("db-wal")).unwrap_or_default();
+            // Read conversations indexed before refusals were recorded once more.
+            let extra = format!("{wal}:refusals");
             if !insert_file(
                 &mut inventory.files,
                 id.into(),
                 vec![path.clone()],
-                wal,
+                extra,
                 false,
             ) {
                 inventory
@@ -213,6 +237,7 @@ fn insert_marked_file(
         NativeFile {
             record: None,
             mark: format!("{archived}:{}{mark}{extra}", path.display()),
+            stamp: mark.to_owned(),
             paths,
             archived,
         },
@@ -225,8 +250,12 @@ pub(super) fn file_record(
     id: String,
 ) -> Result<Option<SessionRecord>> {
     arco_agent_api::blocking::check()?;
-    if agent == "claude" {
+    if super::is_claude(agent) {
         return claude_record(&paths[0], id);
+    }
+    #[cfg(feature = "pi")]
+    if agent == "pi" {
+        return arco_agent_pi::record(&paths[0], &id);
     }
     #[cfg(feature = "acp")]
     if agent == "deepseek" {
@@ -416,7 +445,7 @@ mod fingerprint_tests {
         fs::create_dir_all(&project).unwrap();
         fs::write(&path, b"{}\n").unwrap();
         let mark = || {
-            inventory("claude", &[root.path().to_owned()])
+            inventory("claude", &[root.path().to_owned()], &ReadCache::default())
                 .unwrap()
                 .files
                 .remove(id)

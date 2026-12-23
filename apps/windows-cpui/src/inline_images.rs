@@ -1,396 +1,384 @@
-use crate::document::Picture;
-use crate::work_projection::images::{Kind, Observation};
+//! The pictures that a conversation names or embeds. Each is read in about the size it is shown at:
+//! a gallery of thumbnails costs kilobytes instead of whole pictures, which matters most when the
+//! conversation runs on another computer. The viewer reads the picture itself.
+
+use crate::document::{LocalFile, Picture};
 use arco_proto::rpc::FilePreviewContent;
+use serde_json::{Value, json};
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
+    hash::{DefaultHasher, Hash, Hasher},
     rc::Rc,
     time::{Duration, Instant},
 };
 
-pub(crate) type Key = (String, String);
-
 const WIDTH: f32 = 38.;
 pub(crate) const HEIGHT: f32 = 26.;
+/// The largest picture in a reply, in logical pixels.
+pub(crate) const REPLY: (f32, f32) = (600., 400.);
 
-pub(crate) fn thumbnail(ui: &mut cpui::Ui<'_>, picture: &RefCell<Picture>, label: &str) -> bool {
-    let surface = ui.theme().muted;
-    let (clicked, tile) = ui
-        .column()
-        .w(WIDTH)
-        .h(HEIGHT)
-        .bg(surface)
-        .rounded(4)
-        .overflow_hidden()
-        .items_center()
-        .justify_center()
-        .children_with_response(|ui| crate::draw_picture(ui, picture, false, HEIGHT, Some(WIDTH)));
-    ui.tooltip(&tile, label);
-    clicked || tile.clicked() && !picture.borrow().loading()
+/// Where a picture comes from.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Source {
+    /// A file that a tool call names.
+    Tool(String),
+    /// A file that a reply shows.
+    Reply(String),
+    /// An image that an item of a conversation embeds, which its page left out.
+    Embedded {
+        thread: String,
+        ordinal: u64,
+        index: u32,
+    },
 }
 
-fn pending(ui: &mut cpui::Ui<'_>) {
-    ui.row()
-        .w(WIDTH)
-        .h(HEIGHT)
-        .items_center()
-        .justify_center()
-        .children(|ui| {
-            ui.spinner()
-                .size(14.)
-                .aria_label(crate::assets::t("common.loading"));
-        });
+/// How large a picture is shown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Size {
+    Thumbnail,
+    Attachment,
+    Reply,
+    /// The viewer, which zooms.
+    Whole,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct Key {
+    pub cwd: String,
+    pub source: Source,
+    pub size: Size,
+}
+
+/// A picture for the viewer, or for the clipboard.
+pub(crate) struct Opening {
+    pub picture: Rc<RefCell<Picture>>,
+    /// Set when `picture` is a smaller copy: what to read instead, and its width and height.
+    pub whole: Option<(Key, (u32, u32))>,
+    pub copy: bool,
+}
+
+impl From<Rc<RefCell<Picture>>> for Opening {
+    fn from(picture: Rc<RefCell<Picture>>) -> Self {
+        Self {
+            picture,
+            whole: None,
+            copy: false,
+        }
+    }
+}
+
+/// What the reader does with a picture in the conversation.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Act {
+    Open,
+    Copy,
 }
 
 pub(crate) enum Preview {
+    /// Not a picture this window may read, or one too many: its link stands in for it.
     Link,
-    Placeholder,
+    /// Being read, with its width and height when it was shown before.
+    Loading(Option<(u32, u32)>),
+    Failed(String),
     Picture(Rc<RefCell<Picture>>),
 }
-const ENTRY_LIMIT: usize = 64;
-const BUDGET: usize = 12 * 1024 * 1024;
+
+const ENTRY_LIMIT: usize = 256;
+const BUDGET: usize = 24 * 1024 * 1024;
+/// Several small reads share a slow link's round trips. The host scales two at a time.
+const READS: usize = 4;
+/// A file can change while its conversation stays open.
+const FRESH: Duration = Duration::from_secs(30);
+/// Reading again from another computer costs the whole transfer.
+const FRESH_REMOTE: Duration = Duration::from_secs(600);
+
 struct Entry {
     picture: Option<Rc<RefCell<Picture>>>,
-    reason: Option<String>,
+    /// Width and height of the picture itself, when this is a smaller copy.
+    whole: Option<(u32, u32)>,
+    /// Tells whether another read brought the same bytes.
+    stamp: u64,
+    reason: String,
     bytes: usize,
     expires: Instant,
     used: u64,
     retry: Option<u8>,
 }
+
 #[derive(Default)]
 pub(crate) struct Images {
-    pub(crate) observed: Vec<Observation>,
     cache: HashMap<Key, Entry>,
     active: HashMap<Key, u8>,
     wanted: Vec<(Key, u8)>,
     seen: HashSet<Key>,
     visible: HashSet<Key>,
-    tool_paths: HashSet<Key>,
     previous: HashSet<Key>,
-    preferred: Option<Key>,
+    /// How large evicted pictures were, so that one scrolled back to keeps its place.
+    sizes: HashMap<Key, (u32, u32)>,
     online: bool,
+    remote: bool,
+    sharp: bool,
     clock: u64,
     bytes: usize,
 }
-impl Images {
-    pub(crate) fn original(&self, picture: &Rc<RefCell<Picture>>) -> Option<Picture> {
-        let borrowed = picture.borrow();
-        let Picture::Preview(preview, _) = &*borrowed else {
-            return None;
-        };
-        let bitmap = &preview.bitmap;
-        if !arco_core::workspace::may_be_reduced(bitmap.size()) {
-            return None;
-        }
-        self.cache.iter().find_map(|(key, entry)| {
-            Rc::ptr_eq(entry.picture.as_ref()?, picture)
-                .then(|| Picture::Original(key.clone(), bitmap.clone()))
-        })
-    }
 
-    pub(crate) fn begin(&mut self, online: bool) {
-        self.observed.clear();
+impl Images {
+    /// `remote` when the conversation runs on another computer. `scale` is the window's.
+    pub(crate) fn begin(&mut self, online: bool, remote: bool, scale: f32) {
         self.wanted.clear();
         self.seen.clear();
-        self.tool_paths.clear();
         std::mem::swap(&mut self.previous, &mut self.visible);
         self.visible.clear();
         self.online = online;
+        self.remote = remote;
+        self.sharp = scale > 2.;
     }
-    pub(crate) fn preview(&mut self, cwd: &str, href: &str) -> Preview {
+
+    /// A picture in a reply.
+    pub(crate) fn reply(&mut self, cwd: &str, href: &str) -> (Preview, Option<Key>) {
         let Some(path) = local_path(cwd, href) else {
-            return Preview::Link;
+            return (Preview::Link, None);
         };
-        let key = (cwd.to_owned(), path);
-        if !self.admit(&key) {
-            return Preview::Link;
-        }
-        self.get_local(key)
-            .map_or(Preview::Placeholder, Preview::Picture)
-    }
-
-    pub(crate) fn method(&self, key: &Key) -> &'static str {
-        if self.tool_paths.contains(key) {
-            "workspace.readFile"
-        } else {
-            "workspace.inlineImage"
-        }
-    }
-
-    pub(crate) fn observe(&mut self, row: (u64, usize), kind: Kind, picture: &RefCell<Picture>) {
-        let pic = picture.borrow();
-        if !pic.loading() {
-            self.observed.push(Observation {
-                row,
-                kind,
-                signature: pic.signature(),
-            });
-        }
-    }
-
-    pub(crate) fn observe_reply(&mut self, row: (u64, usize), cwd: &str, path: &str) {
-        let Some(path) = local_path(cwd, path) else {
-            return;
+        let key = Key {
+            cwd: cwd.to_owned(),
+            source: Source::Reply(path),
+            size: Size::Reply,
         };
-        if let Some(entry) = self.cache.get(&(cwd.into(), path)) {
-            if let Some(picture) = entry.picture.clone() {
-                self.observe(row, Kind::Reply, &picture);
-            } else if entry.retry.is_none() {
-                self.observed.push(Observation {
-                    row,
-                    kind: Kind::Reply,
-                    signature: None,
-                });
+        (self.look(&key), Some(key))
+    }
+
+    /// A picture in the size of `key`, asked for when it is missing or old.
+    pub(crate) fn look(&mut self, key: &Key) -> Preview {
+        if !self.visible.contains(key) {
+            if self.visible.len() >= ENTRY_LIMIT {
+                return Preview::Link;
             }
+            self.visible.insert(key.clone());
         }
-    }
-
-    pub(crate) fn tool_row(
-        &mut self,
-        ui: &mut cpui::Ui<'_>,
-        cwd: &str,
-        call: &arco_proto::ToolCall,
-        ordinal: u64,
-    ) -> Option<Rc<RefCell<Picture>>> {
-        use crate::assets;
-        use arco_proto::ToolStatus;
-        let path = call
-            .locations
-            .first()
-            .map(|loc| loc.path.as_str())
-            .unwrap_or_default();
-        if matches!(call.status, ToolStatus::Pending | ToolStatus::InProgress) {
-            pending(ui);
-            return None;
-        }
-        let resolved;
-        let path = if path
-            .get(..5)
-            .is_some_and(|s| s.eq_ignore_ascii_case("file:"))
-        {
-            resolved = tool_file_url(path);
-            resolved.as_deref().unwrap_or_default()
-        } else {
-            path
-        };
-        if !tool_path(path) || call.status != ToolStatus::Completed {
-            ui.text(assets::t("native.imageUnavailable"))
-                .muted()
-                .text_sm()
-                .w(WIDTH)
-                .truncate()
-                .tooltip(assets::t("native.imageUnavailable"));
-            return None;
-        }
-        let key = (cwd.to_owned(), path.to_owned());
-        self.tool_paths.insert(key.clone());
-        if !self.admit(&key) {
-            if ui
-                .button(assets::t("files.open"))
-                .small()
-                .ghost()
-                .w(WIDTH)
-                .truncate()
-                .tooltip(path)
-                .clicked()
-            {
-                self.preferred = Some(key);
-                ui.request_repaint_after(Duration::ZERO);
-            }
-            return None;
-        }
-        let picture = self.get_local(key.clone());
-        let failed = self
-            .cache
-            .get(&key)
-            .is_some_and(|entry| entry.picture.is_none() && entry.retry.is_none());
-        if let Some(pic) = &picture {
-            let clicked = thumbnail(ui, pic, path);
-            let kind = if call.name.as_deref() == Some("imageGeneration") {
-                Kind::Generated
-            } else {
-                Kind::View
-            };
-            self.observe((ordinal, 0), kind, pic);
-            return clicked.then(|| pic.clone());
-        } else if failed || !self.online {
-            let reason = self.cache.get(&key).and_then(|entry| entry.reason.clone());
-            self.observed.push(Observation {
-                row: (ordinal, 0),
-                kind: Kind::View,
-                signature: None,
-            });
-            let message = assets::t(if self.online {
-                "native.imageUnavailable"
-            } else {
-                "native.reconnecting"
-            });
-            let message = reason.as_deref().filter(|_| self.online).unwrap_or(message);
-            if ui
-                .button(assets::t("common.retry"))
-                .small()
-                .ghost()
-                .w(WIDTH)
-                .truncate()
-                .tooltip(format!("{message}\n{path}"))
-                .disabled(!self.online)
-                .clicked()
-            {
-                self.cache.remove(&key);
-                ui.request_repaint_after(Duration::ZERO);
-            }
-        } else {
-            pending(ui);
-        }
-        None
-    }
-
-    #[cfg(test)]
-    pub(crate) fn get(&mut self, cwd: &str, path: &str) -> Option<Rc<RefCell<Picture>>> {
-        match self.preview(cwd, path) {
-            Preview::Picture(picture) => Some(picture),
-            _ => None,
-        }
-    }
-
-    fn admit(&mut self, key: &Key) -> bool {
-        if self.visible.contains(key) {
-            return true;
-        }
-        // Reserve a slot for a thumbnail explicitly opened beyond the automatic window.
-        let reserve = self
-            .preferred
-            .as_ref()
-            .is_some_and(|p| p != key && !self.visible.contains(p));
-        if self.visible.len() >= ENTRY_LIMIT - usize::from(reserve) {
-            return false;
-        }
-        self.visible.insert(key.clone());
-        true
-    }
-
-    fn get_local(&mut self, key: Key) -> Option<Rc<RefCell<Picture>>> {
         self.clock += 1;
-        let now = Instant::now();
-        let retry = self
-            .cache
-            .get(&key)
-            .filter(|entry| entry.expires <= now)
-            .and_then(|entry| entry.retry);
-        let attempt = retry.unwrap_or(0);
-        if retry.is_none() {
-            if self.cache.get(&key).is_some_and(|entry| {
-                entry.expires <= now && (entry.picture.is_none() || !self.previous.contains(&key))
-            }) {
-                self.bytes -= self.cache.remove(&key).unwrap().bytes;
+        let Some(entry) = self.cache.get_mut(key) else {
+            self.want(key, 0);
+            return Preview::Loading(self.sizes.get(key).copied());
+        };
+        entry.used = self.clock;
+        let due = entry.expires <= Instant::now();
+        if let Some(picture) = &entry.picture {
+            let picture = picture.clone();
+            // It stays on show while it is read again, and only once it comes back into view.
+            if due && !self.previous.contains(key) {
+                self.want(key, 0);
             }
-            if let Some(entry) = self.cache.get_mut(&key) {
-                entry.used = self.clock;
-                return entry.picture.clone();
-            }
+            return Preview::Picture(picture);
         }
+        let retry = entry.retry;
+        let failed = Preview::Failed(entry.reason.clone());
+        if due {
+            self.want(key, retry.unwrap_or(0));
+        }
+        if retry.is_some() {
+            Preview::Loading(None)
+        } else {
+            failed
+        }
+    }
+
+    fn want(&mut self, key: &Key, attempt: u8) {
         if self.online
-            && !self.active.contains_key(&key)
+            && !self.active.contains_key(key)
             && self.wanted.len() < ENTRY_LIMIT
             && self.seen.insert(key.clone())
         {
-            self.wanted.push((key, attempt));
+            self.wanted.push((key.clone(), attempt));
         }
-        None
     }
-    pub(crate) fn requests(&mut self) -> Vec<Key> {
-        if self
-            .preferred
-            .as_ref()
-            .is_some_and(|p| !self.tool_paths.contains(p))
-        {
-            self.preferred = None;
+
+    /// What the viewer opens for a picture shown in the size of `key`.
+    pub(crate) fn opening(&self, key: &Key, picture: Rc<RefCell<Picture>>, act: Act) -> Opening {
+        let whole = self.cache.get(key).and_then(|entry| {
+            let whole = Key {
+                size: Size::Whole,
+                ..key.clone()
+            };
+            Some((whole, entry.whole?))
+        });
+        Opening {
+            picture,
+            whole,
+            copy: act == Act::Copy,
         }
-        self.prune();
-        let mut requests = Vec::new();
-        for (key, attempt) in self
-            .wanted
-            .drain(..)
-            .take(2usize.saturating_sub(self.active.len()))
+    }
+
+    /// The picture itself for the viewer. A file on this computer opens from the disk, without the
+    /// limits on what crosses to the window.
+    pub(crate) fn whole(&mut self, key: &Key) -> Preview {
+        let path = match &key.source {
+            Source::Tool(path) | Source::Reply(path) if !self.remote => path.clone(),
+            _ => return self.look(key),
+        };
+        let file = LocalFile {
+            cwd: key.cwd.clone(),
+            path,
+            named_by_tool: matches!(key.source, Source::Tool(_)),
+        };
+        Preview::Picture(Rc::new(RefCell::new(Picture::File(file, None))))
+    }
+
+    /// Forgets a failed read, so that the picture is asked for again.
+    pub(crate) fn retry(&mut self, key: &Key) {
+        if self
+            .cache
+            .get(key)
+            .is_some_and(|entry| entry.picture.is_none())
         {
-            if let Some(old) = self.cache.remove(&key) {
-                self.bytes -= old.bytes;
+            self.cache.remove(key);
+        }
+    }
+
+    /// The longest side to ask for, in pixels. A picture that stays on this computer comes as it
+    /// is, except for a thumbnail: hundreds of whole pictures would not fit in memory.
+    fn edge(&self, size: Size) -> Option<u32> {
+        let (thumbnail, attachment, reply) = if self.sharp {
+            (256, 720, 1920)
+        } else {
+            (192, 480, 1280)
+        };
+        match size {
+            Size::Thumbnail => Some(thumbnail),
+            _ if !self.remote => None,
+            Size::Attachment => Some(attachment),
+            Size::Reply => Some(reply),
+            Size::Whole => Some(4096),
+        }
+    }
+
+    /// The RPC that reads `key`.
+    pub(crate) fn request(&self, key: &Key) -> (&'static str, Value) {
+        let edge = self.edge(key.size);
+        let (method, mut params) = match &key.source {
+            // Only the desktop's own window reads whatever file a reply names.
+            Source::Reply(path) if !self.remote => (
+                "workspace.inlineImage",
+                json!({"cwd": key.cwd, "path": path}),
+            ),
+            Source::Tool(path) | Source::Reply(path) => {
+                ("workspace.readFile", json!({"cwd": key.cwd, "path": path}))
             }
+            Source::Embedded {
+                thread,
+                ordinal,
+                index,
+            } => (
+                "threads.readImage",
+                json!({"threadId": thread, "ordinal": ordinal, "index": index}),
+            ),
+        };
+        if let Some(edge) = edge {
+            params["edge"] = json!(edge);
+        }
+        (method, params)
+    }
+
+    pub(crate) fn requests(&mut self) -> Vec<Key> {
+        self.prune();
+        // The viewer covers everything else.
+        self.wanted.sort_by_key(|(key, _)| key.size != Size::Whole);
+        let free = READS.saturating_sub(self.active.len());
+        let mut requests = Vec::new();
+        for (key, attempt) in self.wanted.drain(..).take(free) {
             self.active.insert(key.clone(), attempt);
             requests.push(key);
         }
         requests
     }
+
     pub(crate) fn finish(&mut self, key: Key, result: Option<FilePreviewContent>) {
         if self.active.remove(&key).is_none() {
             return;
         }
-        let mut reason = None;
-        let (picture, bytes) = match result {
-            Some(FilePreviewContent::Image { mime_type, base64 })
-                if base64.len() <= 6 * 1024 * 1024 =>
-            {
-                let bytes = base64.len();
-                (
-                    Some(Rc::new(RefCell::new(Picture::Encoded {
-                        mime: mime_type,
-                        data: base64,
-                    }))),
-                    bytes,
-                )
-            }
-            Some(FilePreviewContent::Unsupported { reason: why }) => {
-                reason = Some(why);
-                (None, 0)
-            }
-            _ => (None, 0),
+        let expires = Instant::now() + if self.remote { FRESH_REMOTE } else { FRESH };
+        let mut entry = Entry {
+            picture: None,
+            whole: None,
+            stamp: 0,
+            reason: String::new(),
+            bytes: 0,
+            expires,
+            used: self.clock,
+            retry: None,
         };
-        if let Some(old) = self.cache.remove(&key) {
-            self.bytes -= old.bytes;
+        match result {
+            Some(FilePreviewContent::Image {
+                mime_type,
+                base64,
+                full_size,
+            }) if base64.len() <= 6 * 1024 * 1024 => {
+                let mut hasher = DefaultHasher::new();
+                base64.hash(&mut hasher);
+                entry.stamp = hasher.finish();
+                // The same bytes again. Decoding them would make the picture flash.
+                if let Some(shown) = self.cache.get_mut(&key)
+                    && shown.picture.is_some()
+                    && shown.stamp == entry.stamp
+                {
+                    shown.expires = expires;
+                    return;
+                }
+                entry.whole = full_size;
+                entry.bytes = base64.len();
+                entry.picture = Some(Rc::new(RefCell::new(Picture::Encoded {
+                    mime: mime_type,
+                    data: base64,
+                })));
+            }
+            Some(FilePreviewContent::Unsupported { reason }) => entry.reason = reason,
+            _ => {}
         }
-        self.bytes += bytes;
-        self.cache.insert(
-            key,
-            Entry {
-                picture,
-                reason,
-                bytes,
-                expires: Instant::now() + Duration::from_secs(30),
-                used: self.clock,
-                retry: None,
-            },
-        );
-        self.prune();
+        self.store(key, entry);
     }
+
     #[cfg(test)]
     pub(crate) fn failed(&mut self, key: Key, transient: bool) {
         self.read_error(key, transient, String::new());
     }
+
     pub(crate) fn read_error(&mut self, key: Key, transient: bool, message: String) {
         let Some(attempt) = self.active.remove(&key) else {
             return;
         };
+        // A picture on show outlives a failed look at a newer one.
+        if let Some(shown) = self.cache.get_mut(&key)
+            && shown.picture.is_some()
+        {
+            shown.expires = Instant::now() + FRESH;
+            return;
+        }
         let retry = (transient && attempt == 0).then_some(1);
-        self.cache.insert(
-            key,
-            Entry {
-                picture: None,
-                reason: (!message.is_empty()).then_some(message),
-                bytes: 0,
-                expires: Instant::now()
-                    + if retry.is_some() {
-                        Duration::from_millis(200)
-                    } else {
-                        Duration::from_secs(30)
-                    },
-                used: self.clock,
-                retry,
-            },
-        );
+        let wait = if retry.is_some() {
+            Duration::from_millis(200)
+        } else {
+            FRESH
+        };
+        let entry = Entry {
+            picture: None,
+            whole: None,
+            stamp: 0,
+            reason: message,
+            bytes: 0,
+            expires: Instant::now() + wait,
+            used: self.clock,
+            retry,
+        };
+        self.store(key, entry);
+    }
+
+    fn store(&mut self, key: Key, entry: Entry) {
+        self.cache.insert(key, entry);
         self.prune();
     }
+
     pub(crate) fn retry_after(&self) -> Option<Duration> {
-        if !self.online || self.active.len() >= 2 {
+        if !self.online || self.active.len() >= READS {
             return None;
         }
         self.visible
@@ -405,15 +393,15 @@ impl Images {
             })
             .min()
     }
+
     fn prune(&mut self) {
         if self.cache.is_empty() {
             return;
         }
         let now = Instant::now();
+        let visible = &self.visible;
         self.cache.retain(|key, entry| {
-            entry.expires > now
-                || ((entry.picture.is_some() || entry.retry.is_some())
-                    && self.visible.contains(key))
+            entry.picture.is_some() || entry.expires > now || visible.contains(key)
         });
         self.bytes = 0;
         for entry in self.cache.values_mut() {
@@ -441,14 +429,157 @@ impl Images {
             if self.cache.len() <= ENTRY_LIMIT && (self.bytes <= BUDGET || visible) {
                 break;
             }
-            self.bytes -= self.cache.remove(&key).unwrap().bytes;
+            let entry = self.cache.remove(&key).unwrap();
+            self.bytes -= entry.bytes;
+            self.remember_size(key, &entry);
         }
     }
+
+    fn remember_size(&mut self, key: Key, entry: &Entry) {
+        const SIZES: usize = 1024;
+        let shown = || entry.picture.as_ref()?.borrow().size();
+        let framed = matches!(key.size, Size::Reply | Size::Attachment);
+        if let Some(size) = entry.whole.or_else(shown).filter(|_| framed) {
+            if self.sizes.len() >= SIZES {
+                self.sizes.clear();
+            }
+            self.sizes.insert(key, size);
+        }
+    }
+
     pub(crate) fn hidden(&mut self) {
         self.visible.clear();
         self.previous.clear();
         self.prune();
     }
+}
+
+/// A picture's tile beside a row of steps, which opens it.
+pub(crate) fn thumbnail(
+    ui: &mut cpui::Ui<'_>,
+    picture: &RefCell<Picture>,
+    label: &str,
+) -> Option<Act> {
+    let bitmap = tile_bitmap(ui, picture)?;
+    let (act, tile) = tile(ui).children_with_response(|ui| {
+        fill_tile(ui, &bitmap, |ui, (w, h)| {
+            let target = ui
+                .image(&bitmap)
+                .size(w, h)
+                .button(crate::assets::t("native.previewImage"))
+                .response();
+            crate::image_viewer::picture_act(ui, &target)
+        })
+    });
+    ui.tooltip(&tile, label);
+    act.or_else(|| tile.clicked().then_some(Act::Open))
+}
+
+/// The same tile inside a row that opens the picture itself.
+pub(crate) fn still_thumbnail(ui: &mut cpui::Ui<'_>, picture: &RefCell<Picture>) {
+    if let Some(bitmap) = tile_bitmap(ui, picture) {
+        tile(ui).children(|ui| {
+            fill_tile(ui, &bitmap, |ui, (w, h)| {
+                ui.image(&bitmap).size(w, h);
+            });
+        });
+    }
+}
+
+/// The picture for a tile, or an empty tile in its place.
+fn tile_bitmap(ui: &mut cpui::Ui<'_>, picture: &RefCell<Picture>) -> Option<cpui::Bitmap> {
+    let frame = picture.borrow_mut().frame(Instant::now(), ui.waker());
+    if let Some((bitmap, delay)) = frame {
+        if let Some(delay) = delay {
+            ui.request_repaint_after(delay);
+        }
+        return Some(bitmap);
+    }
+    let state = picture.borrow();
+    if let Some(retry) = state.retry() {
+        ui.request_repaint_after(retry);
+    }
+    if state.loading() {
+        blank_tile(ui);
+    } else {
+        broken_tile(ui);
+    }
+    None
+}
+
+/// Draws the middle of a picture so that it fills the tile. A long screenshot would be a line in it
+/// otherwise.
+fn fill_tile<R>(
+    ui: &mut cpui::Ui<'_>,
+    bitmap: &cpui::Bitmap,
+    draw: impl FnOnce(&mut cpui::Ui<'_>, (f32, f32)) -> R,
+) -> R {
+    let (w, h) = bitmap.size();
+    let (w, h) = (w.max(1) as f32, h.max(1) as f32);
+    let fill = (WIDTH / w).max(HEIGHT / h);
+    let (w, h) = (w * fill, h * fill);
+    ui.column()
+        .absolute()
+        .left((WIDTH - w) / 2.)
+        .top((HEIGHT - h) / 2.)
+        .children(|ui| draw(ui, (w, h)))
+}
+
+fn tile<'u, 'a>(ui: &'u mut cpui::Ui<'a>) -> cpui::Container<'u, 'a> {
+    let theme = ui.theme();
+    ui.column()
+        .w(WIDTH)
+        .h(HEIGHT)
+        .bg(theme.muted)
+        .border(1, theme.border)
+        .rounded(5)
+        .overflow_hidden()
+        .items_center()
+        .justify_center()
+}
+
+/// Stands in for a picture that is being read. A spinner in each tile of a gallery would say that
+/// the conversation is still busy.
+pub(crate) fn blank_tile(ui: &mut cpui::Ui<'_>) {
+    tile(ui).children(|_| {});
+}
+
+fn broken_tile(ui: &mut cpui::Ui<'_>) {
+    let ink = ui.theme().muted_foreground.alpha(0.6);
+    let ((), tile) = tile(ui).children_with_response(|ui| {
+        let icon = crate::assets::icon_color_at(ui, "image", false, ink, 13.);
+        ui.image(&icon).size(13, 13);
+    });
+    ui.tooltip(&tile, crate::assets::t("native.imageUnavailable"));
+}
+
+/// Where the picture of an image tool is: a file, or in the call itself, which its page left out.
+pub(crate) fn tool_source(
+    call: &arco_proto::ToolCall,
+    thread: &str,
+    ordinal: u64,
+) -> Option<Source> {
+    let Some(location) = call.locations.first() else {
+        let left_out = matches!(
+            call.content.as_slice(),
+            [arco_proto::ToolContent::Image { data, .. }] if data.is_empty()
+        );
+        return left_out.then(|| Source::Embedded {
+            thread: thread.to_owned(),
+            ordinal,
+            index: 0,
+        });
+    };
+    let path = location.path.as_str();
+    let url = path
+        .get(..5)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("file:"));
+    let path = if url {
+        tool_file_url(path)?
+    } else {
+        path.to_owned()
+    };
+    tool_path(&path).then_some(Source::Tool(path))
 }
 
 pub(crate) fn decode(text: &str) -> Option<String> {

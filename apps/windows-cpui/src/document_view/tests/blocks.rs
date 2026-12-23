@@ -218,9 +218,9 @@ fn assert_vertical_spacing(page: Page) {
     near(heading.y0 - first.y1, 20.);
     near(after.y0 - heading.y1, 10.4);
     near(bounds(&d, "Second message").y0 - after.y1, 16.);
-    // Notices are one-line work rows: a 22.75-pixel label centered in a 24-pixel row.
-    let inset = (24. - bounds(&d, "Work first").height()) / 2.;
-    near(bounds(&d, "Work first").height(), 22.75);
+    // Notices are one-line work rows: a 20-pixel label centered in a 28-pixel row.
+    let inset = (28. - bounds(&d, "Work first").height()) / 2.;
+    near(bounds(&d, "Work first").height(), 20.);
     near(
         bounds(&d, "Work first").y0 - bounds(&d, "Second message").y1,
         8. + inset,
@@ -275,11 +275,11 @@ fn agent_notices_stay_one_truncated_work_row_between_messages() {
             .set(agent(3, "Answer after the notice"));
         let d = render(page, 480., 1.25, 1.);
         let notice = bounds(&d, WARNING);
-        near(notice.height(), 22.75);
+        near(notice.height(), 20.);
         assert!(notice.x1 <= 480.5, "{level:?} notice overflows: {notice:?}");
         let after = bounds(&d, "Answer after the notice");
         assert!(
-            after.y0 > notice.y1 && after.y0 - notice.y1 < 12.,
+            after.y0 > notice.y1 && after.y0 - notice.y1 < 16.,
             "{level:?} notice must not push the answer away: notice={notice:?}, answer={after:?}"
         );
     }

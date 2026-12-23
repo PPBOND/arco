@@ -337,7 +337,7 @@ impl Conversation {
         ui.with_theme(buttons, |ui| {
             ui.row().w_fill().gap(6).justify_end().children(|ui| {
                 if pending {
-                    ui.spinner().size(14.).aria_label(assets::t("item.pending"));
+                    crate::activity::loading_as(ui, 14., assets::t("item.pending"));
                 }
                 if ui
                     .button(assets::t("common.cancel"))

@@ -392,6 +392,10 @@ pub(crate) struct Target {
     rewind: bool,
     preview: bool,
     pending: bool,
+    /// The images of the message are still being read. The agent forgets them with the message.
+    loading: bool,
+    /// The agent left processes running, and the reader decides whether they may end.
+    leftover: bool,
     result: Option<arco_proto::rpc::RewindFilesResult>,
     error: String,
 }

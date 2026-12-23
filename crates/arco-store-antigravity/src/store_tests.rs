@@ -392,6 +392,8 @@ fn check_first_prompt(dir: PathBuf, root: PathBuf) {
     assert_eq!(started.title, "First prompt");
 }
 
+#[path = "store_tests/listing.rs"]
+mod listing;
 #[path = "store_tests/projection.rs"]
 mod projection;
 #[path = "store_tests/recovery.rs"]

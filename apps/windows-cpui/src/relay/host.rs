@@ -1,4 +1,5 @@
 use super::*;
+use crate::wall_time::now_ms as now;
 use qrcodegen::{QrCode, QrCodeEcc};
 use serde_json::{Value, json};
 
@@ -823,13 +824,6 @@ fn relay_browser_link_keeps_offer_in_fragment_only() {
     ] {
         assert!(browser_link(invalid, "ARCO1.test").is_none());
     }
-}
-
-pub(super) fn now() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as i64
 }
 
 #[cfg(test)]

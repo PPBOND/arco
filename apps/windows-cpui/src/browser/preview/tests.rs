@@ -744,6 +744,7 @@ fn the_files_panel_previews_an_open_html_file() {
     };
     let open = |path: &str| {
         let mut app = Conversation::default();
+        app.link_ui.available = Some(true);
         app.product.prefs = json!({"language": "en"});
         app.workspace.open = true;
         app.workspace.tab = "files".into();

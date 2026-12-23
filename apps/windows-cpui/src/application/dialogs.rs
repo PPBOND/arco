@@ -9,89 +9,9 @@ impl Conversation {
         self.history_dialog(ui);
         self.changes_dialog(ui);
         self.reply_dialog(ui);
-        self.auth_dialog(ui);
         self.delivery_dialog(ui);
+        self.service_dialog(ui);
         self.confirm_dialog(ui);
-    }
-
-    fn clear_auth_dialog(&mut self) {
-        self.product.authentication.result = None;
-        self.product.authentication.agent = None;
-        self.product.authentication.request = None;
-        self.product.authentication.shown = false;
-    }
-
-    fn auth_dialog(&mut self, ui: &mut Ui<'_>) {
-        if self.product.authentication.result.is_some() && !self.product.authentication.shown {
-            ui.open_dialog("agent-auth");
-            self.product.authentication.shown = true;
-        } else if self.product.authentication.shown && !ui.is_dialog_open("agent-auth") {
-            self.clear_auth_dialog();
-        }
-        let Some(auth) = &self.product.authentication.result else {
-            return;
-        };
-        let mut actions = (false, false, false);
-        ui.dialog("agent-auth")
-            .title(assets::t("native.signInTitle"))
-            .w(crate::settings::DIALOG_WIDTH)
-            .children(|ui| {
-                if let Some(message) = &auth.message {
-                    ui.text(message).muted().w_fill().selectable();
-                }
-                if let Some(code) = &auth.code {
-                    Self::auth_code(ui, code);
-                }
-                actions = crate::settings::dialog_footer(ui, |ui| {
-                    let close = ui
-                        .button(crate::assets::t("common.close"))
-                        .ghost()
-                        .clicked();
-                    let check = ui
-                        .button(crate::assets::t("signin.check"))
-                        .when(auth.url.is_some(), |button| button.outline())
-                        .when(auth.url.is_none(), |button| button.primary())
-                        .clicked();
-                    let open = auth.url.is_some()
-                        && ui
-                            .button(crate::assets::t("open.browser"))
-                            .primary()
-                            .clicked();
-                    (close, check, open)
-                });
-                if actions.0 {
-                    ui.close_dialog("agent-auth");
-                }
-            });
-        let (close, check, open) = actions;
-        if open && let Some(url) = auth.url.clone() {
-            self.open_link(&url);
-        }
-        if check {
-            self.fetch("agents.refresh", json!({}), "agents");
-        }
-        if close {
-            self.clear_auth_dialog();
-        }
-    }
-
-    fn auth_code(ui: &mut Ui<'_>, code: &str) {
-        ui.row().w_fill().gap(8).items_center().children(|ui| {
-            ui.text(code)
-                .mono()
-                .text_size(24.)
-                .font_semibold()
-                .w_fill()
-                .selectable();
-            if ui
-                .button(crate::assets::t("common.copy"))
-                .outline()
-                .small()
-                .clicked()
-            {
-                ui.copy_text(code);
-            }
-        });
     }
 
     fn confirm_dialog(&mut self, ui: &mut Ui<'_>) {

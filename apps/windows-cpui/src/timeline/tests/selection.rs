@@ -29,12 +29,12 @@ fn a_selected_utf8_tail_survives_a_zero_byte_chunk_at_the_4096_byte_limit() {
 }
 
 #[test]
-fn reparsing_live_markdown_maps_utf8_bytes_without_reusing_raw_marker_offsets() {
+fn joining_the_lines_of_a_live_paragraph_maps_the_selection_by_utf8_bytes() {
     let mut timeline = Timeline::default();
     timeline.set(item(1, true, ""));
     timeline.delta("1", "intro\n");
     timeline.delta("1", "**bold** 中文 target\n");
-    let selected = range([1, 1, 0], 9, [1, 1, 0], 22);
+    let selected = range([1, 1, 0], 5, [1, 1, 0], 18);
     assert_eq!(timeline.selection_text(selected), "中文 target");
     timeline.track_selection(Some(selected));
     timeline.delta("1", "\n");
@@ -94,10 +94,12 @@ fn ambiguous_repartition_detaches_instead_of_selecting_a_different_occurrence() 
     );
     let mut timeline = Timeline::default();
     timeline.set(item(1, true, ""));
-    timeline.delta("1", "**changing\n");
-    let selected = range([1, 0, 0], 0, [1, 0, 0], 2);
+    // The label of what turns out to be a link's address, which shows nothing.
+    timeline.delta("1", "[label");
+    let selected = range([1, 0, 0], 0, [1, 0, 0], 5);
+    assert_eq!(timeline.selection_text(selected), "label");
     timeline.track_selection(Some(selected));
-    timeline.delta("1", "text**\n\n");
+    timeline.delta("1", "]: https://example.com\n\n");
     assert_eq!(timeline.track_selection(Some(selected)), Some(None));
 }
 
@@ -258,7 +260,7 @@ fn prepend_and_interleaved_deltas_keep_stable_older_keys() {
     t.delta("9", &"中".repeat(3000));
     t.delta("10", "立");
     assert!(t.rows.iter().map(|r| (r.ordinal, r.part)).is_sorted());
-    assert!(matches!(&t.rows.back().unwrap().block,Block::Live(v) if v=="独立"));
+    assert_eq!(t.last_text(), "独立");
     t.set(item(9, false, "completed"));
     assert_eq!(t.rows.len(), 3);
     assert_eq!((t.rows[0].ordinal, t.rows[0].part), (3, 0));

@@ -96,6 +96,14 @@ pub(crate) struct Device {
 pub(crate) struct ThreadOverlay {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegated_parent: Option<String>,
+    /// The parent's tool call that asked for this child. A child the user started has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegated_call: Option<String>,
+    /// Native tool calls claimed before creating a hosted child in the latest parent turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_calls: Option<(String, std::collections::BTreeSet<String>)>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub child_results: BTreeMap<String, (String, String)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fork_origin: Option<String>,
     pub title: Option<String>,

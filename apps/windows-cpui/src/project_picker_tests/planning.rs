@@ -183,7 +183,7 @@ fn shared_planning_mode_wraps_access_details_and_never_restores_turbo() {
     use cpui::accesskit::Toggled;
     for (dark, width) in [(false, 1024.), (true, 550.), (false, 390.)] {
         let (app, _commands) = shared_mode_fixture(dark, "default");
-        let mut d = driver(app, width, 720.);
+        let mut d = driver(crate::render_tests::unscaled(app), width, 720.);
         let plan = d.node(Role::Switch, "Plan").bounds().unwrap();
         let mode = d.node(Role::Button, "Default").bounds().unwrap();
         let chip = d.node(Role::Button, "Gemini 4 Neon High").bounds().unwrap();

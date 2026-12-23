@@ -8,11 +8,12 @@ use arco_proto::{
     AgentInfo, ConfigCategory, ConfigOption, ContentBlock, HistoryEditCapabilities, ItemKind,
     MentionTarget, RequestResolution, SlashCommand, ThreadSource, ThreadStatus, ThreadUsage,
     ToolStatus,
-    rpc::{AuthenticateResult, ErrorCode, RewindFilesResult, RpcError},
+    rpc::{ErrorCode, RewindFilesResult, RpcError},
 };
 use tokio::sync::mpsc;
 
 pub use async_trait::async_trait;
+pub use sign_in::{Prompt as SignInPrompt, SignIn};
 pub use wirelog::WireLog;
 
 pub mod blocking;
@@ -21,6 +22,8 @@ pub mod drift;
 pub mod jsonrpc;
 pub mod output_speed;
 pub mod process;
+mod sign_in;
+pub mod terminal;
 pub mod wirelog;
 
 pub type Result<T> = std::result::Result<T, AgentError>;
@@ -44,6 +47,7 @@ tokio::task_local! {
     pub static SINGLE_SUBMISSION: ();
     pub static SUBMISSION_TRACE: std::sync::Arc<SubmissionTrace>;
     pub static REVIEWED_ACCESS: Vec<String>;
+    pub static HOSTED_PARENT: (Arc<dyn Session>, String, bool);
     pub static SUBMISSION_REPLY: tokio::sync::mpsc::UnboundedSender<SubmissionReply>;
     pub static SUGGESTED_INPUT: Arc<SuggestedInput>;
 }
@@ -113,6 +117,17 @@ impl WriteTarget {
 /// Final guard before reserving a local user item or writing any prompt.
 /// 3 is a committed reservation, 4 is a provider write, 5 a winning cancellation.
 pub fn claim_prompt(session: &dyn Session) -> Result<()> {
+    if HOSTED_PARENT
+        .try_with(|(parent, turn, plan)| {
+            !parent.child_request_current(turn) || (!plan && !parent.allows_child_edits(turn))
+        })
+        .unwrap_or(false)
+    {
+        return Err(AgentError::new(
+            ErrorCode::Busy,
+            "The parent turn changed before child submission",
+        ));
+    }
     SUBMISSION_TRACE
         .try_with(|trace| {
             if let Some(target) = trace.target.get() {
@@ -179,6 +194,34 @@ impl From<AgentError> for RpcError {
     }
 }
 
+/// What a conversation asks of the child sessions that it starts.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ChildCall {
+    Start {
+        title: Option<String>,
+        call_id: String,
+        prompt: String,
+        options: BTreeMap<String, String>,
+        /// Answer once the child's turn ends. A tool definition from before this choice omits it.
+        wait: Option<bool>,
+    },
+    Read {
+        id: String,
+        wait: bool,
+        /// Where to go on in a long reply, in characters.
+        offset: usize,
+    },
+    /// Another turn of the same child, after the one that may be running.
+    Message {
+        id: String,
+        text: String,
+        wait: bool,
+    },
+    Stop {
+        id: String,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum SessionEvent {
     /// Process-local cumulative provider counters differenced by the adapter.
@@ -215,6 +258,17 @@ pub enum SessionEvent {
         item_id: String,
         delta: String,
     },
+    /// The agent called one of Arco's child tools in `turn`. `Session::finish_child_request`
+    /// answers it.
+    ChildTool {
+        request: jsonrpc::Id,
+        turn: String,
+        call: ChildCall,
+    },
+    ChildState {
+        native_id: String,
+        state: ChildThreadState,
+    },
     Status(ThreadStatus),
     ToolOutcome {
         call_id: String,
@@ -232,7 +286,7 @@ pub enum SessionEvent {
     },
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ItemDraft {
     pub id: String,
     pub ts: Option<i64>,
@@ -284,6 +338,28 @@ pub struct SessionRecord {
 }
 
 impl SessionRecord {
+    /// A list shows a line of the title and a few of the preview. Some agents record the whole
+    /// first message as both, a megabyte at times, and every summary is stored, compared and sent
+    /// to each client.
+    pub const TITLE_CHARS: usize = 512;
+    pub const PREVIEW_CHARS: usize = 2048;
+
+    pub fn shorten(mut self) -> Self {
+        let clip = |text: &mut String, chars: usize| {
+            if text.len() > chars
+                && let Some((end, _)) = text.char_indices().nth(chars)
+            {
+                text.truncate(end);
+                text.shrink_to_fit();
+            }
+        };
+        clip(&mut self.title, Self::TITLE_CHARS);
+        if let Some(preview) = &mut self.preview {
+            clip(preview, Self::PREVIEW_CHARS);
+        }
+        self
+    }
+
     pub fn classify(mut self, agent_id: &str) -> Self {
         self.internal |= session_is_internal(
             agent_id,
@@ -311,6 +387,11 @@ pub struct Transcript {
     /// The items come from a store that names them differently from the live session, so they
     /// replace a session's items instead of merging with them.
     pub store_ids: bool,
+    /// The history ends at a tool that was refused permission, without a reply.
+    pub refused: bool,
+    /// The agent's own process gave these items; there is no file to read them from. Starting
+    /// it takes seconds, so the core keeps a copy.
+    pub replayed: bool,
 }
 
 #[async_trait]
@@ -425,7 +506,22 @@ pub trait Agent: Send + Sync + 'static {
         None
     }
     async fn info(&self) -> AgentInfo;
-    async fn authenticate(&self, method_id: &str) -> Result<AuthenticateResult>;
+    /// Runs one of the agent's own sign-in methods (`AgentInfo.auth.methods`).
+    async fn authenticate(&self, method_id: &str) -> Result<SignIn>;
+    /// Removes the agent's sign-in, or the one of `method_id` when it keeps several. The answer is
+    /// what the user should know, if anything.
+    async fn sign_out(&self, _method_id: Option<&str>) -> Result<Option<String>> {
+        Err(AgentError::new(
+            ErrorCode::BadRequest,
+            "This agent has no way to sign out",
+        ))
+    }
+    /// Drops what was started ahead or read with the account that goes now or has just been
+    /// replaced. True when each conversation has a process of its own, which keeps the account it
+    /// was started with.
+    async fn forget_account(&self) -> bool {
+        false
+    }
     fn process_auth(&self) -> Option<arco_proto::AuthState> {
         None
     }
@@ -562,9 +658,40 @@ pub trait Agent: Send + Sync + 'static {
     async fn shutdown(&self);
 }
 
+/// Child metadata read from the runtime that owns its parent, without resuming it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ChildThreadState {
+    pub direct_input: Option<bool>,
+    pub status: Option<ThreadStatus>,
+    pub model: Option<String>,
+    /// Outer None means omitted; Some(None) clears the previous effort.
+    pub effort: Option<Option<String>>,
+}
+
 #[async_trait]
 pub trait Session: Send + Sync + 'static {
     fn native_id(&self) -> &str;
+    fn child_request_current(&self, _turn: &str) -> bool {
+        false
+    }
+    fn allows_child_edits(&self, _turn: &str) -> bool {
+        false
+    }
+    async fn start_child(
+        &self,
+        _turn: &str,
+        _req: StartRequest,
+        _sink: EventSink,
+    ) -> Result<Arc<dyn Session>> {
+        Err(AgentError::new(
+            ErrorCode::BadRequest,
+            "This session cannot create children",
+        ))
+    }
+    async fn finish_child_request(&self, _request: jsonrpc::Id, _result: Result<String>) {}
+    async fn inspect_child(&self, _native_id: &str) -> Option<ChildThreadState> {
+        None
+    }
     fn event_consumer(&self) -> Option<EventConsumer> {
         None
     }
@@ -576,6 +703,10 @@ pub trait Session: Send + Sync + 'static {
     }
     fn can_send_during_turn(&self, _content: &[ContentBlock], awaiting_input: bool) -> bool {
         !awaiting_input
+    }
+    /// A running native turn, even before its status notification reaches the core.
+    fn has_active_turn(&self) -> bool {
+        false
     }
     /// Managed steering must pin an existing provider turn and never start a new one.
     fn steerable_turn(&self) -> Option<String> {
@@ -650,13 +781,16 @@ mod access;
 pub use access::TARGET_ACCESS_CHANGED;
 pub use access::gateway_origin;
 pub use access::is_access_option;
+pub use access::normalize_goose_modes;
 pub use access::normalize_option_danger;
 pub use access::reviewed_access;
 pub use access::verify_reviewed_access;
 use access::*;
 mod discovery;
-pub use discovery::codex_child_label;
 pub use discovery::codex_internal_source;
 pub use discovery::codex_task_name;
 pub use discovery::codex_web_source;
 pub use discovery::session_is_internal;
+pub use discovery::{
+    child_task_title, codex_child_label, codex_worker_names, codex_worker_title, own_words,
+};

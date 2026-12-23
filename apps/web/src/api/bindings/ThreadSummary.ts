@@ -32,4 +32,8 @@ pinned: boolean,
  * Automated or internal background session (e.g. Codex `subAgent*`, blank history projection, unlinked `exec`).
  * Hidden from the primary sidebar by default unless explicitly requested.
  */
-internal: boolean, unseenFailureId: string | null, };
+internal: boolean, unseenFailureId: string | null, 
+/**
+ * Direct input eligibility of a runtime-observed worker. Omitted for catalogue-only rows.
+ */
+canAcceptDirectInput?: boolean, };

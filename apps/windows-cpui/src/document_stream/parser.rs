@@ -371,6 +371,13 @@ impl Context {
         if !self.bounded() {
             return (Block::Live(raw.trim_end_matches(['\r', '\n']).into()), 0);
         }
+        // Code shows as it is. Prose shows as it will look once its marks close.
+        let closed = if self.in_code() {
+            raw.into()
+        } else {
+            super::super::unfinished::close_marks(raw)
+        };
+        let raw = closed.as_ref();
         let mut context = self.clone();
         context.table = None;
         context.candidate = None;

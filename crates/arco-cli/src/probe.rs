@@ -48,18 +48,26 @@ pub(crate) async fn authenticate(agent: &dyn Agent, auth: Option<Option<String>>
                     .id
             }
         };
-        show_auth(agent.authenticate(&method).await?);
+        let sign_in = agent.authenticate(&method).await?;
+        let prompt = sign_in.prompt.clone();
+        for line in [prompt.message, prompt.url, prompt.code]
+            .into_iter()
+            .flatten()
+        {
+            eprintln!("{line}");
+        }
+        if let Some(replies) = sign_in.replies() {
+            eprintln!("Paste the code from that page if it shows one.");
+            std::thread::spawn(move || {
+                let mut code = String::new();
+                if std::io::stdin().read_line(&mut code).is_ok() {
+                    let _ = replies.send(code.trim().to_owned());
+                }
+            });
+        }
+        sign_in.wait().await?;
     }
     Ok(())
-}
-
-pub(crate) fn show_auth(result: arco_proto::rpc::AuthenticateResult) {
-    for line in [result.message, result.url, result.code]
-        .into_iter()
-        .flatten()
-    {
-        eprintln!("{line}");
-    }
 }
 
 pub(crate) async fn run(core: &Core, args: Args) -> Result<()> {

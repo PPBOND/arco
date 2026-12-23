@@ -67,11 +67,7 @@ impl Conversation {
         if self.empty_history(ui, count, shown) {
             return;
         }
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis()
-            .min(i64::MAX as u128) as i64;
+        let now = crate::wall_time::now_ms();
         let layout = HistoryLayout {
             row_width: bar,
             graph,
@@ -192,7 +188,7 @@ impl Conversation {
             find = response.submitted();
         });
         if self.workspace.find_pending {
-            ui.spinner().size(14);
+            crate::activity::loading(ui, 14.);
         }
         if !stacked {
             ui.spacer();
@@ -313,7 +309,7 @@ impl Conversation {
             }
             ui.column().fill().center().children(|ui| {
                 if self.workspace.log.pending.is_some() {
-                    ui.spinner().size(16);
+                    crate::activity::loading(ui, 16.);
                 } else {
                     ui.text(assets::t("git.noCommits")).text_sm().muted();
                 }
@@ -421,7 +417,7 @@ impl Conversation {
         }
         if self.workspace.log.pending.is_some() {
             ui.row().w_fill().px(12).py(4).children(|ui| {
-                ui.spinner().size(12);
+                crate::activity::loading(ui, 12.);
             });
         }
     }

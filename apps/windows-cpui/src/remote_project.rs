@@ -1,4 +1,6 @@
 //! Windows-only, opt-in remote folder picker. No connection or host scan on startup.
+mod browser;
+mod computer;
 pub(crate) mod link;
 mod sftp;
 mod view;
@@ -44,7 +46,8 @@ enum Page {
         host: String,
         path: String,
         names: Vec<String>,
-        browser: Box<sftp::Browser>,
+        /// The open connection, unless a read failed on it.
+        browser: Option<Box<sftp::Browser>>,
     },
 }
 enum Action {
@@ -71,14 +74,16 @@ struct Picker {
     page: Page,
     request: Option<Request>,
     error: Option<&'static str>,
-    path: String,
-    search: String,
-    hits: Vec<usize>,
+    finder: browser::Finder,
 }
 
 #[derive(Default)]
 pub(crate) struct State {
     picker: Option<Picker>,
+    /// In the view of a paired computer, the folders of that computer.
+    folders: Option<computer::Folders>,
+    /// The project that was just added there.
+    added: Option<String>,
 }
 
 impl Picker {
@@ -114,12 +119,8 @@ impl Picker {
         self.request = None;
         match result {
             Ok(page) => {
-                if let Page::Directory { path, .. } = &page {
-                    self.path.clone_from(path)
-                }
                 self.page = page;
-                self.search.clear();
-                self.filter();
+                self.finder.reset(self.page.names());
             }
             Err(e) => self.error = Some(e),
         }
@@ -130,16 +131,14 @@ impl Picker {
             self.error = Some("path");
             return;
         }
-        let old = std::mem::replace(&mut self.page, Page::Hosts(vec![host.clone()]));
-        let cached = match old {
+        let cached = match &mut self.page {
             Page::Directory {
                 browser,
                 host: prior,
                 ..
-            } if prior == host => Some(browser),
+            } if *prior == host => browser.take(),
             _ => None,
         };
-        self.path.clone_from(&path);
         self.start(rt, ui, async move {
             let mut browser = match cached {
                 Some(b) => b,
@@ -150,14 +149,28 @@ impl Picker {
                 host,
                 path,
                 names,
-                browser,
+                browser: Some(browser),
             })
         });
     }
 }
 
+impl Page {
+    fn names(&self) -> impl Iterator<Item = &str> {
+        let names: &[String] = match self {
+            Page::Directory { names, .. } | Page::Hosts(names) => names,
+            Page::Location => &[],
+        };
+        names.iter().map(String::as_str)
+    }
+}
+
 impl Conversation {
     pub(crate) fn choose_project(&mut self, ui: &mut Ui<'_>, local: &'static str) {
+        if self.guest.is_some() {
+            self.choose_computer_folder(ui);
+            return;
+        }
         if link::target().is_some() {
             self.report(
                 if crate::assets::language(&self.product.prefs).starts_with("zh") {
@@ -176,14 +189,16 @@ impl Conversation {
             page: Page::Location,
             request: None,
             error: None,
-            path: String::new(),
-            search: String::new(),
-            hits: Vec::new(),
+            finder: browser::Finder::default(),
         });
         ui.open_dialog(ID);
     }
 
     pub(crate) fn project_location(&mut self, ui: &mut Ui<'_>) {
+        if self.guest.is_some() {
+            self.computer_project_dialog(ui);
+            return;
+        }
         let Some(state) = self.remote_projects.as_mut() else {
             return;
         };

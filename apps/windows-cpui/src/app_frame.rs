@@ -34,7 +34,7 @@ impl Conversation {
         if self.product.host.visible != visible {
             self.foreground_launch = false;
             if !visible {
-                self.product.authentication.focused = false;
+                self.product.focused = false;
                 self.inline_images.hidden();
                 #[cfg(windows)]
                 self.cancel_voice();
@@ -311,7 +311,7 @@ impl App for Conversation {
             return;
         }
         self.poll_codex_manager(ui);
-        self.auth_focus(ui);
+        self.window_focus(ui);
         if self.backend.is_none() {
             self.backend = Some(Backend::start(ui.waker(), true));
         }

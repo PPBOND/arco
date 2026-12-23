@@ -4,6 +4,8 @@ use super::{
     ThreadRawResult, ThreadSource, ThreadStatus, ThreadUsage, Timeline, ToolContent, ToolStatus,
     bad_request, handoff_item, internal, new_summary, page_limit, project_handoff, split_id,
 };
+use crate::not_found;
+use arco_proto::rpc::{FilePreviewContent, ThreadImageParams};
 
 impl Core {
     pub async fn open_thread(
@@ -32,13 +34,26 @@ impl Core {
         let (snapshot, thread) = if let Some(paged) = self.open_paged(id, limit, defer).await? {
             paged
         } else {
-            let thread = self.thread(id).await.inspect_err(|error| {
-                self.home
-                    .log(&format!("Opening {id} failed ({:?}): {error}", error.code));
-            })?;
+            let thread = match self.open_kept(id).await? {
+                Some(thread) => thread,
+                None => self.thread(id).await.inspect_err(|error| {
+                    self.home
+                        .log(&format!("Opening {id} failed ({:?}): {error}", error.code));
+                })?,
+            };
             (thread.snapshot_with_page(limit, None, defer, false), thread)
         };
-        Ok((self.with_current_options(snapshot).await?, thread))
+        let mut snapshot = self.with_current_options(snapshot).await?;
+        if let Some(activity) = self.inspect_child(&snapshot.thread).await {
+            activity.apply_summary(&mut snapshot.thread);
+            activity.apply_options(&mut snapshot.options);
+            let mut state = thread.state.lock().unwrap();
+            if state.session.is_none() {
+                state.summary.resumable = activity.direct_input;
+                state.summary.can_accept_direct_input = Some(activity.direct_input);
+            }
+        }
+        Ok((snapshot, thread))
     }
 
     /// A history-only actor can predate agent detection or start with just a
@@ -138,7 +153,7 @@ impl Core {
         before: u64,
         limit: usize,
     ) -> Option<ThreadItemsResult> {
-        if summary.agent_id == "claude"
+        if crate::history::is_claude(&summary.agent_id)
             && let Some(thread) = self.sessions.get(&summary.id)
         {
             return thread
@@ -262,7 +277,7 @@ impl Core {
             return Ok(None);
         };
         let size = page_limit(limit, 200, 2000);
-        let view = if summary.agent_id == "claude" {
+        let view = if crate::history::is_claude(&summary.agent_id) {
             let reader = if let Some(thread) = &existing {
                 thread.state.lock().unwrap().history_view.clone()
             } else {
@@ -347,6 +362,83 @@ impl Core {
         )))
     }
 
+    /// Opens a conversation from the copy Arco kept, and asks its agent in the background what
+    /// changed since. Everything that acts on the conversation waits for that answer.
+    async fn open_kept(self: &Arc<Self>, id: &str) -> Result<Option<Arc<Thread>>> {
+        let thread = match self.sessions.get(id) {
+            Some(thread) => thread,
+            None => {
+                let (agent, _) = split_id(id)?;
+                self.registry().get(agent)?;
+                let core = self.clone();
+                let key = id.to_owned();
+                let state = tokio::task::spawn_blocking(move || core.kept_timeline(&key))
+                    .await
+                    .map_err(internal)??;
+                let Some(state) = state else {
+                    return Ok(None);
+                };
+                self.sessions.insert(Arc::new(Thread::new(self, state)))
+            }
+        };
+        if !thread.unconfirmed() {
+            return Ok(None);
+        }
+        let core = self.clone();
+        let actor = thread.clone();
+        let id = id.to_owned();
+        tokio::spawn(async move {
+            if let Err(error) = actor.materialize_history().await {
+                core.home.log(&format!(
+                    "Showing the copy of {id}; its agent failed ({:?}): {error}",
+                    error.code
+                ));
+            }
+        });
+        Ok(Some(thread))
+    }
+
+    #[cfg(feature = "acp")]
+    fn kept_timeline(&self, id: &str) -> Result<Option<Timeline>> {
+        let Some((summary, transcript)) = self.kept_history(id)? else {
+            return Ok(None);
+        };
+        let mut state = self.stored_timeline(summary, transcript)?;
+        state.unconfirmed = true;
+        Ok(Some(state))
+    }
+
+    #[cfg(not(feature = "acp"))]
+    fn kept_timeline(&self, _: &str) -> Result<Option<Timeline>> {
+        Ok(None)
+    }
+
+    /// The timeline of a conversation without a session, built from its stored history.
+    fn stored_timeline(
+        &self,
+        summary: arco_proto::ThreadSummary,
+        transcript: arco_agent_api::Transcript,
+    ) -> Result<Timeline> {
+        let (cached, _) = self.cached_thread_options(&summary);
+        let children = self.store.children(&summary.id)?;
+        let mut state = Timeline::new(summary);
+        state.options = cached.options;
+        state.commands = cached.commands;
+        state.set_children(children);
+        state.load_items(transcript.items);
+        state.merge_history_usage(transcript.usage);
+        state.update_status();
+        Ok(state)
+    }
+
+    /// The conversation as its reader sees it, which may still be Arco's copy.
+    async fn shown_thread(self: &Arc<Self>, id: &str) -> Result<Arc<Thread>> {
+        match self.sessions.get(id).filter(|thread| thread.unconfirmed()) {
+            Some(thread) => Ok(thread),
+            None => self.thread(id).await,
+        }
+    }
+
     async fn page_summary(
         &self,
         id: &str,
@@ -385,11 +477,10 @@ impl Core {
     }
 
     fn supports_paging(id: &str) -> bool {
-        (cfg!(feature = "claude") && id.starts_with("claude:"))
-            || cfg!(feature = "codex")
-                && id
-                    .split_once(':')
-                    .is_some_and(|(agent, _)| crate::history::is_codex(agent))
+        id.split_once(':').is_some_and(|(agent, _)| {
+            (cfg!(feature = "claude") && crate::history::is_claude(agent))
+                || (cfg!(feature = "codex") && crate::history::is_codex(agent))
+        })
     }
 
     pub(crate) async fn thread_page(
@@ -410,12 +501,43 @@ impl Core {
         {
             return Ok(page);
         }
-        self.thread(&params.thread_id).await?.items(
+        self.shown_thread(&params.thread_id).await?.items(
             params.before,
             params.limit,
             params.snapshot_seq,
             defer,
         )
+    }
+
+    /// An image that a page left out, in the size the client shows it.
+    pub(crate) async fn read_thread_image(
+        self: &Arc<Self>,
+        params: ThreadImageParams,
+    ) -> Result<FilePreviewContent> {
+        let page = self
+            .thread_page(ThreadItemsParams {
+                thread_id: params.thread_id,
+                before: params.ordinal.saturating_add(1),
+                limit: Some(1),
+                defer_terminal_output: Some(true),
+                defer_images: None,
+                snapshot_seq: None,
+            })
+            .await?;
+        let _permit = crate::workspace::scaling().await?;
+        tokio::task::spawn_blocking(move || {
+            let (mime, data) = page
+                .items
+                .last()
+                .filter(|item| item.ordinal == params.ordinal)
+                .and_then(|item| {
+                    crate::transcript::page::embedded_image(item, params.index as usize)
+                })
+                .ok_or_else(|| not_found("The conversation has no such image"))?;
+            crate::workspace::embedded_image(mime, data, params.edge)
+        })
+        .await
+        .map_err(internal)?
     }
 
     pub(crate) async fn find_in_thread(
@@ -435,7 +557,7 @@ impl Core {
                 return Ok(result);
             }
         }
-        let thread = self.thread(&params.thread_id).await?;
+        let thread = self.shown_thread(&params.thread_id).await?;
         tokio::task::spawn_blocking(move || thread.find(&params.query))
             .await
             .map_err(internal)
@@ -491,24 +613,16 @@ impl Core {
             })
             .await?;
         let mut summary = summary;
-        if unknown && agent_id != "claude" && !crate::history::is_codex(agent_id) {
+        if unknown && !matches!(arco_proto::harness_of(agent_id), "claude" | "codex") {
             summary.resumable = self.agent_info(agent_id).await?.capabilities.resume;
         }
+        if crate::history::stopped_by_refusal(&summary, &transcript) {
+            summary.status = ThreadStatus::Error;
+        }
         let core = self.clone();
-        let state = tokio::task::spawn_blocking(move || {
-            let (cached, _) = core.cached_thread_options(&summary);
-            let children = core.store.children(&summary.id)?;
-            let mut state = Timeline::new(summary);
-            state.options = cached.options;
-            state.commands = cached.commands;
-            state.set_children(children);
-            state.load_items(transcript.items);
-            state.merge_history_usage(transcript.usage);
-            state.update_status();
-            Ok::<_, AgentError>(state)
-        })
-        .await
-        .map_err(internal)??;
+        let state = tokio::task::spawn_blocking(move || core.stored_timeline(summary, transcript))
+            .await
+            .map_err(internal)??;
         let candidate = Arc::new(Thread::new(self, state));
         let thread = self.sessions.insert(candidate);
         thread.materialize_history().await?;

@@ -448,22 +448,23 @@ mod tests {
     fn an_unmappable_live_selection_keeps_its_detached_quote_snapshot() {
         let mut timeline = crate::timeline::Timeline::default();
         timeline.set(answer("", true));
-        timeline.delta("answer", "**changing\n");
+        // The next line turns these words into the head of a table.
+        timeline.delta("answer", "name | size\n");
         let mut range = selected();
-        range.end.byte = 2;
+        range.end.byte = 11;
         let mut state = Selection::default();
         state.refresh(&timeline, Some(range));
         timeline.track_selection(Some(range));
-        assert_eq!(state.text, "**");
-        timeline.delta("answer", "text**\n\n");
+        assert_eq!(state.text, "name | size");
+        timeline.delta("answer", "--- | ---\n\n");
         assert_eq!(timeline.track_selection(Some(range)), Some(None));
         state.detached = true;
         state.refresh(&timeline, None);
-        assert_eq!(state.text, "**");
+        assert_eq!(state.text, "name | size");
         assert!(state.open);
-        timeline.set(answer("**changing\ntext**\n\n", false));
+        timeline.set(answer("name | size\n--- | ---\n\n", false));
         state.refresh(&timeline, None);
-        assert_eq!(state.text, "**");
+        assert_eq!(state.text, "name | size");
         assert!(state.open);
     }
     #[test]

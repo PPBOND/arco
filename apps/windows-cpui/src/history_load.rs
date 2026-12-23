@@ -478,7 +478,7 @@ pub(crate) fn older_row(ui: &mut cpui::Ui<'_>, loading: bool) {
         .items_center()
         .children(|ui| {
             if loading {
-                ui.spinner().size(14.);
+                crate::activity::loading(ui, 14.);
             }
         });
 }

@@ -9,12 +9,22 @@ impl Picture {
         }
     }
 
-    pub(crate) fn signature(
-        &self,
-    ) -> Option<std::sync::Arc<crate::work_projection::images::Signature>> {
+    pub(crate) fn left_out(&self) -> Option<(u64, u32)> {
         match self {
-            Self::Preview(p, _) => Some(p.signature.clone()),
-            Self::History(image) => image.signature(),
+            Self::History(image) => image.left_out(),
+            _ => None,
+        }
+    }
+
+    /// Its width and height, once it is decoded.
+    pub(crate) fn size(&self) -> Option<(u32, u32)> {
+        match self {
+            Self::History(image) => image.size(),
+            Self::Still(bitmap)
+            | Self::Preview(bitmap, _)
+            | Self::Loading(_, Some(bitmap))
+            | Self::File(_, Some(bitmap)) => Some(bitmap.size()),
+            Self::Playing(gif, _) => Some(gif.bitmap().size()),
             _ => None,
         }
     }
@@ -31,8 +41,8 @@ impl Picture {
         match self {
             Self::History(image) => image.memory_usage(),
             Self::Encoded { data, .. } => data.capacity(),
-            Self::Preview(p, scaled) => p.bytes() + scaled.bytes(),
-            Self::Still(bitmap) | Self::Original(_, bitmap) => {
+            Self::Preview(bitmap, scaled) => bitmap.rgba().len() + scaled.bytes(),
+            Self::Still(bitmap) => {
                 let (w, h) = bitmap.size();
                 w as usize * h as usize * 4
             }
@@ -44,6 +54,7 @@ impl Picture {
                 });
                 pending.memory_usage().saturating_add(previous_bytes)
             }
+            Self::File(_, shown) => shown.as_ref().map_or(0, |bitmap| bitmap.rgba().len()),
             Self::Invalid => 0,
         }
     }
@@ -54,7 +65,7 @@ impl Picture {
         }
         matches!(
             self,
-            Self::Encoded { .. } | Self::Original(..) | Self::Loading(_, None)
+            Self::Encoded { .. } | Self::File(_, None) | Self::Loading(_, None)
         )
     }
 
@@ -64,8 +75,7 @@ impl Picture {
         if let Self::History(image) = self {
             return image.retry();
         }
-        matches!(self, Self::Encoded { .. } | Self::Original(..))
-            .then_some(Duration::from_millis(50))
+        matches!(self, Self::Encoded { .. } | Self::File(..)).then_some(Duration::from_millis(50))
     }
 
     pub fn frame(
@@ -76,14 +86,17 @@ impl Picture {
         if let Self::History(image) = self {
             return image.frame(now, waker);
         }
-        if let Self::Original(key, preview) = self {
-            let work = image_worker::Work::Original(key.clone(), preview.clone());
+        if let Self::File(file, shown) = self {
+            let shown = shown.clone();
+            let work = image_worker::Work::File(file.clone());
             match image_worker::submit(work, waker) {
-                Ok(pending) => *self = Self::Loading(pending, None),
+                Ok(pending) => *self = Self::Loading(pending, shown),
                 Err(image_worker::Rejected::Busy(_)) => {}
-                Err(image_worker::Rejected::Stopped) => *self = Self::Still(preview.clone()),
+                Err(image_worker::Rejected::Stopped) => {
+                    *self = shown.map_or(Self::Invalid, Self::Still);
+                }
             }
-            return None;
+            return self.current_frame(now);
         }
         if matches!(self, Self::Encoded { .. }) {
             let Self::Encoded { mime, data } = std::mem::replace(self, Self::Invalid) else {
@@ -101,18 +114,21 @@ impl Picture {
             };
             return None;
         }
-        if let Self::Loading(pending, _) = self {
+        if let Self::Loading(pending, shown) = self {
             match pending.take() {
                 image_worker::Poll::Waiting => {}
                 image_worker::Poll::Ready(image) => {
                     *self = match image {
-                        Some(image_worker::Decoded::Preview(p)) => Self::Preview(p, Box::default()),
+                        Some(image_worker::Decoded::Preview(bitmap)) => {
+                            Self::Preview(bitmap, Box::default())
+                        }
                         Some(image_worker::Decoded::Still(bitmap)) => Self::Still(bitmap),
                         Some(image_worker::Decoded::Playing(gif)) => {
                             let next = now + gif.delay().unwrap_or_default();
                             Self::Playing(gif, next)
                         }
-                        None => Self::Invalid,
+                        // What was on show stays when nothing better came.
+                        None => shown.take().map_or(Self::Invalid, Self::Still),
                     };
                 }
             }
@@ -135,8 +151,7 @@ impl Picture {
 
     fn current_frame(&mut self, now: Instant) -> Option<(Bitmap, Option<Duration>)> {
         match self {
-            Self::Preview(p, _) => Some((p.bitmap.clone(), None)),
-            Self::Still(bitmap) => Some((bitmap.clone(), None)),
+            Self::Preview(bitmap, _) | Self::Still(bitmap) => Some((bitmap.clone(), None)),
             Self::Playing(gif, next) => Some((
                 gif.bitmap().clone(),
                 gif.delay().map(|_| {
@@ -144,7 +159,9 @@ impl Picture {
                         .max(Duration::from_millis(16))
                 }),
             )),
-            Self::Loading(_, Some(bitmap)) => Some((bitmap.clone(), None)),
+            Self::Loading(_, Some(bitmap)) | Self::File(_, Some(bitmap)) => {
+                Some((bitmap.clone(), None))
+            }
             _ => None,
         }
     }

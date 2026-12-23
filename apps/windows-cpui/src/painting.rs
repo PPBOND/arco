@@ -173,7 +173,13 @@ impl BlockPainter<'_> {
             }
             Block::Formula(src) => formula(ui, src, size, self.math),
             Block::Diagram(source) => return diagram(ui, source, size),
-            Block::Image(pic) => return attachment(ui, pic),
+            Block::Image(pic) => {
+                let act = attachment(ui, pic)?;
+                return Some(PaintAction::Picture(inline_images::Opening {
+                    copy: act == inline_images::Act::Copy,
+                    ..pic.clone().into()
+                }));
+            }
             Block::Request(_) | Block::TurnEnd => {}
             Block::Note(text) if text.starts_with("Handoff · quoted history\n") => {
                 handoff(ui, text);
@@ -182,7 +188,16 @@ impl BlockPainter<'_> {
                 ui.text(text).text_sm().muted().w_fill().selectable();
             }
             Block::Notice(level, text) => notice_row(ui, *level, text),
-            Block::Live(text) => stream_tail(ui, text, size, font, self.line),
+            Block::Live(text) if text.is_empty() => {}
+            Block::Live(text) => {
+                let height = typography::prose(size, font, std::iter::once(text.as_str()));
+                ui.text(text)
+                    .font(font)
+                    .text_size(size)
+                    .line_height(height)
+                    .w_fill()
+                    .selectable();
+            }
             Block::Rule => {
                 let border = ui.theme().border;
                 ui.column().w_fill().h(1).bg(border).children(|_| {});
@@ -242,29 +257,36 @@ fn paint_inline(
     alt: &str,
     (size, font): (f32, cpui::FontKind),
 ) -> Option<PaintAction> {
-    // A path outside the conversation's folder is never read, so its link stands in
-    // for the preview the text left out.
-    match images.preview(cwd, path) {
-        inline_images::Preview::Link => {
+    let (max_w, max_h) = inline_images::REPLY;
+    let (preview, key) = images.reply(cwd, path);
+    match preview {
+        // The text left the picture out, so its link stands in where there is none.
+        inline_images::Preview::Link | inline_images::Preview::Failed(_) => {
             let link = Run {
                 text: document::image_name(path).to_owned(),
                 link: Some(path.to_owned()),
                 ..Default::default()
             };
-            if let Some(link) = runs(ui, &[link], size, false, math, font) {
-                return Some(PaintAction::Link(link));
-            }
+            runs(ui, &[link], size, false, math, font).map(PaintAction::Link)
         }
         inline_images::Preview::Picture(picture) => {
-            if draw_picture(ui, &picture, false, 400., Some(600.)) {
-                return Some(PaintAction::Picture(picture));
-            }
+            let act = draw_picture(ui, &picture, false, max_h, Some(max_w))?;
+            Some(PaintAction::Picture(images.opening(&key?, picture, act)))
         }
-        inline_images::Preview::Placeholder => {
-            ui.text("").aria_label(alt).line_height(20.).w_fill();
+        inline_images::Preview::Loading(size) => {
+            // Its room is kept where its size is known, so that the text below stays put.
+            let (w, h) = size.map_or((0., 0.), |(w, h)| (w as f32, h as f32));
+            let factor = (ui.available_width().min(max_w) / w.max(1.))
+                .min(max_h / h.max(1.))
+                .min(ui.scale_factor().recip());
+            let surface = ui.theme().muted;
+            let (w, h) = size.map_or((160., 90.), |_| (w * factor, h * factor));
+            ui.column().w(w).h(h).rounded(8).bg(surface).children(|ui| {
+                ui.text("").aria_label(alt);
+            });
+            None
         }
     }
-    None
 }
 fn highlighted(
     ui: &mut Ui<'_>,
@@ -425,10 +447,12 @@ fn diagram(ui: &mut Ui<'_>, source: &str, size: f32) -> Option<PaintAction> {
                         .size(w, h)
                         .button(assets::t("native.previewImage"))
                         .response();
-                    if image_viewer::image_menu(ui, &target, &bitmap, true) || target.clicked() {
-                        action = Some(PaintAction::Picture(Rc::new(RefCell::new(Picture::Still(
-                            bitmap,
-                        )))));
+                    if let Some(act) = image_viewer::picture_act(ui, &target) {
+                        let picture = Rc::new(RefCell::new(Picture::Still(bitmap)));
+                        action = Some(PaintAction::Picture(inline_images::Opening {
+                            copy: act == inline_images::Act::Copy,
+                            ..picture.into()
+                        }));
                     }
                 }
                 crate::diagrams::Shown::Pending { size: laid_out, .. } => {
@@ -440,34 +464,70 @@ fn diagram(ui: &mut Ui<'_>, source: &str, size: f32) -> Option<PaintAction> {
     });
     action
 }
-fn attachment(ui: &mut Ui<'_>, pic: &Rc<RefCell<Picture>>) -> Option<PaintAction> {
+/// The largest attachment in a message, in logical pixels.
+const ATTACHMENT: (f32, f32) = (224., 160.);
+
+/// An attachment that a page left out, which is read in the size of its frame.
+pub(super) fn left_out_attachment(
+    ui: &mut Ui<'_>,
+    images: &mut inline_images::Images,
+    source: inline_images::Source,
+) -> Option<PaintAction> {
+    let key = inline_images::Key {
+        cwd: String::new(),
+        source,
+        size: inline_images::Size::Attachment,
+    };
+    match images.look(&key) {
+        inline_images::Preview::Picture(picture) => {
+            let act = attachment(ui, &picture)?;
+            Some(PaintAction::Picture(images.opening(&key, picture, act)))
+        }
+        inline_images::Preview::Loading(size) => {
+            let (w, h) = size.map_or(ATTACHMENT, |(w, h)| (w as f32, h as f32));
+            let factor = (ATTACHMENT.0 / w.max(1.))
+                .min(ATTACHMENT.1 / h.max(1.))
+                .min(1.);
+            let theme = ui.theme();
+            ui.row().w_fill().justify_end().children(|ui| {
+                ui.column()
+                    .w(w * factor)
+                    .h(h * factor)
+                    .rounded(12)
+                    .border(1, theme.border)
+                    .bg(theme.muted)
+                    .children(|_| {});
+            });
+            None
+        }
+        inline_images::Preview::Failed(_) | inline_images::Preview::Link => {
+            user_message::attachment(ui, assets::t("native.imageUnavailable"));
+            None
+        }
+    }
+}
+
+fn attachment(ui: &mut Ui<'_>, pic: &Rc<RefCell<Picture>>) -> Option<inline_images::Act> {
     let palette = assets::current_palette();
     let frame = pic.borrow_mut().frame(Instant::now(), ui.waker());
     let (width, height) = frame
         .as_ref()
         .map(|(bitmap, _)| bitmap.size())
-        .or_else(|| match &*pic.borrow() {
-            Picture::History(image) => image.size(),
-            _ => None,
-        })
+        .or_else(|| pic.borrow().size())
         .unwrap_or((224, 20));
-    let limit = (ui.available_width() - 2.).clamp(1., 224.);
+    let limit = (ui.available_width() - 2.).clamp(1., ATTACHMENT.0);
     let factor = (limit / width.max(1) as f32)
-        .min(160. / height.max(1) as f32)
+        .min(ATTACHMENT.1 / height.max(1) as f32)
         .min(1.);
-    let clicked = ui.row().w_fill().justify_end().children(|ui| {
+    ui.row().w_fill().justify_end().children(|ui| {
         ui.column()
             .w(width as f32 * factor + 2.)
             .h(height as f32 * factor + 2.)
             .rounded(12)
             .border(1, assets::color(&palette["border"]))
             .overflow_hidden()
-            .children(|ui| draw_picture_frame(ui, pic, frame, false, 160., Some(limit)))
-    });
-    if clicked {
-        return Some(PaintAction::Picture(pic.clone()));
-    }
-    None
+            .children(|ui| draw_picture_frame(ui, pic, frame, false, ATTACHMENT.1, Some(limit)))
+    })
 }
 fn handoff(ui: &mut Ui<'_>, text: &str) {
     let label = if assets::t("common.close") == "关闭" {
@@ -504,21 +564,4 @@ fn handoff(ui: &mut Ui<'_>, text: &str) {
             ui.local_mut("handoff-page", || 0usize, |value| *value = next);
         }
     });
-}
-fn stream_tail(ui: &mut Ui<'_>, text: &str, size: f32, font: cpui::FontKind, line: CodeLine) {
-    // The streamed tail ends in the original's blinking block caret: 0.45em wide, in
-    // the text color at 55%, on for half of each second.
-    let shown = line != CodeLine::Quiet && fade::caret(ui);
-    let caret = ui.theme().foreground.alpha(if shown { 0.55 } else { 0. });
-    let height = typography::prose(size, font, std::iter::once(text));
-    ui.rich_text::<()>(|rich| {
-        rich.text(text);
-        rich.text("\u{2009}");
-        rich.text("\u{2002}").bg(caret);
-    })
-    .font(font)
-    .text_size(size)
-    .line_height(height)
-    .w_fill()
-    .selectable();
 }

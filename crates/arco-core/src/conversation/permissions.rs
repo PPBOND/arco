@@ -3,6 +3,18 @@ use crate::history::is_codex;
 use arco_agent_api::is_access_option;
 use arco_proto::ConfigOption;
 
+impl super::Core {
+    /// Composer hint only. Preview recomputes this from the actual source,
+    /// and the adapter checks the live destination before delivering text.
+    pub fn suggested_handoff_mode<'a>(
+        from: &str,
+        options: &'a [ConfigOption],
+        to: &str,
+    ) -> Option<&'a str> {
+        inherited_value(from, options, to, "mode")
+    }
+}
+
 impl Route {
     pub(super) fn review_permissions(
         &mut self,
@@ -15,13 +27,22 @@ impl Route {
         let mut effective = options.to_vec();
         let mut complete = true;
         for option in effective.iter_mut().filter(|o| is_access_option(o)) {
-            let Some(value) = inherited_value(
-                &source.thread.agent_id,
-                &source.options,
-                &target.agent_id,
-                &option.id,
-            )
-            .filter(|v| !v.is_empty() && option.choices.iter().any(|c| c.value == *v)) else {
+            let explicit = target.permission_mode.as_deref().filter(|_| {
+                target.agent_id == "dario"
+                    && option.id == "mode"
+                    && option.category == arco_proto::ConfigCategory::Mode
+            });
+            let Some(value) = explicit
+                .or_else(|| {
+                    inherited_value(
+                        &source.thread.agent_id,
+                        &source.options,
+                        &target.agent_id,
+                        &option.id,
+                    )
+                })
+                .filter(|v| !v.is_empty() && option.choices.iter().any(|c| c.value == *v))
+            else {
                 complete = false;
                 continue;
             };
@@ -29,7 +50,9 @@ impl Route {
             self.inherited.insert(option.id.clone(), value.into());
         }
         self.reviewed_access = access(&effective);
-        let prefix = if complete {
+        let prefix = if complete && target.permission_mode.is_some() {
+            "Target selected"
+        } else if complete {
             "Target inherited"
         } else if !self.inherited.is_empty() || !access(&source.options).is_empty() {
             "Target updated"
@@ -62,6 +85,8 @@ fn inherited_value<'a>(
             .map(|o| o.current_value.as_str())
             .filter(|s| !s.is_empty())
     };
+    // The controls belong to the harness, whichever folder the agent uses.
+    let (from, to) = (arco_proto::harness_of(from), arco_proto::harness_of(to));
     let mode = get("mode");
     let profile = get("permissions");
     let sandbox = get("sandbox").or_else(|| match profile? {
@@ -70,6 +95,36 @@ fn inherited_value<'a>(
         ":danger-full-access" => Some("danger-full-access"),
         _ => None,
     });
+    if matches!(to, "goose" | "dario") && key == "mode" && is_codex(from) {
+        // Dario's manual mode asks for approval. Never infer a bypass from Codex.
+        if to == "dario"
+            && (mode == Some("plan")
+                || sandbox == Some("read-only")
+                || profile == Some(":read-only"))
+        {
+            return Some("plan");
+        }
+        // Goose auto removes tool approvals without imposing a workspace boundary.
+        if to == "goose"
+            && mode == Some("default")
+            && sandbox == Some("danger-full-access")
+            && matches!(profile, None | Some(":danger-full-access"))
+            && get("approvalPolicy") == Some("never")
+        {
+            return Some("auto");
+        }
+        let ordinary = mode == Some("default")
+            && matches!(profile, None | Some(":workspace" | ":danger-full-access"))
+            && matches!(
+                sandbox,
+                None | Some("workspace-write" | "danger-full-access")
+            )
+            && matches!(
+                get("approvalPolicy"),
+                None | Some("on-request" | "untrusted" | "on-failure" | "never")
+            );
+        return ordinary.then_some(if to == "dario" { "default" } else { "approve" });
+    }
     if is_codex(to) {
         if is_codex(from) {
             // Codex configuration directories can define different permissions under the same ID.
@@ -175,6 +230,12 @@ mod tests {
             assert_eq!(value(profile, "sandbox"), Some(sandbox));
             assert_eq!(value(profile, "approvalPolicy"), Some(approval));
             assert_eq!(value("antigravity", "mode"), expected);
+            let goose = match expected {
+                Some("turbo") => Some("auto"),
+                Some("plan") => None,
+                _ => Some("approve"),
+            };
+            assert_eq!(value("goose", "mode"), goose);
         }
         for (mode, scope, policy) in [
             ("default", ":workspace", "on-request"),
@@ -185,6 +246,28 @@ mod tests {
             let value = |key| inherited_value("antigravity", &source, profile, key);
             assert_eq!(value("permissions"), Some(scope));
             assert_eq!(value("approvalPolicy"), Some(policy));
+        }
+        for (mode, profile_id, expected) in [
+            ("default", "", Some("approve")),
+            ("default", ":workspace", Some("approve")),
+            ("default", ":danger-full-access", Some("approve")),
+            ("default", ":read-only", None),
+            ("plan", ":workspace", None),
+            ("default", "custom", None),
+        ] {
+            let source = controls(&[
+                ("mode", mode),
+                ("permissions", profile_id),
+                ("approvalPolicy", ""),
+            ]);
+            assert_eq!(inherited_value(profile, &source, "goose", "mode"), expected);
+            assert_eq!(inherited_value(profile, &source, "goose", "other"), None);
+            let dario = match (mode, profile_id) {
+                ("plan", _) | (_, ":read-only") => Some("plan"),
+                (_, "custom") => None,
+                _ => Some("default"),
+            };
+            assert_eq!(inherited_value(profile, &source, "dario", "mode"), dario);
         }
         let custom = controls(&[("permissions", "dev"), ("approvalPolicy", "never")]);
         assert_eq!(

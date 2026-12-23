@@ -4,40 +4,40 @@ import type { WorkflowStepKind } from "./WorkflowStepKind";
 /**
  * One step of a workflow template, as drawn on the canvas.
  */
-export type WorkflowStep = {
+export type WorkflowStep = { 
 /**
  * Unique within the template.
  */
-id: string, title: string, kind: WorkflowStepKind,
+id: string, title: string, kind: WorkflowStepKind, 
 /**
  * The task for an agent step, or the question shown on a human step.
  */
-prompt: string,
+prompt: string, 
 /**
  * The agent that runs an agent step.
  */
-agentId: string | null,
+agentId: string | null, 
 /**
  * Option id to value for the step's session, such as model and reasoning effort.
  */
-options: { [key in string]: string },
+options: { [key in string]: string }, 
 /**
  * Steps that start when this one is done. Several start at once.
  */
-next: Array<string>,
+next: Array<string>, 
 /**
  * Steps this one may send work back to when it does not pass. A review names in its
  * verdict which of them each comment is for; only those are sent back.
  */
-sendBack: Array<string>,
+sendBack: Array<string>, 
 /**
  * How many rounds this step may send work back before the run pauses.
  */
-sendBackLimit: number,
+sendBackLimit: number, 
 /**
  * Send this step's comments with the work it sends back.
  */
-carryFeedback: boolean,
+carryFeedback: boolean, 
 /**
  * Canvas position. Opaque to the core.
  */

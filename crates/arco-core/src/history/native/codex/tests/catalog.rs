@@ -1,5 +1,9 @@
 use super::*;
 
+fn profiles(roots: &[PathBuf]) -> Result<Inventory> {
+    super::super::super::inventory("codex", roots, &Default::default())
+}
+
 #[test]
 fn old_state_times_retain_precision_even_for_whole_millisecond_seconds() {
     let db = Connection::open_in_memory().unwrap();
@@ -66,7 +70,7 @@ fn projection_spans_group_unindexed_turns_and_distinguish_homes() {
             )
             .unwrap();
     }
-    let first = super::super::super::inventory("codex", &roots).unwrap();
+    let first = profiles(&roots).unwrap();
     assert!(first.errors.is_empty());
     assert_eq!(first.files.len(), 1024);
     let record = first.files["id-1"].record.as_ref().unwrap();
@@ -74,7 +78,7 @@ fn projection_spans_group_unindexed_turns_and_distinguish_homes() {
     assert_eq!(record.updated_at, 25);
     assert!(!first.files.contains_key("empty"));
     assert!(!first.files.contains_key("orphan"));
-    let other = super::super::super::inventory("codex", &roots[1..]).unwrap();
+    let other = profiles(&roots[1..]).unwrap();
     assert_ne!(first.files["id-1"].mark, other.files["id-1"].mark);
 }
 
@@ -167,7 +171,7 @@ fn codex_child_task_labels_survive_state_and_rollout_discovery() {
     state
         .execute_batch("CREATE TABLE threads(id, source, agent_path, name);")
         .unwrap();
-    let source = json!({"subagent":{"thread_spawn":{"parent_thread_id":"p","agent_path":"/root/drive_relay"}}});
+    let source = json!({"subagent":{"thread_spawn":{"parent_thread_id":"p","agent_path":"/root/drive_relay","agent_role":"reviewer","agent_nickname":"Ada"}}});
     state.execute("INSERT INTO threads VALUES ('child',?1,NULL,NULL),('renamed',?1,NULL,'My title'),('other',?1,'/root/mobile',NULL)", [source.to_string()]).unwrap();
     let result = inventory(root.path(), false).unwrap();
     let title = |id: &str| result.files[id].record.as_ref().unwrap().title.as_str();
@@ -182,6 +186,21 @@ fn codex_child_task_labels_survive_state_and_rollout_discovery() {
     .unwrap();
     let child = rollout_header(&path, "child".into()).unwrap().unwrap();
     assert_eq!(child.title, "drive_relay");
+    state.execute_batch("ALTER TABLE threads ADD COLUMN first_user_message; ALTER TABLE threads ADD COLUMN preview;").unwrap();
+    state.execute("UPDATE threads SET first_user_message=?1,preview='Later follow-up' WHERE id IN ('child','renamed')",
+        ["Task: Review worker.rs startup. Then test it."]).unwrap();
+    state
+        .execute("UPDATE threads SET name='reviewer' WHERE id='child'", [])
+        .unwrap();
+    let refreshed = inventory(root.path(), false).unwrap();
+    assert_eq!(
+        refreshed.files["child"].record.as_ref().unwrap().title,
+        "Review worker.rs startup"
+    );
+    assert_eq!(
+        refreshed.files["renamed"].record.as_ref().unwrap().title,
+        "My title"
+    );
     let id = "01a07c95-7d45-7983-a759-ad414c92947e";
     let sessions = root.path().join("sessions");
     fs::create_dir(&sessions).unwrap();
@@ -196,7 +215,7 @@ fn codex_child_task_labels_survive_state_and_rollout_discovery() {
     .unwrap();
     state
         .execute(
-            "INSERT INTO threads VALUES (?1,?2,NULL,NULL)",
+            "INSERT INTO threads(id,source,agent_path,name) VALUES (?1,?2,NULL,NULL)",
             [
                 id,
                 &json!({"subagent":{"thread_spawn":{"parent_thread_id":"p","agent_role":"reviewer"}}}).to_string(),
@@ -215,6 +234,70 @@ fn codex_child_task_labels_survive_state_and_rollout_discovery() {
             .title,
         "drive_relay"
     );
+    let lines = [
+        json!({"type":"session_meta","payload":{"id":id,"source":source}}),
+        json!({"type":"event_msg","payload":{"type":"user_message","message":"<environment_context>local</environment_context>"}}),
+        json!({"type":"event_msg","payload":{"type":"user_message","message":"## 任务\n修复侧栏状态。随后写测试。"}}),
+    ];
+    fs::write(
+        &path,
+        lines
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+    .unwrap();
+    assert_eq!(
+        rollout_task(&path, id, Some("drive_relay")).as_deref(),
+        Some("修复侧栏状态")
+    );
+    assert!(rollout_task(&path, id, Some("My title")).is_none());
+    assert_eq!(
+        inventory(root.path(), false).unwrap().files[id]
+            .record
+            .as_ref()
+            .unwrap()
+            .title,
+        "修复侧栏状态"
+    );
+    for message in [
+        json!(format!(
+            "<environment_context>{}</environment_context>\nTask: Fix parser",
+            "x".repeat(350)
+        )),
+        json!([{"text":"<environment_context>local</environment_context>"},{"text":"Task: Fix parser"}]),
+    ] {
+        fs::write(
+            &path,
+            format!(
+                "{}\n{}\n",
+                lines[0],
+                json!({"type":"event_msg","payload":{"type":"user_message","message":message}})
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            rollout_task(&path, id, Some("Ada")).as_deref(),
+            Some("Fix parser")
+        );
+    }
+    use std::io::Write;
+    writeln!(
+        fs::OpenOptions::new().append(true).open(&path).unwrap(),
+        "{}",
+        json!({"type":"test_padding","payload":"x".repeat(1<<20)})
+    )
+    .unwrap();
+    let result = inventory(root.path(), false).unwrap();
+    let batch = read_tail(root.path(), &path, &summary, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        batch.mark,
+        crate::history::native_mark(&result.files[id].mark)
+    );
+    assert_eq!(batch.summary.title, "Fix parser");
 }
 
 #[test]
@@ -259,7 +342,7 @@ fn two_codex_homes_keep_their_own_threads_and_prefer_the_primary_on_a_collision(
         conn.execute("INSERT INTO threads VALUES (?1, 'cli')", [id])
             .unwrap();
     }
-    let found = super::super::super::inventory("codex", &roots).unwrap();
+    let found = profiles(&roots).unwrap();
     assert!(found.authoritative);
     assert_eq!(found.files.len(), 3);
     assert_eq!(found.codex_sources.len(), 1);
@@ -270,11 +353,7 @@ fn two_codex_homes_keep_their_own_threads_and_prefer_the_primary_on_a_collision(
     assert!(thread_home(&roots, "missing").is_err());
     assert!(thread_home(&roots, "web").is_err());
     fs::remove_file(roots[1].join("state_5.sqlite")).unwrap();
-    assert!(
-        !super::super::super::inventory("codex", &roots)
-            .unwrap()
-            .authoritative
-    );
+    assert!(!profiles(&roots).unwrap().authoritative);
 }
 
 #[test]

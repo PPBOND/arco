@@ -36,6 +36,7 @@ impl Trace {
             | "threads.interrupt"
             | "threads.open"
             | "threads.items"
+            | "threads.readImage"
             | "threads.list"
             | "threads.raw"
             | "workspace.readFile"
@@ -89,6 +90,8 @@ pub(super) fn label(frame: &DesktopFrame) -> String {
                 ServerEvent::ThreadsRemoved { .. } => "threads.removed",
                 ServerEvent::AgentsUpdated { .. } => "agents.updated",
                 ServerEvent::AgentChanged { .. } => "agents.changed",
+                ServerEvent::SignInChanged { .. } => "agents.signIn",
+                ServerEvent::HarnessesUpdated { .. } => "harnesses.updated",
                 ServerEvent::ProjectsUpdated { .. } => "projects.updated",
                 ServerEvent::IndexProgress { .. } => "index.progress",
                 ServerEvent::RemoteUpdated { .. } => "remote.updated",

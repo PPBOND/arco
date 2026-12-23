@@ -14,7 +14,7 @@ impl AcpSession {
         } else {
             connection.log().session(&id)
         };
-        let antigravity = connection.agent_id == "antigravity";
+        let dialect = connection.dialect;
         Arc::new(Self {
             connection,
             id,
@@ -32,7 +32,8 @@ impl AcpSession {
             state: Mutex::new(State {
                 sink,
                 replay: capture_replay.then(Replay::default),
-                antigravity,
+                antigravity: dialect == Dialect::Antigravity,
+                goose: dialect == Dialect::Goose,
                 instance: if capture_replay { 0 } else { live_instance() },
                 ..State::default()
             }),

@@ -212,9 +212,11 @@ mod render {
                     &mut self.math,
                     &mut self.images,
                     "C:/fixture",
-                    "fixture",
-                    5,
-                    true,
+                    ("fixture", 5),
+                    Place {
+                        current: true,
+                        step: false,
+                    },
                 );
                 ui.button("Neighbor");
             });

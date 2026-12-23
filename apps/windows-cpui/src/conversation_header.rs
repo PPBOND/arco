@@ -43,9 +43,7 @@ impl Conversation {
         }
         // Keep the original elapsed time even when a long turn is reopened.
         let now = Instant::now();
-        let wall = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |elapsed| elapsed.as_millis() as i64);
+        let wall = crate::wall_time::now_ms();
         let since = sent
             .and_then(|sent| wall.checked_sub(sent))
             .filter(|ago| *ago >= 0 && *ago < wall)
@@ -53,6 +51,19 @@ impl Conversation {
             .unwrap_or(now);
         self.working_since = Some((self.selected.clone(), end, sent, since));
         Some(since)
+    }
+
+    /// Opens the step under way at the end of the conversation, with its output so far.
+    pub(super) fn show_step(&mut self, ordinal: u64) {
+        if let Some(tool) = self.timeline.open_step(ordinal) {
+            self.product
+                .tools
+                .disclosures
+                .entry(tool)
+                .or_default()
+                .expanded = true;
+        }
+        self.follow_sent = Some(self.generation);
     }
 
     pub(super) fn opening_preview(&self) -> Option<&str> {
@@ -88,9 +99,7 @@ impl Conversation {
                         ui.request_repaint_after(wait);
                         ui.column().h(20).children(|_| {});
                     } else {
-                        ui.spinner()
-                            .size(20)
-                            .aria_label(assets::t("common.loading"));
+                        crate::activity::loading(ui, 20.);
                     }
                     if let Some(preview) = self.opening_preview() {
                         ui.text(preview)
@@ -173,8 +182,7 @@ impl Conversation {
     }
 
     pub(super) fn image_dialog(&mut self, ui: &mut Ui<'_>) {
-        let local = self.local_file_manager().then_some(&self.inline_images);
-        self.viewer.show(ui, local);
+        self.viewer.show(ui, &mut self.inline_images);
     }
 
     /// Shows a new status as the original does: a toast at the window's edge, which leaves the

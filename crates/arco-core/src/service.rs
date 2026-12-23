@@ -68,6 +68,7 @@ pub struct Core {
     pub(crate) usage_scans: Arc<tokio::sync::Semaphore>,
     #[cfg(feature = "codex")]
     pub(crate) projections: Arc<crate::history::ProjectionCache>,
+    pub(crate) native_reads: Arc<crate::history::ReadCache>,
     pub(crate) file_finder: Arc<Mutex<files::Finder>>,
     git_context: review::ContextCache,
     git: Arc<git::Caches>,
@@ -76,6 +77,9 @@ pub struct Core {
     pub(crate) events: broadcast::Sender<Arc<ServerEvent>>,
     detection: RwLock<Detection>,
     detection_refresh: Mutex<()>,
+    sign_ins: accounts::SignIns,
+    harnesses: harnesses::Harnesses,
+    dario_catalogues: std::sync::Mutex<BTreeMap<String, std::sync::Weak<CatalogueLoad>>>,
     pub(crate) history_requested: Notify,
     pub(crate) index_requested: Notify,
     /// Bumped when the user asks for fresh history; watchers then also ask the agents themselves.
@@ -88,13 +92,32 @@ pub struct Core {
     pub home: Home,
 }
 
+/// Serializes reads of one catalogue. `loaded` counts the reads that succeeded, so a waiter can
+/// tell a finished read from one that failed and left an older cache behind.
+#[derive(Default)]
+struct CatalogueLoad {
+    lock: Mutex<()>,
+    loaded: AtomicU64,
+}
+
 #[derive(Default)]
 struct Detection {
+    // Only completed probes are eligible for catalogue lookups during a cold scan.
+    ready: BTreeMap<String, AgentInfo>,
     // Only completed explicit refreshes satisfy other queued refresh requests.
     last_refresh: Option<Arc<()>>,
     agents: Option<Vec<AgentInfo>>,
     pending_rate_limits: BTreeSet<String>,
     external_rate_limits: rate_limits::Feed,
+}
+
+impl Detection {
+    fn known(&self, id: &str) -> Option<&AgentInfo> {
+        match &self.agents {
+            Some(agents) => agents.iter().find(|info| info.id == id),
+            None => self.ready.get(id),
+        }
+    }
 }
 
 /// Snapshots of the agents `previous` does not describe. A snapshot checks the agent's binary on
@@ -135,15 +158,20 @@ impl Drop for HistoryEdit<'_> {
     }
 }
 
+mod accounts;
 mod agents;
 mod catalogue;
+mod harnesses;
 mod maintenance;
+#[cfg(feature = "pi")]
+pub(crate) mod model_services;
 mod preferences;
 mod projects;
 mod threads;
 
 impl Core {
     pub fn new(home: Home, registry: Registry) -> Arc<Self> {
+        let registry = registry.in_folder(home.root());
         let store = Index::open(home.root()).unwrap_or_else(|error| {
             home.log(&format!("Index unavailable: {error}"));
             Index::temporary()
@@ -153,7 +181,7 @@ impl Core {
         let language = watch::channel(window_language(&local_prefs)).0;
         let badge = watch::channel(0).0;
         Self::restore_thread_origins(&store, &home);
-        store.list_codex_profiles(registry.all().map(|agent| agent.id()));
+        store.list_added_agents(registry.all().map(|agent| agent.id()));
         let external_rate_limits = rate_limits::load(home.root()).unwrap_or_default();
         let core = Arc::new(Self {
             #[cfg(feature = "codex")]
@@ -178,6 +206,7 @@ impl Core {
             usage_scans: Arc::new(tokio::sync::Semaphore::new(1)),
             #[cfg(feature = "codex")]
             projections: Arc::default(),
+            native_reads: Arc::default(),
             file_finder: Arc::default(),
             git_context: review::ContextCache::default(),
             git: Arc::default(),
@@ -189,6 +218,9 @@ impl Core {
                 ..Detection::default()
             }),
             detection_refresh: Mutex::new(()),
+            sign_ins: Default::default(),
+            harnesses: Default::default(),
+            dario_catalogues: Default::default(),
             history_requested: Notify::new(),
             index_requested: Notify::new(),
             history_epoch: AtomicU64::new(0),
@@ -289,7 +321,11 @@ impl Core {
         tokio::spawn(async move {
             let thread = core.thread(&params.thread_id).await?;
             let snapshot = thread
-                .rollback(&params.before_turn_id, &params.last_seen_user_message_id)
+                .rollback(
+                    &params.before_turn_id,
+                    &params.last_seen_user_message_id,
+                    params.force == Some(true),
+                )
                 .await?;
             Ok((snapshot, thread))
         })
@@ -408,12 +444,12 @@ impl Core {
         (self.history_edit_generation.load(Ordering::Acquire) == generation).then_some(guard)
     }
 
-    /// Lists follow the new registry's Codex profiles, since a missing profile's sessions cannot
-    /// be opened. Clients reload their lists when that set changes.
+    /// Lists follow the agents the user added, since a missing one's sessions cannot be opened.
+    /// Clients reload their lists when that set changes.
     pub(crate) fn install_registry(&self, next: Registry) {
         let changed = self
             .store
-            .list_codex_profiles(next.all().map(|agent| agent.id()));
+            .list_added_agents(next.all().map(|agent| agent.id()));
         *self.registry.write().unwrap() = Arc::new(next);
         if changed {
             self.publish(ServerEvent::AppResync {});
@@ -530,12 +566,10 @@ impl Core {
 }
 
 mod option_cache;
-#[cfg(feature = "codex")]
-use option_cache::OptionKey;
 use option_cache::{cache_options, option_key, options_version};
 
 pub(crate) fn summary(agent_id: &str, record: SessionRecord) -> ThreadSummary {
-    let record = record.classify(agent_id);
+    let record = record.classify(agent_id).shorten();
     ThreadSummary {
         id: format!("{agent_id}:{}", record.native_id),
         agent_id: agent_id.into(),
@@ -551,6 +585,7 @@ pub(crate) fn summary(agent_id: &str, record: SessionRecord) -> ThreadSummary {
         origin: record.origin,
         status: ThreadStatus::Idle,
         unseen_failure_id: None,
+        can_accept_direct_input: None,
         live: false,
         resumable: record.resumable,
         parent: None,
@@ -642,8 +677,11 @@ fn window_theme(prefs: &Value) -> WindowTheme {
 }
 
 fn normalize_agent_options(agent_id: &str, options: &mut [arco_proto::ConfigOption]) {
+    if agent_id == "goose" {
+        arco_agent_api::normalize_goose_modes(options);
+    }
     #[cfg(feature = "acp")]
-    if agent_id == "antigravity" {
+    if arco_proto::harness_of(agent_id) == "antigravity" {
         arco_agent_acp::ensure_antigravity_turbo_option(options);
     }
     #[cfg(not(feature = "acp"))]

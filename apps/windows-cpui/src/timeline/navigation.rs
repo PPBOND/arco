@@ -8,6 +8,7 @@ impl Timeline {
 
     // Called only on an outgoing timeline. A failed trim discards the entry.
     pub(crate) fn retain_tail(&mut self, count: usize) -> Option<u64> {
+        self.settle();
         if !self.can_retain_tail() {
             return None;
         }

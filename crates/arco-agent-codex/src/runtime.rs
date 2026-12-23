@@ -1,4 +1,6 @@
 use super::*;
+mod children;
+pub(crate) use children::{reported_effort, reported_status};
 
 impl App {
     pub(super) async fn start(mut spawn: SpawnSpec) -> Result<Arc<Self>> {
@@ -214,6 +216,7 @@ impl App {
     pub(super) fn close(&self, error: Option<String>) {
         let mut state = self.state.lock().unwrap();
         state.closed = true;
+        state.logins.clear();
         for live in state.threads.drain().filter_map(|(_, live)| live.upgrade()) {
             live.close(error.clone());
         }
@@ -279,8 +282,11 @@ impl App {
             side.notification(&method, &params);
             return None;
         }
+        state.observe_child(&method, &params);
         if method == "account/rateLimits/updated" {
             Self::update_limits(&params, &mut state);
+        } else if method == "account/login/completed" {
+            state.login_ended(&params);
         } else if method == "account/updated" {
             if !params["threadId"].is_null() {
                 return None;

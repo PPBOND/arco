@@ -6,6 +6,7 @@ use arco_proto::rpc::ErrorCode;
 mod conversation;
 pub mod files;
 mod git;
+mod harness;
 mod history;
 pub mod home;
 mod links;
@@ -17,6 +18,8 @@ mod redaction;
 pub mod registry;
 pub mod server;
 pub mod service;
+#[cfg(feature = "pi")]
+mod service_keys;
 mod sessions;
 #[cfg(windows)]
 pub mod ssh_projects;

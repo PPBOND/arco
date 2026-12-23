@@ -51,19 +51,21 @@ impl Conversation {
                 return;
             }
             // A returning Claude member will resume its own process. Do not start a spare.
-            if agent.id == "claude"
+            let claude = arco_proto::harness_of(&agent.id) == "claude";
+            let own = format!("{}:", agent.id);
+            if claude
                 && self
                     .product
                     .continuity
                     .logical
                     .by_id
                     .get(&self.selected)
-                    .is_some_and(|group| group.members.iter().any(|id| id.starts_with("claude:")))
+                    .is_some_and(|group| group.members.iter().any(|id| id.starts_with(&own)))
             {
                 return;
             }
             switch_warmup_options(target)
-        } else if agent.id == "claude" {
+        } else if arco_proto::harness_of(&agent.id) == "claude" {
             if thread.is_some() || cwd.is_empty() || self.product.new_options.loading() {
                 return;
             }
@@ -106,7 +108,6 @@ impl Conversation {
     ) -> bool {
         !self.product.connected
             || self.opening
-            || self.selecting_codex()
             || self.wants_new_worktree()
             || self.product.pending_sends.contains(self.draft_owner())
             || self.product.recovery.contains_key(self.draft_owner())
@@ -114,8 +115,10 @@ impl Conversation {
             || agent.error.is_some()
             || agent.auth.state == arco_proto::AuthState::Required
             || thread.is_some_and(|t| t.live || !t.resumable || t.id != self.selected)
-            || !matches!(agent.id.as_str(), "claude" | "antigravity" | "codex")
-                && !arco_core::registry::is_codex_profile(&agent.id)
+            || !matches!(
+                arco_proto::harness_of(&agent.id),
+                "claude" | "antigravity" | "codex" | "dario"
+            )
     }
 }
 

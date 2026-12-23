@@ -1,22 +1,73 @@
 use super::*;
 
 pub(super) fn built_ins(
-    _settings: &Settings,
-    #[cfg(feature = "codex")] roots: &[PathBuf],
-    #[cfg(feature = "codex")] profiles: &BTreeMap<String, PathBuf>,
+    settings: &Settings,
+    folders: &Folders,
+    data: &std::path::Path,
 ) -> Vec<Arc<dyn Agent>> {
     #[allow(unused_mut)]
     let mut agents: Vec<Arc<dyn Agent>> = Vec::new();
     #[cfg(feature = "claude")]
-    agents.push(claude_agent(_settings));
+    for (id, folders) in folders.of("claude") {
+        agents.push(claude_agent(settings, id, folders));
+    }
     #[cfg(feature = "codex")]
-    add_codex_agents(&mut agents, _settings, roots, profiles);
+    for (id, folders) in folders.of("codex") {
+        agents.push(codex_agent(settings, id, folders));
+    }
+    #[cfg(feature = "pi")]
+    agents.push(pi_agent(settings, data));
     #[cfg(feature = "acp")]
     {
-        add_builtin_acp(&mut agents, _settings);
-        add_custom_acp(&mut agents, _settings);
+        add_builtin_acp(&mut agents, settings, folders);
+        add_custom_acp(&mut agents, settings);
     }
+    #[cfg(not(any(feature = "claude", feature = "codex", feature = "pi", feature = "acp")))]
+    let _ = (settings, folders);
+    #[cfg(not(feature = "pi"))]
+    let _ = data;
     agents
+}
+
+/// The folders of every agent on a harness that can run several. Only a harness's own agent can
+/// have more than one, whose first is where new conversations go.
+#[derive(Default)]
+pub(super) struct Folders(BTreeMap<String, Vec<PathBuf>>);
+
+impl Folders {
+    pub fn read(settings: &Settings) -> Self {
+        let mut all = BTreeMap::new();
+        for harness in accounts::HARNESSES {
+            let own = own_folders(settings, harness);
+            for (id, folder) in harness.added(settings, &own) {
+                all.insert(id, vec![folder]);
+            }
+            all.insert(harness.id.to_owned(), own);
+        }
+        Self(all)
+    }
+
+    fn of(&self, harness: &str) -> impl Iterator<Item = (&str, &[PathBuf])> {
+        self.0
+            .iter()
+            .filter(move |(id, _)| arco_proto::harness_of(id) == harness)
+            .map(|(id, folders)| (id.as_str(), folders.as_slice()))
+    }
+
+    /// Where each agent's conversations are.
+    pub fn history(self) -> impl Iterator<Item = (String, Vec<PathBuf>)> {
+        self.0.into_iter().map(|(id, folders)| {
+            let folders = match arco_proto::harness_of(&id) {
+                "claude" => folders.iter().map(|path| path.join("projects")).collect(),
+                "antigravity" => folders
+                    .iter()
+                    .flat_map(|path| ["antigravity", "antigravity-cli"].map(|name| path.join(name)))
+                    .collect(),
+                _ => folders,
+            };
+            (id, folders)
+        })
+    }
 }
 
 #[cfg(any(feature = "codex", feature = "claude"))]
@@ -26,14 +77,13 @@ fn managed_args(settings: &Settings, id: &str) -> Vec<String> {
         .get(id)
         .and_then(|c| c.mcp_servers.as_deref())
         .filter(|servers| crate::mcp::validate(servers).is_ok())
-        .map(|servers| crate::mcp::launch_args(servers, id == "claude"))
+        .map(|servers| crate::mcp::launch_args(servers, crate::history::is_claude(id)))
         .unwrap_or_default()
 }
 
 #[cfg(feature = "claude")]
-fn claude_binary(settings: &Settings) -> Option<PathBuf> {
-    let config = settings.agents.get("claude");
-    match binary_override(config) {
+fn claude_binary(settings: &Settings, id: &str) -> Option<PathBuf> {
+    match chosen_program(settings, id) {
         Some(path) if path.components().count() == 1 => {
             detection::on_path_or_claude(&path.to_string_lossy()).or_else(|| Some(path.to_owned()))
         }
@@ -55,17 +105,19 @@ pub(crate) fn validate_change(previous: &Settings, current: &Settings) -> Result
         if previous.agents.get(id) == Some(cfg) {
             continue;
         }
+        #[cfg(feature = "pi")]
+        crate::service::model_services::validate(id, &cfg.services)?;
         let Some(servers) = cfg.mcp_servers.as_deref() else {
             continue;
         };
-        if !matches!(id.as_str(), "codex" | "claude") && !is_codex_profile(id) {
+        if !matches!(arco_proto::harness_of(id), "codex" | "claude") {
             return Err(crate::bad_request("Unsupported MCP agent"));
         }
         crate::mcp::validate(servers).map_err(crate::bad_request)?;
         #[cfg(feature = "claude")]
-        if id == "claude"
+        if crate::history::is_claude(id)
             && servers.iter().any(|s| s.enabled)
-            && claude_binary(current).as_deref().is_some_and(batch)
+            && claude_binary(current, id).as_deref().is_some_and(batch)
         {
             return Err(crate::bad_request(
                 "Select a native Claude .exe before enabling MCP. Batch launchers cannot accept JSON arguments.",
@@ -76,101 +128,142 @@ pub(crate) fn validate_change(previous: &Settings, current: &Settings) -> Result
 }
 
 #[cfg(feature = "claude")]
-fn claude_agent(settings: &Settings) -> Arc<dyn Agent> {
-    let config = settings.agents.get("claude");
-    let spec = claude_binary(settings).map(|path| {
+fn claude_agent(settings: &Settings, id: &str, folders: &[PathBuf]) -> Arc<dyn Agent> {
+    let config = settings.agents.get(id);
+    let own = folders.first().cloned().unwrap_or_default();
+    let spec = claude_binary(settings, id).map(|path| {
         let mut spec = launch_spec(path, config);
         if !batch(&spec.program) {
             spec.args.extend(
-                managed_args(settings, "claude")
+                managed_args(settings, id)
                     .into_iter()
                     .map(std::ffi::OsString::from),
             );
         }
+        if id == "claude" {
+            pin_displaced_folder(&mut spec, "CLAUDE_CONFIG_DIR", folders);
+        }
         spec
     });
-    Arc::new(arco_agent_claude::ClaudeAgent::from_spec(
-        spec,
-        claude_projects(settings),
-    ))
+    let agent = arco_agent_claude::ClaudeAgent::from_spec(spec, own.join("projects"));
+    Arc::new(if id == "claude" {
+        agent
+    } else {
+        let name = accounts::harness(id).map(|harness| harness.agent_name(&own));
+        agent.with_account(id.into(), name.unwrap_or_default(), &own)
+    })
 }
 
-/// The runtime inherits Arco's environment. A primary home chosen over the inherited `CODEX_HOME`
-/// must be passed explicitly, or new sessions would be written to the home Arco does not list.
-#[cfg(feature = "codex")]
-fn pin_displaced_home(
+/// Pi runs by itself. Earlier versions of Arco went through the `pi-acp` adapter, whose path can
+/// still be in the settings.
+#[cfg(feature = "pi")]
+fn pi_agent(settings: &Settings, data: &std::path::Path) -> Arc<dyn Agent> {
+    let config = settings.agents.get("pi");
+    let chosen = chosen_program(settings, "pi").filter(|path| {
+        path.file_stem()
+            .is_none_or(|name| !name.eq_ignore_ascii_case("pi-acp"))
+    });
+    let program = match chosen {
+        Some(path) if path.components().count() == 1 => {
+            detection::on_path(&path.to_string_lossy()).unwrap_or_else(|| path.to_owned())
+        }
+        Some(path) => path.to_owned(),
+        None => detection::on_path("pi").unwrap_or_else(|| "pi".into()),
+    };
+    let keys = crate::service_keys::ServiceKeys::in_folder(data);
+    let services = arco_agent_pi::Services::new(
+        config.map(|own| own.services.clone()).unwrap_or_default(),
+        data.join("pi"),
+        Arc::new(move |service| keys.get("pi", service)),
+    );
+    let agent = arco_agent_pi::PiAgent::new(launch_spec(program, config), pi_sessions(settings));
+    Arc::new(agent.with_services(services))
+}
+
+/// The program inherits Arco's environment. When the harness's own agent does not use the folder
+/// that Arco inherited, the program has to be told, or new conversations would go to a folder that
+/// Arco does not list for it.
+#[cfg(any(feature = "codex", feature = "claude"))]
+fn pin_displaced_folder(
     spec: &mut arco_agent_api::process::SpawnSpec,
-    roots: &[PathBuf],
+    variable: &str,
+    folders: &[PathBuf],
+) {
+    pin_folder(
+        spec,
+        variable,
+        folders,
+        std::env::var_os(variable).as_deref(),
+    );
+}
+
+#[cfg(any(feature = "codex", feature = "claude"))]
+fn pin_folder(
+    spec: &mut arco_agent_api::process::SpawnSpec,
+    variable: &str,
+    folders: &[PathBuf],
     inherited: Option<&std::ffi::OsStr>,
 ) {
-    let Some(primary) = roots.first() else {
+    let Some(own) = folders.first() else {
         return;
     };
-    if inherited.is_none_or(|home| std::path::Path::new(home) == primary) {
+    if inherited.is_none_or(|folder| std::path::Path::new(folder) == own) {
         return;
     }
-    // Windows ignores case in environment keys. Never let an alias select another home.
+    // Windows ignores case in environment keys. Never let an alias select another folder.
     spec.env
-        .retain(|key, _| !key.eq_ignore_ascii_case("CODEX_HOME"));
-    spec.env
-        .insert("CODEX_HOME".into(), primary.as_os_str().to_owned());
+        .retain(|key, _| !key.eq_ignore_ascii_case(variable));
+    spec.env.insert(variable.into(), own.as_os_str().to_owned());
 }
 
 #[cfg(feature = "codex")]
-fn codex_agent(settings: &Settings, id: &str, roots: &[PathBuf]) -> Arc<dyn Agent> {
+fn codex_agent(settings: &Settings, id: &str, folders: &[PathBuf]) -> Arc<dyn Agent> {
     let config = settings.agents.get(id);
-    let inherited = std::env::var_os("CODEX_HOME");
-    let mut agent = arco_agent_codex::CodexAgent::from_config(binary_override(config), |path| {
+    let program = chosen_program(settings, id);
+    let mut agent = arco_agent_codex::CodexAgent::from_config(program, |path| {
         let mut spec = launch_spec(path, config);
         if id == "codex" {
-            pin_displaced_home(&mut spec, roots, inherited.as_deref());
+            pin_displaced_folder(&mut spec, "CODEX_HOME", folders);
         }
         spec
     })
     .with_managed_mcp(managed_args(settings, id));
-    if is_codex_profile(id) {
-        let home = &roots[0];
-        agent = agent.with_profile(id.to_owned(), codex_profile_name(home), home);
-    } else if roots.len() > 1 {
-        let homes = roots.to_vec();
-        agent = agent.with_home_lookup(move |id| crate::history::thread_home(&homes, id));
+    let Some(own) = folders.first() else {
+        return Arc::new(agent);
+    };
+    if id == "codex" {
+        agent = agent.in_folder(own.clone());
+        if folders.len() > 1 {
+            let homes = folders.to_vec();
+            agent = agent.with_home_lookup(move |id| crate::history::thread_home(&homes, id));
+        }
+    } else {
+        let name = accounts::harness(id).map(|harness| harness.agent_name(own));
+        agent = agent.with_profile(id.to_owned(), name.unwrap_or_default(), own);
     }
     Arc::new(agent)
 }
 
-#[cfg(feature = "codex")]
-fn add_codex_agents(
-    agents: &mut Vec<Arc<dyn Agent>>,
-    settings: &Settings,
-    roots: &[PathBuf],
-    profiles: &BTreeMap<String, PathBuf>,
-) {
-    agents.push(codex_agent(settings, "codex", roots));
-    for (id, home) in profiles {
-        agents.push(codex_agent(settings, id, std::slice::from_ref(home)))
-    }
-}
-
 #[cfg(all(test, feature = "codex"))]
 #[test]
-fn codex_runtime_receives_a_primary_home_chosen_over_the_inherited_one() {
+fn a_program_is_told_its_folder_when_arco_inherited_another() {
     use std::ffi::OsStr;
-    let roots = [PathBuf::from("primary"), PathBuf::from("shared")];
+    let folders = [PathBuf::from("own"), PathBuf::from("shared")];
     let mut spec = arco_agent_api::process::SpawnSpec::new("codex");
-    spec.env.insert("codex_home".into(), "profile".into());
+    spec.env.insert("codex_home".into(), "added".into());
     spec.env.insert("OTHER".into(), "kept".into());
     let original = spec.env.clone();
-    for inherited in [None, Some(OsStr::new("primary"))] {
-        pin_displaced_home(&mut spec, &roots, inherited);
+    for inherited in [None, Some(OsStr::new("own"))] {
+        pin_folder(&mut spec, "CODEX_HOME", &folders, inherited);
         assert_eq!(spec.env, original);
     }
-    pin_displaced_home(&mut spec, &[], Some(OsStr::new("profile")));
+    pin_folder(&mut spec, "CODEX_HOME", &[], Some(OsStr::new("added")));
     assert_eq!(spec.env, original);
-    pin_displaced_home(&mut spec, &roots, Some(OsStr::new("profile")));
+    pin_folder(&mut spec, "CODEX_HOME", &folders, Some(OsStr::new("added")));
     assert_eq!(
         spec.env,
         BTreeMap::from([
-            ("CODEX_HOME".into(), "primary".into()),
+            ("CODEX_HOME".into(), "own".into()),
             ("OTHER".into(), "kept".into()),
         ])
     );
@@ -180,79 +273,154 @@ impl Registry {
     // A server-list change cannot affect executable discovery or unrelated accounts.
     #[cfg(any(feature = "codex", feature = "claude"))]
     pub(crate) fn replace_mcp(&self, id: &str, settings: &Settings) -> Result<(Self, Self)> {
-        let agent: Arc<dyn Agent> = match id {
+        self.get(id)?;
+        let folders = Folders::read(settings);
+        let folders = folders.0.get(id);
+        let folders = folders.ok_or_else(|| crate::bad_request("MCP agent unavailable"))?;
+        let agent = match arco_proto::harness_of(id) {
             #[cfg(feature = "claude")]
-            "claude" => claude_agent(settings),
+            "claude" => claude_agent(settings, id, folders),
             #[cfg(feature = "codex")]
-            "codex" => codex_agent(
-                settings,
-                id,
-                self.history_paths
-                    .get(id)
-                    .map(Vec::as_slice)
-                    .unwrap_or_default(),
-            ),
-            #[cfg(feature = "codex")]
-            _ if is_codex_profile(id) => {
-                let roots = self
-                    .history_paths
-                    .get(id)
-                    .filter(|paths| {
-                        paths.len() == 1 && codex_profile_id(&paths[0]).as_deref() == Some(id)
-                    })
-                    .ok_or_else(|| crate::bad_request("Codex profile no longer available"))?;
-                codex_agent(settings, id, roots)
-            }
+            "codex" => codex_agent(settings, id, folders),
             _ => return Err(crate::bad_request("MCP agent unavailable")),
         };
-        self.get(id)?;
-        Ok(self.replace_one(id, &Self::new([agent])?))
+        Ok(self.replace(&[id], &Self::new([agent])?))
     }
 }
 
 #[cfg(feature = "acp")]
-fn add_builtin_acp(agents: &mut Vec<Arc<dyn Agent>>, settings: &Settings) {
-    use arco_agent_acp::{AcpAgent, SpawnSpec};
+fn add_builtin_acp(
+    agents: &mut Vec<Arc<dyn Agent>>,
+    settings: &Settings,
+    #[cfg_attr(not(feature = "antigravity-store"), expect(unused_variables))] folders: &Folders,
+) {
     for builtin in ACP_BUILTINS {
-        let config = settings.agents.get(builtin.id);
-        let explicit_override = config.is_some_and(|c| c.binary_path.is_some());
-        let legacy_custom = settings
-            .custom_acp_agents
-            .iter()
-            .find(|custom| custom.id == builtin.id);
-        let spec = if let (false, Some(custom)) = (explicit_override, legacy_custom) {
-            let mut custom_spec = SpawnSpec::new(resolve_command(&custom.command));
-            custom_spec.args.extend(custom.args.iter().map(Into::into));
-            custom_spec.env.extend(
-                custom
-                    .env
-                    .iter()
-                    .map(|(key, value)| (key.into(), value.into())),
-            );
-            apply_config(&mut custom_spec, config);
-            custom_spec
-        } else {
-            let binary = binary_override(config)
-                .map(resolve_binary)
-                .or_else(|| builtin.commands.iter().find_map(|cmd| detection::acp(cmd)))
-                .unwrap_or_else(|| PathBuf::from(builtin.commands[0]));
-            let mut builtin_spec = launch_spec(binary, config);
-            acp_defaults(builtin, &mut builtin_spec);
-            builtin_spec
-        };
-        let mut agent = AcpAgent::new(builtin.id, builtin.name, spec);
-        if let Some(command) = builtin.quota {
-            agent = agent.with_quota(command);
-        }
         #[cfg(feature = "antigravity-store")]
-        if builtin.id == "antigravity"
-            && let Some(home) = std::env::home_dir()
-        {
-            agents.push(Arc::new(antigravity::Antigravity::new(agent, home)));
+        if builtin.id == "antigravity" {
+            for (id, folders) in folders.of(builtin.id) {
+                if let Some(folder) = folders.first() {
+                    agents.push(antigravity_agent(settings, builtin, id, folder));
+                }
+            }
             continue;
+        }
+        let mut agent = builtin_agent(
+            builtin,
+            builtin.id,
+            builtin.name.into(),
+            builtin_spec(settings, builtin, builtin.id),
+        );
+        // Amp's adapter is an npm package of its own. A path the user picked is reported as it is.
+        if builtin.id == "amp"
+            && chosen_program(settings, builtin.id).is_none()
+            && legacy_custom(settings, builtin).is_none()
+        {
+            agent = agent.with_adapted_cli("amp");
         }
         agents.push(Arc::new(agent));
     }
+}
+
+/// Earlier versions of Arco had the user define some of today's built-in agents.
+#[cfg(feature = "acp")]
+fn legacy_custom<'a>(
+    settings: &'a Settings,
+    builtin: &AcpBuiltin,
+) -> Option<&'a arco_proto::rpc::CustomAcpAgent> {
+    let mut custom = settings.custom_acp_agents.iter();
+    custom.find(|custom| custom.id == builtin.id)
+}
+
+#[cfg(feature = "acp")]
+fn builtin_spec(
+    settings: &Settings,
+    builtin: &AcpBuiltin,
+    id: &str,
+) -> arco_agent_api::process::SpawnSpec {
+    use arco_agent_acp::SpawnSpec;
+    let config = settings.agents.get(id);
+    let program = chosen_program(settings, id);
+    if let (None, Some(custom)) = (program, legacy_custom(settings, builtin)) {
+        let mut spec = SpawnSpec::new(resolve_command(&custom.command));
+        spec.args.extend(custom.args.iter().map(Into::into));
+        spec.env.extend(
+            custom
+                .env
+                .iter()
+                .map(|(key, value)| (key.into(), value.into())),
+        );
+        apply_config(&mut spec, config);
+        return spec;
+    }
+    let binary = program
+        .map(resolve_binary)
+        .or_else(|| builtin.commands.iter().find_map(|cmd| detection::acp(cmd)))
+        .unwrap_or_else(|| PathBuf::from(builtin.commands[0]));
+    let mut spec = launch_spec(binary, config);
+    acp_defaults(builtin, &mut spec);
+    spec
+}
+
+#[cfg(feature = "acp")]
+fn builtin_agent(
+    builtin: &AcpBuiltin,
+    id: &str,
+    name: String,
+    spec: arco_agent_api::process::SpawnSpec,
+) -> arco_agent_acp::AcpAgent {
+    let agent = arco_agent_acp::AcpAgent::new(id, name, spec);
+    match builtin.quota {
+        Some(command) => agent.with_quota(command),
+        None => agent,
+    }
+}
+
+/// `agy` takes its folder as an argument. It keeps the sign-in in the system's keychain, which has
+/// room for one, unless this variable has it use a file in that folder. So an added agent never
+/// shares the sign-in of the harness's own.
+#[cfg(feature = "antigravity-store")]
+pub(super) fn antigravity_spec(
+    settings: &Settings,
+    builtin: &AcpBuiltin,
+    id: &str,
+    folder: &std::path::Path,
+) -> arco_agent_api::process::SpawnSpec {
+    const FILE_SIGN_IN: &str = "AGY_CLI_FORCE_FILE_TOKEN_STORAGE";
+    let added = arco_proto::is_added_agent(id);
+    let home = folder.parent();
+    let mut spec = builtin_spec(settings, builtin, id);
+    if added || std::env::home_dir().as_deref() != home {
+        let at = spec.args.iter().position(|arg| arg == "acp");
+        let at = at.map_or(spec.args.len(), |at| at + 1);
+        spec.args
+            .splice(at..at, ["--gemini-dir".into(), folder.into()]);
+    }
+    if added {
+        spec.env.insert(FILE_SIGN_IN.into(), "1".into());
+    } else if std::env::var_os(FILE_SIGN_IN).is_some() {
+        // Arco was started from a session of an added agent.
+        spec.env
+            .entry(FILE_SIGN_IN.into())
+            .or_insert_with(|| "0".into());
+    }
+    spec
+}
+
+#[cfg(feature = "antigravity-store")]
+fn antigravity_agent(
+    settings: &Settings,
+    builtin: &AcpBuiltin,
+    id: &str,
+    folder: &std::path::Path,
+) -> Arc<dyn Agent> {
+    let added = arco_proto::is_added_agent(id);
+    let home = folder.parent().unwrap_or(folder);
+    let spec = antigravity_spec(settings, builtin, id, folder);
+    let name = accounts::harness(id)
+        .filter(|_| added)
+        .map_or_else(|| builtin.name.into(), |harness| harness.agent_name(folder));
+    let agent = builtin_agent(builtin, id, name, spec).with_folder(folder.into(), added);
+    Arc::new(antigravity::Antigravity::new(agent, home.to_owned()))
 }
 
 #[cfg(feature = "acp")]
@@ -260,7 +428,7 @@ fn add_custom_acp(agents: &mut Vec<Arc<dyn Agent>>, settings: &Settings) {
     use arco_agent_acp::{AcpAgent, SpawnSpec};
     let built_in_count = agents.len();
     for custom in &settings.custom_acp_agents {
-        if is_codex_profile(&custom.id)
+        if arco_proto::is_added_agent(&custom.id)
             || agents[..built_in_count]
                 .iter()
                 .any(|agent| agent.id() == custom.id)
@@ -280,7 +448,30 @@ fn add_custom_acp(agents: &mut Vec<Arc<dyn Agent>>, settings: &Settings) {
                 .map(|(key, value)| (key.into(), value.into())),
         );
         apply_config(&mut spec, config);
-        agents.push(Arc::new(AcpAgent::new(&custom.id, &custom.name, spec)));
+        let wrapped = !spec.args.is_empty()
+            && spec
+                .program
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .is_some_and(|name| {
+                    matches!(
+                        name.to_ascii_lowercase().as_str(),
+                        "pwsh"
+                            | "powershell"
+                            | "node"
+                            | "python"
+                            | "python3"
+                            | "bash"
+                            | "sh"
+                            | "cmd"
+                    )
+                });
+        let agent = AcpAgent::new(&custom.id, &custom.name, spec);
+        agents.push(Arc::new(if wrapped {
+            agent.with_handshake_version()
+        } else {
+            agent
+        }));
     }
 }
 

@@ -124,9 +124,17 @@ impl Core {
     }
 
     pub(crate) fn add_project(&self, params: ProjectAddParams) -> Result<Project> {
-        let path = files::directory(Path::new(&params.path))?
-            .to_string_lossy()
-            .into_owned();
+        let mut path = files::directory(Path::new(&params.path))?;
+        if let Some(name) = &params.create {
+            path = files::new_folder(&path, name)?;
+            match std::fs::create_dir(&path) {
+                Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => {
+                    return Err(bad_request(format!("Could not create the folder: {error}")));
+                }
+                _ => path = files::directory(&path)?,
+            }
+        }
+        let path = path.to_string_lossy().into_owned();
         self.home.change_state(|state| {
             let overlay = state.projects.entry(path.clone()).or_default();
             overlay.added = true;

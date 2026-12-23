@@ -140,12 +140,18 @@ impl StreamRows<'_> {
                     .literal_fragment(&self.state.tail_raw, continued),
                 0,
             )
+        } else if self.state.fence.is_some() {
+            (self.code_tail(), self.state.tail_raw.len())
         } else if continued {
             self.state
                 .container_tail
                 .preview_fragment(&self.state.tail_raw)
-        } else {
+        } else if self.state.container.is_some()
+            || crate::document::container_prefix(&self.state.tail_raw)
+        {
             self.state.container_tail.preview(&self.state.tail_raw)
+        } else {
+            (self.prose_tail(), self.state.tail_raw.len())
         };
         #[cfg(test)]
         {
@@ -157,6 +163,46 @@ impl StreamRows<'_> {
         if let Some(previous) = previous {
             remap_selection(self.selection, &previous, self.rows, self.pos, self.pos + 1);
         }
+    }
+
+    /// The unfinished line of an open code block, in its card and colors like the ones above it.
+    fn code_tail(&mut self) -> Block {
+        let state = &mut *self.state;
+        let text = state.tail_raw.as_str();
+        // It can be the end of the block.
+        let closing = state.fence.is_some_and(|(mark, _)| {
+            let text = text.trim();
+            !text.is_empty() && text.bytes().all(|b| b == mark)
+        });
+        match &mut state.syntax {
+            Some(syntax) if !closing && !text.is_empty() => syntax.unfinished(text),
+            _ => Block::Live(String::new()),
+        }
+    }
+
+    fn prose_tail(&self) -> Block {
+        let state = &*self.state;
+        if let Some(header) = &state.table
+            && state.tail_raw.trim_start().starts_with('|')
+            && let Some(row) = crate::document::unfinished_row(header, &state.tail_raw)
+        {
+            let mut row = [row];
+            if let Some(layout) = &state.table_layout {
+                crate::document_table::provisional(layout, &mut row);
+            }
+            let [row] = row;
+            return row;
+        }
+        self.prose_line(&state.tail_raw)
+    }
+
+    /// A line of the open paragraph, which keeps close to the lines above it.
+    fn prose_line(&self, line: &str) -> Block {
+        let mut block = crate::document::unfinished(line);
+        if !self.state.buffer.trim().is_empty() && !matches!(block, Block::Live(_)) {
+            block.ensure_markup().before = Some(0.);
+        }
+        block
     }
 
     fn complete_line(&mut self, text: &str, continued: bool) {
@@ -300,16 +346,25 @@ impl StreamRows<'_> {
             self.state.buffer.push_str(text);
             self.flush(line.trim().is_empty(), replacement);
         } else {
+            // Before the buffer has this line, as the unfinished line was shown.
+            let shown = (self.state.container.is_none() && !self.state.table_fragments)
+                .then(|| self.prose_line(line));
             self.state.buffer.push_str(text);
             let boundary = self.state.container.is_none()
                 && (line.trim().is_empty() || self.state.buffer.len() >= 65536);
+            // The rule under a header makes the lines so far a table.
+            let table = shown.is_some() && crate::document::table_rule(line);
             if boundary
+                || table
                 || self.state.buffer.len() >= self.state.next_parse
                     && (!self.state.table_fragments || text.ends_with('\n'))
             {
                 self.flush(boundary, replacement);
             } else {
-                let parts = self.preview_blocks(text, line, continued, replacement);
+                let parts = match shown {
+                    Some(block) => vec![block],
+                    None => self.preview_blocks(text, continued, replacement),
+                };
                 self.insert_blocks(parts, continued, true);
             }
         }
@@ -350,46 +405,42 @@ impl StreamRows<'_> {
     fn preview_blocks(
         &mut self,
         text: &str,
-        line: &str,
         continued: bool,
         replacement: &mut Replacement,
     ) -> Vec<Block> {
         if self.state.table_fragments {
-            vec![self.state.container_tail.literal_fragment(text, continued)]
-        } else if self.state.container.is_some() {
-            (if continued {
-                self.state.container_tail.fragment(text)
-            } else {
-                self.state.container_tail.project(text)
-            })
-            .map(|(blocks, work, replace)| {
-                #[cfg(test)]
-                {
-                    self.state.tail_parsed_bytes += work;
-                }
-                #[cfg(not(test))]
-                let _ = work;
-                if replace && self.pos > self.first + self.state.start {
-                    let previous = self.rows.remove(self.pos - 1);
-                    self.pos -= 1;
-                    self.state.part -= 1;
-                    replacement.start = self.pos;
-                    replacement.preceding = Some(previous);
-                }
-                blocks
-            })
-            .unwrap_or_else(|| {
-                let (blocks, capture) = crate::document::markdown_stream(text);
-                self.state.container_tail = capture.finish(&blocks);
-                #[cfg(test)]
-                {
-                    self.state.tail_parsed_bytes += text.len();
-                }
-                blocks
-            })
-        } else {
-            vec![Block::Live(line.to_owned())]
+            return vec![self.state.container_tail.literal_fragment(text, continued)];
         }
+        (if continued {
+            self.state.container_tail.fragment(text)
+        } else {
+            self.state.container_tail.project(text)
+        })
+        .map(|(blocks, work, replace)| {
+            #[cfg(test)]
+            {
+                self.state.tail_parsed_bytes += work;
+            }
+            #[cfg(not(test))]
+            let _ = work;
+            if replace && self.pos > self.first + self.state.start {
+                let previous = self.rows.remove(self.pos - 1);
+                self.pos -= 1;
+                self.state.part -= 1;
+                replacement.start = self.pos;
+                replacement.preceding = Some(previous);
+            }
+            blocks
+        })
+        .unwrap_or_else(|| {
+            let (blocks, capture) = crate::document::markdown_stream(text);
+            self.state.container_tail = capture.finish(&blocks);
+            #[cfg(test)]
+            {
+                self.state.tail_parsed_bytes += text.len();
+            }
+            blocks
+        })
     }
 
     fn insert_blocks(&mut self, parts: Vec<Block>, continued: bool, container: bool) {
@@ -450,8 +501,11 @@ impl StreamRows<'_> {
             let (blocks, capture) = crate::document::markdown_stream(&state.buffer);
             state.container_tail = capture.finish(&blocks);
             blocks
-        } else {
+        } else if boundary {
             markdown(&state.buffer)
+        } else {
+            // More of the paragraph follows, and can close what is open.
+            markdown(&crate::document::closed(&state.buffer))
         };
         let table = state.container.is_none()
             && blocks

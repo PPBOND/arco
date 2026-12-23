@@ -126,7 +126,8 @@ fn rollout_failure_is_a_terminal_error_not_a_successful_answer() {
     )
     .unwrap();
     let paths = std::slice::from_ref(&path);
-    let matching = read_rollouts_for_projection(paths, "fixture", false, Some("a")).unwrap();
+    let ended = |turn| StoreCache::default().usage(paths, Some(turn)).unwrap();
+    let matching = ended("a");
     assert!(matches!(
         matching.items[0].kind,
         ItemKind::TurnEnd {
@@ -134,12 +135,7 @@ fn rollout_failure_is_a_terminal_error_not_a_successful_answer() {
             ..
         }
     ));
-    assert!(
-        read_rollouts_for_projection(paths, "fixture", false, Some("b"))
-            .unwrap()
-            .items
-            .is_empty()
-    );
+    assert!(ended("b").items.is_empty());
     let transcript = read_rollouts(&[path], "fixture", true).unwrap();
     assert!(matches!(
         transcript.items.last().unwrap().kind,

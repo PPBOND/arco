@@ -1,4 +1,5 @@
 import type { Item, ItemOf, ThreadSummary } from "~/api/types";
+import { START_CHILD_TOOL } from "../../lib/childSessions.ts";
 
 export function childTaskTitle(child?: ThreadSummary, call?: ItemOf<"tool_call">) {
   const title = child?.title.trim() ?? "";
@@ -26,6 +27,11 @@ export function childTaskDescription(call?: ItemOf<"tool_call">) {
 
 function isSpawn(call: ItemOf<"tool_call">) {
   return call.kind === "agent" && [call.name, call.title].some((name) => name === "spawnAgent" || name === "spawn_agent");
+}
+
+/** A call that only starts a session. One that failed keeps its own row, which holds the reason. */
+export function isStart(call: ItemOf<"tool_call">) {
+  return call.childThreadIds.length > 0 && call.status !== "failed" && (isSpawn(call) || call.name === START_CHILD_TOOL);
 }
 
 export function childDuration(call: ItemOf<"tool_call">) {
@@ -58,7 +64,7 @@ export function backgroundReceipt(call?: ItemOf<"tool_call">) {
     && ["backgroundTaskId", "shellId", "shell_id"].some((key) => typeof output[key] === "string" && !!output[key]);
 }
 
-type Activity = "running" | "completed" | "failed" | "cancelled";
+type Activity = "running" | "waiting" | "completed" | "failed" | "cancelled";
 const byTimeline = new WeakMap<Item[], Map<string, { status: Activity; at: number }>>();
 
 function activity(kind: unknown): Activity | undefined {
@@ -111,14 +117,19 @@ export function childActivity(items: Item[] | undefined, id: string, call?: Item
 }
 
 export function childResult(child: ThreadSummary | undefined, call: ItemOf<"tool_call"> | undefined, running: boolean, latest?: Activity): Activity | undefined {
+  const confirmedIdle = child?.status === "idle" && (child.live || child.canAcceptDirectInput !== undefined);
+  const own = child?.status === "awaiting_input" ? "waiting" : child?.status === "running" ? "running" : undefined;
+  // Stopping the parent ends its wait. The child that Arco hosts goes on.
+  if (own && call?.name === START_CHILD_TOOL) return own;
   if (call?.status === "failed" || child?.status === "error") return "failed";
   if (call?.status === "cancelled") return "cancelled";
-  if (child?.status === "running" || child?.status === "awaiting_input" || running) return "running";
+  if (own) return own;
+  if (running && !confirmedIdle) return "running";
   const exit = call?.status === "completed" ? exitCodeOf(call) : null;
   if (exit !== null && exit !== 0) return "failed";
-  if (latest) return latest;
+  if (latest && (latest !== "running" || !confirmedIdle)) return latest;
   if (call?.status !== "completed") return;
-  if (isSpawn(call)) return "running";
+  if (isSpawn(call)) return confirmedIdle ? undefined : "running";
   if (backgroundReceipt(call) && exit === null) return;
   if (call.kind === "agent" && call.output && typeof call.output === "object" && "agentThreadId" in call.output) return;
   return "completed";

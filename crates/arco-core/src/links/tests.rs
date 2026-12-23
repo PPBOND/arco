@@ -1,6 +1,46 @@
 use super::*;
 
 #[test]
+fn the_quick_look_at_tool_output_hides_no_id() {
+    let id = "01a07c95-7d45-7983-a759-ad414c92947e";
+    let found = |line: &str| {
+        let mut ids = Vec::new();
+        text_ids(&line.replace('@', id), false, &mut ids);
+        ids
+    };
+    for line in [
+        "session id: @",
+        "  Session Id:@ (resume)",
+        "session_id=@",
+        "THREAD_ID = '@'",
+        "\"conversation_id\" : \"@\"",
+        "agentId: @",
+        "Agent id: @",
+        "agent_id:@",
+        "ok = 1; path: /tmp; session_id: @",
+        r#"{"sessionId":"@"}"#,
+        r#"{"agent_thread_id" : "@","status":"running"}"#,
+        r#"{"receiverThreadIds":["@"]}"#,
+        r#"{"result":{"spawned_agent":"@"}}"#,
+        r#"{"text":"{\"session_id\": \"@\"}"}"#,
+        r#"{"text":"done\nSession id: @"}"#,
+    ] {
+        assert_eq!(found(line), [id], "{line}");
+        assert_eq!(found(&format!("a: b\n{line}\nc = d")), [id], "{line}");
+    }
+    for line in [
+        "build: ok",
+        "identity: @",
+        "let id = 5;",
+        "@",
+        "sid=@",
+        "agents: @",
+    ] {
+        assert!(found(line).is_empty(), "{line}");
+    }
+}
+
+#[test]
 fn prompt_uses_earliest_nonempty_user_text_without_reordering_messages() {
     let inputs = ["  ", "first", "second", "", "last"].map(|s| ItemKind::UserMessage {
         content: vec![arco_proto::ContentBlock::Text { text: s.into() }],
@@ -144,6 +184,7 @@ fn child(agent: &str) -> ThreadSummary {
         origin: None,
         status: arco_proto::ThreadStatus::Idle,
         unseen_failure_id: None,
+        can_accept_direct_input: None,
         live: false,
         resumable: true,
         parent: None,

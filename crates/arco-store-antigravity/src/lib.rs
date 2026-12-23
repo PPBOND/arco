@@ -4,10 +4,11 @@
 //! Nothing here writes, creates or deletes a file; see [`sqlite`] for how that is enforced.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fs,
     io::Read,
     path::{Path, PathBuf},
+    sync::{Arc, Mutex},
     time::UNIX_EPOCH,
 };
 
@@ -15,8 +16,12 @@ use arco_agent_api::{AgentError, Result, SessionRecord, Transcript};
 use arco_proto::{ThreadSource, rpc::ErrorCode};
 use rusqlite::{Connection, OptionalExtension};
 
-use crate::wire::{Msg, timestamp_ms};
+use crate::{
+    listed::{Listed, Stamp, stamp},
+    wire::{Msg, timestamp_ms},
+};
 
+mod listed;
 pub mod steps;
 #[cfg(test)]
 mod store_tests;
@@ -47,6 +52,8 @@ pub enum StoreKind {
 pub struct Store {
     root: PathBuf,
     kind: StoreKind,
+    /// Shared by clones of this store.
+    listed: Arc<Mutex<Listed>>,
 }
 
 #[derive(Default)]
@@ -92,8 +99,8 @@ fn valid_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-fn mtime_ms(path: &Path) -> Option<i64> {
-    let t = fs::metadata(path).ok()?.modified().ok()?;
+fn modified_ms(meta: &fs::Metadata) -> Option<i64> {
+    let t = meta.modified().ok()?;
     i64::try_from(t.duration_since(UNIX_EPOCH).ok()?.as_millis()).ok()
 }
 
@@ -266,7 +273,7 @@ impl RawSummary {
 
 /// Facts that only the conversation file itself has: used when the summary row is missing or
 /// incomplete.
-#[derive(Default)]
+#[derive(Debug, Clone, Default)]
 struct FileFacts {
     created_at: Option<i64>,
     updated_at: Option<i64>,
@@ -355,13 +362,14 @@ impl Store {
             Some(n) if n.ends_with("-cli") => StoreKind::Cli,
             _ => StoreKind::Desktop,
         };
-        Store { root, kind }
+        Self::with_kind(root, kind)
     }
 
     pub fn with_kind(root: impl Into<PathBuf>, kind: StoreKind) -> Store {
         Store {
             root: root.into(),
             kind,
+            listed: Arc::default(),
         }
     }
 
@@ -387,36 +395,38 @@ impl Store {
     pub fn list_with_native_activity(&self) -> Result<Vec<(SessionRecord, Option<i64>)>> {
         let summaries =
             read_summaries(&self.root.join("conversation_summaries.db")).map_err(read_error)?;
-        let modes = match self.kind {
-            StoreKind::Cli => cli_modes(&self.root),
-            StoreKind::Desktop => HashMap::new(),
-        };
         let dir = match fs::read_dir(self.root.join("conversations")) {
             Ok(d) => d,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(e) => return Err(internal(e)),
         };
-        let mut seen = HashSet::new();
+        let files: BTreeMap<String, PathBuf> = dir
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let id = name.strip_suffix(".db").filter(|id| valid_id(id))?;
+                Some((id.to_owned(), entry.path()))
+            })
+            .collect();
+        let mut listed = self.listed.lock().unwrap();
+        let modes = match self.kind {
+            StoreKind::Cli => listed.cli_modes(&self.root, &files),
+            StoreKind::Desktop => HashMap::new(),
+        };
+        let empty = Summary::default();
         let mut out = Vec::new();
-        for entry in dir.flatten() {
+        for (id, path) in &files {
             arco_agent_api::blocking::check()?;
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let Some(id) = name.strip_suffix(".db").filter(|id| valid_id(id)) else {
-                continue;
-            };
-            if !seen.insert(id.to_owned()) {
-                continue;
-            }
-            let path = entry.path();
             let summary = summaries.get(id);
-            let (facts, empty) = Self::read_facts(&summary, &path);
-            let s = summary.unwrap_or(&empty);
-            let wal = sibling(&path, "-wal");
-            let wal_time = fs::metadata(&wal)
+            let file = fs::metadata(path).ok();
+            let wal = fs::metadata(sibling(path, "-wal"))
                 .ok()
-                .filter(|m| m.len() > 0)
-                .and_then(|_| mtime_ms(&wal));
-            let file_time = mtime_ms(&path).max(wal_time);
+                .filter(|meta| meta.len() > 0);
+            let settled = file.as_ref().filter(|_| wal.is_none()).and_then(stamp);
+            let facts = Self::read_facts(&mut listed, id, path, summary, settled);
+            let s = summary.unwrap_or(&empty);
+            let file_time =
+                (file.as_ref().and_then(modified_ms)).max(wal.as_ref().and_then(modified_ms));
             let (preview, title) = Self::message_preview(s, &facts);
             let (mode, internal) = Self::classify_session(&modes, id, &facts, &title, s);
             let (source, origin) = self.session_origin(mode, s);
@@ -438,6 +448,7 @@ impl Store {
             };
             out.push((record.classify("antigravity"), native_activity));
         }
+        listed.keep(files);
         Self::sort_sessions(out)
     }
 
@@ -482,20 +493,25 @@ impl Store {
         Ok(out)
     }
 
-    fn read_facts(summary: &Option<&Summary>, path: &Path) -> (FileFacts, Summary) {
+    /// `settled` is the state of a file that has no changes waiting outside it.
+    fn read_facts(
+        listed: &mut Listed,
+        id: &str,
+        path: &Path,
+        summary: Option<&Summary>,
+        settled: Option<Stamp>,
+    ) -> FileFacts {
         let needs_facts = summary.is_none_or(|s| {
             s.workspace.is_none()
                 || s.created_at.is_none()
                 || (s.title.trim().is_empty() && s.role.is_none())
         });
         let needs_activity = summary.and_then(|s| s.updated_at).is_none();
-        let facts = if needs_facts || needs_activity {
-            read_file_facts(path, needs_activity).unwrap_or_default()
-        } else {
-            FileFacts::default()
-        };
-        let empty = Summary::default();
-        (facts, empty)
+        if !needs_facts && !needs_activity {
+            return FileFacts::default();
+        }
+        let key = settled.map(|stamp| (stamp, needs_activity));
+        listed.facts(id, key, || read_file_facts(path, needs_activity))
     }
 
     fn message_preview(s: &Summary, facts: &FileFacts) -> (Option<String>, Option<String>) {
@@ -549,13 +565,7 @@ impl Store {
                 format!("conversation {conversation_id} not found"),
             ));
         }
-        let (items, saved) = read_steps(&path).map_err(read_error)?;
-        let transcript = Transcript {
-            items,
-            store_ids: true,
-            ..Transcript::default()
-        };
-        Ok((transcript, saved))
+        read_steps(&path).map_err(read_error)
     }
 }
 

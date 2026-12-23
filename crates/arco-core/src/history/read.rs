@@ -44,7 +44,7 @@ impl Core {
         if agent.id() == "devin" && agent.process_auth() != Some(arco_proto::AuthState::Ok) {
             return agent.read_without_runtime(&summary.native_id).await;
         }
-        if agent.id() == "claude" {
+        if super::is_claude(agent.id()) {
             return agent.read_without_runtime(&summary.native_id).await;
         }
         if allow_protocol {
@@ -136,11 +136,12 @@ impl Core {
             return Ok(None);
         };
         let id = summary.native_id.clone();
-        let profile = crate::registry::is_codex_profile(&summary.agent_id);
+        let profile = arco_proto::is_added_agent(&summary.agent_id);
+        let cache = self.native_reads.clone();
         blocking_history(
             self.history_reads.clone(),
             job("read", &summary.agent_id, Some(&id)),
-            move || native::codex_fallback(&root, &id, paths, profile),
+            move || native::codex_fallback(&root, &id, paths, profile, &cache.codex),
         )
         .await
     }
@@ -235,13 +236,14 @@ impl Core {
             let scan = self.usage_scans.clone().acquire_owned().await.ok()?;
             let (root, parts) = self.history_projection(summary).await?;
             let native_id = summary.native_id.clone();
-            let profile = crate::registry::is_codex_profile(&summary.agent_id);
+            let profile = arco_proto::is_added_agent(&summary.agent_id);
+            let cache = self.native_reads.clone();
             let usage = blocking_history(
                 self.history_reads.clone(),
                 job("usage", &summary.agent_id, Some(&summary.id)),
                 move || {
                     let _scan = scan;
-                    native::codex_usage(&root, &native_id, parts, profile)
+                    native::codex_usage(&root, &native_id, parts, profile, &cache.codex)
                 },
             )
             .await
@@ -349,12 +351,16 @@ impl Core {
             agent.read(&summary.native_id, summary.cwd.as_deref().map(Path::new)),
         );
         if is_codex(agent.id()) {
-            time::timeout(Duration::from_secs(8), read)
+            return time::timeout(Duration::from_secs(8), read)
                 .await
                 .map_err(internal)
-                .and_then(std::convert::identity)
-        } else {
-            read.await
+                .and_then(std::convert::identity);
         }
+        let transcript = read.await?;
+        #[cfg(feature = "acp")]
+        if transcript.replayed {
+            return self.keep_history(&summary.id, transcript).await;
+        }
+        Ok(transcript)
     }
 }

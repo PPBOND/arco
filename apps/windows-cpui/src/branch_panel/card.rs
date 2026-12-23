@@ -130,7 +130,7 @@ fn header(ui: &mut Ui<'_>, p: &Panel, w: &Words, current: &str, width: f32, acti
         });
         if p.local.is_some() || p.listing.is_some() {
             ui.row().w(28).h(28).center().children(|ui| {
-                ui.spinner().size(14);
+                crate::activity::loading(ui, 14.);
             });
         } else if !p.list && assets::button(ui, "refresh-cw", assets::t("changes.refresh")) {
             *action = Action::Refresh;
@@ -208,7 +208,7 @@ fn fetched_label(ui: &mut Ui<'_>, p: &Panel, w: &Words, prefs: &serde_json::Valu
         format!(
             "{} · {}",
             w.fetch,
-            crate::child::relative_time(millis(time), millis(SystemTime::now()), prefs)
+            crate::child::relative_time(millis(time), crate::wall_time::now_ms(), prefs)
         )
     });
     ui.text(

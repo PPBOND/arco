@@ -209,7 +209,7 @@ impl Core {
                 return false;
             };
             let step = &key.1;
-            let mut m = Machine::new(&mut run, core.workflow_lang());
+            let mut m = Machine::new(&mut run, core.interface_language());
             let terminal = !matches!(
                 update,
                 Update::Started(_)
@@ -251,7 +251,7 @@ impl Core {
                     .log(&format!("Workflow could not save progress: {}", e.message));
                 // Never publish an uncommitted downstream transition or retry it automatically.
                 if let Some(previous) = book.runs.get_mut(&key.0) {
-                    let mut m = Machine::new(previous, core.workflow_lang());
+                    let mut m = Machine::new(previous, core.interface_language());
                     m.attention(
                         step,
                         WorkflowRemedy::Continue,

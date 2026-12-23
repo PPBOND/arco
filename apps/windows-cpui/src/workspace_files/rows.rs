@@ -63,7 +63,7 @@ pub(super) fn file_row(
                 match row.kind {
                     Kind::Loading => {
                         ui.row().w_fill().h(height).center().children(|ui| {
-                            ui.spinner().size(16);
+                            crate::activity::loading(ui, 16.);
                         });
                     }
                     Kind::Error => retry_row(ui, label, response.hovered(), height, pad),

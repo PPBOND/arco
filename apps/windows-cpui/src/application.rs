@@ -42,6 +42,10 @@ pub enum Pending {
         epoch: u64,
         dry_run: bool,
     },
+    /// The whole message being edited, whose page left its images out.
+    EditedMessage {
+        epoch: u64,
+    },
     Child {
         epoch: u64,
         read: crate::child::Read,
@@ -130,14 +134,6 @@ pub enum SettingsRequest {
         install: bool,
     },
     Preferences(crate::preferences::Write),
-    EnableCodex {
-        profile: String,
-        generation: u64,
-    },
-    SelectCodex {
-        profile: String,
-        generation: u64,
-    },
 }
 
 pub enum SuggestionsRequest {
@@ -229,7 +225,6 @@ pub struct Product {
     pub(crate) worktrees: state::WorktreeState,
     pub(crate) dialogs: state::Dialogs,
     pub(crate) theme: state::ThemeEditor,
-    pub(crate) authentication: state::Authentication,
     pub notices: crate::notices::Notices,
     pub history_edit: crate::history_actions::Edit,
     pub ready: bool,
@@ -237,7 +232,9 @@ pub struct Product {
     pub settings: Value,
     pub(crate) settings_loaded: bool,
     pub agents: Vec<AgentInfo>,
-    pub(crate) codex_profiles: crate::settings::agents::CodexProfiles,
+    pub(crate) focused: bool,
+    pub(crate) accounts: crate::settings::agents::Accounts,
+    pub(crate) harnesses: crate::settings::harnesses::Harnesses,
     pub options: Vec<ConfigOption>,
     pub(crate) options_snapshot_revision: u64,
     pub(crate) model_catalog: crate::chat::ModelCatalog,
@@ -283,7 +280,6 @@ impl Default for Product {
             worktrees: Default::default(),
             dialogs: Default::default(),
             theme: Default::default(),
-            authentication: Default::default(),
             notices: Default::default(),
             history_edit: Default::default(),
             ready: false,
@@ -291,7 +287,9 @@ impl Default for Product {
             settings: json!({}),
             settings_loaded: false,
             agents: Vec::new(),
-            codex_profiles: Default::default(),
+            focused: false,
+            accounts: Default::default(),
+            harnesses: Default::default(),
             options: Vec::new(),
             options_snapshot_revision: 0,
             model_catalog: Default::default(),

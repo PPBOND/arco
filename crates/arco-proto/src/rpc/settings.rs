@@ -129,6 +129,10 @@ pub struct McpServer {
 #[ts(export)]
 pub struct AgentSettings {
     pub enabled: bool,
+    /// What the user calls this agent, instead of its harness's name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub name: Option<String>,
     /// Use this binary instead of the one found on the machine.
     pub binary_path: Option<String>,
     /// Extra command-line arguments appended as given.
@@ -138,6 +142,10 @@ pub struct AgentSettings {
     pub mcp_servers: Option<Vec<McpServer>>,
     /// Extra environment variables for the agent process.
     pub env: BTreeMap<String, String>,
+    /// Model services the agent is connected to. Only Pi takes them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional = nullable)]
+    pub services: Vec<ModelService>,
 }
 
 /// A user-defined ACP agent: any command that speaks ACP on stdio.

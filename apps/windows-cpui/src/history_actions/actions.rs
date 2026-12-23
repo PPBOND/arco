@@ -61,8 +61,7 @@ impl Conversation {
             || !self.snapshot_ready
             || thread.id != self.selected
             || crate::work_projection::running(Some(thread))
-            || !(thread.agent_id == "codex"
-                || arco_core::registry::is_codex_profile(&thread.agent_id))
+            || arco_proto::harness_of(&thread.agent_id) != "codex"
         {
             return None;
         }
@@ -278,8 +277,17 @@ impl Conversation {
             .map(|(_, item)| item.id.clone())
             .unwrap_or_default();
         self.product.history_edit.epoch += 1;
+        let epoch = self.product.history_edit.epoch;
+        let loading = !rewind && left_out_images(&item);
+        if loading {
+            self.rpc(
+                "threads.items",
+                json!({"threadId":self.selected,"before":item.ordinal+1,"limit":1}),
+                crate::application::Pending::EditedMessage { epoch },
+            );
+        }
         self.product.history_edit.target = Some(Target {
-            epoch: self.product.history_edit.epoch,
+            epoch,
             shown: false,
             thread: self.selected.clone(),
             cwd: self
@@ -292,11 +300,41 @@ impl Conversation {
             rewind,
             preview: caps.edit.preview_rewind_files,
             pending: false,
+            loading,
+            leftover: false,
             result: None,
             error: String::new(),
         });
         if rewind && caps.edit.preview_rewind_files {
             self.history_submit(true);
+        }
+    }
+
+    /// Puts the whole message in place of the one its page left images out of. Without it the
+    /// message can still be edited, and the draft tells that its images are missing.
+    pub(crate) fn edited_message(&mut self, epoch: u64, page: Option<Value>) {
+        let Some(target) = self
+            .product
+            .history_edit
+            .target
+            .as_mut()
+            .filter(|target| target.epoch == epoch)
+        else {
+            return;
+        };
+        target.loading = false;
+        let whole = page
+            .and_then(|page| {
+                serde_json::from_value::<arco_proto::rpc::ThreadItemsResult>(page).ok()
+            })
+            .and_then(|page| {
+                page.items
+                    .into_iter()
+                    .find(|item| item.id == target.item.id)
+            });
+        match whole {
+            Some(item) => target.item = item,
+            None => target.error = assets::t("history.imagesNotRestored").to_owned(),
         }
     }
 
@@ -307,7 +345,11 @@ impl Conversation {
         let Some(target) = self.product.history_edit.target.as_mut() else {
             return;
         };
-        if target.pending || target.thread != self.selected || !self.product.connected {
+        if target.pending
+            || target.loading
+            || target.thread != self.selected
+            || !self.product.connected
+        {
             return;
         }
         target.pending = true;
@@ -320,7 +362,8 @@ impl Conversation {
         } else {
             (
                 "threads.rollback",
-                json!({"threadId":target.thread,"beforeTurnId":target.item.turn_id,"lastSeenUserMessageId":target.last}),
+                json!({"threadId":target.thread,"beforeTurnId":target.item.turn_id,
+                    "lastSeenUserMessageId":target.last,"force":target.leftover}),
             )
         };
         let epoch = target.epoch;
@@ -348,6 +391,9 @@ impl Conversation {
         };
         target.pending = false;
         match result {
+            Err((code, _)) if code == "background_work" && !target.rewind => {
+                target.leftover = true;
+            }
             Err((code, error)) => {
                 target.error = error;
                 if code == "delivery_unknown" && !target.rewind {
@@ -493,8 +539,18 @@ impl Conversation {
         }))
         .muted()
         .w_fill();
-        if target.pending {
-            ui.spinner().size(16);
+        if target.leftover {
+            ui.row().w_fill().gap(8).items_start().children(|ui| {
+                let ink = crate::work_header::token("warningForeground");
+                let icon = assets::icon_color_at(ui, "triangle-alert", false, ink, 16.);
+                ui.column().pt(2).children(|ui| {
+                    ui.image(&icon).size(16, 16);
+                });
+                ui.text(assets::t("history.leftoverBody")).w_fill();
+            });
+        }
+        if target.pending || target.loading {
+            crate::activity::loading(ui, 16.);
         }
         if !target.error.is_empty() {
             ui.text(&target.error).w_fill().selectable();
@@ -549,6 +605,7 @@ impl Conversation {
                     .clicked();
             }
             let blocked = target.pending
+                || target.loading
                 || (target.rewind
                     && target.preview
                     && (target.result.is_none()
@@ -556,16 +613,30 @@ impl Conversation {
                             .result
                             .as_ref()
                             .is_some_and(|r| !r.can_rewind || !r.dry_run)));
-            submit = ui
-                .button(assets::t(if target.rewind {
-                    "history.rewindConfirm"
-                } else {
-                    "history.rollbackConfirm"
-                }))
-                .primary()
-                .disabled(blocked)
-                .clicked();
+            let button = ui.button(assets::t(if target.leftover {
+                "history.leftoverConfirm"
+            } else if target.rewind {
+                "history.rewindConfirm"
+            } else {
+                "history.rollbackConfirm"
+            }));
+            let button = if target.leftover {
+                button.danger()
+            } else {
+                button.primary()
+            };
+            submit = button.disabled(blocked).clicked();
         });
         (cancel, preview, submit)
     }
+}
+
+/// Whether the page left images of this message out.
+pub(super) fn left_out_images(item: &arco_proto::Item) -> bool {
+    let ItemKind::UserMessage { content } = &item.kind else {
+        return false;
+    };
+    content
+        .iter()
+        .any(|part| matches!(part, ContentBlock::Image { data: Some(data), .. } if data.is_empty()))
 }

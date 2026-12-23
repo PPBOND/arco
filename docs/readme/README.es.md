@@ -56,15 +56,16 @@ Arco inicia directamente la interfaz CLI oficial de cada agente conservando tu c
 |---|---|---|
 | **Claude Code** | `claude -p` (`stream-json`) | `CLAUDE.md`, hooks, skills, plugins, MCP, sesión iniciada |
 | **Codex** | `codex app-server` | `config.toml`, acceso ChatGPT / API, proveedores propios, MCP |
-| **20 agentes ACP integrados** | ACP oficial (`acp` / `--acp` / `--profile acp`) y adaptadores ACP comunitarios (`amp-acp`, `pi-acp`) | Herramientas nativas, ajustes y autenticación de cada agente |
-| **ACP personalizado** | Cualquier comando stdio ACP | Añadido en **Ajustes → Agentes** |
+| **Pi** | `pi --mode rpc` | Tu propia puerta de enlace de modelos con dirección y clave, sesiones de los proveedores, extensiones, comandos con barra |
+| **19 agentes ACP integrados** | ACP oficial (`acp` / `--acp` / `--profile acp`) y adaptadores ACP comunitarios (`amp-acp`) | Herramientas nativas, ajustes y autenticación de cada agente |
+| **ACP personalizado** | Cualquier comando stdio ACP | Añadido en **Ajustes → Harness** |
 
 <details>
-<summary><strong>20 agentes ACP integrados</strong></summary>
+<summary><strong>19 agentes ACP integrados</strong></summary>
 
 Cursor · Antigravity · Gemini CLI · GitHub Copilot · DeepSeek Harness<br>
 Grok · OpenCode · Cline · CodeBuddy / WorkBuddy · Qwen Code<br>
-Kimi Code · Kiro · Devin · Pi · Goose<br>
+Kimi Code · Kiro · Devin · Goose<br>
 Factory Droid · Amp · Auggie · Mistral Vibe · Kilo
 
 </details>

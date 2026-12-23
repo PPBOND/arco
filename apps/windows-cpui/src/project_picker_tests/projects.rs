@@ -6,7 +6,8 @@ fn configured_codex_homes_are_both_selectable_after_restart() {
     let file = std::env::var_os("ARCO_PROFILE_SETTINGS_FIXTURE").unwrap();
     let settings: arco_proto::rpc::Settings =
         serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
-    let registry = arco_core::registry::Registry::from_settings(&settings).unwrap();
+    let registry =
+        arco_core::registry::Registry::from_settings(&settings, std::path::Path::new("")).unwrap();
     let (mut app, mut commands) = fixture(false, "zh");
     app.product.settings = json!(settings);
     // The snapshots resolve installations and home ids without starting either app server.
@@ -86,106 +87,10 @@ fn first_send_shows_progress_and_rejection_keeps_a_single_retryable_draft() {
 }
 
 #[test]
-fn new_conversation_can_enable_and_switch_a_discovered_codex_home() {
-    use arco_core::registry::{codex_profile_id, codex_profile_name};
-
-    let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
-    let home = root.join("codex~work");
-    std::fs::create_dir_all(home.join("sessions")).unwrap();
-    let id = codex_profile_id(&home).unwrap();
-    let name = codex_profile_name(&home);
-    let (mut app, mut commands) = fixture(false, "zh");
-    app.product.agent = "codex".into();
-    app.drafts.insert(String::new(), "keep this draft".into());
-    struct Pick(Conversation, Option<std::path::PathBuf>);
-    impl App for Pick {
-        fn ui(&mut self, ui: &mut Ui<'_>) {
-            self.0.discover_codex_profiles(ui, self.1.take());
-        }
-    }
-    let mut pick = Driver::with_size(Pick(app, Some(home.clone())), 600., 400.);
-    for _ in 0..100 {
-        pick.frame();
-        if pick.app.0.available_codex_profiles().any(|p| p.id == id) {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    let mut d = driver(pick.app.0, 1024., 720.);
-    d.click(Role::Button, t("composer.agent"));
-    settle(&mut d);
-    assert!(has(&d, Role::MenuItemCheckBox, "Codex"));
-    assert!(has(&d, Role::MenuItem, &name));
-    save(&mut d, "codex-choice");
-    rpcs(&mut commands);
-    d.click(Role::MenuItem, &name);
-    assert!(!d.app.0.new_agent_can_send());
-    discover_profile(&mut commands, &id, &home, &mut d);
-    assert_eq!(d.app.0.product.agent, id);
-    assert_eq!(d.app.0.drafts[""], "keep this draft");
-    assert!(
-        rpcs(&mut commands)
-            .iter()
-            .any(|(_, method, p)| *method == "agents.options" && p["agentId"] == id)
-    );
-    select_agent(&mut d, name);
-    assert_eq!(d.app.0.product.agent, "codex");
-    std::fs::remove_dir(home.join("sessions")).unwrap();
-    std::fs::remove_dir(home).unwrap();
-    std::fs::remove_dir(root).unwrap();
-}
-
-fn select_agent(
-    d: &mut crate::test_driver::Driver<crate::project_picker_tests::Page>,
-    name: String,
-) {
-    settle(d);
-    d.click(Role::Button, t("composer.agent"));
-    settle(d);
-    assert_eq!(
-        d.nodes()
-            .iter()
-            .filter(|(_, n)| n.role() == Role::MenuItemCheckBox && n.label() == Some(&name))
-            .count(),
-        1
-    );
-    save(d, "codex-selected");
-    d.click(Role::MenuItemCheckBox, "Codex");
-}
-
-fn discover_profile(
-    commands: &mut tokio::sync::mpsc::UnboundedReceiver<crate::backend::Command>,
-    id: &str,
-    home: &std::path::Path,
-    d: &mut crate::test_driver::Driver<crate::project_picker_tests::Page>,
-) {
-    use arco_core::registry::Registry;
-    use arco_proto::rpc::Settings;
-    let requests = rpcs(commands);
-    let (request, _, params) = requests.iter().find(|r| r.1 == "settings.update").unwrap();
-    let patch = &params["patch"];
-    assert_eq!(patch["agents"][id]["env"]["CODEX_HOME"], json!(home));
-    assert!(patch["agents"]["codex"].is_null());
-    let mut settings: Settings = serde_json::from_value(patch.clone()).unwrap();
-    // No real agent is started. Use the test binary solely for the installed-file check.
-    settings.agents.get_mut(id).unwrap().binary_path =
-        Some(std::env::current_exe().unwrap().display().to_string());
-    let registry = Registry::from_settings(&settings).unwrap();
-    let info = registry.get(id).unwrap().snapshot().unwrap();
-    d.app.0.receive_reply(*request, json!(settings));
-    let request = rpcs(commands)
-        .into_iter()
-        .find(|r| r.1 == "agents.list")
-        .unwrap()
-        .0;
-    d.app.0.receive_reply(request, json!({"agents":[info]}));
-}
-
-#[test]
 fn the_project_picker_lists_searches_and_chooses_like_the_original() {
     for (dark, width) in [(false, 1152.), (true, 1152.), (false, 560.), (false, 400.)] {
         let (app, _commands) = fixture(dark, "zh");
-        let mut d = driver(app, width, 720.);
+        let mut d = driver(crate::render_tests::unscaled(app), width, 720.);
         let theme = if dark { "dark" } else { "light" };
         verify_project_labels(&mut d, width, theme);
         save(&mut d, &format!("project-picker-search-{theme}-{width}"));

@@ -17,9 +17,7 @@ use arco_agent_api::{
 use arco_proto::{
     AgentInfo, AuthState, ConfigOption, ContentBlock, RateLimit, RequestResolution, ThreadSource,
     ThreadStatus, ThreadUsage,
-    rpc::{
-        AgentOptionsParams, AuthenticateResult, SearchParams, ThreadStartParams, ThreadsListParams,
-    },
+    rpc::{AgentOptionsParams, SearchParams, ThreadStartParams, ThreadsListParams},
 };
 use serde_json::json;
 
@@ -50,7 +48,7 @@ impl Agent for InventoryAgent {
         *self.auth.lock().unwrap()
     }
 
-    async fn authenticate(&self, _: &str) -> Result<AuthenticateResult> {
+    async fn authenticate(&self, _: &str) -> Result<arco_agent_api::SignIn> {
         unreachable!()
     }
 
@@ -150,7 +148,7 @@ impl Session for LiveSession {
     }
 }
 
-fn record(id: &str) -> SessionRecord {
+pub(super) fn record(id: &str) -> SessionRecord {
     SessionRecord {
         native_id: id.into(),
         title: id.into(),
@@ -222,7 +220,7 @@ impl Agent for CountingAgent {
         info
     }
 
-    async fn authenticate(&self, _: &str) -> Result<AuthenticateResult> {
+    async fn authenticate(&self, _: &str) -> Result<arco_agent_api::SignIn> {
         unreachable!()
     }
 
@@ -303,7 +301,7 @@ impl Agent for OfflineAgent {
         info
     }
 
-    async fn authenticate(&self, _: &str) -> Result<AuthenticateResult> {
+    async fn authenticate(&self, _: &str) -> Result<arco_agent_api::SignIn> {
         unreachable!()
     }
 

@@ -6,19 +6,25 @@ use crate::{
     workspace::{self, review},
 };
 use arco_agent_api::{AgentError, Result};
+use arco_proto::Project;
 use arco_proto::rpc::{
-    CreateWorktreeParams, CreateWorktreeResult, ErrorCode, GitBlameParams, GitBlameResult,
-    GitBranchesResult, GitCommitDiffParams, GitCommitDiffResult, GitCommitParams, GitCommitResult,
-    GitDiffResult, GitLogParams, GitLogResult, GitReviewContextParams, GitReviewParams,
-    GitReviewResult, GitReviewRow, GitStatusResult, OpenExternalParams, ReviewNote,
-    ReviewSaveParams, ReviewSide, WorkspaceAssetParams, WorkspaceAssetResult, WorkspaceFileParams,
-    WorkspaceFileResult, WorktreesResult,
+    CreateWorktreeParams, CreateWorktreeResult, ErrorCode, FsListResult, GitBlameParams,
+    GitBlameResult, GitBranchesResult, GitCommitDiffParams, GitCommitDiffResult, GitCommitParams,
+    GitCommitResult, GitDiffResult, GitLogParams, GitLogResult, GitReviewContextParams,
+    GitReviewParams, GitReviewResult, GitReviewRow, GitStatusResult, OpenExternalParams,
+    ProjectAddParams, ReviewNote, ReviewSaveParams, ReviewSide, WorkspaceAssetParams,
+    WorkspaceAssetResult, WorkspaceFileParams, WorkspaceFileResult, WorktreesResult,
 };
 use std::collections::BTreeSet;
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
+
+/// The refusal a paired device gets for a folder that it may not turn into a project. Clients match
+/// its start.
+const PRIVATE_PROJECT: &str = "Choose a folder further inside. A whole drive, the user's home \
+     folder and folders that hold sign-ins stay private to the host";
 
 pub(super) fn review_key(kind: &str, root: &Path, path: &str) -> String {
     review::fingerprint(&[
@@ -142,11 +148,42 @@ impl Core {
         workspace::Private::new(dirs, sign_ins)
     }
 
+    /// The folders in `path`, for a paired device that chooses one for a project. It sees names, no
+    /// files, and nothing inside what stays private to the host.
+    pub(crate) fn list_shared_folders(&self, path: &Path) -> Result<FsListResult> {
+        if !path.as_os_str().is_empty() {
+            files::check_on_drive(path)?;
+            self.private_files().check(&files::directory(path)?)?;
+        }
+        files::folders(path)
+    }
+
+    /// `projects.add` from a paired device, which can open every file in a project afterwards.
+    pub(crate) fn add_shared_project(&self, params: ProjectAddParams) -> Result<Project> {
+        files::check_on_drive(Path::new(&params.path))?;
+        let mut folder = files::directory(Path::new(&params.path))?;
+        if let Some(name) = &params.create {
+            folder = files::normalize(&files::new_folder(&folder, name)?);
+        }
+        if folder.parent().is_none()
+            || files::normalize(self.home.user_home()).starts_with(&folder)
+            || self.private_files().touches(&folder)
+        {
+            return Err(AgentError::new(ErrorCode::Unauthorized, PRIVATE_PROJECT));
+        }
+        self.add_project(params)
+    }
+
     async fn workspace_file(
         self: &Arc<Self>,
         params: WorkspaceFileParams,
         remote: bool,
     ) -> Result<(WorkspaceFileResult, String, Option<String>, String)> {
+        let edge = params.edge;
+        let _permit = match edge {
+            Some(_) => Some(workspace::scaling().await?),
+            None => None,
+        };
         let core = self.clone();
         // Projects are listed off the async runtime, and only for a request that needs them:
         // reading a file inside the desktop's workspace never does.
@@ -186,10 +223,13 @@ impl Core {
                 },
                 scope => (scope, params.path),
             };
-            let result = if remote {
-                workspace::read_shared(cwd.as_deref(), &request, &core.private_files())?
-            } else {
-                workspace::read_file(cwd.as_deref(), &request, false)?
+            let private = remote.then(|| core.private_files());
+            let result = match (edge, &private) {
+                (Some(edge), private) => {
+                    workspace::read_scaled(cwd.as_deref(), &request, private.as_ref(), edge)?
+                }
+                (None, Some(private)) => workspace::read_shared(cwd.as_deref(), &request, private)?,
+                (None, None) => workspace::read_file(cwd.as_deref(), &request, false)?,
             };
             let resolved = Path::new(&result.resolved_path);
             let absolute = cwd
@@ -347,6 +387,7 @@ impl Core {
                     WorkspaceFileParams {
                         cwd: params.cwd,
                         path: params.path,
+                        edge: None,
                     },
                     remote,
                 )

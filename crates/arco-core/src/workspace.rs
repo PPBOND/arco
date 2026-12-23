@@ -157,10 +157,14 @@ pub(crate) use repository::create_worktree;
 mod preview;
 pub(crate) use preview::preview_relative;
 pub(crate) use preview::read_file;
+#[cfg(test)]
 pub(crate) use preview::read_inline_image;
 use preview::*;
-pub(crate) use preview::{Private, inside, names_location, read_shared};
-pub use preview::{may_be_reduced, original_for_preview};
+pub use preview::{LocalPicture, local_picture};
+pub(crate) use preview::{
+    Private, embedded_image, inline_image, inside, names_location, read_scaled, read_shared,
+    scaling,
+};
 #[path = "workspace/asset.rs"]
 mod asset;
 pub(crate) use asset::{read_asset, read_asset_bytes};

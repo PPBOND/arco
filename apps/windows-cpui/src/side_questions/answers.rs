@@ -124,7 +124,7 @@ impl Panel {
                 .children(|ui| match &entry.state {
                     Answer::Waiting => {
                         ui.row().gap(6).items_center().children(|ui| {
-                            ui.spinner().size(14);
+                            crate::activity::loading(ui, 14.);
                             ui.text(labels.waiting).text_sm().muted();
                         });
                     }

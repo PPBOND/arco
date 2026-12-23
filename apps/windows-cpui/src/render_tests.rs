@@ -68,6 +68,11 @@ fn fixture() -> Fixture {
 pub(crate) fn conversation_fixture() -> Conversation {
     fixture().0
 }
+/// Draws `app` at 100%, for a check that names places in window pixels. Arco itself starts at 110%.
+pub(crate) fn unscaled(mut app: Conversation) -> Conversation {
+    app.product.prefs["uiZoom"] = json!(1.);
+    app
+}
 fn render(app: &mut Fixture, width: f32, height: f32) -> (Context, Offscreen) {
     let fonts = assets::fonts(&app.0.product.prefs);
     let mut target = Offscreen::with_fonts(width, height, 1.25, &fonts).unwrap();
@@ -104,6 +109,10 @@ pub(crate) fn save(target: &Offscreen, name: &str) {
     writer.write_image_data(&pixels).unwrap();
 }
 
+#[path = "render_tests/at_work.rs"]
+mod at_work;
+#[path = "render_tests/children.rs"]
+mod children;
 #[path = "render_tests/composer.rs"]
 mod composer;
 #[path = "render_tests/files.rs"]

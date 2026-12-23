@@ -1,6 +1,5 @@
 use arco_proto::{Item, ItemKind, NoticeLevel, ToolKind, ToolStatus};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-pub(crate) mod images;
 #[path = "work_index.rs"]
 mod index;
 pub(crate) use index::Totals;
@@ -27,7 +26,8 @@ pub(crate) struct Metadata {
     folded: bool,
     hidden: bool,
     reasoning: bool,
-    image_tool: bool,
+    /// Under way: a tool that runs, or a thought that still grows.
+    busy: bool,
 }
 impl Measured for Metadata {
     fn measure(&self) -> Totals {
@@ -57,9 +57,11 @@ impl Metadata {
             }
             ItemKind::Reasoning { text, streaming } => {
                 r.reasoning = true;
+                r.busy = *streaming;
                 r.hidden = !*streaming && text.trim().is_empty();
                 r.base = true;
                 r.stats.work = Some(ordinal);
+                r.stats.thoughts = 1;
             }
             ItemKind::ToolCall(call) => {
                 Self::tool_metadata(&mut r, call, ordinal, &summary);
@@ -113,7 +115,7 @@ impl Metadata {
             folded: false,
             hidden: false,
             reasoning: false,
-            image_tool: false,
+            busy: false,
         };
         (ordinal, r)
     }
@@ -124,15 +126,15 @@ impl Metadata {
         ordinal: u64,
         summary: &Option<(u64, u64)>,
     ) {
-        // Images are user-visible results. Consecutive outputs must not collapse
-        // into the same execution summary as ordinary reads.
-        if crate::inline_images::is_image_tool(call) {
-            r.image_tool = true;
-            return;
-        }
         r.base = call.child_thread_ids.is_empty();
+        r.busy = call.status == ToolStatus::InProgress && r.base;
         r.stats.work = Some(ordinal);
         r.stats.failed = (call.status == ToolStatus::Failed) as usize;
+        // A picture is one of the steps. Its group shows the last few beside its summary.
+        if crate::inline_images::is_image_tool(call) {
+            r.stats.images = (call.status == ToolStatus::Completed) as usize;
+            return;
+        }
         match call.kind {
             ToolKind::Read | ToolKind::Search => r.stats.read = 1,
             ToolKind::Edit | ToolKind::Delete | ToolKind::Move => {
@@ -147,42 +149,38 @@ impl Metadata {
         r.stats.deletions = deleted;
     }
 }
-const THUMBS: usize = 3;
 
 #[derive(Clone)]
 struct Span {
     end: u64,
     work: bool,
-    images: bool,
     expanded: bool,
     live: bool,
+    /// The last step shows on its own below the folded group.
+    tail: bool,
+    /// The last step is under way, and the line above the composer shows it instead.
+    carried: bool,
     stats: Totals,
     last_rows: usize,
     singleton_agent: bool,
 }
 impl Span {
-    fn skipped(&self) -> usize {
-        if self.images && !self.expanded {
-            self.stats.items.saturating_sub(THUMBS)
-        } else {
-            0
-        }
-    }
-
     fn header(&self) -> bool {
         self.work && (self.stats.items > 1 || self.singleton_agent)
     }
 }
 impl Measured for Span {
     fn measure(&self) -> Totals {
-        let rows = if self.images {
-            (self.stats.items - self.skipped()).div_ceil(THUMBS)
-        } else if !self.header() {
-            self.stats.rows
+        let rows = if !self.header() {
+            if self.carried && !self.expanded {
+                0
+            } else {
+                self.stats.rows
+            }
         } else if self.expanded {
             1 + self.stats.rows
         } else {
-            1 + if self.live { self.last_rows } else { 0 }
+            1 + if self.tail { self.last_rows } else { 0 }
         };
         Totals { rows, ..self.stats }
     }
@@ -230,7 +228,8 @@ impl Visible {
 pub(crate) struct Projection {
     pub(crate) child_activity: HashMap<String, (u64, crate::child::Outcome)>,
     records: Index<Metadata>,
-    pictures: images::Index,
+    /// The steps with a picture.
+    pictures: BTreeSet<u64>,
     spans: Index<Span>,
     users: HashMap<String, Index<User>>,
     user_boundaries: BTreeSet<u64>,
@@ -238,6 +237,8 @@ pub(crate) struct Projection {
     candidates: BTreeSet<u64>,
     thresholds: BTreeMap<u64, Option<u64>>,
     running: bool,
+    /// A line elsewhere shows the step under way, so its row here would repeat it.
+    aside: bool,
     live: Option<u64>,
     #[cfg(test)]
     reclassified: usize,
@@ -260,6 +261,7 @@ impl Projection {
         self.child_activity.retain(|_, (at, _)| *at >= first);
         tail.child_activity = std::mem::take(&mut self.child_activity);
         tail.set_running(self.running);
+        tail.set_aside(self.aside);
         for ordinal in keys.into_iter().rev() {
             let mut record = self.records.get(ordinal)?.clone();
             record.folded = record.base && !record.hidden;

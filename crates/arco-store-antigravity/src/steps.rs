@@ -39,6 +39,18 @@ pub struct Builder {
     started_at: Option<i64>,
     turn_end: Option<ItemDraft>,
     started: bool,
+    refused: bool,
+}
+
+/// What the CLI records on a tool whose permission request was denied.
+fn is_refusal(error: Msg<'_>) -> bool {
+    [error.text(2), error.text(3)]
+        .into_iter()
+        .flatten()
+        .any(|text| {
+            text.starts_with("permission check failed for")
+                && text.contains("user denied permission")
+        })
 }
 
 fn status_of(step_status: i64, failed: bool) -> ToolStatus {

@@ -31,6 +31,7 @@ impl Thread {
     }
 
     pub(crate) async fn interrupt(&self) -> Result<()> {
+        self.quiet_children();
         // Local Stop can cancel an in-progress takeover before it releases operations.
         let held = self.stop_takeover();
         let _operation = self.lock_for_stop(None).await?;
@@ -46,6 +47,7 @@ impl Thread {
         &self,
         params: arco_proto::rpc::RelayInterruptParams,
     ) -> Result<()> {
+        self.quiet_children();
         let _operation = self.lock_for_stop(Some(&params)).await?;
         self.interrupt_locked(None, Some(params), None).await
     }
@@ -524,9 +526,11 @@ impl Thread {
                     let mode = if suggested {
                         super::submission::Input::Suggestion(&params)
                     } else {
-                        super::submission::Input::Message(Some(
-                            arco_proto::rpc::ThreadSendMode::Steer,
-                        ))
+                        // The question can outlive its turn. Its answer then starts the next one.
+                        let joins = self.steer_target(&content).is_some();
+                        super::submission::Input::Message(
+                            joins.then_some(arco_proto::rpc::ThreadSendMode::Steer),
+                        )
                     };
                     if core.membership_ready(&params.thread_id).await {
                         let attempt = (_device.to_owned(), crate::home::secret(16)?);
@@ -613,8 +617,8 @@ impl Thread {
 
     pub(crate) fn overlay_changed(&self) -> ThreadSummary {
         let core = self.core();
-        let mut state = self.state.lock().unwrap();
-        let thread = core.overlay(state.summary.clone());
+        let (mut state, activity) = self.state_for_summary(&core, None);
+        let thread = core.overlay_observed(state.summary.clone(), activity.as_ref());
         state.emit(
             &core,
             ThreadEvent::Summary {

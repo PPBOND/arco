@@ -15,6 +15,7 @@ import {
   GitBranchIcon,
   GitDiffIcon,
   GitForkIcon,
+  HandIcon,
   MoreHorizontalIcon,
   PencilIcon,
   PencilOffIcon,
@@ -40,8 +41,10 @@ import { MobileSidebarButton } from "../Shell";
 import { isQuickChatFolder, isScratchOrTempPath } from "../sidebar/Sidebar";
 import { Button } from "../ui/button";
 import { Menu, MenuItem, MenuPopup, MenuSeparator, MenuTrigger, Tip } from "../ui/overlay";
+import { WorkingMark } from "../ui/Activity";
 import { Badge, Spinner } from "../ui/primitives";
 import { RpcFailure } from "~/api/protocol";
+import { RefusedNote } from "./ChildOutcome";
 import { Composer } from "./Composer";
 import { useHistoryOptions } from "./useHistoryOptions";
 import { hasModelChoices } from "./historyOptions";
@@ -50,7 +53,7 @@ import { SignInCard } from "./NewThread";
 import { prepare } from "./OptionPicker";
 import { sourceLabel } from "./sourceLabel";
 import { Timeline, isPendingRequest } from "./Timeline";
-import { turnRunning } from "~/lib/turnRunning";
+import { steerableThread, turnRunning } from "~/lib/turnRunning";
 
 let expandChildrenOnLoad = new URLSearchParams(location.search).get("expand") === "children";
 
@@ -251,8 +254,8 @@ function SubSessionsPill({ summary }: { summary: ThreadSummary }) {
         title={latest.preview || latest.title}
         onClick={() => actions.navigate({ view: "thread", threadId: latest.id })}>
         <AgentIcon agentId={latest.agentId} className="size-4 shrink-0" />
-        {latest.status === "running" || latest.status === "awaiting_input" ?
-          <Spinner aria-label={t(latest.status === "running" ? "status.running" : "status.awaiting_input")} className="size-3.5 shrink-0" /> :
+        {latest.status === "running" ? <WorkingMark still className="size-3.5" /> :
+          latest.status === "awaiting_input" ? <HandIcon aria-label={t("status.awaiting_input")} className="size-3.5 shrink-0 text-warning-foreground" /> :
           latest.status === "error" ? <CircleAlertIcon aria-label={t("item.failed")} className="size-3.5 shrink-0 text-error" /> :
           latest.preview ? <CircleCheckIcon aria-label={t("notify.finished")} className="size-3.5 shrink-0 text-success" /> : null}
         <span className="truncate">{latest.title}</span>
@@ -271,7 +274,7 @@ function SubSessionsPill({ summary }: { summary: ThreadSummary }) {
           else actions.openChildrenDrawer(summary.id);
         }}
       >
-        {running ? <Spinner className="size-5 text-info-foreground" /> : <CornerDownRightIcon className="size-5" />}
+        {running ? <WorkingMark still className="size-5" /> : <CornerDownRightIcon className="size-5" />}
         {count}
       </Button>
     </Tip>
@@ -578,6 +581,7 @@ function ThreadComposer({ thread }: { thread: OpenThread }) {
   return (
     <>
     {needsSignIn ? <SignInCard agent={agent} onDone={() => setSignIn(false)} /> : null}
+    <RefusedNote thread={summary} className="mx-auto mb-2 w-full max-w-(--chat-content-max-width)" />
     <Composer
       draftKey={summary.id}
       agentName={agentName}
@@ -590,7 +594,7 @@ function ThreadComposer({ thread }: { thread: OpenThread }) {
       queue={thread.queue}
       onCancelQueued={(queueId) => void actions.cancelQueued(summary.id, queueId)}
       onEditQueued={(entry) => actions.editQueued(summary.id, entry)}
-      onSteerQueued={working && agent && (agent.capabilities.midTurnInput || !thread.pendingRequests.length)
+      onSteerQueued={steerableThread(summary) && working && agent && (agent.capabilities.midTurnInput || !thread.pendingRequests.length)
         ? (queueId, stopAndSend) => actions.steerQueued(summary.id, queueId, stopAndSend) : undefined}
       onOptionChange={(optionId, value) => {
         const option = options.find((entry) => entry.id === optionId);
@@ -616,7 +620,7 @@ function ThreadComposer({ thread }: { thread: OpenThread }) {
       }}
       onStop={() => void actions.interrupt(summary.id)}
       running={running}
-      midTurnInput={working && agent?.capabilities.midTurnInput}
+      midTurnInput={steerableThread(summary) && working && agent?.capabilities.midTurnInput}
       imageInput={agent?.capabilities.imageInput ?? false}
       readOnly={!summary.resumable}
       placeholder={summary.resumable ? t("composer.placeholder", { agent: agentName }) : t("composer.readOnly")}

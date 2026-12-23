@@ -12,11 +12,13 @@ pub(super) fn auth_methods(requirements: &Value) -> Vec<AuthMethod> {
             id: "chatgpt".into(),
             name: "Sign in with ChatGPT".into(),
             description: Some("Continue in your browser".into()),
+            ..AuthMethod::default()
         },
         AuthMethod {
             id: "chatgptDeviceCode".into(),
             name: "Sign in with a device code".into(),
             description: Some("Continue in a browser on any device".into()),
+            ..AuthMethod::default()
         },
     ]
 }
@@ -72,7 +74,10 @@ fn provider_identity(
             match plan.to_ascii_lowercase().as_str() {
                 "plus" => "ChatGPT Plus",
                 "pro" => "ChatGPT Pro",
+                "go" => "ChatGPT Go",
                 "team" => "ChatGPT Team",
+                "business" => "ChatGPT Business",
+                "edu" => "ChatGPT Edu",
                 "enterprise" => "ChatGPT Enterprise",
                 "free" => "ChatGPT Free",
                 "apikey" | "api_key" => "API Key",
@@ -89,6 +94,9 @@ fn provider_identity(
             .map(str::to_owned)
             .or_else(|| endpoint.as_ref().map(|_| "custom".into())),
         endpoint,
+        email: mapping::string(account, "email").filter(|email| !email.is_empty()),
+        can_sign_out: matches!(account["type"].as_str(), Some("chatgpt" | "apiKey")),
+        services: Vec::new(),
     }
 }
 
@@ -161,11 +169,20 @@ fn codex_child_task_labels_prefer_names_then_the_assigned_task() {
     let child = mapping::record(&thread).unwrap();
     assert_eq!(child.parent_native_id.as_deref(), Some("parent"));
     assert_eq!(child.title, "desktop_relay");
+    assert!(!child.resumable);
+    assert!(mapping::record(&json!({"id":"hosted","originator":"arco","source":"vscode","attachedThreadParentId":"parent"})).unwrap().resumable);
     thread["agentPath"] = json!("/root/default");
     assert_eq!(mapping::record(&thread).unwrap().title, "desktop_relay");
+    thread["name"] = json!("desktop_relay");
+    thread["preview"] = json!("任务：修复子会话状态刷新。补充覆盖测试。");
+    assert_eq!(
+        mapping::record(&thread).unwrap().title,
+        "修复子会话状态刷新"
+    );
     thread["name"] = json!("My title");
     assert_eq!(mapping::record(&thread).unwrap().title, "My title");
     thread["name"] = json!(null);
+    thread["preview"] = json!(null);
     thread["source"]["subAgent"]["threadSpawn"]["agentPath"] = json!(null);
     assert_eq!(mapping::record(&thread).unwrap().title, "reviewer");
 }

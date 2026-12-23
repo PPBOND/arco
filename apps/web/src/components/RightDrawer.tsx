@@ -8,7 +8,7 @@ import { actions, useStore } from "~/state/store";
 import { errorMessage } from "~/state/toast";
 import { AgentIcon } from "./AgentIcon";
 import { PaneResizeHandle } from "./PaneResizeHandle";
-import { ChildOutcome, callOfChild } from "./chat/ChildOutcome";
+import { ChildOutcome, RefusedNote, callOfChild } from "./chat/ChildOutcome";
 import { childTaskTitle } from "./chat/childActivity";
 import { Timeline } from "./chat/Timeline";
 import { ChangesPanel } from "./drawer/ChangesPanel";
@@ -182,6 +182,9 @@ function ChildSessionsList({ parentId }: { parentId: string }) {
 function ChildSessionPeek({ threadId, fromParentId, launchParentId }: { threadId: string; fromParentId?: string; launchParentId?: string }) {
   const t = useT();
   const summary = useStore((s) => s.threads[threadId] ?? s.open[threadId]?.summary);
+  const options = useStore((s) => s.open[threadId]?.options);
+  const inference = options?.filter((o) => (o.category === "model" || o.category === "thought_level") && o.currentValue)
+    .map((o) => o.choices.find((c) => c.value === o.currentValue)?.name ?? o.currentValue).join(" · ");
   const agentId = summary?.agentId ?? threadId.split(":")[0]!;
   const parentId = summary?.parent?.threadId ?? launchParentId ?? fromParentId ?? "";
   const parent = useStore((s) => s.threads[parentId] ?? s.open[parentId]?.summary);
@@ -216,6 +219,7 @@ function ChildSessionPeek({ threadId, fromParentId, launchParentId }: { threadId
         <span className="min-w-0 flex-1 truncate text-sm font-medium" title={title}>
           {title}
         </span>
+        {inference && <span className="max-w-[42%] truncate text-xs text-muted-foreground" title={inference}>{inference}</span>}
         <ChildOutcome parentId={parentId} childId={threadId} child={summary} call={call}
           callRunning={call?.status === "in_progress" && !!parent && (parent.live || parent.status === "running" || parent.status === "awaiting_input")} />
         <Button
@@ -235,6 +239,7 @@ function ChildSessionPeek({ threadId, fromParentId, launchParentId }: { threadId
           </Button>
         </Tip>
       </div>
+      <RefusedNote thread={summary} className="m-2" />
       <Timeline threadId={threadId} />
     </>
   );

@@ -4,7 +4,7 @@ use crate::instance::ScopedKey;
 impl Conversation {
     pub(super) fn child_history_view(&mut self, ui: &mut Ui<'_>, action: &mut DrawerAction) {
         if self.child.opening {
-            ui.spinner();
+            crate::activity::loading(ui, 16.);
         }
         let group = self.child.id.clone();
         let epoch = self.child.epoch;
@@ -12,14 +12,6 @@ impl Conversation {
             let list = self.render_child_rows(ui, &group, action);
             action.older |= self.child.scroll_history(ui, &list, self.product.connected);
         });
-        if self
-            .child
-            .timeline
-            .projection
-            .reconcile_images(&mut self.inline_images.observed)
-        {
-            ui.request_repaint_after(std::time::Duration::ZERO);
-        }
         self.child
             .timeline
             .sync_document_selection(ui, ("conversation", group.as_str()));
@@ -35,6 +27,9 @@ impl Conversation {
         let cwd = summary.and_then(|t| t.cwd.as_deref()).unwrap_or_default();
         let child = &mut self.child;
         let running = work_projection::running(summary);
+        if child.timeline.reveal(std::time::Instant::now()) {
+            ui.request_repaint_after(crate::timeline::reveal::STEP);
+        }
         child.timeline.projection.set_running(running);
         let mut view = timeline_view::View {
             previous: None,

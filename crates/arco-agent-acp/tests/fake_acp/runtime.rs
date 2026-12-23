@@ -108,6 +108,11 @@ impl Runtime<'_> {
         }
         let result = match message["method"].as_str() {
             Some("initialize") => self.initialize(params),
+            Some("session/options") if self.scenario == "dario-options" => {
+                assert!(params["cwd"].is_string());
+                assert_eq!(self.session_count, 0);
+                json!({"configOptions":self.config, "modes":{"currentModeId":"default","availableModes":[{"id":"default","name":"Manual"},{"id":"plan","name":"Plan"}]}})
+            }
             Some("_kiro/permissions/presets/list") if self.scenario == "kiro-native-options" => {
                 assert!(params["cwd"].is_string());
                 json!({"presets": [{"id": "allow-all", "name": "Allow all"}]})
@@ -150,7 +155,7 @@ impl Runtime<'_> {
             params,
             &json!({
                 "protocolVersion": 1,
-                "clientCapabilities": { "fs": {"readTextFile":false,"writeTextFile":false}, "terminal":false, "elicitation":{"form":{}} },
+                "clientCapabilities": { "fs": {"readTextFile":false,"writeTextFile":false}, "terminal":false, "auth":{"terminal":true}, "elicitation":{"form":{}} },
                 "clientInfo": {"name":"arco","version":env!("CARGO_PKG_VERSION")}
             })
         );
@@ -160,6 +165,9 @@ impl Runtime<'_> {
             "test"
         };
         let mut result = json!({ "protocolVersion":1, "agentCapabilities":{"loadSession":true, "sessionCapabilities":{"list":{},"close":{},"delete":{},"resume":{}}, "promptCapabilities":{"image":true}}, "authMethods":[{"id":method,"name":"Test"}], "_meta":{"ignored":true} });
+        if self.scenario == "dario-options" {
+            result["agentCapabilities"]["sessionCapabilities"]["options"] = json!({});
+        }
         if self.scenario == "handshake-version" {
             result["agentInfo"] = json!({"name":"agy", "version":"1.5.30"});
         }

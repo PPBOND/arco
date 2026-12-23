@@ -155,6 +155,7 @@ impl Conversation {
                         self.reload_child();
                         return;
                     }
+                    self.child.options = std::mem::take(&mut open.options);
                     self.child.queued = open.queue.len();
                     self.child.preparing = true;
                     self.child.seq = open.seq;

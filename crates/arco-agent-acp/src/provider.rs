@@ -32,29 +32,18 @@ impl Agent for AcpAgent {
             kind: AgentKind::Acp,
             installed,
             path,
+            folder: self.shown_folder(),
             version: self.version.get().cloned().flatten(),
-            auth: AgentAuth {
-                state: AuthState::Unknown,
-                methods: Vec::new(),
-                account: None,
-                provider: None,
-                endpoint: None,
-            },
+            auth: AgentAuth::default(),
             capabilities: AgentCapabilities {
                 mid_turn_input: steering.unwrap_or_else(|| {
-                    self.steering
-                        || (self.id == "antigravity"
-                            && self
-                                .version
-                                .get()
-                                .and_then(|v| v.as_deref())
-                                .is_some_and(crate::runtime::agy_supports_steering))
+                    let version = self.version.get().and_then(|version| version.as_deref());
+                    self.steering || self.dialect.steers(version)
                 }),
                 history_edit: self.history_edit_capabilities(),
                 ..AgentCapabilities::default()
             },
-            error: (!installed)
-                .then(|| format!("ACP binary not found: {}", self.spec.program.display())),
+            error: (!installed).then(|| self.missing_program()),
             rate_limits: Vec::new(),
             rate_limits_updated_at: None,
             rate_limits_source: None,
@@ -72,19 +61,31 @@ impl Agent for AcpAgent {
         let version = self.installed_version(spec.as_ref().ok());
         let probes = async {
             let auth = match &spec {
-                Ok(spec) if self.id == "devin" => devin_auth_status(spec).await,
+                Ok(spec) if self.dialect.signs_in_per_process() => devin_auth_status(spec).await,
                 _ => (AuthState::Unknown, None),
             };
             let quota = async {
                 match (&self.quota, &spec) {
-                    (Some(reader), Ok(spec)) => reader.read(spec, QUOTA_MAX_AGE).await,
+                    (Some(reader), Ok(spec)) => {
+                        reader.read(&self.command(spec), QUOTA_MAX_AGE).await
+                    }
                     _ => None,
                 }
             };
-            let (runtime, quota) = tokio::join!(self.runtime(None), quota);
+            let identity = self.read_identity(spec.as_ref().ok());
+            let (runtime, quota, identity) = tokio::join!(self.runtime(None), quota, identity);
+            let auth = AgentAuth {
+                state: identity.as_ref().map_or(auth.0, |(state, _)| *state),
+                account: auth.1,
+                email: identity.and_then(|(_, email)| email),
+                ..AgentAuth::default()
+            };
             (auth, runtime, quota)
         };
-        let (version, ((auth_state, account), runtime, quota)) = if self.id == "antigravity" {
+        let (version, (auth, runtime, quota)) = if self.handshake_version_only {
+            let result = probes.await;
+            (self.version.get().cloned().flatten(), result)
+        } else if self.dialect.handshake_version() {
             let result = probes.await;
             (version.await, result)
         } else {
@@ -98,14 +99,9 @@ impl Agent for AcpAgent {
             kind: AgentKind::Acp,
             installed,
             path,
+            folder: self.shown_folder(),
             version,
-            auth: AgentAuth {
-                state: auth_state,
-                methods: Vec::new(),
-                account,
-                provider: None,
-                endpoint: None,
-            },
+            auth,
             capabilities: AgentCapabilities::default(),
             error: None,
             rate_limits,
@@ -113,20 +109,23 @@ impl Agent for AcpAgent {
             rate_limits_source: None,
             rate_limits_external: false,
         };
-        self.provider_info(runtime, info).await
+        let mut info = self.provider_info(runtime, info).await;
+        self.remember_email(&mut info.auth);
+        info
     }
 
-    async fn authenticate(&self, method_id: &str) -> Result<AuthenticateResult> {
-        self.runtime(None)
-            .await?
-            .connection
-            .authenticate(method_id)
-            .await?;
-        Ok(AuthenticateResult::default())
+    async fn authenticate(&self, method_id: &str) -> Result<arco_agent_api::SignIn> {
+        self.sign_in(method_id).await
+    }
+
+    async fn sign_out(&self, _method_id: Option<&str>) -> Result<Option<String>> {
+        self.log_out().await.map(|()| None)
     }
 
     fn process_auth(&self) -> Option<AuthState> {
-        self.previous_method.as_ref()?;
+        if !self.dialect.reports_auth() {
+            return None;
+        }
         self.connection
             .lock()
             .unwrap()
@@ -175,7 +174,7 @@ impl Agent for AcpAgent {
     }
 
     fn prepare_options_on_cache_miss(&self) -> bool {
-        self.id == "antigravity"
+        self.dialect.prepares_options()
     }
 
     async fn warm_draft(
@@ -185,14 +184,22 @@ impl Agent for AcpAgent {
         _options: &BTreeMap<String, String>,
     ) -> Result<()> {
         // session/new writes an empty database. Only negotiate the shared connection.
-        if self.id == "antigravity" && !self.runtime_running() {
+        if self.dialect.starts_early() && !self.runtime_running() {
             self.runtime(cwd).await?;
         }
         Ok(())
     }
 
     async fn options_without_session(&self, cwd: Option<&Path>) -> Result<AgentOptions> {
-        if self.id != "kiro" {
+        if self.dialect.lists_options() {
+            let cwd = self.cwd(cwd)?;
+            let runtime = self.runtime(Some(&cwd)).await?;
+            if runtime.capabilities.options {
+                return runtime.catalogue(&cwd).await;
+            }
+            return Ok(AgentOptions::default());
+        }
+        if !self.dialect.presets_permissions() {
             return Ok(AgentOptions::default());
         }
         let cwd = self.cwd(cwd)?;
@@ -214,6 +221,9 @@ impl Agent for AcpAgent {
     ) -> Result<AgentOptions> {
         let cwd = self.cwd(cwd)?;
         let runtime = self.runtime(Some(&cwd)).await?;
+        if self.dialect.lists_options() && selected.is_empty() && runtime.capabilities.options {
+            return runtime.catalogue(&cwd).await;
+        }
         let _lifecycle = runtime.connection.lifecycle.lock().await;
         let previous = runtime.prepared.lock().unwrap().take();
         let session = match previous {
@@ -254,14 +264,14 @@ impl Agent for AcpAgent {
     }
 
     async fn list_without_runtime(&self) -> Result<Option<SessionPage>> {
-        if self.id == "devin" {
+        if self.dialect == Dialect::Devin {
             return devin_history::list(&self.spec).await;
         }
         Ok(None)
     }
 
     async fn read_without_runtime(&self, native_id: &str) -> Result<Option<Transcript>> {
-        if self.id == "devin" {
+        if self.dialect == Dialect::Devin {
             return devin_history::read(&self.spec, native_id).await;
         }
         Ok(None)
@@ -281,7 +291,7 @@ impl Agent for AcpAgent {
             }
             error
         })?;
-        if self.id == "kiro" {
+        if self.dialect == Dialect::Kiro {
             kiro_history::enrich_replay(&self.spec, native_id, &mut transcript).await;
         }
         Ok(transcript)
@@ -339,7 +349,7 @@ impl Agent for AcpAgent {
     }
 
     fn resume_option_at_launch(&self, id: &str) -> bool {
-        self.id == "kiro" && id == KIRO_PERMISSIONS
+        self.dialect.presets_permissions() && id == KIRO_PERMISSIONS
     }
 
     fn resume_option_requires_detach(&self, id: &str) -> bool {
@@ -377,6 +387,12 @@ impl Agent for AcpAgent {
             None,
             false,
         );
+        // History already belongs to the core. Treating the messages replayed here as live would
+        // create a phantom autonomous turn.
+        let replaying = self.dialect.replays_while_loading() && method == "session/load";
+        if replaying {
+            session.set_awaiting_first_prompt(true);
+        }
         session.set_permission_preset(permissions.clone());
         runtime.connection.register(native_id, &session)?;
         let live = Arc::downgrade(&session);
@@ -388,6 +404,9 @@ impl Agent for AcpAgent {
                 move |reply| {
                     if let (Ok(value), Some(session)) = (reply, live.upgrade()) {
                         session.activate(value, sink);
+                        if replaying {
+                            session.set_awaiting_first_prompt(false);
+                        }
                     }
                 },
             )
@@ -395,7 +414,7 @@ impl Agent for AcpAgent {
         runtime.connection.observe_auth(method, &reply);
         if let Err(error) = reply {
             runtime.connection.unregister(native_id);
-            return Err(session_error(error, &self.id, native_id));
+            return Err(load_error(error, self.dialect, native_id, &cwd));
         }
         self.remember(native_id, &cwd);
         Ok(session)
@@ -458,6 +477,18 @@ impl Agent for AcpAgent {
         }
     }
 
+    /// The process signs in itself, and its conversations follow. Only a sign-in in a terminal
+    /// needs a new one.
+    async fn forget_account(&self) -> bool {
+        let runtime = self.runtime.lock().await.clone();
+        if let Some(runtime) = runtime {
+            runtime.forget_prepared().await;
+        }
+        self.email.lock().unwrap().take();
+        // Its sign-in is a file, which goes only once nothing can write it again.
+        self.added
+    }
+
     async fn maintain(&self) {
         let runtime = self.runtime.lock().await.clone();
         if let Some(runtime) = runtime {
@@ -479,12 +510,12 @@ impl Agent for AcpAgent {
     }
 
     fn session_watch(&self) -> Option<SessionWatch> {
-        match self.id.as_str() {
-            "kiro" => Some(SessionWatch {
+        match self.dialect {
+            Dialect::Kiro => Some(SessionWatch {
                 paths: vec![kiro_history::sessions_root(&self.spec)?],
                 relevant: |name| name == "session.json",
             }),
-            "devin" => Some(SessionWatch {
+            Dialect::Devin => Some(SessionWatch {
                 paths: vec![devin_history::store_path(&self.spec)?.parent()?.to_owned()],
                 relevant: |name| name.starts_with("sessions.db"),
             }),
@@ -568,7 +599,8 @@ impl AcpAgent {
                     mention_targets: false,
                 };
                 info.auth.methods.clone_from(&runtime.methods);
-                if self.id != "devin"
+                self.read_auth_status(&runtime, &mut info.auth).await;
+                if !self.dialect.signs_in_per_process()
                     && caps.list
                     && runtime.connection.auth_state() == AuthState::Unknown
                 {
@@ -590,6 +622,7 @@ impl AcpAgent {
                 if process_auth != AuthState::Unknown {
                     info.auth.state = process_auth;
                 }
+                info.auth.can_sign_out = caps.logout && info.auth.state == AuthState::Ok;
             }
             Err(error) => info.error = Some(error.message),
         }

@@ -64,7 +64,7 @@ impl Conversation {
             self.show_route_resolution();
         }
         if self.timeline_failure(&pending, id, &mut message)
-            || self.composer_failure(&pending, id, &mut message)
+            || self.composer_failure(&pending, &mut message)
             || self.review_failure(&pending, &code, &mut message)
         {
             return;
@@ -252,7 +252,7 @@ impl Conversation {
         matches!(pending, Pending::ReservationStatus(..))
     }
 
-    fn composer_failure(&mut self, pending: &Pending, id: u64, message: &mut String) -> bool {
+    fn composer_failure(&mut self, pending: &Pending, message: &mut String) -> bool {
         if matches!(
             pending,
             Pending::Suggestions(
@@ -292,16 +292,37 @@ impl Conversation {
             }
             return true;
         }
-        matches!(
-            pending,
-            Pending::Action {
-                method: "agents.authenticate",
-                ..
-            }
-        ) && self.product.authentication.request != Some(id)
+        if let Pending::Action {
+            method: "agents.authenticate",
+            params,
+            ..
+        } = pending
+            && let Some(agent) = params["agentId"].as_str()
+        {
+            // Shown where the user chose the method.
+            let failed = arco_proto::SignIn {
+                agent_id: agent.into(),
+                error: Some(std::mem::take(message)),
+                ..arco_proto::SignIn::default()
+            };
+            self.product
+                .accounts
+                .sign_in_changed(agent.into(), Some(failed));
+            return true;
+        }
+        false
     }
 
     fn review_failure(&mut self, pending: &Pending, code: &str, message: &mut String) -> bool {
+        if let Pending::Action {
+            method: "agents.connectService",
+            params,
+            ..
+        } = pending
+        {
+            let accounts = &mut self.product.accounts;
+            return accounts.service_failed(params, code, message);
+        }
         if let Pending::Workspace(WorkspaceRequest::ReviewNote { generation, .. }) = pending {
             if *generation == self.workspace.detail_revision {
                 self.workspace.after_save = None;
@@ -389,6 +410,7 @@ impl Conversation {
             Pending::History { epoch, dry_run } => {
                 self.history_receipt(epoch, dry_run, Err((code, message)))
             }
+            Pending::EditedMessage { epoch } => self.edited_message(epoch, None),
             Pending::Child { epoch, read } => self.child_rejected(epoch, read, &code, message),
             #[cfg(windows)]
             Pending::Settings(SettingsRequest::Voice {
@@ -460,6 +482,16 @@ impl Conversation {
         #[cfg(windows)]
         if matches!(key, "relayCheck" | "relayProfile") {
             self.relay_setup_failed();
+            return;
+        }
+        #[cfg(windows)]
+        if matches!(key, "computerFolders" | "computerProject") {
+            self.computer_folders_failed(message);
+            return;
+        }
+        if key == "harness-check" {
+            // It can run without being asked for, so the page shows it instead of a notice.
+            self.product.harnesses.check_failed(message);
             return;
         }
         if key == "search" {

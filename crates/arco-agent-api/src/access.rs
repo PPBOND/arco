@@ -53,6 +53,29 @@ pub fn verify_reviewed_access(session: &dyn Session) -> Result<()> {
         .unwrap_or(Ok(()))
 }
 
+/// Preserve the native ACP values; only Goose uses "auto" for unrestricted tool approvals.
+pub fn normalize_goose_modes(options: &mut [ConfigOption]) {
+    for mode in options
+        .iter_mut()
+        .filter(|o| o.id == "mode" && o.category == ConfigCategory::Mode)
+    {
+        for choice in &mut mode.choices {
+            let label = match choice.value.as_str() {
+                "auto" => {
+                    choice.danger = true;
+                    "Never ask"
+                }
+                "approve" => "Ask every time",
+                "smart_approve" => "Smart approval",
+                _ => continue,
+            };
+            if choice.name == choice.value {
+                choice.name = label.into();
+            }
+        }
+    }
+}
+
 pub fn normalize_option_danger(options: &mut [ConfigOption]) {
     for option in options {
         let id = option.id.to_lowercase();

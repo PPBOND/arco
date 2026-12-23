@@ -1,9 +1,11 @@
-use crate::{application::ToolLoad, assets, document::Picture, tool_log::Tool};
+use crate::{application::ToolLoad, assets, inline_images::Opening, tool_log::Tool};
 use arco_proto::{ThreadSummary, ToolContent, ToolKind, ToolStatus};
 use cpui::Ui;
-use std::{cell::RefCell, collections::HashMap, rc::Rc};
+use std::{collections::HashMap, rc::Rc};
 mod children;
+mod pictures;
 mod tool_header;
+pub(crate) mod words;
 #[derive(Default)]
 pub(crate) struct Disclosure {
     pub expanded: bool,
@@ -11,7 +13,7 @@ pub(crate) struct Disclosure {
 }
 #[derive(Default)]
 pub(crate) struct BodyResult {
-    pub picture: Option<Rc<RefCell<Picture>>>,
+    pub picture: Option<Opening>,
     pub open_file: Option<String>,
     pub load: bool,
 }
@@ -25,15 +27,18 @@ pub(crate) fn body(
     raw: bool,
 ) -> BodyResult {
     let mut result = BodyResult::default();
-    if tool.call.content.iter().any(|c| {
-        matches!(
-            c,
-            ToolContent::Terminal {
-                output_deferred: Some(true),
-                ..
-            }
-        )
-    }) {
+    let left_out = tool.left_out_images();
+    if left_out
+        || tool.call.content.iter().any(|c| {
+            matches!(
+                c,
+                ToolContent::Terminal {
+                    output_deferred: Some(true),
+                    ..
+                }
+            )
+        })
+    {
         match load {
             Some(ToolLoad::Failed(error)) => {
                 ui.text(error).text_sm().w_fill().selectable();
@@ -55,6 +60,10 @@ pub(crate) fn body(
                 result.load = options.connected && load.is_none();
             }
         }
+    }
+    // Drawing an image takes its data out of the call, and here there is none yet.
+    if left_out {
+        return result;
     }
     let shown = if raw {
         tool.show(ui, group, options)
@@ -114,20 +123,28 @@ impl Tools<'_> {
         at: usize,
         projection: &crate::work_projection::Projection,
         images: &mut crate::inline_images::Images,
-    ) -> Option<Rc<RefCell<Picture>>> {
+        step: bool,
+    ) -> Option<Opening> {
         let ordinal = self.rows[at].0;
         let id = &self.rows[at].1;
-        let tool = self.tools.get_mut(id)?;
+        let tool = self.tools.get(id)?;
         if crate::inline_images::is_image_tool(&tool.call) {
-            return images.tool_row(ui, self.cwd, &tool.call, ordinal);
+            let running = is_running(tool.call.status, ordinal, self.unobserved_before);
+            return self.picture_step(ui, tool, ordinal, (running, step), images);
         }
+        let tool = self.tools.get_mut(id)?;
         let state = if let Some(state) = self.disclosures.get_mut(id) {
             state
         } else {
             self.disclosures.entry(id.clone()).or_default()
         };
         let running = is_running(tool.call.status, ordinal, self.unobserved_before);
-        let details = tool_header::toggle(ui, tool, projection, ordinal, running, state);
+        // The session that a step starts has the step's name, and its own line says how it goes.
+        let details = if crate::child::is_start(&tool.call) {
+            None
+        } else {
+            tool_header::toggle(ui, tool, projection, ordinal, (running, step), state)
+        };
         let mut picture = None;
         if let Some((kind, command)) = details {
             let result = tool_header::details(
@@ -180,187 +197,194 @@ impl Tools<'_> {
 #[cfg(all(test, windows))]
 mod tests;
 
-/// The waiting row disappears as soon as the turn has other visible progress.
-pub(crate) fn working(ui: &mut Ui<'_>, inset: f32, since: std::time::Instant) {
+/// What the running turn does now.
+pub(crate) struct Now {
+    pub text: String,
+    pub detail: String,
+    /// The step to open, if it has more to show.
+    pub step: Option<u64>,
+}
+
+/// The turn's own line above the composer: what the agent does now, and for how long the turn has
+/// run. Its mark is the only one that moves in the conversation. Returns whether the reader wants
+/// to see the step itself.
+pub(crate) fn working(ui: &mut Ui<'_>, inset: f32, since: std::time::Instant, now: &Now) -> bool {
+    use crate::work_header::{RAIL, TEXT};
     let elapsed = since.elapsed();
     let seconds = elapsed.as_secs();
-    let lang = assets::current_language();
-    let label = ui.local(("working", lang, seconds), || {
-        let duration = crate::history_actions::format_duration(seconds * 1000);
-        Rc::new(if lang == "zh" {
-            format!("·  {duration}")
-        } else {
-            assets::t("item.working").replace("{duration}", &duration)
-        })
+    let time = ui.local(("working", seconds), || {
+        Rc::new(format!(
+            "·  {}",
+            crate::history_actions::format_duration(seconds * 1000)
+        ))
     });
     let theme = ui.theme();
     let scale = theme.text_scale;
-    ui.row()
+    let line = |ui: &mut Ui<'_>, hot: bool| {
+        // The time stays beside a long name.
+        let room = (ui.available_width() - (TEXT + 96.) * scale).max(64.);
+        let name = if now.detail.is_empty() { 1. } else { 0.6 };
+        ui.row()
+            .w_fill()
+            .h(WORKING * scale)
+            .items_center()
+            .gap((TEXT - RAIL) * scale)
+            .children(|ui| {
+                crate::activity::working(ui, RAIL * scale);
+                ui.row().max_w(room * name).children(|ui| {
+                    ui.text(&now.text)
+                        .font_medium()
+                        .text_size(13.)
+                        .text_color(if hot {
+                            theme.foreground
+                        } else {
+                            theme.foreground.mix(theme.muted_foreground, 0.28)
+                        })
+                        .truncate();
+                });
+                if !now.detail.is_empty() {
+                    ui.row().max_w(room * (1. - name)).children(|ui| {
+                        ui.text(&now.detail).text_size(12.5).muted().truncate();
+                    });
+                }
+                ui.text(time.as_str())
+                    .text_size(12.5)
+                    .tabular_nums(true)
+                    .muted();
+            });
+    };
+    let mut open = false;
+    ui.column()
         .w_fill()
         .pl(inset + 20.)
         .pr(inset + 24.)
-        .pt(6)
-        .min_h(32. * scale)
-        .items_center()
-        .gap(7. * scale)
         .children(|ui| {
-            crate::work_header::running_ring(ui, 16. * scale);
-            if lang == "zh" {
-                ui.text("处理中")
-                    .font_medium()
-                    .text_size(13.)
-                    .text_color(theme.foreground.mix(theme.muted_foreground, 0.28));
+            if now.step.is_none() {
+                line(ui, false);
+                return;
             }
-            ui.text(label.as_str())
-                .text_size(12.5)
-                .tabular_nums(true)
-                .muted()
-                .w_fill()
-                .truncate();
+            let row = ui.action_row(&now.text, None, |ui, row| {
+                line(ui, row.hovered() || row.focused());
+            });
+            let detail = now.detail.as_str();
+            ui.aria_description(&row, format!("{detail} {}", time.as_str()).trim());
+            open = row.clicked();
         });
     ui.request_repaint_after(std::time::Duration::from_millis(
         1000 - u64::from(elapsed.subsec_millis()),
     ));
+    open
 }
+
+/// How tall that line is.
+pub(crate) const WORKING: f32 = 34.;
 
 fn counted(n: usize, single: &'static str, multiple: &'static str) -> String {
     assets::t(if n == 1 { single } else { multiple }).replace("{n}", &n.to_string())
 }
 
+/// One line for a run of steps, which says what they did. `single` names the only step of a kind.
 pub(crate) fn group(
     ui: &mut Ui<'_>,
     expanded: bool,
     live: bool,
     stats: crate::work_projection::Totals,
+    single: impl Fn(usize) -> Option<String>,
 ) -> bool {
-    // Keep the spoken description and the visible counts together. CPUI drops
+    // Keep the spoken description and the visible words together. CPUI drops
     // this row-local cache when the row scrolls out of the virtual window.
     let key = ("work-summary", assets::current_language(), live, stats);
-    let summary = ui.local(key, || Rc::new(Summary::new(live, stats)));
-    let completed = live && stats.failed == 0;
-    let theme = ui.theme();
+    let summary = ui.local(key, || Rc::new(Summary::new(live, stats, single)));
     crate::work_header::Header {
         hint: None,
         name: &summary.label,
-        shown: &summary.title,
-        icon: if completed { "circle-check" } else { "layers" },
-        spinning: false,
-        icon_color: if completed {
-            crate::work_header::token("successForeground")
-        } else {
-            theme.muted_foreground
-        },
+        icon: None,
         expanded: Some(expanded),
         clock: None,
     }
-    .activity(ui, |ui| summary.counters(ui))
+    .show(ui, 0., |ui, ink| summary.show(ui, ink), |_| {})
     .clicked()
 }
 
 struct Summary {
-    title: String,
+    /// What a screen reader hears, with the number of steps.
     label: String,
+    title: String,
+    parts: Vec<words::Part>,
     failure: Option<String>,
-    counts: [Option<(&'static str, String)>; 4],
-    changes: Option<(String, String)>,
 }
 
 impl Summary {
-    fn new(live: bool, stats: crate::work_projection::Totals) -> Self {
+    fn new(
+        live: bool,
+        stats: crate::work_projection::Totals,
+        single: impl Fn(usize) -> Option<String>,
+    ) -> Self {
         let title = if live {
             counted(stats.items, "group.completedOne", "group.completed")
         } else {
             counted(stats.items, "group.workedOne", "group.worked")
         };
-        let mut label = title.clone();
         let failure =
             (stats.failed > 0).then(|| counted(stats.failed, "group.failedOne", "group.failed"));
+        let parts = words::parts(stats, single);
+        let mut label = title.clone();
         if let Some(text) = &failure {
             label.push_str(" · ");
             label.push_str(text);
         }
-        let changes = (!live && stats.edits > 0 && (stats.additions > 0 || stats.deletions > 0))
-            .then(|| {
-                (
-                    format!("+{}", stats.additions),
-                    format!("−{}", stats.deletions),
-                )
-            });
-        let counts = [
-            ("file-text", stats.read, "group.readOne", "group.read"),
-            ("file-pen", stats.edits, "group.editedOne", "group.edited"),
-            (
-                "square-terminal",
-                stats.commands,
-                "group.ranOne",
-                "group.ran",
-            ),
-            ("globe", stats.web, "group.webOne", "group.web"),
-        ]
-        .map(|(icon, n, single, multiple)| {
-            if live || n == 0 {
-                return None;
-            }
+        for part in &parts {
             label.push_str(" · ");
-            label.push_str(&counted(n, single, multiple));
-            if icon == "file-pen"
-                && let Some((plus, minus)) = &changes
-            {
+            label.push_str(&part.text);
+            if let Some((plus, minus)) = &part.changes {
                 label.push_str(&format!(" ({plus} {minus})"));
             }
-            Some((icon, n.to_string()))
-        });
+        }
+        let title = if stats.thoughts == stats.items {
+            assets::t("item.thought").to_owned()
+        } else {
+            title
+        };
         Self {
-            title,
             label,
+            title,
+            parts,
             failure,
-            counts,
-            changes,
         }
     }
 
-    fn counters(&self, ui: &mut Ui<'_>) {
-        if self.failure.is_none() && self.counts.iter().all(Option::is_none) {
-            return;
-        }
+    fn show(&self, ui: &mut Ui<'_>, ink: cpui::Color) {
         let theme = ui.theme();
-        let px = 14. * theme.text_scale;
-        let marks = self.counts.each_ref().map(|count| {
-            count.as_ref().map(|(icon, n)| {
-                (
-                    assets::icon_color_at(ui, icon, false, theme.muted_foreground, px),
-                    n,
-                    *icon,
-                )
-            })
-        });
+        let quiet = theme.muted_foreground.alpha(0.6);
         ui.rich_text::<()>(|rich| {
-            if let Some(failed) = &self.failure {
-                let ink = crate::work_header::token("errorForeground").mix(theme.foreground, 0.16);
-                rich.text(failed).text_color(ink);
+            if self.parts.is_empty() {
+                rich.text(&self.title);
             }
-            for (glyph, n, icon) in marks.into_iter().flatten() {
-                rich.text("   ");
-                rich.inline_image("\u{2060}", &glyph, px, px, px * 0.8);
-                rich.text(" ");
-                rich.text(n)
-                    .tabular_nums(true)
-                    .text_color(theme.muted_foreground);
-                if icon == "file-pen"
-                    && let Some((plus, minus)) = &self.changes
-                {
+            for (at, part) in self.parts.iter().enumerate() {
+                if at > 0 {
+                    rich.text("  ·  ").text_color(quiet);
+                }
+                rich.text(&part.text);
+                if let Some((plus, minus)) = &part.changes {
                     rich.text("  ");
                     rich.text(plus)
+                        .tabular_nums(true)
                         .text_color(crate::work_header::token("diffAdditionForeground"));
                     rich.text(" ");
                     rich.text(minus)
+                        .tabular_nums(true)
                         .text_color(crate::work_header::token("diffDeletionForeground"));
                 }
             }
+            if let Some(failed) = &self.failure {
+                rich.text("  ·  ").text_color(quiet);
+                rich.text(failed)
+                    .text_color(crate::work_header::token("errorForeground"));
+            }
         })
-        .text_size(12.5)
+        .text_size(13.)
         .line_height(20.)
-        .w_fill()
+        .text_color(ink)
         .truncate();
     }
 }

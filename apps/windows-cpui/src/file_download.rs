@@ -282,7 +282,7 @@ impl Conversation {
                         .text_sm()
                         .muted();
                 } else {
-                    ui.spinner().size(16.);
+                    crate::activity::loading(ui, 16.);
                 }
                 cancel = ui
                     .button(assets::t("common.cancel"))

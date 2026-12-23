@@ -4,6 +4,8 @@ import { shallow } from "zustand/shallow";
 import { authApi, client } from "~/api/client";
 import { type ConnectionStatus, RpcFailure } from "~/api/protocol";
 import { getSession, pairedDraftStorageKey } from "~/api/session";
+import type { HarnessInfo } from "~/api/bindings/HarnessInfo";
+import type { SignIn } from "~/api/bindings/SignIn";
 import type {
   AgentInfo,
   AppInfo,
@@ -32,6 +34,7 @@ import type {
   WorktreesResult,
 } from "~/api/types";
 import { translate } from "~/i18n";
+import { harnessOf } from "~/lib/agents";
 import { pageVisible } from "~/lib/pageVisible";
 import { normalizePathKey } from "~/lib/format";
 import { lowerBound } from "~/lib/lowerBound";
@@ -119,12 +122,13 @@ export type Route =
   | { view: "empty" }
   | { view: "thread"; threadId: string }
   | { view: "new"; projectPath: string | null; agentId: string | null; parentId?: string }
-  | { view: "settings"; section: SettingsSection }
+  /** `item` is the agent or harness whose own page is open. */
+  | { view: "settings"; section: SettingsSection; item?: string }
   | { view: "workflow"; runId: string | null; templateId: string | null; stepId?: string };
 
-export type SettingsSection = "general" | "threads" | "appearance" | "notifications" | "agents" | "voice" | "remote" | "about";
+export type SettingsSection = "general" | "threads" | "appearance" | "notifications" | "agents" | "harnesses" | "voice" | "remote" | "about";
 
-export const SETTINGS_SECTIONS: readonly SettingsSection[] = ["general", "threads", "appearance", "notifications", "agents", "voice", "remote", "about"];
+export const SETTINGS_SECTIONS: readonly SettingsSection[] = ["general", "threads", "appearance", "notifications", "agents", "harnesses", "voice", "remote", "about"];
 
 export type RightDrawer =
   | { kind: "raw" }
@@ -160,6 +164,9 @@ interface State {
   app: AppInfo | null;
   agents: AgentInfo[];
   agentsLoading: boolean;
+  /** Sign-ins that agents are running now, or that failed. */
+  signIns: Record<string, SignIn>;
+  harnesses: HarnessInfo[];
   projects: Project[];
   settings: Settings | null;
   threads: Record<string, ThreadSummary>;
@@ -214,10 +221,11 @@ export function routeFromLocation(): Route {
     const id = workflow[2] ? decodeURIComponent(workflow[2]) : null;
     return { view: "workflow", runId: workflow[1] === "run" ? id : null, templateId: workflow[1] === "template" ? id : null };
   }
-  const settings = /^\/settings(?:\/(\w+))?$/.exec(path);
+  const settings = /^\/settings(?:\/(\w+)(?:\/([^/]+))?)?$/.exec(path);
   if (settings) {
     const section = (settings[1] ?? "general") as SettingsSection;
-    return { view: "settings", section: SETTINGS_SECTIONS.includes(section) ? section : "general" };
+    if (!SETTINGS_SECTIONS.includes(section)) return { view: "settings", section: "general" };
+    return { view: "settings", section, item: settings[2] ? decodeURIComponent(settings[2]) : undefined };
   }
   return { view: "empty" };
 }
@@ -227,7 +235,7 @@ function routeToUrl(route: Route) {
   for (const key of ["project", "agent", "parent"]) keep.delete(key);
   let path = "/";
   if (route.view === "thread") path = `/t/${encodeURIComponent(route.threadId)}`;
-  if (route.view === "settings") path = `/settings/${route.section}`;
+  if (route.view === "settings") path = `/settings/${route.section}${route.item ? `/${encodeURIComponent(route.item)}` : ""}`;
   if (route.view === "workflow") {
     path = route.runId
       ? `/w/run/${encodeURIComponent(route.runId)}`
@@ -278,6 +286,8 @@ export const useStore = create<State>(() => ({
   app: null,
   agents: [],
   agentsLoading: true,
+  signIns: {},
+  harnesses: [],
   projects: [],
   settings: null,
   threads: {},
@@ -585,6 +595,15 @@ function handleEvent(event: ServerEvent) {
     case "agents.updated":
       set({ agents: event.data.agents, agentsLoading: false });
       break;
+    case "agents.signIn": {
+      const { agentId, signIn } = event.data;
+      const others = Object.entries(get().signIns).filter(([id]) => id !== agentId);
+      set({ signIns: Object.fromEntries(signIn ? [...others, [agentId, signIn]] : others) });
+      break;
+    }
+    case "harnesses.updated":
+      set({ harnesses: event.data.harnesses });
+      break;
     case "projects.updated":
       set({ projects: event.data.projects });
       break;
@@ -800,8 +819,9 @@ function fetchAgents(refresh: boolean): Promise<AgentInfo[]> {
   set({ agentsLoading: true });
   const promise = client()
     .request(refresh ? "agents.refresh" : "agents.list", {})
-    .then(({ agents }) => {
-      set({ agents, agentsLoading: false });
+    .then(({ agents, signIns }) => {
+      const running = (signIns ?? []).map((signIn) => [signIn.agentId, signIn] as const);
+      set({ agents, agentsLoading: false, signIns: Object.fromEntries(running) });
       return agents;
     })
     .finally(() => {
@@ -852,7 +872,7 @@ export function compareActive(a: ThreadSummary, b: ThreadSummary) {
 }
 
 export function isExcludedCodexThread(thread: Pick<ThreadSummary, "agentId" | "origin" | "source">) {
-  return thread.agentId === "codex" && (
+  return harnessOf(thread.agentId) === "codex" && (
     thread.source === "cloud" ||
     thread.origin === "chatgpt" ||
     thread.origin === "Codex desktop catalog (cloud)" ||
@@ -1342,6 +1362,9 @@ function fetchOlderHistory(threadId: string, through?: number): Promise<boolean>
   return promise;
 }
 
+/** The agent left processes running, and the user has not said yet that they may end. */
+const isLeftover = (error: unknown): error is RpcFailure => error instanceof RpcFailure && error.code === "background_work";
+
 export const actions = {
   navigate(route: Route, replace = false) {
     const url = routeToUrl(route);
@@ -1682,11 +1705,13 @@ export const actions = {
     }
   },
 
-  async setThreadDeleted(threadId: string, deleted: boolean, purge?: true) {
+  /** `leftover` when the agent left processes running, which `force` allows to end. */
+  async setThreadDeleted(threadId: string, deleted: boolean, purge?: true, force?: true): Promise<boolean | "leftover"> {
     try {
-      await client().request("threads.setDeleted", { threadId, deleted, purge });
+      await client().request("threads.setDeleted", { threadId, deleted, purge, force });
       return true;
     } catch (error) {
+      if (!force && isLeftover(error)) return "leftover";
       toast.error(errorMessage(error));
       return false;
     }
@@ -1737,23 +1762,25 @@ export const actions = {
     return promise;
   },
 
-  async rollbackThread(threadId: string, beforeTurnId: string, lastSeenUserMessageId: string, content: ContentBlock[]) {
+  /** `leftover` as in `setThreadDeleted`. */
+  async rollbackThread(threadId: string, beforeTurnId: string, lastSeenUserMessageId: string, content: ContentBlock[], force?: true) {
     const previous = get().drafts[threadId] ?? emptyDraft;
     const restoredImages = actions.restoreDraft(threadId, content);
     const preserved = get().drafts[threadId];
     try {
-      const result = await client().request("threads.rollback", { threadId, beforeTurnId, lastSeenUserMessageId });
+      const result = await client().request("threads.rollback", { threadId, beforeTurnId, lastSeenUserMessageId, force });
       applySnapshot(threadId, result);
       const cwd = result.thread.cwd;
       if (cwd) void actions.refreshGitStatus(cwd);
-      return { keepDraft: true, restoredImages };
+      return { keepDraft: true, restoredImages, leftover: false };
     } catch (error) {
-      toast.error(errorMessage(error));
+      const leftover = !force && isLeftover(error);
+      if (!leftover) toast.error(errorMessage(error));
       const rejected = error instanceof RpcFailure && [
         "bad_request", "busy", "background_work", "not_found", "not_resumable", "auth_required", "unauthorized",
       ].includes(error.code);
       if (rejected && get().drafts[threadId] === preserved) actions.updateDraft(threadId, () => previous);
-      return { keepDraft: !rejected, restoredImages };
+      return { keepDraft: !rejected, restoredImages, leftover };
     }
   },
 
@@ -1828,7 +1855,7 @@ export const actions = {
       await client().request("threads.detach", force ? { threadId, force } : { threadId });
       return true;
     } catch (error) {
-      if (!force && error instanceof RpcFailure && error.code === "background_work") {
+      if (!force && isLeftover(error)) {
         useStore.setState({ detachPrompt: { threadId, message: error.message } });
       } else {
         toast.error(errorMessage(error));
@@ -1899,6 +1926,11 @@ export const actions = {
 
   refreshAgents() {
     return fetchAgents(true);
+  },
+
+  /** What the core knows about the agents already, without looking at them again. */
+  loadAgents() {
+    return fetchAgents(false);
   },
 
   async archiveProjectThreads(path: string) {

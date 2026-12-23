@@ -173,7 +173,7 @@ impl Conversation {
                                 self.product
                                     .agents
                                     .iter()
-                                    .filter(|a| arco_core::registry::is_codex_profile(&a.id))
+                                    .filter(|a| arco_proto::is_added_agent(&a.id))
                                     .map(|a| (a.id.as_str(), a.name.as_str())),
                             )
                         {
@@ -190,7 +190,7 @@ impl Conversation {
             }
         }
         let config = &self.product.settings["agents"][&state.agent];
-        let claude = state.agent == "claude";
+        let claude = arco_proto::harness_of(&state.agent) == "claude";
         if state.revision != Some(revision) {
             state.revision = Some(revision);
             let servers = Vec::<McpServer>::deserialize(&config["mcpServers"]).unwrap_or_default();

@@ -1,5 +1,4 @@
-use super::{AgentInfo, Conversation, OptionChange, Pending, Value, assets, json};
-use crate::application::SettingsRequest;
+use super::{Conversation, OptionChange, Value, assets};
 impl Conversation {
     pub(super) fn reply_switch_targets(&mut self, request: u64, value: Value) {
         let state = &mut self.product.continuity.switch_menu;
@@ -9,7 +8,16 @@ impl Conversation {
         {
             state.loading = false;
             match serde_json::from_value(value) {
-                Ok(models) => state.targets = models,
+                Ok(models) => {
+                    state.targets = models;
+                    if let Some(route) = self.product.continuity.routes.get_mut(&self.selected) {
+                        route.update_access_mode(
+                            &state.targets,
+                            self.product.thread.as_ref(),
+                            &self.product.options,
+                        );
+                    }
+                }
                 Err(e) => state.error = e.to_string(),
             }
         }
@@ -36,53 +44,6 @@ impl Conversation {
             state.commands =
                 Some(serde_json::from_value(value["commands"].take()).unwrap_or_default());
             state.dirty = true;
-        }
-    }
-
-    pub(super) fn reply_enable_profile(&mut self, profile: String, generation: u64) {
-        self.fetch("settings.get", json!({}), "settings");
-        self.rpc(
-            "agents.list",
-            json!({}),
-            Pending::Settings(SettingsRequest::SelectCodex {
-                profile,
-                generation,
-            }),
-        );
-    }
-
-    pub(super) fn reply_select_profile(&mut self, profile: String, generation: u64, value: Value) {
-        if generation != self.generation || !self.selected.is_empty() {
-            return;
-        }
-        let info = serde_json::from_value::<Vec<AgentInfo>>(value["agents"].clone())
-            .ok()
-            .and_then(|agents| agents.into_iter().find(|a| a.id == profile));
-        let Some(info) = info else {
-            self.report(format!("Codex · {}", assets::t("composer.unavailable")));
-            return;
-        };
-        if let Some(entry) = self.product.agents.iter_mut().find(|a| a.id == profile) {
-            *entry = info;
-        } else {
-            self.product.agents.push(info);
-        }
-        self.product.sidebar.dirty = true;
-        if self
-            .product
-            .usable_agents()
-            .any(|agent| agent.id == profile)
-        {
-            self.select_new_agent(profile);
-        } else {
-            let error = self
-                .product
-                .agents
-                .iter()
-                .find(|a| a.id == profile)
-                .and_then(|a| a.error.clone())
-                .unwrap_or_else(|| format!("Codex · {}", assets::t("composer.unavailable")));
-            self.report(error);
         }
     }
 
@@ -153,8 +114,28 @@ impl Conversation {
     pub(crate) fn install_options(&mut self, mut result: arco_proto::rpc::AgentOptionsResult) {
         let was_model = self.product.new_options.loading_model() && self.selected.is_empty();
         if was_model && result.needs_session && self.product.new_options.lookup_model() {
-            self.load_options(true);
-            return;
+            if self.product.agent == "dario"
+                && self.product.options.iter().all(|o| {
+                    matches!(
+                        o.category,
+                        arco_proto::ConfigCategory::Mode | arco_proto::ConfigCategory::Model
+                    )
+                })
+                && self
+                    .product
+                    .options
+                    .iter()
+                    .any(|o| o.category == arco_proto::ConfigCategory::Model)
+            {
+                // The selected model can expose additional controls even if the default did not.
+                self.accept_options(true, false);
+                self.product.new_options.load_model_settings =
+                    !self.product.new_options.unavailable();
+                return;
+            } else {
+                self.load_options(true);
+                return;
+            }
         }
         let unconfirmed = was_model
             && (result.needs_session

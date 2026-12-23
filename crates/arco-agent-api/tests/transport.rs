@@ -18,6 +18,8 @@ use serde_json::{Value, json};
 const LINE: &str = r#"{"text":"a \"quote\" and a backslash \\", "unicode":"例"}"#;
 
 fn main() {
+    #[cfg(windows)]
+    arco_agent_api::process::handle_packaged_launch();
     let mut args = env::args().skip(1);
     match args.next().as_deref() {
         Some("fixture-echo") => echo(args.collect()),
@@ -78,6 +80,11 @@ async fn run_transport_tests() {
         println!("process tree drop, kill and stop ... ok");
         host_death("fixture-tree", 2).await;
         println!("process tree after hard host exit ... ok");
+        #[cfg(windows)]
+        if let Some(pwsh) = env::var_os("ARCO_TEST_PWSH") {
+            packaged_launch(pwsh).await;
+            println!("packaged launch and owner loss before job assignment ... ok");
+        }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             tree_shutdown(TreeShutdown::Drop, "fixture-detached-tree").await;
@@ -88,6 +95,37 @@ async fn run_transport_tests() {
     })
     .await
     .expect("transport tests timed out");
+}
+
+#[cfg(windows)]
+async fn packaged_launch(pwsh: std::ffi::OsString) {
+    use std::io::Read;
+    let mut launcher = Command::new(env::current_exe().unwrap())
+        .arg("--arco-packaged-launch")
+        .arg(&pwsh)
+        .arg("--version")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut pid = [0; 4];
+    launcher
+        .stdout
+        .as_mut()
+        .unwrap()
+        .read_exact(&mut pid)
+        .unwrap();
+    let child = TrackedProcess::new(u32::from_le_bytes(pid));
+    assert!(!child.exited());
+    drop(launcher.stdin.take());
+    assert!(!launcher.wait().unwrap().success());
+    assert_dead(&[child]).await;
+    let mut spec = SpawnSpec::new(pwsh);
+    spec.args.push("--version".into());
+    let (process, mut stdout) = Process::start(spec, Arc::default()).await.unwrap();
+    assert!(line(&mut stdout).await.contains("PowerShell 7"));
+    assert!(process.wait().await.unwrap().success());
 }
 
 fn runtime() -> tokio::runtime::Runtime {

@@ -7,6 +7,7 @@ import { MAX_SEND_BACK_LIMIT } from "~/api/protocol";
 import { useStore } from "~/state/store";
 import { ArrowDownIcon, CheckIcon, GitBranchIcon, HandIcon, MinusIcon, PlayIcon, PlusIcon, XIcon } from "~/components/icons";
 import { useT, type MessageKey } from "~/i18n";
+import { harnessOf } from "~/lib/agents";
 import { cn } from "~/lib/utils";
 import { backPath, forwardPath, layoutSteps, TOP } from "./layout";
 import "./workflow.css";
@@ -49,9 +50,10 @@ export function optionLabels(step: WorkflowStep) {
 }
 
 export function WorkflowMark({ agent }: { agent: string | null }) {
+  const harness = agent && harnessOf(agent);
   return (
     <span className={cn("flex size-[26px] shrink-0 items-center justify-center rounded-lg border border-foreground/5 bg-card shadow-xs",
-      agent === "codex" && "text-[#10a37f]", agent === "claude" && "text-[#d96743]", !agent && "bg-orange-400 text-white")}>
+      harness === "codex" && "text-[#10a37f]", harness === "claude" && "text-[#d96743]", !agent && "bg-orange-400 text-white")}>
       {agent ? <AgentIcon agentId={agent} className="size-[17px]" /> : <HandIcon className="size-4" />}
     </span>
   );

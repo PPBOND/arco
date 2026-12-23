@@ -53,6 +53,7 @@ fn verify_project_archive(core: Arc<crate::service::Core>, project: PathBuf) {
     let archive = || {
         core.archive_project_threads(ProjectAddParams {
             path: project.to_string_lossy().into_owned(),
+            create: None,
         })
         .unwrap()
         .archived_count

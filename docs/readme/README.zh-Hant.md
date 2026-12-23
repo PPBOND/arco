@@ -48,29 +48,30 @@
 
 請從 [GitHub 發布頁](https://github.com/PPBOND/arco/releases/latest) 下載 Windows x64 版本。執行 `*-setup.exe` 為目前使用者安裝，或直接執行 `*-windows-x64.exe`。可用 `SHA256SUMS.txt` 核對檔案。程式尚無 Windows Authenticode 簽章。
 
-## 支援的代理
+## 支援的智慧體
 
-Arco 直接透過各家官方協定啟動代理，完整保留你既有的設定、登入狀態與工具能力：
+Arco 直接透過各家官方協定啟動智慧體，完整保留你既有的設定、登入狀態與工具能力：
 
-| 代理 | 協定 | 完整保留的本機設定 |
+| 智慧體 | 協定 | 完整保留的本機設定 |
 |---|---|---|
 | **Claude Code** | `claude -p`（雙向 `stream-json`） | `CLAUDE.md`、hooks、skills、外掛、MCP、登入態 |
 | **Codex** | `codex app-server` | `config.toml`、ChatGPT / API 登入、自訂供應商、MCP |
-| **20 個內建 ACP 代理** | 官方 ACP（`acp` / `--acp` / `--profile acp`）與社群 ACP 轉接器（`amp-acp`、`pi-acp`） | 各代理自身的工具、設定與驗證狀態 |
-| **自訂 ACP** | 任意 stdio ACP 命令 | 可於**設定 → 代理**新增 |
+| **Pi** | `pi --mode rpc` | 用位址和金鑰接入自己的模型閘道、各模型供應商的登入、擴充功能與斜線命令 |
+| **19 個內建 ACP 智慧體** | 官方 ACP（`acp` / `--acp` / `--profile acp`）與社群 ACP 轉接器（`amp-acp`） | 各智慧體自身的工具、設定與驗證狀態 |
+| **自訂 ACP** | 任意 stdio ACP 命令 | 可於**設定 → Harness**新增 |
 
 <details>
-<summary><strong>20 個內建 ACP 代理</strong></summary>
+<summary><strong>19 個內建 ACP 智慧體</strong></summary>
 
 Cursor · Antigravity · Gemini CLI · GitHub Copilot · DeepSeek Harness<br>
 Grok · OpenCode · Cline · CodeBuddy / WorkBuddy · Qwen Code<br>
-Kimi Code · Kiro · Devin · Pi · Goose<br>
+Kimi Code · Kiro · Devin · Goose<br>
 Factory Droid · Amp · Auggie · Mistral Vibe · Kilo
 
 </details>
 
 - **Windows 原生介面。** 桌面視窗由 CPUI 直接繪製。透過手機或其他電腦遠端連線時，Rust 核心會向已配對的瀏覽器提供網頁介面。
-- **跨代理共用單一側邊欄。** 統一瀏覽 Arco、各家桌面版與 CLI 的本機紀錄，支援中英文全文檢索，並能直接展開由代理啟動的關聯子工作階段（如 Claude Code 執行的 `codex exec`）。
+- **跨智慧體共用單一側邊欄。** 統一瀏覽 Arco、各家桌面版與 CLI 的本機紀錄，支援中英文全文檢索，並能直接展開由智慧體啟動的關聯子工作階段（如 Claude Code 執行的 `codex exec`）。
 - **手機與瀏覽器私密遠控。** 透過 Tailscale Serve、自建 HTTPS 反向代理或區域網路配對裝置，外出也能即時核准權限或中途插話。
 
 <details>
@@ -108,7 +109,7 @@ Factory Droid · Amp · Auggie · Mistral Vibe · Kilo
 arco serve --open
 ```
 
-常用工具：`arco agents`、`arco threads`、`arco show <thread-id>` 與 `arco probe`。開始前請確保本機已安裝並登入至少一個受支援的代理。
+常用工具：`arco agents`、`arco threads`、`arco show <thread-id>` 與 `arco probe`。開始前請確保本機已安裝並登入至少一個受支援的智慧體。
 
 ## 從原始碼建置
 
@@ -153,7 +154,7 @@ cargo test --workspace
 
 - [CPUI](https://github.com/DEEIX-AI/cpui) — Windows 原生桌面使用的 Rust 介面框架。 [Chenyme](https://github.com/chenyme) · [DEEIX AI](https://deeix.com) · [NOTICE](../../third_party/cpui/NOTICE)
 - [T3 Code](https://github.com/pingdotgg/t3code) — 介面與互動設計基準；依其 MIT 授權移植之展示層元件清單列於 [THIRD_PARTY_NOTICES.md](../../apps/web/THIRD_PARTY_NOTICES.md)。
-- [Agent Client Protocol](https://agentclientprotocol.com) — 讓單一客戶端能一致連接各類程式設計代理。
+- [Agent Client Protocol](https://agentclientprotocol.com) — 讓單一客戶端能一致連接各類程式設計智慧體。
 - [LINUX DO](https://linux.do/)
 
 ## 授權條款

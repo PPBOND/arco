@@ -28,42 +28,12 @@ impl Conversation {
             self.product.updates.auto_request = Some(self.product.next);
         }
     }
-    pub(crate) fn finish_auth_if_ready(&mut self) {
-        if self.product.authentication.result.is_some()
-            && self
-                .product
-                .authentication
-                .agent
-                .as_ref()
-                .is_some_and(|id| {
-                    self.product.agents.iter().any(|agent| {
-                        &agent.id == id && agent.auth.state == arco_proto::AuthState::Ok
-                    })
-                })
-        {
-            self.product.authentication.result = None;
-            self.product.authentication.agent = None;
-            self.product.authentication.request = None;
-            self.product.authentication.shown = false;
-        }
-    }
-    pub(crate) fn auth_focus(&mut self, ui: &mut Ui<'_>) {
+    /// Notices the window coming to the front, when files may have changed in the meantime.
+    pub(crate) fn window_focus(&mut self, ui: &mut Ui<'_>) {
         let focused = ui.window_focused();
         #[cfg(windows)]
-        self.watch_workspace(ui, focused && !self.product.authentication.focused);
-        if focused
-            && !self.product.authentication.focused
-            && self.product.authentication.result.is_some()
-            && self.product.connected
-            && !self
-                .product
-                .pending
-                .values()
-                .any(|pending| matches!(pending, Pending::Data("agents", _, _)))
-        {
-            self.fetch("agents.refresh", json!({}), "agents");
-        }
-        self.product.authentication.focused = focused;
+        self.watch_workspace(ui, focused && !self.product.focused);
+        self.product.focused = focused;
     }
     pub(crate) fn native_has_work(&self) -> bool {
         let core = self

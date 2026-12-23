@@ -1,5 +1,21 @@
 use super::*;
 
+/// Everything in the settings that decides how an agent runs, which its name does not.
+pub(crate) fn launch_of(
+    settings: &Settings,
+    id: &str,
+) -> (Option<arco_proto::rpc::AgentSettings>, Option<String>) {
+    let mut config = settings.agents.get(id).cloned();
+    if let Some(config) = &mut config {
+        config.name = None;
+    }
+    let harness = settings.agents.get(arco_proto::harness_of(id));
+    (
+        config,
+        harness.and_then(|harness| harness.binary_path.clone()),
+    )
+}
+
 impl Registry {
     pub fn new(agents: impl IntoIterator<Item = Arc<dyn Agent>>) -> Result<Self> {
         let mut registry = Self::default();
@@ -28,46 +44,26 @@ impl Registry {
         Ok(registry)
     }
 
-    pub fn from_settings(settings: &Settings) -> Result<Self> {
-        #[cfg(feature = "codex")]
-        let roots = codex_homes(settings);
-        #[cfg(feature = "codex")]
-        let profiles = codex_profiles::configured(settings, &roots);
+    /// `data` is Arco's own folder.
+    pub fn from_settings(settings: &Settings, data: &std::path::Path) -> Result<Self> {
+        let folders = Folders::read(settings);
         #[allow(unused_mut)]
-        let mut registry = Self::new(built_ins(
-            settings,
-            #[cfg(feature = "codex")]
-            &roots,
-            #[cfg(feature = "codex")]
-            &profiles,
-        ))?;
-        #[cfg(feature = "claude")]
+        let mut registry = Self::new(built_ins(settings, &folders, data))?.in_folder(data);
+        registry.history_paths.extend(folders.history());
+        #[cfg(feature = "pi")]
         registry
             .history_paths
-            .insert("claude".into(), vec![claude_projects(settings)]);
-        #[cfg(feature = "codex")]
-        if !roots.is_empty() {
-            registry.history_paths.insert("codex".into(), roots);
-        }
-        #[cfg(feature = "codex")]
-        for (id, home) in profiles {
-            registry.history_paths.insert(id, vec![home]);
-        }
-        #[cfg(feature = "antigravity-store")]
-        if let Some(home) = std::env::home_dir() {
-            registry.history_paths.insert(
-                "antigravity".into(),
-                vec![
-                    home.join(".gemini/antigravity"),
-                    home.join(".gemini/antigravity-cli"),
-                ],
-            );
-        }
+            .insert("pi".into(), vec![pi_sessions(settings)]);
         #[cfg(feature = "acp")]
         if let Some(path) = agent_path(settings, "deepseek", "DSH_HOME", ".dsh") {
             registry.history_paths.insert("deepseek".into(), vec![path]);
         }
         Ok(registry)
+    }
+
+    pub(crate) fn in_folder(mut self, data: &std::path::Path) -> Self {
+        self.data = data.to_owned();
+        self
     }
 
     pub fn watch_history(mut self, agent: &str, paths: Vec<PathBuf>) -> Self {
@@ -79,19 +75,21 @@ impl Registry {
         self.agents.get(id)?.access.clone().try_write_owned().ok()
     }
 
-    /// Replace only the selected entry and preserve all other runtime leases.
-    #[cfg(any(feature = "codex", feature = "claude"))]
-    pub(crate) fn replace_one(&self, id: &str, candidate: &Self) -> (Self, Self) {
+    /// Replace only these entries and preserve all other runtime leases.
+    pub(crate) fn replace(&self, ids: &[&str], candidate: &Self) -> (Self, Self) {
         let mut next = Self {
             agents: self.agents.clone(),
             history_paths: self.history_paths.clone(),
+            data: self.data.clone(),
         };
         let mut retired = Self::default();
-        let old = next
-            .agents
-            .insert(id.into(), candidate.agents[id].clone())
-            .expect("registered agent");
-        retired.agents.insert(id.into(), old);
+        for &id in ids {
+            let old = next
+                .agents
+                .insert(id.into(), candidate.agents[id].clone())
+                .expect("registered agent");
+            retired.agents.insert(id.into(), old);
+        }
         (next, retired)
     }
 
@@ -100,7 +98,7 @@ impl Registry {
         previous: &Settings,
         current: &Settings,
     ) -> Result<(Self, Self)> {
-        let mut next = Self::from_settings(current)?;
+        let mut next = Self::from_settings(current, &self.data)?;
         let mut retired = Self::default();
         for (id, entry) in &self.agents {
             let old_custom = previous
@@ -112,9 +110,9 @@ impl Registry {
                 .iter()
                 .find(|agent| &agent.id == id);
             let same = old_custom == new_custom
-                && previous.agents.get(id) == current.agents.get(id)
-                // A changed primary home can invalidate an otherwise unchanged extra profile.
-                && (!is_codex_profile(id) || next.agents.contains_key(id));
+                && launch_of(previous, id) == launch_of(current, id)
+                // An added agent can lose its folder to the harness's own one.
+                && (!arco_proto::is_added_agent(id) || next.agents.contains_key(id));
             if same {
                 next.agents.insert(id.clone(), entry.clone());
                 if let Some(paths) = self.history_paths.get(id) {
@@ -142,7 +140,7 @@ impl Registry {
         if missing.is_empty() {
             return Ok(None);
         }
-        let fresh = Self::from_settings(settings)?;
+        let fresh = Self::from_settings(settings, &self.data)?;
         let candidates: Vec<_> = missing
             .into_iter()
             .filter_map(|id| fresh.agents.get_key_value(id))
@@ -156,7 +154,7 @@ impl Registry {
         if found.is_empty() {
             return Ok(None);
         }
-        let mut next = Self::default();
+        let mut next = Self::default().in_folder(&self.data);
         next.history_paths.clone_from(&self.history_paths);
         let mut retired = Self::default();
         for (id, entry) in &self.agents {

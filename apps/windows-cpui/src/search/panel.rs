@@ -153,7 +153,7 @@ impl Conversation {
                 changed = input.changed();
                 submitted = input.submitted() && ui.input().preedit.is_empty();
                 if search.waiting {
-                    ui.spinner().size(14);
+                    crate::activity::loading(ui, 14.);
                 }
                 if !search.query.is_empty() && assets::button(ui, "x", assets::t("common.close")) {
                     search.query.clear();
@@ -212,9 +212,7 @@ impl Conversation {
         reset: bool,
     ) -> Option<usize> {
         let search = &self.product.search;
-        let epoch = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |t| t.as_millis() as i64);
+        let epoch = crate::wall_time::now_ms();
         Self::search_header(ui, search);
         let count = search.results.len() + usize::from(search.more);
         let available = height.min(count as f32 * 58.);
@@ -235,7 +233,7 @@ impl Conversation {
                 .show(|ui, i| {
                     let Some(row) = search.results.get(i) else {
                         ui.row().w_fill().h(56).center().children(|ui| {
-                            ui.spinner().size(14);
+                            crate::activity::loading(ui, 14.);
                         });
                         return;
                     };

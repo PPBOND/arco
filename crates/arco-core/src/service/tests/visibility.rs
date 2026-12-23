@@ -205,6 +205,7 @@ async fn deleted_thread_stays_hidden_after_reopen_and_can_be_restored() {
         thread_id: thread.id.clone(),
         deleted: true,
         purge: None,
+        force: None,
     })
     .unwrap();
     drop(core);
@@ -247,6 +248,7 @@ async fn check_deleted_search(core: Arc<Core>, thread: arco_proto::ThreadSummary
         thread_id: thread.id.clone(),
         deleted: false,
         purge: None,
+        force: None,
     })
     .unwrap();
     assert_eq!(

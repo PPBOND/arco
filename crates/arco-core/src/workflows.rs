@@ -22,7 +22,7 @@ use std::{
 
 use arco_agent_api::{AgentError, Result};
 use arco_proto::{
-    ContentBlock,
+    ContentBlock, harness_of,
     rpc::{
         CreateWorktreeParams, ErrorCode, ServerEvent, ThreadStartParams, ThreadUpdateParams,
         WorkflowArchiveParams, WorkflowDecideParams, WorkflowRun, WorkflowRunStatus,
@@ -34,7 +34,7 @@ use arco_proto::{
 
 use crate::{Core, bad_request, files, home::WorkflowLink, internal, not_found, now};
 use engine::{Effect, Machine};
-use texts::Lang;
+pub(crate) use texts::Lang;
 
 /// The `parent.threadId` of a step session. Storage queries build the same value.
 pub(crate) fn parent_id(run: &str) -> String {
@@ -215,7 +215,7 @@ impl Core {
             return Err(bad_request("Invalid workflow snapshot"));
         }
         if run.steps.iter().any(|s| active(s.status)) {
-            let mut m = Machine::new(&mut run, self.workflow_lang());
+            let mut m = Machine::new(&mut run, self.interface_language());
             m.restore();
             m.refresh();
             run.updated_at = now().max(run.updated_at.saturating_add(1));
@@ -253,7 +253,7 @@ impl Core {
         }
         let core = self.clone();
         tokio::task::spawn_blocking(move || {
-            let mut machine = Machine::new(&mut run, core.workflow_lang());
+            let mut machine = Machine::new(&mut run, core.interface_language());
             machine.begin();
             machine.refresh();
             let effects = machine.effects;
@@ -352,7 +352,7 @@ impl Core {
     ) -> Result<WorkflowRun> {
         let mut book = self.workflows.book.lock().unwrap();
         let mut run = self.read_run(&book, run_id)?;
-        let mut machine = Machine::new(&mut run, self.workflow_lang());
+        let mut machine = Machine::new(&mut run, self.interface_language());
         change(&mut machine)?;
         machine.refresh();
         let effects = machine.effects;
@@ -419,7 +419,7 @@ impl Core {
         Ok(())
     }
 
-    fn workflow_lang(&self) -> Lang {
+    pub(crate) fn interface_language(&self) -> Lang {
         Lang::of(self.language_watch().borrow().as_deref())
     }
 
@@ -459,7 +459,7 @@ impl Core {
                 continue;
             }
             let agent = step.agent_id.as_deref().unwrap_or_default();
-            if agent == POLICY_AGENT {
+            if harness_of(agent) == POLICY_AGENT {
                 return Err(AgentError::new(
                     ErrorCode::BadRequest,
                     "Antigravity cannot run workflow steps: Google does not allow orchestrators to dispatch tasks to it under consumer sign-in (see docs/agents/antigravity.md)",

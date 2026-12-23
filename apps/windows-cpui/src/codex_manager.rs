@@ -1,9 +1,6 @@
 //! Desktop-only Codex management. The render thread only reads snapshots.
 use crate::{Conversation, assets};
-use arco_core::{
-    registry::is_codex_profile,
-    service::codex_cli::{Change, Snapshot, latest_version},
-};
+use arco_core::service::codex_cli::{Change, Snapshot, latest_version};
 use cpui::Ui;
 use serde_json::json;
 use std::path::Path;
@@ -223,7 +220,8 @@ impl Manager {
     fn schedule_scans(&mut self, now: Instant, agents: &[arco_proto::AgentInfo]) {
         if self.next_scan.is_none_or(|next| now >= next) {
             for agent in agents {
-                if agent.id == "codex" || is_codex_profile(&agent.id) {
+                // Added agents run on the same program and change with it.
+                if agent.id == "codex" {
                     let p = self.profiles.entry(agent.id.clone()).or_default();
                     if p.task.is_none() {
                         p.task = Some(Task::Scan);

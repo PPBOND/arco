@@ -130,8 +130,4 @@ impl Conversation {
             }
         });
     }
-
-    pub(super) fn agent_settings(&mut self, ui: &mut Ui<'_>) {
-        self.native_agent_settings(ui);
-    }
 }

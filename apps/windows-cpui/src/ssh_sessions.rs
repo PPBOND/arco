@@ -526,7 +526,7 @@ fn menu_action(ui: &mut Ui<'_>, icon: &str, label: &str) -> bool {
 }
 fn status_dot(ui: &mut Ui<'_>, ready: bool, exited: bool) {
     if !ready && !exited {
-        ui.spinner().size(12);
+        crate::activity::loading(ui, 12.);
     } else {
         let color = if exited {
             ui.theme().muted_foreground.alpha(0.5)

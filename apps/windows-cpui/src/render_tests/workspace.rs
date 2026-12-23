@@ -3,7 +3,7 @@ use super::*;
 #[test]
 fn changes_keep_the_tree_and_toolbar_inside_the_split() {
     for width in [1280., 1024., 1536.] {
-        let mut app = fixture();
+        let mut app = Fixture(unscaled(fixture().0));
         let cwd = "C:/fixture/workspace";
         app.0.product.prefs["workspaceChatWidth"] = json!(910.);
         app.0.workspace.cwd = cwd.into();
@@ -55,8 +55,9 @@ fn git_history_and_commit_keep_long_paths_and_counts_inside_the_window() {
     use crate::workspace::Detail;
     let id = "1234567890abcdef1234567890abcdef12345678";
     let path = "folder/very-long-file-name-that-must-not-hide-the-counts.rs";
-    for width in [1024., 1280.] {
+    for (width, zoom) in [(1024., 1.), (1024., 1.1), (1280., 1.), (1280., 1.1)] {
         let mut app = fixture();
+        app.0.product.prefs["uiZoom"] = json!(zoom);
         let cwd = "C:/fixture/workspace";
         app.0.workspace.cwd = cwd.into();
         app.0.workspace.status =
@@ -74,7 +75,7 @@ fn git_history_and_commit_keep_long_paths_and_counts_inside_the_window() {
         app.0.workspace.commit = json!({"id":id,"message":"Keep changes visible","author":author,"committer":author,
             "parents":[],"refs":[],"files":[{"path":path,"status":"modified","additions":123,"deletions":47}]});
         let (context, target) = render(&mut app, width, 820.);
-        save(&target, &format!("history-{width}"));
+        save(&target, &format!("history-{width}-{zoom}"));
         let tree = context.accessibility();
         // The action row owns its children in the accessibility tree.
         for label in [path, assets::t("git.copyId")] {
@@ -84,10 +85,13 @@ fn git_history_and_commit_keep_long_paths_and_counts_inside_the_window() {
                 .find(|(_, n)| n.label() == Some(label) || n.value() == Some(label))
                 .and_then(|(_, n)| n.bounds())
                 .unwrap_or_else(|| panic!("missing {label}"));
-            assert!(rect.x1 <= f64::from(width), "{width} {label} {rect:?}");
+            assert!(
+                rect.x1 <= f64::from(width) / zoom + 0.5,
+                "{width} at {zoom}: {label} {rect:?}"
+            );
             if label == path {
                 let frame = target.snapshot();
-                let scale = frame.width as f64 / f64::from(width);
+                let scale = frame.width as f64 / f64::from(width) * zoom;
                 let mut added = false;
                 let mut deleted = false;
                 for y in (rect.y0 * scale).ceil() as usize..(rect.y1 * scale).floor() as usize {
@@ -100,7 +104,10 @@ fn git_history_and_commit_keep_long_paths_and_counts_inside_the_window() {
                         deleted |= red > green + 50;
                     }
                 }
-                assert!(added && deleted, "missing line counts at {width}");
+                assert!(
+                    added && deleted,
+                    "missing line counts at {width}, zoom {zoom}"
+                );
             }
         }
         app.0.workspace.detail = Detail::CommitDiff(id.into());
@@ -108,7 +115,7 @@ fn git_history_and_commit_keep_long_paths_and_counts_inside_the_window() {
         app.0.workspace.review =
             json!({"rows":[{"kind":"added","text":"let ok = true;","newLine":1}],"notes":[]});
         let (_, target) = render(&mut app, width, 820.);
-        save(&target, &format!("commit-diff-{width}"));
+        save(&target, &format!("commit-diff-{width}-{zoom}"));
     }
 }
 
@@ -119,7 +126,7 @@ fn normal_and_workspace_composers_align_input_and_footer() {
         ("workspace-wide", 1536., true),
         ("workspace-narrow", 1024., true),
     ] {
-        let mut app = fixture();
+        let mut app = Fixture(unscaled(fixture().0));
         app.0.workspace.open = workspace;
         app.0.workspace.cwd = "C:/fixture/workspace".into();
         let (mut context, mut target) = render(&mut app, width, 720.);

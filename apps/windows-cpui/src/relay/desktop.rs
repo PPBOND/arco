@@ -217,7 +217,7 @@ impl Computers {
                 ui.column().fill().gap(0).children(|ui| {
                     title_bar(ui);
                     ui.column().fill().center().children(|ui| {
-                        ui.spinner().size(16);
+                        crate::activity::loading(ui, 16.);
                     });
                 });
                 return;

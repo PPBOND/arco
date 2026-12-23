@@ -1,5 +1,10 @@
 import type { Item, ThreadSummary } from "~/api/types";
 
+/** A detached native worker becomes writable only when its owning Codex runtime confirms it. */
+export function steerableThread(thread: ThreadSummary | undefined) {
+  return !!thread?.resumable && (thread.canAcceptDirectInput ?? thread.live);
+}
+
 export function turnRunning(status: ThreadSummary["status"] | undefined, requests: Item[] = []) {
   if (status !== "running" && status !== "awaiting_input") return false;
   let asyncQuestion = false;

@@ -379,15 +379,18 @@ pub(crate) struct Options<'a> {
 }
 #[derive(Default)]
 pub(crate) struct ShowResult {
-    pub picture: Option<Rc<RefCell<Picture>>>,
+    pub picture: Option<crate::inline_images::Opening>,
     pub open_file: Option<String>,
 }
 
 pub(crate) struct Tool {
     pub call: ToolCall,
     pub revision: u64,
+    pub started: Option<i64>,
     pub clock: Option<String>,
     pub duration: Option<String>,
+    /// The picture that an image tool carries itself instead of naming a file.
+    pub picture: Option<Rc<RefCell<Picture>>>,
     view: Option<Views>,
     summary: std::cell::OnceCell<crate::tool_diff::Summary>,
     caption: std::cell::OnceCell<String>,

@@ -462,7 +462,11 @@ pub async fn manager() {
     let home = Home::open(root, temp.path().to_owned()).unwrap();
     let core = Core::new(
         home,
-        Registry::from_settings(&serde_json::from_value(config.clone()).unwrap()).unwrap(),
+        Registry::from_settings(
+            &serde_json::from_value(config.clone()).unwrap(),
+            std::path::Path::new(""),
+        )
+        .unwrap(),
     );
     let view = verify_initial_catalogue(&core, second, bad).await;
     let restored = core

@@ -50,6 +50,15 @@ pub(super) fn tool(item_type: &str, id: &str, raw: &Value, streaming: bool) -> O
         "dynamicToolCall" => {
             tool.title = string(raw, "tool").unwrap_or_else(|| "Tool call".into());
             tool.output = non_null(&raw["contentItems"]);
+            if crate::session::is_child_tool(raw) {
+                tool.kind = ToolKind::Agent;
+                if let Some(title) = raw["arguments"]["title"]
+                    .as_str()
+                    .and_then(arco_agent_api::child_task_title)
+                {
+                    tool.title = title;
+                }
+            }
         }
         "webSearch" => {
             tool.kind = ToolKind::Search;
@@ -72,6 +81,15 @@ pub(super) fn tool(item_type: &str, id: &str, raw: &Value, streaming: bool) -> O
         _ => return None,
     }
     Some(tool)
+}
+
+/// A saved call of Arco's own child tools, which gives a reopened parent its child rows.
+/// Other dynamic tools belong to their hosts and stay out of saved history.
+pub fn recorded_child_call(id: &str, raw: &Value) -> Option<ToolCall> {
+    if !crate::session::is_child_tool(raw) {
+        return None;
+    }
+    tool("dynamicToolCall", id, raw, false)
 }
 
 /// A saved image is a reference. Never put its base64 copy, original prompt

@@ -1,5 +1,191 @@
 use super::*;
 
+#[tokio::test]
+async fn dario_finished_probe_exposes_its_own_workspace_before_other_probes_finish() {
+    let root = tempfile::tempdir().unwrap();
+    let home = Home::open(root.path().join("arco"), root.path().into()).unwrap();
+    let core = Core::new(home, Registry::default());
+    let mut agent = crate::registry::disabled_info("dario");
+    agent.installed = true;
+    agent.version = Some("0.119.0".into());
+    let version = options_version(agent.version.as_deref());
+    let key = option_key(
+        "dario",
+        version.as_deref(),
+        Some(Path::new("workspace")),
+        &BTreeMap::new(),
+    )
+    .unwrap();
+    core.home.change_state(|state|{
+        state.options.insert(key,serde_json::from_value(json!({"commands":[],"needsSession":false,
+            "options":[{"id":"model","name":"Model","category":"model","currentValue":"opus","choices":[{"name":"Opus","value":"opus"}]}]
+        })).unwrap());
+    }).unwrap();
+    assert!(core.targets("workspace").is_empty());
+    core.detection
+        .write()
+        .unwrap()
+        .ready
+        .insert("dario".into(), agent);
+    assert_eq!(core.targets("workspace").len(), 1);
+    assert!(core.targets("elsewhere").is_empty());
+    assert!(core.detection.read().unwrap().agents.is_none());
+    let root = core.home.scratch_root().unwrap();
+    let first = root.join("one");
+    let second = root.join("two");
+    assert_eq!(
+        core.option_cache_cwd("dario", Some(&first)),
+        Some(crate::files::normalize(&first))
+    );
+    assert_ne!(
+        core.option_cache_cwd("dario", Some(&first)),
+        core.option_cache_cwd("dario", Some(&second))
+    );
+    assert_eq!(
+        core.option_cache_cwd("codex", Some(&first)),
+        core.option_cache_cwd("codex", Some(&second))
+    );
+}
+
+/// Reports the next scripted model once the test releases the read.
+struct CatalogueAgent {
+    replies: std::sync::Mutex<std::collections::VecDeque<Option<&'static str>>>,
+    entered: tokio::sync::Semaphore,
+    release: tokio::sync::Semaphore,
+}
+
+impl CatalogueAgent {
+    async fn read_catalogue(&self) -> Result<arco_agent_api::AgentOptions> {
+        self.entered.add_permits(1);
+        self.release.acquire().await.unwrap().forget();
+        let model = self.replies.lock().unwrap().pop_front().unwrap();
+        let model = model.ok_or_else(|| AgentError::new(ErrorCode::Internal, "offline"))?;
+        Ok(arco_agent_api::AgentOptions {
+            options: vec![model_option(model)],
+            commands: Vec::new(),
+        })
+    }
+}
+
+fn model_option(model: &str) -> ConfigOption {
+    serde_json::from_value(json!({"id":"model","name":"Model","category":"model",
+        "currentValue":model,"choices":[{"name":model,"value":model}]}))
+    .unwrap()
+}
+
+#[arco_agent_api::async_trait]
+impl arco_agent_api::Agent for CatalogueAgent {
+    fn id(&self) -> &str {
+        "dario"
+    }
+    async fn info(&self) -> AgentInfo {
+        unreachable!()
+    }
+    async fn authenticate(&self, _: &str) -> Result<arco_agent_api::SignIn> {
+        unreachable!()
+    }
+    async fn options_without_session(
+        &self,
+        _: Option<&Path>,
+    ) -> Result<arco_agent_api::AgentOptions> {
+        self.read_catalogue().await
+    }
+    async fn options(
+        &self,
+        _: Option<&Path>,
+        _: &BTreeMap<String, String>,
+    ) -> Result<arco_agent_api::AgentOptions> {
+        self.read_catalogue().await
+    }
+    async fn list(&self, _: Option<String>) -> Result<arco_agent_api::SessionPage> {
+        unreachable!()
+    }
+    async fn read(&self, _: &str, _: Option<&Path>) -> Result<arco_agent_api::Transcript> {
+        unreachable!()
+    }
+    async fn start(
+        &self,
+        _: arco_agent_api::StartRequest,
+        _: arco_agent_api::EventSink,
+    ) -> Result<Arc<dyn arco_agent_api::Session>> {
+        unreachable!()
+    }
+    async fn attach(
+        &self,
+        _: &str,
+        _: Option<&Path>,
+        _: arco_agent_api::EventSink,
+    ) -> Result<Arc<dyn arco_agent_api::Session>> {
+        unreachable!()
+    }
+    async fn fork(
+        &self,
+        _: &str,
+        _: Option<&Path>,
+        _: Option<&str>,
+        _: arco_agent_api::EventSink,
+    ) -> Result<Arc<dyn arco_agent_api::Session>> {
+        unreachable!()
+    }
+    async fn shutdown(&self) {}
+}
+
+#[tokio::test]
+async fn dario_refreshes_share_a_success_but_never_hide_a_failure() {
+    let root = tempfile::tempdir().unwrap();
+    let agent = Arc::new(CatalogueAgent {
+        replies: std::sync::Mutex::new([Some("one"), Some("two"), None, Some("three")].into()),
+        entered: tokio::sync::Semaphore::new(0),
+        release: tokio::sync::Semaphore::new(1),
+    });
+    let core = Core::new(
+        Home::open(root.path().join("arco"), root.path().into()).unwrap(),
+        Registry::new([agent.clone() as Arc<dyn arco_agent_api::Agent>]).unwrap(),
+    );
+    let mut info = crate::registry::disabled_info("dario");
+    info.installed = true;
+    core.detection
+        .write()
+        .unwrap()
+        .ready
+        .insert("dario".into(), info);
+    let load = |prepare: bool| {
+        let params = AgentOptionsParams {
+            agent_id: "dario".into(),
+            cwd: Some(root.path().to_string_lossy().into_owned()),
+            selected: None,
+            prepare: Some(prepare),
+        };
+        async {
+            core.agent_options(params)
+                .await
+                .map(|result| result.options[0].current_value.clone())
+        }
+    };
+    assert_eq!(load(false).await.unwrap(), "one");
+    agent.entered.acquire().await.unwrap().forget();
+
+    // A menu does not wait for the running refresh. A second refresh shares its result.
+    let (first, second, ()) = tokio::join!(load(true), load(true), async {
+        agent.entered.acquire().await.unwrap().forget();
+        assert_eq!(load(false).await.unwrap(), "one");
+        agent.release.add_permits(1);
+    });
+    assert_eq!(
+        (first.unwrap(), second.unwrap()),
+        ("two".into(), "two".into())
+    );
+    assert_eq!(agent.replies.lock().unwrap().len(), 2);
+
+    // The waiter reads again after a failure instead of returning the older cache.
+    let (first, second, ()) = tokio::join!(load(true), load(true), async {
+        agent.entered.acquire().await.unwrap().forget();
+        agent.release.add_permits(2);
+    });
+    assert!(first.is_err());
+    assert_eq!(second.unwrap(), "three");
+}
+
 #[cfg(feature = "acp")]
 #[tokio::test]
 async fn settings_add_and_remove_custom_agents_without_restart() {
@@ -23,12 +209,31 @@ async fn settings_add_and_remove_custom_agents_without_restart() {
     let event = events.recv().await.unwrap();
     assert!(matches!(&*event, ServerEvent::AgentsUpdated { agents }
             if agents.iter().any(|agent| agent.id == "custom")));
+    let key = |id| option_key(id, Some("fixture"), None, &BTreeMap::new()).unwrap();
+    core.home
+        .change_state(|state| {
+            for id in ["custom", "codex"] {
+                state.options.insert(
+                    key(id),
+                    AgentOptionsResult {
+                        options: Vec::new(),
+                        commands: Vec::new(),
+                        needs_session: false,
+                    },
+                );
+            }
+        })
+        .unwrap();
     core.update_settings(SettingsUpdateParams {
         patch: json!({"customAcpAgents": []}),
     })
     .await
     .unwrap();
     assert!(core.registry().get("custom").is_err());
+    core.home.read_state(|state| {
+        assert!(!state.options.contains_key(&key("custom")));
+        assert!(state.options.contains_key(&key("codex")));
+    });
     let event = events.recv().await.unwrap();
     assert!(matches!(&*event, ServerEvent::AgentsUpdated { agents }
             if agents.iter().all(|agent| agent.id != "custom")));
@@ -55,16 +260,19 @@ fn normalize_agent_options_adds_antigravity_turbo_once() {
             .collect(),
     };
 
-    let mut antigravity = vec![make_mode()];
-    normalize_agent_options("antigravity", &mut antigravity);
-    normalize_agent_options("antigravity", &mut antigravity);
-    let turbo_choices: Vec<_> = antigravity[0]
-        .choices
-        .iter()
-        .filter(|choice| choice.value == "turbo")
-        .collect();
-    assert_eq!(turbo_choices.len(), 1);
-    assert!(turbo_choices[0].danger);
+    // Another account of the same program offers the same.
+    for agent in ["antigravity", "antigravity-0123456789abcdef"] {
+        let mut antigravity = vec![make_mode()];
+        normalize_agent_options(agent, &mut antigravity);
+        normalize_agent_options(agent, &mut antigravity);
+        let turbo_choices: Vec<_> = antigravity[0]
+            .choices
+            .iter()
+            .filter(|choice| choice.value == "turbo")
+            .collect();
+        assert_eq!(turbo_choices.len(), 1);
+        assert!(turbo_choices[0].danger);
+    }
 
     for other in ["devin", "kiro"] {
         let mut options = vec![make_mode()];
@@ -128,7 +336,10 @@ fn archive_wakes_on_new_activity_and_returns_archived_ids() {
     assert_eq!(needle(), vec![false]);
 
     let rebatch = core
-        .archive_project_threads(ProjectAddParams { path: cwd })
+        .archive_project_threads(ProjectAddParams {
+            path: cwd,
+            create: None,
+        })
         .unwrap();
     assert_eq!(rebatch.archived_count, 1);
     assert!(core.overlay(woken).archived);
@@ -149,7 +360,7 @@ fn archive_initial(
                     text: "needleword".into(),
                 }],
                 prompt: Some("needleword".into()),
-                calls: Vec::new(),
+                ..Default::default()
             },
             &initial.title,
         )
@@ -158,6 +369,7 @@ fn archive_initial(
     let batch = core
         .archive_project_threads(ProjectAddParams {
             path: cwd.to_owned(),
+            create: None,
         })
         .unwrap();
     assert_eq!(batch.archived_count, 1);
@@ -226,7 +438,7 @@ fn search_follows_list_visibility_and_weights_archived_down() {
                         text: text.into(),
                     }],
                     prompt: Some(text.into()),
-                    calls: Vec::new(),
+                    ..Default::default()
                 },
                 &thread.title,
             )
@@ -244,6 +456,7 @@ fn search_follows_list_visibility_and_weights_archived_down() {
 fn check_archive_visibility(core: Arc<crate::service::Core>, shelf: PathBuf, project: PathBuf) {
     core.archive_project_threads(ProjectAddParams {
         path: shelf.to_string_lossy().into_owned(),
+        create: None,
     })
     .unwrap();
     let search = |include_hidden: bool, include_internal: bool| {

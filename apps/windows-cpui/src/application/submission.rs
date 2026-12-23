@@ -251,9 +251,11 @@ impl Conversation {
             .collect();
         let preview = preview(&texts.join("\n\n"));
         let attachments = blocks.len() - texts.len();
-        let drops_files = self.product.thread.as_ref().is_some_and(|thread| {
-            thread.agent_id == "codex" || arco_core::registry::is_codex_profile(&thread.agent_id)
-        });
+        let drops_files = self
+            .product
+            .thread
+            .as_ref()
+            .is_some_and(|thread| arco_proto::harness_of(&thread.agent_id) == "codex");
         let outgoing = super::state::Outgoing {
             blocks,
             drops_files,
@@ -331,6 +333,11 @@ impl Conversation {
         false
     }
     fn can_submit_draft(&mut self, thread: &str) -> bool {
+        if self.native_dario_selection(thread)
+            && self.product.option_edits.keys().any(|(id, _)| id == thread)
+        {
+            return false;
+        }
         if self.unresolved_model() {
             self.status = if assets::language(&self.product.prefs).starts_with("zh") {
                 "请选择模型，或按原文保留 @ 内容"
@@ -351,6 +358,30 @@ impl Conversation {
             && (self.product.new_options.loading() || !self.new_agent_can_send())
         {
             return false;
+        }
+        // Older drafts saved even a native Dario mode as a cross-agent override.
+        if self.native_dario_selection(thread)
+            && let Some(route) = self.product.continuity.routes.get_mut(thread)
+            && let Some(mode) = &route.target.permission_mode
+        {
+            if !self.product.options.iter().any(|o| {
+                o.id == "mode"
+                    && o.category == arco_proto::ConfigCategory::Mode
+                    && o.current_value == *mode
+            }) {
+                route.send_error = Some(
+                    if assets::language(&self.product.prefs).starts_with("zh") {
+                        "草稿权限已变化。请重新选择权限后发送。"
+                    } else {
+                        "Draft permissions changed. Choose permissions again before sending."
+                    }
+                    .into(),
+                );
+                return false;
+            }
+            route.target.permission_mode = None;
+            route.dismiss_review();
+            route.send_error = None;
         }
         let composer = &self.product.composer;
         let text = self.drafts.get(thread).map_or("", String::as_str);
@@ -435,10 +466,27 @@ impl Conversation {
             if !self.valid_initial_model() {
                 return None;
             }
+            let mut options = self.product.new_options.submitted(&self.product.options);
+            if self.product.agent == "dario" {
+                // The live adapter's defaults can change while the catalogue is cached, so send
+                // what the composer shows. A cached bypass is only sent once the user picked it.
+                for option in &self.product.options {
+                    let picked = self.product.new_options.selected.get(&option.id)
+                        == Some(&option.current_value);
+                    if matches!(option.id.as_str(), "model" | "mode")
+                        && option.choices.iter().any(|c| {
+                            c.value == option.current_value
+                                && (option.id == "model" || !c.danger || picked)
+                        })
+                    {
+                        options.insert(option.id.clone(), option.current_value.clone());
+                    }
+                }
+            }
             let mut params = json!({
                "agentId":self.product.agent,
                "cwd":self.product.cwd,
-               "options":self.product.new_options.submitted(&self.product.options),
+               "options":options,
                "clientMessageId":receipt
             });
             if let Some(parent) = self.product.new_parent() {

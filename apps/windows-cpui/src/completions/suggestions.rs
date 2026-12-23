@@ -107,7 +107,7 @@ impl Conversation {
                 crate::application::Pending::Suggestions(SuggestionsRequest::Models(state.epoch)),
             );
         }
-        let agy = owner.agent == "antigravity";
+        let agy = arco_proto::harness_of(&owner.agent) == "antigravity";
         let can_target = (!agy || trigger.command)
             && self
                 .product
@@ -198,7 +198,8 @@ impl Conversation {
                 }),
             );
         }
-        if !can_target || state.tab == 4 || (owner.agent == "antigravity" && state.tab == 0) {
+        let agy = arco_proto::harness_of(&owner.agent) == "antigravity";
+        if !can_target || state.tab == 4 || (agy && state.tab == 0) {
             state.fetching_commands = true;
             let mut params = json!({"agentId":owner.agent,"cwd":owner.cwd,"prepare":true});
             if let Some(route) = self.product.continuity.routes.get(self.draft_owner()) {
@@ -241,14 +242,20 @@ impl Conversation {
                 if self.selected.is_empty() && self.product.agent != target.agent_id {
                     self.select_new_agent(target.agent_id.clone());
                 }
-                self.product.continuity.routes.insert(
-                    owner.thread.clone(),
-                    Selection::new(
-                        target.clone(),
-                        trigger.start,
-                        text[trigger.start..trigger.end].to_owned(),
-                    ),
+                let mut selection = Selection::new(
+                    target.clone(),
+                    trigger.start,
+                    text[trigger.start..trigger.end].to_owned(),
                 );
+                selection.update_access_mode(
+                    state.models.as_deref().unwrap_or_default(),
+                    self.product.thread.as_ref(),
+                    &self.product.options,
+                );
+                self.product
+                    .continuity
+                    .routes
+                    .insert(owner.thread.clone(), selection);
             }
             ui.replace_text(input, trigger.start..trigger.end, &choice.insert);
             ui.focus(input);

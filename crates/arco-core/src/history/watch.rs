@@ -1,6 +1,7 @@
 use super::{
     Agent, Arc, Core, Duration, EventKind, HashSet, Instant, JoinSet, Ordering, RecursiveMode,
-    Registry, Step, Synced, WatchInput, WatchState, Watcher, file_name, mpsc, relevant, time,
+    Registry, Step, Synced, WatchInput, WatchState, Watcher, blocking, file_name, job, mpsc,
+    relevant, time,
 };
 
 #[derive(Default)]
@@ -119,6 +120,9 @@ impl Core {
     pub(crate) async fn history_worker(self: Arc<Self>) {
         let mut workers = JoinSet::new();
         workers.spawn(self.clone().live_index_worker());
+        self.shorten_summaries().await;
+        #[cfg(feature = "acp")]
+        self.forget_copies().await;
         let mut changed = self.registry_changed.subscribe();
         loop {
             let registry = self.registry();
@@ -139,6 +143,25 @@ impl Core {
                 }
             }
             jobs.shutdown().await;
+        }
+    }
+
+    /// Every scan and project list reads all summaries, so this comes before the first of them.
+    async fn shorten_summaries(&self) {
+        loop {
+            let store = self.store.clone();
+            match blocking(job("shorten", "all", None), move || {
+                store.shorten_summaries()
+            })
+            .await
+            {
+                Ok(true) => {}
+                Ok(false) => return,
+                Err(error) => {
+                    self.home.log(&format!("Shortening summaries: {error}"));
+                    return;
+                }
+            }
         }
     }
 
@@ -180,7 +203,7 @@ impl Core {
             let explicit = epoch != state.epoch;
             if explicit {
                 state.epoch = epoch;
-                state.failed.clear();
+                state.past = Default::default();
                 installed = agent.snapshot().is_none_or(|info| info.installed);
             }
             let mut interval = Duration::from_secs(3);
@@ -293,7 +316,7 @@ impl Core {
             state.last_protocol = Some(started);
         }
         let result = match self
-            .scan(registry, agent, protocol, explicit, &state.failed)
+            .scan(registry, agent, protocol, explicit, &state.past)
             .await
         {
             Ok(mut synced) => {
@@ -306,7 +329,7 @@ impl Core {
                 state.scanned = synced.scanned;
                 state.total = synced.total;
                 state.offline = synced.offline.or(state.offline);
-                state.failed.extend(synced.failures.drain(..));
+                state.past.record(&mut synced);
                 if (synced.indexed > 0 && state.queue.is_empty()) || synced.failed > 0 {
                     self.home.log(&format!(
                         "History {id}: {} sessions, {} transcripts indexed, {} failed ({:.2?})",
@@ -353,7 +376,7 @@ impl Core {
             .await;
         state.queue = std::mem::take(&mut synced.queue);
         state.scanned = synced.scanned;
-        state.failed.extend(synced.failures.drain(..));
+        state.past.record(&mut synced);
         if state.queue.is_empty() && (synced.indexed > 0 || synced.failed > 0) {
             self.home.log(&format!(
                 "History {}: {} sessions, {} transcripts indexed, {} failed ({:.2?})",

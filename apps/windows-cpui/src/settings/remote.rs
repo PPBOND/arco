@@ -3,7 +3,7 @@ mod devices;
 use super::*;
 
 fn direct_pairing(pairing: &Value, status: &Value) -> Value {
-    let pairing = live_pairing(pairing, status, unix_millis());
+    let pairing = live_pairing(pairing, status, crate::wall_time::now_ms());
     if let (Some(url), Some(address)) = (pairing["url"].as_str(), remote_url(status))
         && url
             .strip_prefix(address)
@@ -68,7 +68,13 @@ impl Conversation {
                     },
                     false,
                 );
-                if ui.button(label).icon(&icon).ghost().clicked() {
+                // Closed, it is as far from the next section as a card is.
+                let below = if self.relay.show_other { 4. } else { 16. };
+                let toggled = ui
+                    .row()
+                    .mb(below)
+                    .children(|ui| ui.button(label).icon(&icon).ghost().clicked());
+                if toggled {
                     self.relay.show_other = !self.relay.show_other;
                 }
                 if !self.relay.show_other {
@@ -232,7 +238,7 @@ impl Conversation {
         sub_title(ui, assets::t("settings.pairDevice"), false);
         let pairing = direct_pairing(&self.product.host.pairing, &self.product.host.remote);
         let remaining = pairing["expiresAt"].as_i64().map(|expires| {
-            let left = expires.saturating_sub(unix_millis()).max(0) as u64;
+            let left = expires.saturating_sub(crate::wall_time::now_ms()).max(0) as u64;
             ui.request_repaint_after(std::time::Duration::from_millis((left + 1).min(1000)));
             let seconds = left.div_ceil(1000);
             format!("{:02}:{:02}", seconds / 60, seconds % 60)
@@ -274,7 +280,7 @@ impl Conversation {
                                 .small()
                                 .disabled(
                                     pairing["expiresAt"].as_i64().unwrap_or_default()
-                                        <= unix_millis(),
+                                        <= crate::wall_time::now_ms(),
                                 )
                                 .clicked()
                         {

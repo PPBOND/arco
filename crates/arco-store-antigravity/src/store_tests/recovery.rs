@@ -1,6 +1,65 @@
 use super::*;
 
 #[test]
+fn a_run_that_stops_at_a_refused_permission_is_marked() {
+    let tmp = TempDir::new("refused");
+    let root = tmp.0.join("antigravity-cli");
+    fs::create_dir_all(root.join("conversations")).unwrap();
+    let denied = Enc::new()
+        .str(
+            2,
+            "permission check failed for read_file \"C:/skill.md\": user denied permission for read_file(C:/skill.md)\nProceed without performing this action.",
+        )
+        .build();
+    let missing = Enc::new().str(2, "file not found").build();
+    let tool = |idx, status, error: Option<&Vec<u8>>| {
+        let meta = meta(T0 + idx * 1000).msg(4, call(&format!("call_{idx}"), "read_file", "{}"));
+        let payload = step(132, status, meta, 140, Enc::new());
+        (idx, 132, status as i64, payload, error.cloned())
+    };
+    let answer = |idx| {
+        let body = Enc::new().str(1, "Continued without the file");
+        (
+            idx,
+            15,
+            3,
+            step(15, 3, meta(T0 + idx * 1000), 20, body),
+            None,
+        )
+    };
+    for (name, steps, refused) in [
+        ("stopped", vec![tool(1, 7, Some(&denied))], true),
+        // A tool requested together with the refused one is only cancelled.
+        (
+            "parallel",
+            vec![tool(1, 7, Some(&denied)), tool(2, 6, None)],
+            true,
+        ),
+        (
+            "answered",
+            vec![tool(1, 7, Some(&denied)), answer(2)],
+            false,
+        ),
+        (
+            "continued",
+            vec![tool(1, 7, Some(&denied)), user_step(2, "Go on")],
+            false,
+        ),
+        ("missing-file", vec![tool(1, 7, Some(&missing))], false),
+    ] {
+        let mut rows = vec![user_step(0, "Edit the text")];
+        rows.extend(steps);
+        let path = root.join("conversations").join(format!("{name}.db"));
+        drop(create_conversation(&path, None, &rows));
+        assert_eq!(
+            Store::open(&root).read(name).unwrap().refused,
+            refused,
+            "{name}"
+        );
+    }
+}
+
+#[test]
 fn subagent_prompt_from_parent_is_the_first_user_message() {
     let tmp = TempDir::new("subagent");
     let root = tmp.0.join("antigravity");

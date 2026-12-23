@@ -27,6 +27,32 @@ fn mcp_target(patch: &Value, settings: &Settings) -> Option<String> {
     Some(id.clone())
 }
 
+fn launches_differ(previous: &Settings, current: &Settings) -> bool {
+    use crate::registry::launch_of;
+    previous.custom_acp_agents != current.custom_acp_agents
+        || previous
+            .agents
+            .keys()
+            .chain(current.agents.keys())
+            .any(|id| launch_of(previous, id) != launch_of(current, id))
+}
+
+/// Whether an agent got another name. A name that cannot be shown is refused.
+fn check_names(previous: &Settings, current: &Settings) -> Result<bool> {
+    let name = |settings: &Settings, id: &str| settings.agents.get(id)?.name.clone();
+    let mut changed = false;
+    for id in current.agents.keys().chain(previous.agents.keys()) {
+        let name = (name(previous, id), name(current, id));
+        if name.0 != name.1 {
+            changed = true;
+            if let Some(name) = &name.1 {
+                super::accounts::checked_name(name)?;
+            }
+        }
+    }
+    Ok(changed)
+}
+
 impl Core {
     pub(crate) async fn update_settings(&self, params: SettingsUpdateParams) -> Result<Settings> {
         let agents_changed =
@@ -38,10 +64,8 @@ impl Core {
         let updated = super::Home::merged_settings(&snapshot, params.patch)?;
         crate::voice::validate_settings(&snapshot.voice, &updated.voice)?;
         let voice_changed = crate::voice::engine_changed(&snapshot.voice, &updated.voice);
-        let replacement = if agents_changed
-            && (snapshot.agents != updated.agents
-                || snapshot.custom_acp_agents != updated.custom_acp_agents)
-        {
+        let renamed = check_names(&snapshot, &updated)?;
+        let replacement = if agents_changed && launches_differ(&snapshot, &updated) {
             crate::registry::validate_change(&snapshot, &updated)?;
             #[cfg(feature = "codex")]
             for (id, cfg) in &updated.agents {
@@ -64,6 +88,7 @@ impl Core {
             let mut leases = Vec::new();
             for agent in retired.all() {
                 let id = agent.id();
+                self.end_sign_in(id).await;
                 leases.push(retired.exclusive(id).ok_or_else(busy)?);
                 if self.sessions.agent_busy(id) || (target.is_some() && self.sessions.has_live(id))
                 {
@@ -75,44 +100,40 @@ impl Core {
             None
         };
         self.home.commit_settings(&snapshot, &updated)?;
-        if let Some((next, retired, leases)) = replacement {
+        if replacement.is_none() && renamed {
+            drop(refresh);
+            self.rename_agents().await;
+        } else if let Some((next, retired, leases)) = replacement {
+            let changed: std::collections::BTreeSet<_> = retired
+                .all()
+                .map(|a| a.id().to_owned())
+                .chain(
+                    next.all()
+                        .filter(|a| registry.get(a.id()).is_err())
+                        .map(|a| a.id().to_owned()),
+                )
+                .collect();
             retired.retire();
             self.install_registry(next);
             drop(leases);
             tokio::spawn(async move { retired.shutdown().await });
-            if let Some(id) = target.as_deref() {
-                self.sessions.forget_cli_options(id);
-                if let Err(e) = self.store.forget_cli_options(id) {
-                    self.home
-                        .log(&format!("Could not invalidate agent options: {e}"));
-                }
-            } else {
+            let mut retained = Vec::new();
+            if target.is_none() {
                 let mut detection = self.detection.write().unwrap();
+                retained = detection.agents.take().unwrap_or_default();
+                retained.retain(|info| !changed.contains(&info.id) && info.error.is_none());
                 *detection = Detection {
-                    agents: detection.agents.take(),
                     external_rate_limits: std::mem::take(&mut detection.external_rate_limits),
                     ..Detection::default()
                 };
             }
             self.registry_changed.send_replace(());
-            // config.json is committed. A cache failure cannot undo this write.
-            if let Err(e) = self.home.change_state(|state| {
-                if let Some(id) = target.as_deref() {
-                    state.options.retain(|key, _| {
-                        serde_json::from_str::<super::option_cache::OptionKey>(key)
-                            .is_ok_and(|(a, ..)| a != id)
-                    });
-                } else {
-                    state.options.clear()
-                }
-            }) {
-                self.home
-                    .log(&format!("Could not invalidate cached options: {e}"))
+            let changed: Vec<_> = changed.iter().map(String::as_str).collect();
+            self.forget_agent_options(&changed);
+            if target.is_none() {
+                self.redetect_changed(retained).await;
             }
             drop(refresh);
-            if target.is_none() {
-                self.agents(true).await;
-            }
         }
         if voice_changed {
             self.voice.unload().await;

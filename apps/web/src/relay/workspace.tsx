@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { turnRunning } from "~/lib/turnRunning";
+import { steerableThread, turnRunning } from "~/lib/turnRunning";
 import {
   ArrowUp,
   Check,
@@ -169,7 +169,7 @@ export function Workspace({
 
   function submit(steer: boolean) {
     void run(async () => {
-      if (!text.trim()) return;
+      if (!text.trim() || (thread && !snapshot?.thread.resumable)) return;
       const params = { content: [{ type: "text" as const, text }], clientMessageId: crypto.randomUUID() };
       await deliver(thread
         ? { scope, project, method: "threads.send", params: { ...params, threadId: thread, mode: steer ? "steer" : "queue" } }
@@ -191,7 +191,7 @@ export function Workspace({
   const activeAgent = agents.find((a) => a.id === snapshot?.thread.agentId);
   const name = activeAgent?.name || snapshot?.thread.agentId;
   const running = turnRunning(snapshot?.thread.status, snapshot?.pendingRequests);
-  const canSteer = running && !!activeAgent?.capabilities.midTurnInput;
+  const canSteer = running && steerableThread(snapshot?.thread) && !!activeAgent?.capabilities.midTurnInput;
   useLayoutEffect(() => {
     if (atBottom.current && scroller.current) scroller.current.scrollTop = scroller.current.scrollHeight;
   }, [snapshot]);
@@ -469,7 +469,7 @@ export function Workspace({
                     <p className="queued" key={q.id}>
                       {t("排队中", "Queued")} ·{" "}
                       {q.content.map((c) => (c.type === "text" ? c.text : c.type)).join("")}
-                      {running && activeAgent && (canSteer || !snapshot.pendingActions?.length) && snapshot.turnId && snapshot.incarnation && (
+                      {running && snapshot.thread.live && snapshot.thread.resumable && activeAgent && (canSteer || !snapshot.pendingActions?.length) && snapshot.turnId && snapshot.incarnation && (
                         <button onClick={() => {
                           if (!canSteer && !confirm(t("停止当前任务并优先发送这条消息？", "Stop the current task and send this message next?"))) return;
                           void run(async () => {
@@ -511,6 +511,7 @@ export function Workspace({
                 <div className="measure">
                   <div className="composer">
                     <textarea
+                      readOnly={!!thread && !snapshot?.thread.resumable}
                       rows={2}
                       aria-label={t("消息", "Message")}
                       placeholder={t("发消息，或描述一个任务…", "Send a message or describe a task…")}
@@ -589,7 +590,7 @@ export function Workspace({
                       <button
                         className="icon primary"
                         aria-label={canSteer ? t("引导", "Steer") : running || snapshot?.thread.status === "awaiting_input" ? t("排队", "Queue") : t("发送", "Send")}
-                        disabled={!text.trim() || (thread ? !snapshot : !agent)}
+                        disabled={!text.trim() || (thread ? !snapshot?.thread.resumable : !agent)}
                         onClick={() => submit(canSteer)}
                       >
                         <ArrowUp />

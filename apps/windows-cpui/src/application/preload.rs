@@ -6,9 +6,10 @@ const SETTLE: Duration = Duration::from_millis(600);
 const MODEL_LIST_TTL: Duration = Duration::from_secs(60);
 
 fn can_preload(agent: &arco_proto::AgentInfo) -> bool {
-    (matches!(agent.id.as_str(), "claude" | "antigravity" | "codex")
-        || agent.kind == arco_proto::AgentKind::Codex)
-        && agent.auth.state != AuthState::Required
+    matches!(
+        arco_proto::harness_of(&agent.id),
+        "claude" | "antigravity" | "codex"
+    ) && agent.auth.state != AuthState::Required
 }
 
 fn merge_model_choices(
@@ -410,14 +411,17 @@ impl Conversation {
             return;
         }
         let warm = &product.preload;
-        // Only these built-ins support automatic discovery. Other ACP agents may
-        // install packages or leave persistent empty sessions on a probe.
+        // Only use sessionless probes here. Never prepare individual Dario models.
         let mut eligible = product
             .usable_agents()
-            .filter(|a| can_preload(a))
+            .filter(|a| can_preload(a) || (a.id == "dario" && a.auth.state == AuthState::Ok))
             .map(|a| a.id.as_str())
             .collect::<Vec<_>>();
-        eligible.sort_by_key(|id| *id == "codex");
+        eligible.sort_by_key(|id| match *id {
+            "dario" => 0,
+            "codex" => 2,
+            _ => 1,
+        });
         let default = eligible.iter().copied().find(|id| {
             (!self.selected.is_empty() || product.agent != *id)
                 && !warm
@@ -435,7 +439,11 @@ impl Conversation {
                 .options
                 .iter()
                 .find(|o| o.category == ConfigCategory::Model && o.id == "model")
-                .filter(|_| self.selected.is_empty() && eligible.contains(&product.agent.as_str()))
+                .filter(|_| {
+                    self.selected.is_empty()
+                        && product.agent != "dario"
+                        && eligible.contains(&product.agent.as_str())
+                })
                 .and_then(|models| {
                     models.choices.iter().take(8).find(|c| {
                         !c.danger

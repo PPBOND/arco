@@ -275,6 +275,79 @@
   }
 }
 
+/* The mark of an agent at work (components/ui/Activity.tsx): violet to cyan around the accent.
+   Another accent keeps to its own neighbors. */
+.working-mark {
+  --mark: color-mix(in oklab, var(--primary) 90%, white);
+  --mark-warm: var(--mark);
+  --mark-cool: var(--mark);
+
+  @variant dark {
+    --mark: color-mix(in oklab, var(--primary) 66%, white);
+  }
+
+  @supports (color: oklch(from red l c h)) {
+    --mark-warm: oklch(from var(--mark) l c calc(h + 26));
+    --mark-cool: oklch(from var(--mark) calc(l + 0.08) c calc(h - 42));
+  }
+}
+
+@keyframes working-mark-turn {
+  from {
+    transform: none;
+  }
+  22% {
+    transform: rotate(45deg) scale(0.8);
+  }
+  45%,
+  to {
+    transform: rotate(90deg);
+  }
+}
+
+@keyframes working-mark-twinkle {
+  from,
+  27%,
+  to {
+    opacity: 0;
+    transform: scale(0);
+  }
+  63% {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .working-mark-turn {
+    animation: working-mark-turn 1.92s ease-in-out infinite;
+  }
+  .working-mark-twinkle {
+    animation: working-mark-twinkle 1.92s ease-in-out infinite;
+  }
+}
+
+/* The line that joins the icons of an open group's steps. */
+.work-steps > * {
+  position: relative;
+}
+.work-steps > :not(:last-child)::before,
+.work-steps > [data-beside]::before {
+  content: "";
+  position: absolute;
+  left: 9.5px;
+  top: 24px;
+  bottom: -4px;
+  width: 1px;
+  background: var(--border);
+}
+.work-steps > [data-beside]::before {
+  top: 0;
+}
+.work-steps > :last-child::before {
+  bottom: 0;
+}
+
 @utility live-tool-shine {
   @media (prefers-reduced-motion: no-preference) {
     color: transparent;

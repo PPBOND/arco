@@ -26,6 +26,8 @@ pub enum Kind {
     Delta = 5,
     Catalog = 8,
 }
+/// Wraps another packet in raw deflate, for a client whose hello says that it reads one.
+const DEFLATED: u8 = 9;
 
 pub fn write(out: &mut impl Write, value: &impl Serialize) -> Result<()> {
     value.serialize(&mut rmp_serde::Serializer::new(out).with_struct_map())?;
@@ -37,7 +39,17 @@ pub fn write_catalog(
     page: &arco_proto::rpc::ThreadsListResult,
     id: u64,
 ) -> Result<()> {
-    // All summary fields, including optional values, have fixed positions.
+    if page
+        .threads
+        .iter()
+        .any(|t| t.can_accept_direct_input.is_some())
+    {
+        // Older v3 peers know the fixed-width catalogue. Their generic reply reader also
+        // accepts named maps and carries the additional field without a protocol upgrade.
+        write(&mut *out, page)?;
+        return finish(out, Kind::Reply, id);
+    }
+    // Keep the original compact layout for ordinary catalogue pages.
     page.serialize(&mut rmp_serde::Serializer::new(&mut *out))?;
     finish(out, Kind::Catalog, id)
 }
@@ -106,7 +118,51 @@ pub fn finish(out: &mut impl Write, kind: Kind, id: u64) -> Result<()> {
     Ok(())
 }
 
-pub fn split(mut bytes: Vec<u8>) -> Result<(Kind, u64, Vec<u8>)> {
+/// The packet in raw deflate, when that makes it clearly smaller. A conversation is mostly text and
+/// takes a fraction of its size on the way. Assets are compressed already.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn deflate(packet: &[u8]) -> Option<Vec<u8>> {
+    const OVER: usize = 1024;
+    const LEVEL: u8 = 3;
+    if packet.len() <= OVER || packet.last() == Some(&(Kind::Asset as u8)) {
+        return None;
+    }
+    let mut out = miniz_oxide::deflate::compress_to_vec(packet, LEVEL);
+    if out.len() + 9 > packet.len() / 10 * 9 {
+        return None;
+    }
+    wrap(&mut out);
+    Some(out)
+}
+
+/// The packet inside has the request ID, so the wrapper has none.
+#[cfg(not(target_arch = "wasm32"))]
+fn wrap(deflated: &mut Vec<u8>) {
+    deflated.extend_from_slice(&0_u64.to_le_bytes());
+    deflated.push(DEFLATED);
+}
+
+fn inflate(bytes: Vec<u8>) -> Result<Vec<u8>> {
+    let (tag, _, body) = trailer(&bytes)?;
+    if tag != DEFLATED {
+        return Ok(bytes);
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = body;
+        bail!("unsupported RPC response");
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let packet = miniz_oxide::inflate::decompress_to_vec_with_limit(body, LIMIT)
+            .map_err(|_| anyhow::anyhow!("invalid compressed RPC"))?;
+        ensure!(packet.last() != Some(&DEFLATED), "nested compressed RPC");
+        Ok(packet)
+    }
+}
+
+pub fn split(bytes: Vec<u8>) -> Result<(Kind, u64, Vec<u8>)> {
+    let mut bytes = inflate(bytes)?;
     let (tag, id, body) = trailer(&bytes)?;
     let kind = match tag {
         1 => Kind::Reply,
@@ -294,6 +350,13 @@ mod tests {
         let (kind, id, body) = split(encoded)?;
         assert_eq!(kind, Kind::Catalog);
         assert_eq!(value(kind, id, body)?, json!({"id":42,"result":page}));
+        let mut page = page;
+        page.threads[0].can_accept_direct_input = Some(false);
+        let mut bytes = Vec::new();
+        write_catalog(&mut bytes, &page, 43)?;
+        let (kind, id, body) = split(bytes)?;
+        assert_eq!(kind, Kind::Reply);
+        assert_eq!(value(kind, id, body)?, json!({"id":43,"result":page}));
         Ok(())
     }
 
@@ -342,6 +405,43 @@ mod tests {
                 assert!(event(kind, seq, &body[..body.len() - 1]).is_err());
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn text_travels_deflated_and_a_bad_packet_is_refused() -> Result<()> {
+        let mut plain = Vec::new();
+        let text = "The same words come back in every line of a conversation. ".repeat(200);
+        write(&mut plain, &text)?;
+        finish(&mut plain, Kind::Reply, 7)?;
+        let small = deflate(&plain).unwrap();
+        assert!(small.len() * 8 < plain.len(), "{}", small.len());
+        let (kind, id, body) = split(small.clone())?;
+        assert_eq!((kind, id, decode::<String>(&body)?), (Kind::Reply, 7, text));
+        // An asset, a short reply and what does not shrink stay as they are.
+        let mut asset = vec![0; 4096];
+        finish(&mut asset, Kind::Asset, 7)?;
+        assert!(deflate(&asset).is_none());
+        assert!(deflate(&plain[plain.len() - 600..]).is_none());
+        let mut state = 1_u64;
+        let mut noise: Vec<u8> = std::iter::repeat_with(|| {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (state >> 56) as u8
+        })
+        .take(4096)
+        .collect();
+        finish(&mut noise, Kind::Reply, 7)?;
+        assert!(deflate(&noise).is_none());
+
+        let mut nested = miniz_oxide::deflate::compress_to_vec(&small, 3);
+        wrap(&mut nested);
+        assert!(split(nested).is_err());
+        let mut bomb = miniz_oxide::deflate::compress_to_vec(&vec![0; LIMIT + 1], 9);
+        wrap(&mut bomb);
+        assert!(split(bomb).is_err());
+        let mut torn = small;
+        torn.drain(20..60);
+        assert!(split(torn).is_err());
         Ok(())
     }
 }

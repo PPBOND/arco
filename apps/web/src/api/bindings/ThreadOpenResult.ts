@@ -9,11 +9,11 @@ import type { ThreadUsage } from "./ThreadUsage";
 /**
  * Opening a thread also subscribes the connection to its `thread.event`s after `seq`.
  */
-export type ThreadOpenResult = { thread: ThreadSummary,
+export type ThreadOpenResult = { thread: ThreadSummary, 
 /**
  * Oldest first.
  */
-items: Array<Item>,
+items: Array<Item>, 
 /**
  * All unresolved requests, independent of the history page and its cursor.
  */

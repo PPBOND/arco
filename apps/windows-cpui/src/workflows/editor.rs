@@ -26,10 +26,7 @@ use inspector::{branch, inspector, prompt_dialog};
 
 fn new_id(prefix: &str) -> String {
     static NEXT: AtomicU32 = AtomicU32::new(0);
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis();
+    let now = crate::wall_time::now_ms();
     format!("{prefix}-{now:x}{:x}", NEXT.fetch_add(1, Ordering::Relaxed))
 }
 
@@ -554,11 +551,12 @@ impl Conversation {
         let agents: Vec<(String, String)> = self
             .product
             .usable_agents()
-            .filter(|a| a.id != POLICY_AGENT)
+            .filter(|a| arco_proto::harness_of(&a.id) != POLICY_AGENT)
             .map(|a| (a.id.clone(), a.name.clone()))
             .collect();
         // Antigravity is left out of the list; explain why only to people who have it.
-        let policy_agent = self.product.usable_agents().any(|a| a.id == POLICY_AGENT);
+        let policy_agent =
+            (self.product.usable_agents()).any(|a| arco_proto::harness_of(&a.id) == POLICY_AGENT);
         let projects: Vec<(String, String)> = self
             .product
             .catalogue

@@ -37,6 +37,8 @@ pub struct ThreadOpenParams {
     /// How many of the newest items to return. Default 200.
     pub limit: Option<u32>,
     pub defer_terminal_output: Option<bool>,
+    /// Leaves the data of larger embedded images empty. `threads.readImage` reads one.
+    pub defer_images: Option<bool>,
 }
 
 /// Opening a thread also subscribes the connection to its `thread.event`s after `seq`.
@@ -147,6 +149,8 @@ pub struct ThreadItemsParams {
     pub before: u64,
     pub limit: Option<u32>,
     pub defer_terminal_output: Option<bool>,
+    /// As in `threads.open`.
+    pub defer_images: Option<bool>,
     // The sequence of the open snapshot that supplied the ordinal.
     #[ts(type = "number", optional)]
     pub snapshot_seq: Option<u64>,
@@ -158,6 +162,21 @@ pub struct ThreadItemsParams {
 pub struct ThreadItemsResult {
     pub items: Vec<Item>,
     pub has_more: bool,
+}
+
+/// `threads.readImage`: an image that a message or tool call embeds.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, optional_fields)]
+pub struct ThreadImageParams {
+    pub thread_id: String,
+    /// The item with the image.
+    #[ts(type = "number")]
+    pub ordinal: u64,
+    /// The image's place in the item's `content`.
+    pub index: u32,
+    /// As in `workspace.readFile`.
+    pub edge: Option<u32>,
 }
 
 /// Find within one thread, including history the client has not loaded.
@@ -275,6 +294,11 @@ pub struct ThreadRollbackParams {
     pub thread_id: String,
     pub before_turn_id: String,
     pub last_seen_user_message_id: String,
+    /// Goes on although the agent left processes running, which can end with its runtime. Without
+    /// it such a request fails with `background_work`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub force: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -453,6 +477,10 @@ pub struct ThreadSetDeletedParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub purge: Option<bool>,
+    /// For `purge`, as in `threads.rollback`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub force: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]

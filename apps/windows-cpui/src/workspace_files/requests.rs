@@ -230,7 +230,7 @@ impl Conversation {
             } else if !changes.error.is_empty() && self.workspace.side_hidden {
                 ui.text(&changes.error).text_sm().w_fill().selectable();
             } else if !changes.ready && changes.error.is_empty() {
-                ui.spinner().size(16);
+                crate::activity::loading(ui, 16.);
             } else if changes.error.is_empty() && !changes.is_repo {
                 ui.text(assets::t("git.notRepo")).text_size(14.).muted();
             } else if changes.error.is_empty() && changes.files.is_empty() {

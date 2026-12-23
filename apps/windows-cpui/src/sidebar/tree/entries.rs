@@ -39,26 +39,18 @@ impl Conversation {
                     .button(format!("{}: {name}", assets::t("sidebar.projects")))
                     .size(12, 12)
                     .response();
-                let alert = state.filter(|m| {
-                    *m != model::Mark::Running
-                        && (!*open
-                            || *running && matches!(m, model::Mark::Input | model::Mark::Error))
-                });
-                let response = project_button(ui, name, alert, *running, hover);
-                if !*running && self.sidebar_pending("path", path) {
-                    ui.spinner()
-                        .size(13.)
-                        .aria_label(assets::t("common.loading"));
-                }
-                if let Some(alert) = alert {
+                let alert = state.filter(|m| *m != model::Mark::Running);
+                let response = project_button(ui, name, alert, running.any, hover);
+                // The rows below an open project speak for themselves.
+                if let Some(alert) = alert.filter(|_| !*open) {
                     project_mark(ui, alert);
                 }
-                if *running {
-                    ui.row()
-                        .w(20)
-                        .h(16)
-                        .items_center()
-                        .children(|ui| crate::work_header::running_ring(ui, 14.));
+                let marks = &self.product.sidebar.marks;
+                let runs = marks.claim(response.rect(), &running.unlisted);
+                if self.sidebar_pending("path", path) {
+                    saving_mark(ui);
+                } else if runs {
+                    thread_mark(ui, model::Mark::Running);
                 }
                 // Keep the targets alive when the pointer leaves the shrinking title
                 // for a button or for the dropdown anchored to it.
@@ -287,11 +279,22 @@ impl Conversation {
             .pr(9)
             .items_center()
             .children(|ui| {
-                let mut row = ui.row().w_fill().h(32).rounded(8).items_center().gap(2);
+                // The mark at its end lines up with the counts of the projects.
+                let mut row = ui.row().w_fill().h(32).pr(6).rounded(8);
+                row = row.items_center().gap(2);
                 if active {
                     row = row.bg(theme.muted);
                 }
-                let state = model::mark(thread, &self.product.prefs);
+                let mut state = model::mark(thread, &self.product.prefs);
+                // A folded parent stands for the sessions below it.
+                let sidebar = &self.product.sidebar;
+                let below = sidebar
+                    .busy_children
+                    .get(&thread.id)
+                    .filter(|_| !sidebar.children_open.contains(&thread.id));
+                if below.is_some() && matches!(state, None | Some(model::Mark::Unread)) {
+                    state = Some(model::Mark::Running);
+                }
                 row.children(|ui| {
                     ui.with_theme(theme, |ui| {
                         let title = &self.title_owner(thread).title;
@@ -307,13 +310,17 @@ impl Conversation {
                             ui.text(context).text_size(12.).muted().truncate().w(84);
                         }
                         toggle = self.child_toggle(ui, thread);
-                        if self.sidebar_pending("threadId", &thread.id) {
-                            ui.spinner()
-                                .size(13.)
-                                .aria_label(assets::t("common.loading"));
-                        }
-                        if let Some(state) = state {
-                            thread_mark(ui, state);
+                        let saving = self.sidebar_pending("threadId", &thread.id);
+                        let running = state == Some(model::Mark::Running);
+                        let own = (saving || thread.status == arco_proto::ThreadStatus::Running)
+                            .then_some(&thread.id);
+                        let runs = own.into_iter().chain(below.into_iter().flatten());
+                        let moves =
+                            (saving || running) && sidebar.marks.claim(response.rect(), runs);
+                        if saving && moves {
+                            saving_mark(ui);
+                        } else if let Some(mark) = state.filter(|_| moves || !running) {
+                            thread_mark(ui, mark);
                         }
                         response
                     })
@@ -383,6 +390,9 @@ impl Conversation {
                 .find(|agent| agent.id == thread.agent_id)
                 .is_some_and(|agent| agent.capabilities.fork.whole);
         ui.menu_separator();
+        if item(ui, "copy", assets::t("thread.copyId"), true, false) {
+            self.copy_session_id(ui, &thread.id);
+        }
         if let Some(parent) = &thread.parent
             && item(
                 ui,
@@ -427,6 +437,13 @@ impl Conversation {
                 format!("{} · {}", assets::t("thread.delete"), thread.title),
             ));
         }
+    }
+    /// Copies the ID by which the agent itself knows the conversation, as `codex resume` takes
+    /// it. After a change of model that is the session in use, which the row also opens.
+    pub(crate) fn copy_session_id(&self, ui: &mut Ui<'_>, thread: &str) {
+        let id = self.product.continuity.logical.active(thread);
+        ui.copy_text(id.split_once(':').map_or(id, |(_, native)| native));
+        ui.toast(assets::t("common.copied")).success();
     }
     fn child_toggle(&self, ui: &mut Ui<'_>, thread: &ThreadSummary) -> bool {
         if thread.child_count > 0 {

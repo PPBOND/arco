@@ -415,6 +415,7 @@ fn image_attachments_use_the_file_preview_wire_contract() {
         content: arco_proto::rpc::FilePreviewContent::Image {
             mime_type: "image/png".into(),
             base64: "data".into(),
+            full_size: None,
         },
         review: None,
     };
@@ -433,33 +434,6 @@ fn a_confirmed_fork_opens_its_returned_thread() {
     app.receive_reply(app.product.next, json!({"thread":thread}));
     assert_eq!(app.selected, "codex:fork");
     assert!(app.opening);
-}
-
-#[test]
-fn device_sign_in_retains_the_native_code_for_the_dialog() {
-    let mut app = Conversation::default();
-    app.action(
-        "agents.authenticate",
-        json!({"agentId":"codex","methodId":"device"}),
-    );
-    app.receive_reply(
-        app.product.next,
-        json!(arco_proto::rpc::AuthenticateResult {
-            message: Some("Sign in".into()),
-            url: None,
-            code: Some("CODE".into())
-        }),
-    );
-    assert_eq!(
-        app.product
-            .authentication
-            .result
-            .as_ref()
-            .unwrap()
-            .code
-            .as_deref(),
-        Some("CODE")
-    );
 }
 
 #[test]

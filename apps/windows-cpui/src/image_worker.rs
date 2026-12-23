@@ -6,7 +6,6 @@ use std::sync::{
     mpsc::{self, Receiver, SyncSender, TrySendError},
 };
 
-use crate::work_projection::images::Signature;
 const QUEUED: usize = 4;
 
 /// One target size per static picture. Keep displaying the native bitmap while
@@ -153,7 +152,7 @@ impl Thumbnails {
 }
 
 pub(super) enum Work {
-    Original(crate::inline_images::Key, Bitmap),
+    File(super::LocalFile),
     Scale(Bitmap, (u32, u32)),
     History(super::history_images::Source),
     Decode { mime: String, data: String },
@@ -164,7 +163,7 @@ pub(super) enum Work {
 impl Work {
     fn memory_usage(&self) -> usize {
         match self {
-            Self::Original(_, bitmap) => bitmap.rgba().len(),
+            Self::File(..) => 0,
             Self::Scale(_, _) => 0, // Shared with the displayed bitmap.
             Self::History(_) => 0,  // Source bytes are already charged to the user item.
             Self::Decode { data, .. } | Self::Thumbnail { data, .. } => data.capacity(),
@@ -173,54 +172,9 @@ impl Work {
     }
 }
 
-pub struct Preview {
-    pub(crate) bitmap: Bitmap,
-    pub(super) signature: Arc<Signature>,
-}
-
-#[derive(Default)]
-struct Previews(Vec<Weak<Preview>>);
-
-impl Preview {
-    pub(super) fn bytes(&self) -> usize {
-        self.bitmap.rgba().len() + self.signature.bytes()
-    }
-}
-
-impl Previews {
-    // One worker owns these weak references. Identical pixels can share their
-    // allocation even for unrelated paths. No preview outlives the UI caches.
-    fn decode(&mut self, work: Work) -> Option<Decoded> {
-        let compare = matches!(
-            &work,
-            Work::Decode { .. } | Work::History(super::history_images::Source::Generated(_))
-        );
-        let image = decode(work)?;
-        if !compare {
-            return Some(image);
-        }
-        let Decoded::Still(bitmap) = image else {
-            return Some(image);
-        };
-        self.0.retain(|p| p.strong_count() != 0);
-        let hash = Signature::pixel_hash(&bitmap);
-        for existing in self.0.iter().filter_map(Weak::upgrade) {
-            if existing.signature.same_hash(hash) && existing.bitmap == bitmap {
-                return Some(Decoded::Preview(existing));
-            }
-        }
-        if self.0.len() >= 64 {
-            self.0.remove(0);
-        }
-        let signature = Arc::new(Signature::with_hash(&bitmap, hash));
-        let preview = Arc::new(Preview { bitmap, signature });
-        self.0.push(Arc::downgrade(&preview));
-        Some(Decoded::Preview(preview))
-    }
-}
-
 pub(super) enum Decoded {
-    Preview(Arc<Preview>),
+    /// A picture in the conversation, which is sampled for the size it is shown at.
+    Preview(Bitmap),
     Still(Bitmap),
     Playing(Box<AnimatedGif>),
 }
@@ -228,8 +182,7 @@ pub(super) enum Decoded {
 impl Decoded {
     fn memory_usage(&self) -> usize {
         match self {
-            Self::Preview(preview) => preview.bytes(),
-            Self::Still(bitmap) => {
+            Self::Preview(bitmap) | Self::Still(bitmap) => {
                 let (w, h) = bitmap.size();
                 w as usize * h as usize * 4
             }
@@ -344,10 +297,7 @@ impl Pool {
 
 pub(super) fn submit(work: Work, waker: Waker) -> Result<Pending, Rejected> {
     static POOL: OnceLock<Option<Pool>> = OnceLock::new();
-    match POOL.get_or_init(|| {
-        let mut previews = Previews::default();
-        Pool::start(QUEUED, move |work| previews.decode(work)).ok()
-    }) {
+    match POOL.get_or_init(|| Pool::start(QUEUED, decode).ok()) {
         Some(pool) => pool.submit(work, waker),
         None => Err(Rejected::Stopped),
     }
@@ -355,35 +305,51 @@ pub(super) fn submit(work: Work, waker: Waker) -> Result<Pending, Rejected> {
 
 fn decode(work: Work) -> Option<Decoded> {
     match work {
-        Work::Original((cwd, path), preview) => {
-            let original = arco_core::workspace::original_for_preview(
-                std::path::Path::new(&cwd),
-                &path,
-                preview.size(),
-                preview.rgba(),
-            )
-            .and_then(|img| Bitmap::from_rgba(img.width(), img.height(), img.into_raw()));
-            Some(Decoded::Still(original.unwrap_or(preview)))
+        Work::File(file) => {
+            use arco_core::workspace::{LocalPicture, local_picture};
+            let cwd = std::path::Path::new(&file.cwd);
+            match local_picture(cwd, &file.path, file.named_by_tool)? {
+                LocalPicture::Still(image) => {
+                    let (width, height) = image.dimensions();
+                    Bitmap::from_rgba(width, height, image.into_raw()).map(Decoded::Still)
+                }
+                LocalPicture::Animation(gif) => playing(gif),
+            }
         }
         Work::Scale(bitmap, size) => resample(&bitmap, size).map(Decoded::Still),
         Work::Thumbnail { mime, data } => {
             let bitmap = match decode_image(&mime, &data)? {
-                Decoded::Preview(p) => p.bitmap.clone(),
-                Decoded::Still(bitmap) => bitmap,
+                Decoded::Preview(bitmap) | Decoded::Still(bitmap) => bitmap,
                 Decoded::Playing(gif) => gif.bitmap().clone(),
             };
             Some(Decoded::Still(bitmap.thumbnail(144)))
         }
-        Work::Decode { mime, data } => decode_image(&mime, &data),
+        Work::Decode { mime, data } => decode_image(&mime, &data).map(sampled),
         Work::History(source) => {
+            let generated = matches!(source, super::history_images::Source::Generated(_));
             let (mime, data) = source.payload()?;
-            decode_image(mime, data)
+            let image = decode_image(mime, data)?;
+            Some(if generated { sampled(image) } else { image })
         }
         Work::Advance(mut gif) => {
             gif.advance().ok()?;
             Some(Decoded::Playing(gif))
         }
     }
+}
+
+fn sampled(image: Decoded) -> Decoded {
+    match image {
+        Decoded::Still(bitmap) => Decoded::Preview(bitmap),
+        image => image,
+    }
+}
+
+fn playing(gif: Vec<u8>) -> Option<Decoded> {
+    AnimatedGif::decode(Arc::from(gif))
+        .ok()
+        .map(Box::new)
+        .map(Decoded::Playing)
 }
 
 fn decode_image(mime: &str, data: &str) -> Option<Decoded> {
@@ -398,10 +364,7 @@ fn decode_image(mime: &str, data: &str) -> Option<Decoded> {
         "image/png" => Bitmap::from_png(&bytes).ok().map(Decoded::Still),
         "image/jpeg" => Bitmap::from_jpeg(&bytes).ok().map(Decoded::Still),
         "image/webp" => Bitmap::from_webp(&bytes).ok().map(Decoded::Still),
-        "image/gif" => AnimatedGif::decode(Arc::from(bytes))
-            .ok()
-            .map(Box::new)
-            .map(Decoded::Playing),
+        "image/gif" => playing(bytes),
         _ => None,
     }
 }
@@ -530,7 +493,7 @@ mod tests {
             },
             Waker::new(|| {}),
         ));
-        let Some(Decoded::Still(bitmap)) = ready(&pending) else {
+        let Some(Decoded::Preview(bitmap)) = ready(&pending) else {
             panic!("Expected a decoded original PNG")
         };
         assert_eq!(bitmap.size(), (128, 128));
@@ -663,25 +626,4 @@ fn sharp_samples_keep_source_pixels_and_defer_alpha_to_cpui() {
     assert_eq!(&bitmap.rgba()[..4], &[0, 0, 0, 255]);
     let transparent = Bitmap::from_rgba(512, 128, vec![0; 512 * 128 * 4]).unwrap();
     assert!(resample(&transparent, (300, 75)).is_none());
-}
-
-#[cfg(test)]
-#[test]
-fn identical_files_share_pixels_without_pinning_images() {
-    let mut previews = Previews::default();
-    let read = || Work::Decode {
-        mime: "image/png".into(),
-        data: STANDARD.encode(include_bytes!("../../desktop/icons/128x128.png")),
-    };
-    let Some(Decoded::Preview(a)) = previews.decode(read()) else {
-        panic!()
-    };
-    let Some(Decoded::Preview(b)) = previews.decode(read()) else {
-        panic!()
-    };
-    assert!(Arc::ptr_eq(&a, &b));
-    let signature = a.signature.clone();
-    drop((a, b));
-    assert!(previews.0[0].upgrade().is_none());
-    assert!(signature.bytes() > 0);
 }

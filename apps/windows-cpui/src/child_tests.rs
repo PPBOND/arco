@@ -195,8 +195,18 @@ fn outcome_precedence_never_infers_completion_from_idle() {
             Some(&tool(ToolStatus::Completed)),
             false
         ),
-        Some(Outcome::Running)
+        Some(Outcome::Waiting)
     );
+    // A child that Arco hosts outlives the parent's wait for it.
+    let mut hosted = tool(ToolStatus::Failed);
+    hosted.name = Some("arco_start_child".into());
+    for (status, expected) in [
+        (ThreadStatus::Running, Outcome::Running),
+        (ThreadStatus::AwaitingInput, Outcome::Waiting),
+        (ThreadStatus::Idle, Outcome::Failed),
+    ] {
+        assert_eq!(outcome(Some(status), Some(&hosted), false), Some(expected));
+    }
     assert_eq!(
         outcome(
             Some(ThreadStatus::Idle),
@@ -673,3 +683,16 @@ fn directory_call_cache_is_invalidated_when_the_primary_timeline_is_rebuilt() {
 #[path = "child_tests/ui_tests.rs"]
 #[cfg(windows)]
 mod ui_tests;
+
+#[test]
+fn child_idle_suppresses_an_older_started_activity() {
+    assert_eq!(
+        resolved_outcome(
+            Some(ThreadStatus::Idle),
+            None,
+            false,
+            Some(Outcome::Running)
+        ),
+        None
+    );
+}

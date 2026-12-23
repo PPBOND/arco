@@ -17,82 +17,21 @@ struct MessageRow<'a> {
     row: &'a timeline::Row,
     position: usize,
     preamble: bool,
+    /// One of the steps of an open group.
+    step: bool,
 }
 
 impl MessageRow<'_> {
-    fn code_line(
-        &self,
-        rows: &imbl::Vector<timeline::Row>,
-        projection: &work_projection::Projection,
-    ) -> crate::CodeLine {
-        let near = |at: usize| {
-            rows.get(at)
-                .filter(|other| other.ordinal == self.row.ordinal)
-                .map(|other| &other.block)
-        };
-        let at = self.position;
-        match self.row.block.content() {
-            Block::Highlighted(_) => crate::CodeLine::before(near(at + 1)),
-            Block::Live(_) if !projection.current_output(self.row.ordinal) => {
-                crate::CodeLine::Quiet
-            }
-            Block::Live(_) => crate::CodeLine::of(
-                at.checked_sub(1).and_then(near),
-                &self.row.block,
-                near(at + 1),
-                near(at + 2),
-            ),
-            _ => crate::CodeLine::Inside,
+    fn code_line(&self, rows: &imbl::Vector<timeline::Row>) -> crate::CodeLine {
+        if !matches!(self.row.block.content(), Block::Highlighted(_)) {
+            return crate::CodeLine::Inside;
         }
+        let next = rows.get(self.position + 1);
+        crate::CodeLine::before(
+            next.filter(|other| other.ordinal == self.row.ordinal)
+                .map(|other| &other.block),
+        )
     }
-}
-
-#[test]
-fn old_partial_reply_stops_scheduling_caret_frames() {
-    use arco_proto::{Item, ItemKind};
-    use cpui::{App, Context, Offscreen, Theme};
-    struct Page(timeline::Timeline);
-    impl App for Page {
-        fn ui(&mut self, ui: &mut Ui<'_>) {
-            // Paint the same stale row even when new messages arrive below it.
-            let row = &self.0.rows[0];
-            let message = MessageRow {
-                row,
-                position: 0,
-                preamble: false,
-            };
-            paint_block_sized(
-                ui,
-                &row.block,
-                &mut Math::default(),
-                &mut inline_images::Images::default(),
-                "",
-                crate::BlockStyle::Message,
-                message.code_line(&self.0.rows, &self.0.projection),
-            );
-        }
-    }
-    let partial = |ordinal| Item {
-        id: format!("reply-{ordinal}"),
-        ordinal,
-        turn_id: None,
-        ts: None,
-        kind: ItemKind::AgentMessage {
-            text: "unfinished".into(),
-            streaming: true,
-        },
-    };
-    let mut page = Page(timeline::Timeline::default());
-    page.0.set(partial(1));
-    let mut ctx = Context::new(Theme::light());
-    let mut target = Offscreen::new(360., 100., 1.).unwrap();
-    page.0.projection.set_running(true);
-    assert!(ctx.frame(&mut target, &mut page).wake.is_some());
-    page.0.projection.set_running(false);
-    assert!(ctx.frame(&mut target, &mut page).wake.is_none());
-    page.0.set(partial(2));
-    page.0.projection.set_running(true);
-    assert!(ctx.frame(&mut target, &mut page).wake.is_none());
 }
 
 #[test]
@@ -226,6 +165,7 @@ impl View<'_> {
         space: f32,
         toggle: &mut Option<u64>,
     ) -> Option<PaintAction> {
+        let projection = self.projection;
         match visible {
             work_projection::Visible::Group {
                 ordinal,
@@ -233,10 +173,34 @@ impl View<'_> {
                 live,
                 stats,
             } => {
-                if work_log::group(ui, expanded, live, stats) {
-                    *toggle = Some(ordinal);
-                }
-                None
+                let mut opened = None;
+                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                    // An open group shows each picture on its own step.
+                    let pictures = !expanded && stats.images > 0;
+                    let room = ui.available_width();
+                    let line = if pictures {
+                        ui.column().max_w(room - 148.)
+                    } else {
+                        ui.column().w_fill()
+                    };
+                    let steps = projection.summarized(ordinal);
+                    let single = |kind| self.tools.only(steps.clone(), kind);
+                    let clicked =
+                        line.children(|ui| work_log::group(ui, expanded, live, stats, single));
+                    if clicked {
+                        *toggle = Some(ordinal);
+                    }
+                    if pictures {
+                        opened = self.tools.group_pictures(
+                            ui,
+                            ordinal,
+                            stats.images,
+                            self.projection,
+                            self.images,
+                        );
+                    }
+                });
+                opened.map(PaintAction::Picture)
             }
             work_projection::Visible::Item {
                 indented, preamble, ..
@@ -245,103 +209,59 @@ impl View<'_> {
                     row: &self.rows[position],
                     position,
                     preamble,
+                    step: indented,
                 };
                 if self.special_row(ui, message) {
                     return None;
                 }
-                if matches!(message.row.block, Block::Tool(_) | Block::Image(_))
-                    && let Some((pictures, more)) = self.projection.thumbnails(message.row.ordinal)
-                {
-                    let mut action = None;
-                    ui.row().gap(4).items_center().children(|ui| {
-                        for ordinal in pictures.into_iter().flatten() {
-                            let position = timeline::raw_position(self.rows, ordinal, 0);
-                            let row = &self.rows[position];
-                            let clicked = ui.key(ordinal, |ui| {
-                                if matches!(row.block, Block::Tool(_)) {
-                                    let (at, _) = self.tools.at(ordinal)?;
-                                    self.tools
-                                        .show(ui, at, self.projection, self.images)
-                                        .map(PaintAction::Picture)
-                                } else {
-                                    self.draw_item(
-                                        ui,
-                                        MessageRow {
-                                            row,
-                                            position,
-                                            preamble: false,
-                                        },
-                                    )
-                                }
-                            });
-                            if clicked.is_some() {
-                                action = clicked;
-                            }
-                        }
-                        if let Some((start, count)) = more {
-                            let label = if count == 0 {
-                                crate::assets::t("item.showLess").to_owned()
-                            } else {
-                                format!("+{count}")
-                            };
-                            if ui.button(label).small().ghost().clicked() {
-                                *toggle = Some(start);
-                            }
-                        }
-                    });
+                let mut action = None;
+                let mut draw = |ui: &mut Ui<'_>| {
+                    action = if matches!(message.row.block, Block::Tool(_)) {
+                        self.tools
+                            .at(message.row.ordinal)
+                            .and_then(|(at, _)| {
+                                self.tools
+                                    .show(ui, at, self.projection, self.images, indented)
+                            })
+                            .map(PaintAction::Picture)
+                    } else {
+                        self.draw_item(ui, message)
+                    };
+                };
+                if !indented {
+                    draw(ui);
                     return action;
                 }
-                if matches!(message.row.block, Block::Tool(_)) {
-                    let (at, status) = self.tools.at(message.row.ordinal)?;
-                    let marker = indented.then(|| {
-                        let linked = |n| {
-                            matches!(
-                                self.projection.at(n),
-                                Some(work_projection::Visible::Item { indented: true, .. })
-                            )
-                        };
-                        (status, index > 0 && linked(index - 1), linked(index + 1))
-                    });
-                    return Self::with_indent(
-                        ui,
-                        indented,
-                        if indented { 0. } else { space },
-                        marker,
-                        |ui| {
-                            self.tools
-                                .show(ui, at, self.projection, self.images)
-                                .map(PaintAction::Picture)
-                        },
-                    );
-                }
-                Self::with_indent(ui, indented, space, None, |ui| self.draw_item(ui, message))
-            }
-        }
-    }
-
-    fn with_indent(
-        ui: &mut Ui<'_>,
-        indented: bool,
-        space: f32,
-        marker: Option<(arco_proto::ToolStatus, bool, bool)>,
-        mut draw: impl FnMut(&mut Ui<'_>) -> Option<PaintAction>,
-    ) -> Option<PaintAction> {
-        let mut action = None;
-        if indented {
-            let room = (ui.available_width() - 21.).max(1.);
-            ui.row().w_fill().gap(5).items_stretch().children(|ui| {
-                step_marker(ui, marker);
+                // Steps, thoughts and notices put their own icon on the group's line. Everything
+                // else stands beside it.
+                let icon = matches!(
+                    message.row.block,
+                    Block::Tool(_) | Block::Thought(_) | Block::Notice(..)
+                );
+                let step = |at: Option<usize>| {
+                    matches!(
+                        at.and_then(|at| projection.at(at)),
+                        Some(work_projection::Visible::Item { indented: true, .. })
+                    )
+                };
+                let (above, below) = (step(index.checked_sub(1)), step(Some(index + 1)));
+                let inset = if icon {
+                    0.
+                } else {
+                    crate::work_header::TEXT * ui.theme().text_scale
+                };
                 ui.column()
                     .w_fill()
-                    .max_w(room)
                     .gap(0)
-                    .pt(space)
-                    .children(|ui| action = draw(ui));
-            });
-        } else {
-            action = draw(ui);
+                    .pl(inset)
+                    .pt(if icon { 0. } else { space })
+                    .children(|ui| {
+                        crate::work_header::rail(ui, icon, above, below);
+                        draw(ui);
+                    });
+                action
+            }
         }
-        action
     }
 
     fn special_row(&mut self, ui: &mut Ui<'_>, message: MessageRow<'_>) -> bool {
@@ -401,19 +321,15 @@ impl View<'_> {
             }
             return None;
         }
-        // Generated image data belongs on the assistant side. User image
-        // attachments keep their existing right-aligned bubble.
         if let Block::Image(picture) = &row.block
-            && !self.projection.is_user(row.ordinal)
+            && let Some((ordinal, index)) = picture.borrow().left_out()
         {
-            let clicked =
-                inline_images::thumbnail(ui, picture, crate::assets::t("native.previewImage"));
-            self.images.observe(
-                (row.ordinal, row.part),
-                work_projection::images::Kind::Generated,
-                picture,
-            );
-            return clicked.then(|| PaintAction::Picture(picture.clone()));
+            let source = inline_images::Source::Embedded {
+                thread: self.group.to_owned(),
+                ordinal,
+                index,
+            };
+            return crate::painting::left_out_attachment(ui, self.images, source);
         }
         if matches!(row.block, Block::Thought(_)) {
             self.thought_rows
@@ -426,18 +342,15 @@ impl View<'_> {
                         self.math,
                         self.images,
                         self.cwd,
-                        self.group,
-                        row.ordinal,
-                        self.projection.current_output(row.ordinal),
+                        (self.group, row.ordinal),
+                        reasoning::Place {
+                            current: self.projection.current_output(row.ordinal),
+                            step: message.step,
+                        },
                     )
                 })
         } else {
-            let action = self.draw_message(ui, message);
-            if let Block::InlineImage { path, .. } = row.block.content() {
-                self.images
-                    .observe_reply((row.ordinal, row.part), self.cwd, path);
-            }
-            action
+            self.draw_message(ui, message)
         }
     }
     fn draw_message(&mut self, ui: &mut Ui<'_>, message: MessageRow<'_>) -> Option<PaintAction> {
@@ -477,7 +390,7 @@ impl View<'_> {
             let fold = (&mut *self.folds, (row.ordinal, row.part));
             return user_message::bubble(ui, text, size, font, Some(fold)).map(PaintAction::Link);
         }
-        let line = message.code_line(self.rows, self.projection);
+        let line = message.code_line(self.rows);
         if !self.tools.wrap
             && let Block::Highlighted(runs) = row.block.content()
         {
@@ -508,6 +421,7 @@ impl View<'_> {
             row,
             position,
             preamble,
+            ..
         } = message;
         let size = if preamble {
             12.
@@ -610,6 +524,10 @@ impl View<'_> {
         if matches!(previous_block.content(), Block::TurnEnd) || self.projection.is_user(ordinal) {
             return 24.;
         }
+        // The actions of a sent message already keep the reply apart from it.
+        if self.projection.is_user(before) {
+            return 6.;
+        }
         let work = |visible: work_projection::Visible, block: &Block| {
             matches!(
                 visible,
@@ -621,75 +539,11 @@ impl View<'_> {
             )
         };
         match (work(previous, previous_block), work(current, current_block)) {
-            (true, true)
-                if matches!(current_block.content(), Block::Tool(_))
-                    || matches!(previous_block.content(), Block::Tool(_)) =>
-            {
-                6.
-            }
             (true, true) => 0.,
             (true, _) | (_, true) => 8.,
             _ => 16.,
         }
     }
-}
-
-// The rail occupies a fixed gutter, including beside expanded output.
-// Absolute segments stretch to the actual row height without measuring text.
-fn step_marker(ui: &mut Ui<'_>, marker: Option<(arco_proto::ToolStatus, bool, bool)>) {
-    use arco_proto::ToolStatus;
-    let theme = ui.theme();
-    let line = theme.accent.mix(theme.background, 0.71);
-    ui.column().w(16).children(|ui| {
-        let Some((status, above, below)) = marker else {
-            ui.column()
-                .absolute()
-                .left(7.5)
-                .inset_y(0)
-                .w(1)
-                .bg(line)
-                .children(|_| {});
-            return;
-        };
-        let center = crate::work_header::TOOL_HEIGHT * theme.text_scale * 0.5;
-        let ink = match status {
-            ToolStatus::Failed => crate::work_header::token("errorForeground"),
-            ToolStatus::Pending => crate::work_header::token("warningForeground"),
-            ToolStatus::Cancelled => theme.muted_foreground,
-            ToolStatus::InProgress => crate::work_header::activity_color(ui),
-            ToolStatus::Completed => {
-                crate::work_header::activity_color(ui).mix(theme.background, 0.42)
-            }
-        };
-        if above {
-            ui.column()
-                .absolute()
-                .left(7.5)
-                .top(0)
-                .w(1)
-                .h(center - 5.)
-                .bg(line)
-                .children(|_| {});
-        }
-        ui.column()
-            .absolute()
-            .left(4.5)
-            .top(center - 3.5)
-            .size(7, 7)
-            .rounded(3.5)
-            .bg(ink)
-            .children(|_| {});
-        if below {
-            ui.column()
-                .absolute()
-                .left(7.5)
-                .top(center + 5.)
-                .bottom(0)
-                .w(1)
-                .bg(line)
-                .children(|_| {});
-        }
-    });
 }
 
 pub(super) fn row_padding(visible: work_projection::Visible, space: f32) -> f32 {

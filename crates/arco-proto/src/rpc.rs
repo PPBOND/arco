@@ -93,6 +93,15 @@ pub enum ServerEvent {
     AgentsUpdated { agents: Vec<AgentInfo> },
     #[serde(rename = "agents.changed")]
     AgentChanged { agent: AgentInfo },
+    /// A sign-in began, asks for something else, failed (`error`) or is over (`null`). Sent only
+    /// to clients on the computer itself.
+    #[serde(rename = "agents.signIn")]
+    SignInChanged {
+        agent_id: String,
+        sign_in: Option<SignIn>,
+    },
+    #[serde(rename = "harnesses.updated")]
+    HarnessesUpdated { harnesses: Vec<HarnessInfo> },
     #[serde(rename = "projects.updated")]
     ProjectsUpdated { projects: Vec<Project> },
     /// Background history indexing progress for one agent.
@@ -153,6 +162,10 @@ pub struct HelloParams {
     #[ts(optional)]
     pub device_model: Option<String>,
     pub protocol_version: u32,
+    /// The client reads replies and events in raw deflate. Only a relay sends them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub deflate: Option<bool>,
     /// The session string from `POST /api/auth/local` or `/api/auth/pair`. A connection can call nothing
     /// else until a hello with a valid session succeeded.
     pub session: Option<String>,
@@ -232,6 +245,10 @@ pub struct UpdateInstallResult {
 #[ts(export)]
 pub struct AgentsResult {
     pub agents: Vec<AgentInfo>,
+    /// Sign-ins under way, for clients on the computer itself.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional = nullable)]
+    pub sign_ins: Vec<SignIn>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -264,6 +281,198 @@ pub struct AuthenticateResult {
     pub message: Option<String>,
     pub url: Option<String>,
     pub code: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SignInCodeParams {
+    pub agent_id: String,
+    /// What the sign-in page showed. It goes to the agent's program and nowhere else.
+    pub code: String,
+}
+
+/// Connects an agent to a model service, or changes one that is connected. Arco first asks the
+/// service for its models. Without `Debug`, so that the key cannot end up in a log.
+#[derive(Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ConnectServiceParams {
+    pub agent_id: String,
+    /// The service to change or to read again. For a new one, the ID that conversations use.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub id: Option<String>,
+    pub name: String,
+    pub base_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub api: Option<ModelApi>,
+    /// Without one the stored key stays. An empty one removes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub key: Option<String>,
+    /// The models of a service that does not list them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub models: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ConnectServiceResult {
+    pub id: String,
+    pub models: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct DisconnectServiceParams {
+    pub agent_id: String,
+    pub id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct AgentIdParams {
+    pub agent_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, optional_fields)]
+pub struct SignOutParams {
+    pub agent_id: String,
+    /// Which sign-in to remove, for an agent that keeps several (`AuthMethod.signedIn`).
+    pub method_id: Option<String>,
+}
+
+/// Another agent on a harness that can run several.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, optional_fields)]
+pub struct AgentAddParams {
+    pub harness: String,
+    pub name: Option<String>,
+    /// An existing folder of the harness. Without one Arco creates an empty folder of its own.
+    pub folder: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct AgentAddResult {
+    pub agent_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct AgentRemoveParams {
+    pub agent_id: String,
+    /// Sign the agent out first. Its folder and conversations stay on disk either way.
+    #[serde(default)]
+    pub sign_out: bool,
+}
+
+/// A harness's folder on this computer that no agent uses yet.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct AccountFolder {
+    pub harness: String,
+    pub folder: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct AccountFoldersResult {
+    pub folders: Vec<AccountFolder>,
+}
+
+// --- harnesses ---------------------------------------------------------------------------------
+
+/// A program that agents run on: whether it is here, how it got here and what newer version is out.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct HarnessInfo {
+    pub id: String,
+    pub name: String,
+    pub vendor: Option<String>,
+    pub website: Option<String>,
+    pub installed: bool,
+    pub path: Option<String>,
+    pub version: Option<String>,
+    /// How this copy was installed, when its place tells: `npm`, `winget`, `brew` or `native`.
+    pub source: Option<String>,
+    /// The newest version its maker published, as of `checked_at`.
+    pub latest: Option<String>,
+    /// `latest` is newer than `version`.
+    pub outdated: bool,
+    #[ts(type = "number | null")]
+    pub checked_at: Option<i64>,
+    /// What `harnesses.run` runs to install or update the program, if Arco knows how.
+    pub command: Option<String>,
+    /// The agents that run on it.
+    pub agents: Vec<String>,
+    /// The user described it: any command that speaks the Agent Client Protocol.
+    pub custom: bool,
+    pub task: Option<HarnessTask>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum HarnessAction {
+    Install,
+    Update,
+}
+
+/// An installation or update that is running, or that failed (`error`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct HarnessTask {
+    pub action: HarnessAction,
+    /// What the command printed last.
+    pub output: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, optional_fields)]
+pub struct HarnessesListParams {
+    /// Ask the makers for their newest versions now. Without it an older answer is used.
+    pub check: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct HarnessesResult {
+    pub harnesses: Vec<HarnessInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct HarnessRunParams {
+    pub harness: String,
+    pub action: HarnessAction,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct HarnessIdParams {
+    pub harness: String,
 }
 
 /// What a new thread of this agent would start with. Comes from the agent, possibly cached.
@@ -315,9 +524,12 @@ pub struct ProjectArchiveResult {
 /// Parameters for `projects.add`, `projects.remove`, and `projects.archiveThreads`.
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
-#[ts(export)]
+#[ts(export, optional_fields)]
 pub struct ProjectAddParams {
     pub path: String,
+    /// `projects.add` creates a folder of this name in `path` and adds it. A folder that already has
+    /// the name is added as it is.
+    pub create: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]

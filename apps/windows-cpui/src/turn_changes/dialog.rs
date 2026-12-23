@@ -361,7 +361,7 @@ impl Dialog {
                     ui.text(message).w_fill().selectable();
                 } else {
                     ui.row().items_center().gap(8).children(|ui| {
-                        ui.spinner().size(16.);
+                        crate::activity::loading(ui, 16.);
                         ui.text(if busy { t("正在处理更改…", "Applying changes…") }
                                 else { t("正在检查仓库…", "Checking repository…") })
                             .muted().text_sm();

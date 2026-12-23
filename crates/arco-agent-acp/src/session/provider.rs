@@ -19,7 +19,7 @@ impl Session for AcpSession {
             false
         } else if self.kiro_steering {
             matches!(content, [ContentBlock::Text { .. }])
-        } else if self.connection.agent_id == "antigravity" {
+        } else if self.connection.dialect.steers_by_turn() {
             self.steerable_turn().is_some()
         } else {
             self.steering
@@ -46,7 +46,7 @@ impl Session for AcpSession {
     }
 
     async fn steer(&self, turn: &str, content: Vec<ContentBlock>) -> Result<()> {
-        if self.connection.agent_id == "antigravity" {
+        if self.connection.dialect.steers_by_turn() {
             self.steer_agy(turn, content).await
         } else if self.steering || self.kiro_steering {
             self.send_input(content, Some(turn)).await
@@ -59,7 +59,7 @@ impl Session for AcpSession {
     }
 
     async fn send(&self, content: Vec<ContentBlock>) -> Result<()> {
-        if self.connection.agent_id == "antigravity"
+        if self.connection.dialect.steers_by_turn()
             && arco_agent_api::SINGLE_SUBMISSION.try_with(|_| ()).is_err()
             && let Some(turn) = self.steerable_turn()
         {
@@ -69,7 +69,7 @@ impl Session for AcpSession {
     }
 
     async fn release_steer_on_stop(&self) {
-        if self.connection.agent_id == "antigravity" {
+        if self.connection.dialect.steers_by_turn() {
             loop {
                 self.steer_pending.notified().await;
                 self.state.lock().unwrap().abandon_steer_receipt();
@@ -295,6 +295,11 @@ impl AcpSession {
         arco_agent_api::preparing_prompt();
         let prompt = mapping::prompt(&content, &self.cwd, self.image)?;
         let _outbound = self.outbound.lock().await;
+        if self.connection.dialect == Dialect::Goose
+            && self.state.lock().unwrap().config.needs_anthropic_effort()
+        {
+            self.connection.prepare_goose_anthropic().await;
+        }
         let requires_auth = self.connection.auth_state() == arco_proto::AuthState::Required;
         if requires_auth && !self.connection.recover_auth(None).await? {
             return Err(AgentError::new(

@@ -360,6 +360,14 @@ impl Catalog {
         let mut thread = json!({ "cwd": cwd });
         let mut turn = json!({});
         for (id, value) in selected {
+            if id == arco_proto::CHILD_SESSIONS_OPTION {
+                match value.as_str() {
+                    "enabled" => thread["dynamicTools"] = crate::session::child_tools(),
+                    "disabled" => {}
+                    _ => return Err(bad_request("Invalid Arco child session option")),
+                }
+                continue;
+            }
             self.validate(id, value, selected)?;
             match id.as_str() {
                 "mode" => {}
@@ -478,64 +486,6 @@ pub(crate) async fn pages(app: &App, method: &str, mut params: Value) -> Result<
         }
         params["cursor"] = json!(cursor);
     }
-}
-
-pub(crate) fn open_browser(url: &str) -> Result<()> {
-    if !url.starts_with("https://")
-        && !url.starts_with("http://localhost:")
-        && !url.starts_with("http://127.0.0.1:")
-    {
-        return Err(unavailable("Codex returned an unsupported sign-in URL"));
-    }
-    if url.contains(['\0', '\r', '\n']) {
-        return Err(unavailable("Codex returned an invalid sign-in URL"));
-    }
-    launch_browser(url)
-}
-
-#[cfg(windows)]
-fn launch_browser(url: &str) -> Result<()> {
-    use std::ptr::null;
-    use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
-
-    let verb: Vec<u16> = "open\0".encode_utf16().collect();
-    let url: Vec<u16> = url.encode_utf16().chain([0]).collect();
-    let result = unsafe {
-        ShellExecuteW(
-            std::ptr::null_mut(),
-            verb.as_ptr(),
-            url.as_ptr(),
-            null(),
-            null(),
-            SW_SHOWNORMAL,
-        )
-    };
-    if result as isize <= 32 {
-        return Err(unavailable("Could not open the Codex sign-in URL"));
-    }
-    Ok(())
-}
-
-#[cfg(not(windows))]
-fn launch_browser(url: &str) -> Result<()> {
-    let opener = if cfg!(target_os = "macos") {
-        "open"
-    } else {
-        "xdg-open"
-    };
-    let mut opener = std::process::Command::new(opener);
-    #[cfg(target_os = "linux")]
-    arco_agent_api::process::remove_appimage_environment(&mut opener);
-    let status = opener
-        .arg(url)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
-    if !status.is_ok_and(|status| status.success()) {
-        return Err(unavailable("Could not open the Codex sign-in URL"));
-    }
-    Ok(())
 }
 
 #[path = "catalog/tests.rs"]

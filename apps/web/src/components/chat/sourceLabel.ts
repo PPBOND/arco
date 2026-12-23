@@ -1,5 +1,6 @@
 import type { ThreadSummary } from "~/api/types";
 import type { Translate } from "~/i18n";
+import { harnessOf } from "~/lib/agents";
 
 const execCommands: Record<string, string> = {
   codex: "codex exec",
@@ -24,7 +25,7 @@ export function sourceLabel(thread: ThreadSummary, agentName: string | undefined
   const origin = thread.origin?.trim();
   if (origin && knownOrigins[origin]) return knownOrigins[origin];
   if (thread.source === "arco") return "Arco";
-  if (thread.source === "exec") return execCommands[thread.agentId] ?? `${thread.agentId} exec`;
+  if (thread.source === "exec") return execCommands[harnessOf(thread.agentId)] ?? `${thread.agentId} exec`;
   if (origin && /[A-Z ]/.test(origin)) return origin;
   if (thread.source === "unknown") return agentName ?? thread.agentId;
   return `${agentName ?? thread.agentId} ${t(`source.${thread.source}`)}`;

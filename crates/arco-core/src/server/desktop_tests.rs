@@ -55,7 +55,7 @@ impl Agent for BlockedHistory {
         info
     }
 
-    async fn authenticate(&self, _: &str) -> Result<arco_proto::rpc::AuthenticateResult> {
+    async fn authenticate(&self, _: &str) -> Result<arco_agent_api::SignIn> {
         unreachable!()
     }
 

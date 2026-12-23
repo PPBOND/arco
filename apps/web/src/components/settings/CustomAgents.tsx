@@ -103,13 +103,13 @@ export function CustomAgents({
           </Button>
         )}
       </div>
-      <div className="divide-y overflow-hidden rounded-xl border bg-card/70 dark:bg-white/[0.015]">
+      <div className="divide-y divide-border/50 overflow-hidden rounded-xl border border-border/60 bg-card/40 shadow-xs/5">
         {list.length === 0 && !editing ? <div className="px-4 py-3 text-sm text-muted-foreground">{t("custom.none")}</div> : null}
         {list.map((agent) =>
           editing?.original === agent.id ? null : (
             <div key={agent.id} className="flex items-center gap-3 px-4 py-3">
               <div className="min-w-0 flex-1">
-                <div className="flex items-center gap-2 text-sm font-medium">
+                <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-sm font-medium">
                   {agent.name}
                   {BUILTIN_AGENT_IDS.includes(agent.id) ? <Badge variant="warning">{t("custom.shadowed")}</Badge> : null}
                 </div>

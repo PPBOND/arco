@@ -1,7 +1,6 @@
 // Badge, Kbd, Spinner, Switch, Input and Textarea adapted from T3 Code's components/ui (MIT).
 import { Switch as SwitchPrimitive } from "@base-ui/react/switch";
 import { cva, type VariantProps } from "class-variance-authority";
-import { LoaderCircleIcon } from "~/components/icons";
 import type * as React from "react";
 import { cn } from "~/lib/utils";
 
@@ -48,8 +47,16 @@ export function Kbd({ className, ...props }: React.ComponentProps<"kbd">) {
   );
 }
 
-export function Spinner({ className, ...props }: React.ComponentProps<typeof LoaderCircleIcon>) {
-  return <LoaderCircleIcon role="status" className={cn("size-4 animate-spin", className)} {...props} />;
+/** Arco waits for data: a faint ring with an arc that turns. An agent at work has a `WorkingMark`. */
+export function Spinner({ className, ...props }: React.ComponentProps<"span">) {
+  return (
+    <span role="status" className={cn("block size-4 shrink-0 animate-spin", className)} {...props}>
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2.75} strokeLinecap="round" aria-hidden className="block size-full">
+        <circle cx="12" cy="12" r="10" opacity={0.2} />
+        <path d="M12 2a10 10 0 0 1 9.9 8.6" />
+      </svg>
+    </span>
+  );
 }
 
 export function Switch({ className, ...props }: SwitchPrimitive.Root.Props) {

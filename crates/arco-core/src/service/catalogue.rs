@@ -1,8 +1,8 @@
 use super::{
     AgentError, AgentMentionsParams, AgentMentionsResult, AgentOptionsParams, AgentOptionsResult,
-    AuthState, BTreeMap, ConfigCategory, Core, ErrorCode, Future, Path, PathBuf, Registry, Result,
-    ThreadSummary, cache_options, files, internal, normalize_agent_options, option_key,
-    options_version,
+    AuthState, BTreeMap, ConfigCategory, Core, ErrorCode, Future, Ordering, Path, PathBuf,
+    Registry, Result, ThreadSummary, cache_options, files, internal, normalize_agent_options,
+    option_key, options_version,
 };
 
 use super::option_cache::OptionKey;
@@ -59,7 +59,7 @@ impl OptionLookup<'_> {
         options: &BTreeMap<String, AgentOptionsResult>,
         independent: &arco_agent_api::AgentOptions,
     ) -> Option<AgentOptionsResult> {
-        if !self.needs_session {
+        if !self.needs_session || self.agent == "dario" {
             return None;
         }
         options.iter().find_map(|(stored_key, value)| {
@@ -174,9 +174,16 @@ impl Core {
         result
     }
 
-    fn option_cache_cwd(&self, cwd: Option<&Path>) -> Option<std::path::PathBuf> {
+    pub(super) fn option_cache_cwd(
+        &self,
+        agent: &str,
+        cwd: Option<&Path>,
+    ) -> Option<std::path::PathBuf> {
         let cwd = cwd?;
         let normalized = files::normalize(cwd);
+        if agent == "dario" {
+            return Some(normalized);
+        }
         if let Ok(scratch) = self.home.scratch_root() {
             let scratch = files::normalize(&scratch);
             if normalized == scratch || normalized.starts_with(&scratch) {
@@ -209,6 +216,25 @@ impl Core {
             empty()
         })
     }
+
+    /// Every catalogue cached for an agent, for a lookup that does not depend on the project.
+    pub(crate) fn cached_agent_options(
+        &self,
+        agent_id: &str,
+    ) -> Vec<Vec<arco_proto::ConfigOption>> {
+        self.home.read_state(|state| {
+            state
+                .options
+                .iter()
+                .filter(|(key, _)| {
+                    serde_json::from_str::<OptionKey>(key)
+                        .is_ok_and(|(agent, ..)| agent == agent_id)
+                })
+                .map(|(_, cached)| cached.options.clone())
+                .collect()
+        })
+    }
+
     pub(crate) fn composer_catalogue(
         &self,
         params: AgentOptionsParams,
@@ -323,7 +349,7 @@ impl Core {
         let registry = self.registry();
         let agent = registry.get(&params.agent_id)?;
         let cwd = Some(self.options_directory(params.cwd.as_deref())?);
-        let cache_cwd = self.option_cache_cwd(cwd.as_deref());
+        let cache_cwd = self.option_cache_cwd(agent.id(), cwd.as_deref());
         let info = self.agent_info(agent.id()).await?;
         let selected = params.selected.unwrap_or_default();
         let version = options_version(info.version.as_deref());
@@ -334,7 +360,57 @@ impl Core {
             &selected,
         )?;
 
-        if params.prepare != Some(true) {
+        let dario = agent.id() == "dario";
+        let prepare = params.prepare == Some(true);
+        let cached = || {
+            self.home.read_state(|state| {
+                state
+                    .options
+                    .get(&key)
+                    .filter(|entry| !entry.options.is_empty())
+                    .cloned()
+            })
+        };
+        if dario && !prepare {
+            // A menu shows the cache at once, even while a refresh of it is running.
+            if let Some(cached) = cached() {
+                return Ok(cached);
+            }
+            // session/options describes the default model only.
+            if !selected.is_empty() {
+                return Ok(AgentOptionsResult {
+                    options: Vec::new(),
+                    commands: Vec::new(),
+                    needs_session: true,
+                });
+            }
+        }
+        // A foreground menu can open while the same workspace is preloading.
+        let load = (dario && selected.is_empty()).then(|| {
+            let mut pending = self.dario_catalogues.lock().unwrap();
+            pending.retain(|_, load| load.strong_count() != 0);
+            let load = pending
+                .get(&key)
+                .and_then(std::sync::Weak::upgrade)
+                .unwrap_or_default();
+            pending.insert(key.clone(), std::sync::Arc::downgrade(&load));
+            let seen = load.loaded.load(Ordering::Acquire);
+            (load, seen)
+        });
+        let _loading = match &load {
+            Some((load, seen)) => {
+                let guard = load.lock.lock().await;
+                // Only a read that succeeded while this one waited can stand in for it.
+                if load.loaded.load(Ordering::Acquire) != *seen
+                    && let Some(cached) = cached()
+                {
+                    return Ok(cached);
+                }
+                Some(guard)
+            }
+            None => None,
+        };
+        if !dario && !prepare {
             let lookup = OptionLookup {
                 agent: agent.id(),
                 key: &key,
@@ -357,7 +433,9 @@ impl Core {
         }
         let options = self
             .user_agent_call_on(&registry, agent.id(), || async {
-                if agent.options_need_session() {
+                if dario && !prepare {
+                    agent.options_without_session(cwd.as_deref()).await
+                } else if agent.options_need_session() {
                     agent.prepare_options(cwd.as_deref(), &selected).await
                 } else {
                     agent.options(cwd.as_deref(), &selected).await
@@ -370,17 +448,25 @@ impl Core {
             needs_session: false,
         };
         normalize_agent_options(agent.id(), &mut result.options);
-        self.home.change_state(|state| {
+        if dario && result.options.is_empty() {
+            result.needs_session = true;
+            return Ok(result);
+        }
+        let result = self.home.change_state(|state| {
             // A cold read can finish after a prepared refresh of the same catalogue.
-            if params.prepare != Some(true)
+            if !prepare
                 && let Some(ready) = state.options.get(&key)
-                && (!agent.prepare_options_on_cache_miss() || !ready.options.is_empty())
+                && ((!dario && !agent.prepare_options_on_cache_miss()) || !ready.options.is_empty())
             {
                 return ready.clone();
             }
-            cache_options(&mut state.options, key, result.clone());
+            cache_options(&mut state.options, key.clone(), result.clone());
             result
-        })
+        })?;
+        if let Some((load, _)) = &load {
+            load.loaded.fetch_add(1, Ordering::Release);
+        }
+        Ok(result)
     }
 
     fn options_directory(&self, cwd: Option<&str>) -> Result<PathBuf> {
@@ -404,22 +490,15 @@ impl Core {
 
     pub(crate) fn target_account(&self, id: &str) -> Option<Option<String>> {
         let detection = self.detection.read().unwrap();
-        let agent = detection.agents.as_ref()?.iter().find(|a| {
-            a.id == id
-                && a.installed
-                && a.error.is_none()
-                && a.auth.state != arco_proto::AuthState::Required
+        let agent = detection.known(id).filter(|a| {
+            a.installed && a.error.is_none() && a.auth.state != arco_proto::AuthState::Required
         })?;
         Some(agent.auth.account.clone())
     }
 
     pub(crate) fn detected_options_version(&self, agent_id: &str) -> Option<String> {
         let detection = self.detection.read().unwrap();
-        let info = detection
-            .agents
-            .as_ref()?
-            .iter()
-            .find(|info| info.id == agent_id)?;
+        let info = detection.known(agent_id)?;
         options_version(info.version.as_deref())
     }
 
@@ -548,7 +627,7 @@ impl Core {
         mut options: arco_agent_api::AgentOptions,
     ) -> Result<()> {
         let version = options_version(self.agent_info(agent_id).await?.version.as_deref());
-        let cache_cwd = self.option_cache_cwd(Some(cwd));
+        let cache_cwd = self.option_cache_cwd(agent_id, Some(cwd));
         let key = option_key(
             agent_id,
             version.as_deref(),

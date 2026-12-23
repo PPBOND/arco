@@ -26,7 +26,7 @@ fn binary_name(command: &str) -> String {
         .unwrap_or_else(|| command.to_owned())
 }
 
-fn on_path(command: &str) -> Option<PathBuf> {
+pub(super) fn on_path(command: &str) -> Option<PathBuf> {
     path_index().find(&binary_candidates(command))
 }
 

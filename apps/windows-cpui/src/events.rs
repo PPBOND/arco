@@ -49,7 +49,7 @@ impl Conversation {
                 self.set_item(item)
             }
             ThreadEvent::ItemUpdated { item } => self.set_item(item),
-            ThreadEvent::TextDelta { item_id, delta } => self.timeline.delta(&item_id, &delta),
+            ThreadEvent::TextDelta { item_id, delta } => self.timeline.receive(&item_id, &delta),
             ThreadEvent::Summary { thread } => {
                 self.notice_transition(&thread);
                 self.upsert(vec![thread]);
@@ -89,9 +89,15 @@ impl Conversation {
             ServerEvent::AgentsUpdated { agents } => {
                 self.supersede_fetch("agents");
                 self.product.agents = agents;
-                self.finish_auth_if_ready();
                 self.product.sidebar.dirty = true;
                 self.restore_new_target();
+            }
+            ServerEvent::SignInChanged { agent_id, sign_in } => {
+                self.product.accounts.sign_in_changed(agent_id, sign_in);
+            }
+            ServerEvent::HarnessesUpdated { harnesses } => {
+                self.supersede_fetch("harnesses");
+                self.product.harnesses.replace(harnesses);
             }
             ServerEvent::ProjectsUpdated { projects } => {
                 self.supersede_fetch("projects");
@@ -164,7 +170,6 @@ impl Conversation {
         }
         self.product.sidebar.dirty = true;
         self.restore_new_target();
-        self.finish_auth_if_ready();
     }
 
     fn resync_application(&mut self) {

@@ -322,8 +322,8 @@ impl Conversation {
                     .new_options
                     .model_request(&self.product.options)
             } else if let Some(model) = self.product.thread.as_ref().and_then(|t| t.model.as_ref())
-                && (agent == "claude"
-                    || agent == "antigravity"
+                && (arco_proto::harness_of(&agent) == "claude"
+                    || arco_proto::harness_of(&agent) == "antigravity"
                     || self
                         .product
                         .agents

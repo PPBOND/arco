@@ -31,6 +31,8 @@ mod platform;
 #[cfg(windows)]
 #[path = "process/windows.rs"]
 mod platform;
+#[cfg(windows)]
+pub use platform::handle_packaged_launch;
 
 const GRACE_PERIOD: Duration = Duration::from_millis(300);
 
@@ -352,6 +354,45 @@ impl Drop for Process {
     fn drop(&mut self) {
         let _ = self.tree.terminate();
     }
+}
+
+/// What a short command printed, and how it ended.
+#[derive(Debug)]
+pub struct Output {
+    pub status: ExitStatus,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+/// Runs a command of an agent that answers and exits, such as `--version`. It gets no input.
+pub async fn run(spec: SpawnSpec, deadline: Duration) -> io::Result<Output> {
+    let log = Arc::new(WireLog::new(256 * 1024));
+    let (process, mut stdout) = Process::start(spec, log).await?;
+    process.close_stdin();
+    let mut lines = String::new();
+    let read = async {
+        while let Some(line) = stdout.recv().await {
+            lines.push_str(&line?);
+            lines.push('\n');
+        }
+        process.wait().await
+    };
+    let status = match tokio::time::timeout(deadline, read).await {
+        Ok(status) => status?,
+        Err(_) => {
+            let _ = process.kill().await;
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+    };
+    let mut drained = process.stderr_drained.clone();
+    let _ = tokio::time::timeout(GRACE_PERIOD, drained.wait_for(|done| *done)).await;
+    let errors = process.stderr.snapshot();
+    let errors: Vec<_> = errors.into_iter().map(|entry| entry.text).collect();
+    Ok(Output {
+        status,
+        stdout: lines,
+        stderr: errors.join("\n"),
+    })
 }
 
 fn stdin_closed() -> io::Error {

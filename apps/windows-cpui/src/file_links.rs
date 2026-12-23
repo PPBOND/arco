@@ -39,15 +39,20 @@ pub(crate) fn artifact_icon(path: &str) -> Option<&'static str> {
 
 impl Conversation {
     pub(crate) fn local_file_manager(&self) -> bool {
+        self.product.host.app_info.is_some() && !self.remote_files()
+    }
+
+    /// The conversation runs on another computer, so its files are read over a network.
+    pub(crate) fn remote_files(&self) -> bool {
         #[cfg(windows)]
         if self.guest.is_some() || crate::remote_project::link::target().is_some() {
-            return false;
+            return true;
         }
         self.product
             .host
             .app_info
             .as_ref()
-            .is_some_and(|info| !info.remote_client)
+            .is_some_and(|info| info.remote_client)
     }
 
     pub(crate) fn file_link_action(

@@ -4,7 +4,7 @@ use super::{AgentOptionsResult, BTreeMap, Path, Result, internal};
 /// different options after Arco updates.
 pub(super) fn options_version(agent: Option<&str>) -> Option<String> {
     Some(format!(
-        "{} arco/{} picker/2",
+        "{} arco/{} picker/4",
         agent.unwrap_or("unknown"),
         env!("CARGO_PKG_VERSION")
     ))

@@ -89,7 +89,7 @@ impl MenuView<'_> {
             let icon = assets::icon_color_at(ui, id, true, ui.theme().muted_foreground, 16.);
             ui.menu_item(name)
                 .icon(&icon)
-                .description(assets::t("composer.needsSignIn"))
+                .description(crate::settings::agents::services::lacks(id))
                 .disabled(true)
                 .clicked();
         } else if ui.key(("switch-agent", id), |ui| {
@@ -187,11 +187,15 @@ impl MenuView<'_> {
             return false;
         }
         if *auth == arco_proto::AuthState::Required {
-            ui.text(assets::t("composer.needsSignIn")).text_sm().muted();
+            let lacks = crate::settings::agents::services::lacks(page);
+            ui.text(lacks).text_sm().muted();
             return false;
         }
         let tried = state.prepared_for.as_deref() == Some(page);
-        if state.error.is_empty() && !state.loading && !tried {
+        // A cached Dario catalogue is already scoped to this workspace and
+        // adapter version. Preparing again can create a fresh native session.
+        let cached = page == "dario" && models.iter().any(|row| row.access_mode.is_some());
+        if state.error.is_empty() && !state.loading && !tried && !cached {
             action.prepare = Some(page.to_owned());
         }
         if !models.is_empty() {
@@ -364,8 +368,13 @@ impl MenuView<'_> {
                             .unwrap_or(model)
                             .clone(),
                     );
-                    if row.settings.is_none() && models.iter().any(|m| m.settings.is_some()) {
-                        action.prepare = Some(model.agent_id.clone());
+                    if row.settings.is_none()
+                        && (model.agent_id == "dario"
+                            || models.iter().any(|m| m.settings.is_some()))
+                    {
+                        if model.agent_id != "dario" {
+                            action.prepare = Some(model.agent_id.clone());
+                        }
                     } else if row.settings.as_ref().is_none_or(Vec::is_empty) {
                         ui.close_popover();
                     }
@@ -376,6 +385,21 @@ impl MenuView<'_> {
                 ui.text(assets::t("find.noResults")).text_sm().muted();
             }
         });
+        if let Some(row) = selected
+            && row.target.agent_id == "dario"
+            && row.settings.is_none()
+            && self.draft_target.is_some_and(|t| t.same_model(&row.target))
+        {
+            ui.separator();
+            if ui
+                .button(tr("加载此模型的推理设置", "Load reasoning settings"))
+                .small()
+                .ghost()
+                .clicked()
+            {
+                action.prepare = Some(row.target.agent_id.clone());
+            }
+        }
         if let Some(row) = selected
             && let Some(settings) = &row.settings
         {

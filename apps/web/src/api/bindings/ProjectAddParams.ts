@@ -3,4 +3,9 @@
 /**
  * Parameters for `projects.add`, `projects.remove`, and `projects.archiveThreads`.
  */
-export type ProjectAddParams = { path: string, };
+export type ProjectAddParams = { path: string, 
+/**
+ * `projects.add` creates a folder of this name in `path` and adds it. A folder that already has
+ * the name is added as it is.
+ */
+create?: string, };

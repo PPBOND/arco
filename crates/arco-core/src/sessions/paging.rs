@@ -1,6 +1,6 @@
 use super::{
     Instant, ItemKind, MessageSearch, Result, Thread, ThreadEvent, ThreadFindResult,
-    ThreadItemsResult, ThreadOpenResult, ThreadUsage, message_text,
+    ThreadItemsResult, ThreadOpenResult, ThreadUsage, Timeline, message_text,
 };
 
 impl Thread {
@@ -127,14 +127,22 @@ impl Thread {
         Ok(Some(page))
     }
 
+    /// Whether the conversation is shown from Arco's copy and its agent was not asked yet.
+    pub(super) fn unconfirmed(&self) -> bool {
+        self.state.lock().unwrap().unconfirmed
+    }
+
+    /// Reads the whole history from its owner, for a conversation of which only a page or Arco's
+    /// copy was loaded.
     pub(super) async fn materialize_history(&self) -> Result<()> {
-        if !self.state.lock().unwrap().paged_history {
+        let needed = |state: &Timeline| state.paged_history || state.unconfirmed;
+        if !needed(&self.state.lock().unwrap()) {
             return Ok(());
         }
         let _operation = self.operations.lock().await;
         let summary = {
             let state = self.state.lock().unwrap();
-            if !state.paged_history {
+            if !needed(&state) {
                 return Ok(());
             }
             state.summary.clone()
@@ -147,11 +155,20 @@ impl Thread {
                 core.read_history_items(&agent, &summary)
             })
             .await?;
-        let mut state = self.state.lock().unwrap();
-        if std::mem::take(&mut state.paged_history) {
+        let (mut state, activity) = self.state_for_summary(&core, None);
+        let changes = if std::mem::take(&mut state.paged_history) {
             state.rebuild(transcript);
-            let thread = core.overlay(state.summary.clone());
-            state.emit(&core, ThreadEvent::Summary { thread });
+            None
+        } else if state.unconfirmed {
+            state.confirm(transcript)
+        } else {
+            return Ok(());
+        };
+        for event in changes.unwrap_or_else(|| {
+            let thread = core.overlay_observed(state.summary.clone(), activity.as_ref());
+            vec![ThreadEvent::Summary { thread }]
+        }) {
+            state.emit(&core, event);
         }
         Ok(())
     }

@@ -58,7 +58,9 @@ fn unified_hunks_and_relative_windows_paths_follow_shipping_details() {
     assert_eq!(diff.counts, (1, 1));
     assert!(!diff.new_file);
     assert_eq!(diff.rows[0].kind, Change::Hunk);
-    assert_eq!(diff.text, "@@ -1 +1 @@\nold\n中文\n");
+    // The final newline ends the last row. It is no blank row of its own.
+    assert_eq!(diff.text, "@@ -1 +1 @@\nold\n中文");
+    assert_eq!(diff.rows.len(), 3);
     assert_eq!(
         relative_path("c:\\FIXTURE\\中文.rs", "C:/fixture/"),
         "中文.rs"

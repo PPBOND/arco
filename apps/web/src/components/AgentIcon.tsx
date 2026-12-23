@@ -2,6 +2,7 @@
 import { BotIcon } from "~/components/icons";
 import type { SVGProps } from "react";
 import antigravityPng from "~/assets/antigravity.png";
+import { harnessOf } from "~/lib/agents";
 import { cn } from "~/lib/utils";
 
 type IconProps = SVGProps<SVGSVGElement>;
@@ -224,7 +225,7 @@ const marks: Record<string, (props: IconProps) => React.ReactElement> = {
 };
 
 export function AgentIcon({ agentId, className }: { agentId: string; className?: string }) {
-  const Mark = marks[agentId];
+  const Mark = marks[harnessOf(agentId)];
   if (!Mark) return <BotIcon aria-hidden className={cn("size-4 shrink-0 text-muted-foreground", className)} />;
   return <Mark aria-hidden className={cn("size-4 shrink-0", className)} />;
 }

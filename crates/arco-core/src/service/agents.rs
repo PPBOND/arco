@@ -1,7 +1,6 @@
 use super::{
-    AgentError, AgentInfo, AgentState, AppInfo, Arc, AuthState, AuthenticateParams,
-    AuthenticateResult, BTreeMap, BTreeSet, Core, ErrorCode, PROTOCOL_VERSION, RateLimit, Result,
-    ServerEvent, now, rate_limits, snapshots,
+    AgentError, AgentInfo, AgentState, AppInfo, Arc, AuthState, BTreeMap, BTreeSet, Core,
+    ErrorCode, PROTOCOL_VERSION, RateLimit, Result, ServerEvent, now, rate_limits, snapshots,
 };
 
 #[derive(Default)]
@@ -46,7 +45,7 @@ impl Core {
 
     pub async fn agents(&self, refresh: bool) -> Vec<AgentInfo> {
         if !refresh && let Some(agents) = self.detection.read().unwrap().agents.as_ref() {
-            return self.current_auth(agents.clone());
+            return self.described(agents.clone());
         }
         let seen = refresh.then(|| self.detection.read().unwrap().last_refresh.clone());
         let guard = self.detection_refresh.lock().await;
@@ -68,7 +67,7 @@ impl Core {
     ) -> Vec<AgentInfo> {
         if !refresh {
             if let Some(agents) = self.detection.read().unwrap().agents.as_ref() {
-                return self.current_auth(agents.clone());
+                return self.described(agents.clone());
             }
         } else {
             self.refresh_registry().await;
@@ -81,18 +80,45 @@ impl Core {
             .agents
             .clone()
             .unwrap_or_default();
-        let initial = previous.is_empty();
-        let mut batch = self.start_detection(previous).await;
-        let stream_progress = !refresh
-            && initial
-            && batch.tasks.len() > 1
-            && batch.seed_map.values().any(|info| info.installed);
+        let initial = !refresh && previous.is_empty();
+        self.detect_agents(previous, refresh, initial).await
+    }
+
+    // The caller holds detection_refresh. After a settings edit, only entries
+    // whose runtime was retained can be supplied as already checked.
+    pub(super) async fn redetect_changed(&self, retained: Vec<AgentInfo>) {
+        self.detect_agents(retained, false, false).await;
+    }
+
+    async fn detect_agents(
+        &self,
+        previous: Vec<AgentInfo>,
+        refresh: bool,
+        initial: bool,
+    ) -> Vec<AgentInfo> {
+        if !refresh {
+            let mut detection = self.detection.write().unwrap();
+            detection.ready.clear();
+            detection
+                .ready
+                .extend(previous.iter().map(|info| (info.id.clone(), info.clone())));
+        }
+        let mut batch = self.start_detection(previous, refresh).await;
+        let stream_progress =
+            initial && batch.tasks.len() > 1 && batch.seed_map.values().any(|info| info.installed);
         if stream_progress {
             self.publish_detection_progress(&batch);
         }
         while let Some(result) = batch.tasks.join_next().await {
             match result {
                 Ok(info) => {
+                    if !refresh && !batch.tasks.is_empty() {
+                        self.detection
+                            .write()
+                            .unwrap()
+                            .ready
+                            .insert(info.id.clone(), info.clone());
+                    }
                     if stream_progress && !batch.tasks.is_empty() && info.installed {
                         batch.seed_map.insert(info.id.clone(), info.clone());
                         self.publish_detection_progress(&batch);
@@ -119,17 +145,24 @@ impl Core {
         }
     }
 
-    async fn start_detection(&self, previous: Vec<AgentInfo>) -> DetectionBatch {
+    async fn start_detection(&self, previous: Vec<AgentInfo>, refresh: bool) -> DetectionBatch {
         let mut batch = DetectionBatch::default();
         let registry = self.registry();
         let mut snapshots = snapshots(&registry, &previous).await;
-        snapshots.extend(
-            previous
-                .into_iter()
-                .map(|info| (info.id.clone(), Some(info))),
-        );
+        for info in previous {
+            if refresh {
+                snapshots.insert(info.id.clone(), Some(info));
+            } else {
+                if self.check_agent_enabled(&info.id).is_err() {
+                    batch.disabled_ids.insert(info.id.clone());
+                }
+                batch.agents.push(info);
+            }
+        }
         for agent in registry.all() {
-            let previous = snapshots.remove(agent.id()).flatten();
+            let Some(previous) = snapshots.remove(agent.id()) else {
+                continue;
+            };
             if self.check_agent_enabled(agent.id()).is_err() {
                 let info = previous.unwrap_or_else(|| crate::registry::disabled_info(agent.id()));
                 let entry = AgentInfo {
@@ -167,7 +200,7 @@ impl Core {
                 self.merge_agent_rate_limits(info);
             }
         }
-        let seeded = self.current_auth(seeded);
+        let seeded = self.described(seeded);
         self.publish(ServerEvent::AgentsUpdated { agents: seeded });
     }
 
@@ -178,7 +211,7 @@ impl Core {
         refresh: bool,
     ) -> Vec<AgentInfo> {
         agents.sort_by(|left, right| left.id.cmp(&right.id));
-        let mut agents = self.current_auth(agents);
+        let mut agents = self.described(agents);
         let mut detection = self.detection.write().unwrap();
         for info in &mut agents {
             let disabled = disabled_ids.contains(&info.id);
@@ -194,6 +227,7 @@ impl Core {
         if refresh {
             detection.last_refresh = Some(Arc::new(()));
         }
+        detection.ready.clear();
         detection.agents = Some(agents.clone());
         self.publish(ServerEvent::AgentsUpdated {
             agents: agents.clone(),
@@ -319,8 +353,25 @@ impl Core {
         true
     }
 
-    fn current_auth(&self, mut agents: Vec<AgentInfo>) -> Vec<AgentInfo> {
+    /// Usage belongs to an account, so it goes when another one signs in.
+    pub(super) fn forget_rate_limits(&self, id: &str) {
+        let forgotten = self.home.change_state(|state| {
+            state.agents.remove(id);
+        });
+        if let Err(error) = forgotten {
+            self.home.log(&format!(
+                "Could not forget the rate limits of {id}: {error}"
+            ));
+        }
+    }
+
+    /// Adds what only the core knows: the state its process last saw and the user's own name.
+    fn described(&self, mut agents: Vec<AgentInfo>) -> Vec<AgentInfo> {
+        let settings = self.home.settings_snapshot();
         for info in &mut agents {
+            if let Some(name) = settings.agents.get(&info.id).and_then(|c| c.name.clone()) {
+                info.name = name;
+            }
             if let Ok(agent) = self.registry().get(&info.id)
                 && let Some(auth) = agent
                     .process_auth()
@@ -333,15 +384,8 @@ impl Core {
     }
 
     pub(crate) async fn agent_info(&self, id: &str) -> Result<AgentInfo> {
-        if let Some(info) = self
-            .detection
-            .read()
-            .unwrap()
-            .agents
-            .as_ref()
-            .and_then(|agents| agents.iter().find(|agent| agent.id == id).cloned())
-        {
-            return Ok(self.current_auth(vec![info]).pop().unwrap());
+        if let Some(info) = self.detection.read().unwrap().known(id).cloned() {
+            return Ok(self.described(vec![info]).pop().unwrap());
         }
         if let Ok(guard) = self.detection_refresh.try_lock() {
             return self
@@ -370,26 +414,88 @@ impl Core {
         let _guard = registry.enter(id, true).await?;
         let mut info = agent.info().await;
         self.merge_agent_rate_limits(&mut info);
-        Ok(self.current_auth(vec![info]).pop().unwrap())
+        Ok(self.described(vec![info]).pop().unwrap())
     }
 
-    pub async fn authenticate(&self, params: AuthenticateParams) -> Result<AuthenticateResult> {
-        self.check_agent_enabled(&params.agent_id)?;
-        let registry = self.registry();
-        let agent = registry.get(&params.agent_id)?;
-        let result = {
-            let _guard = registry.enter(&params.agent_id, true).await?;
-            agent.authenticate(&params.method_id).await
+    /// Puts what was just read about one agent in the place of what was known.
+    pub(super) async fn replace_agent_info(&self, info: AgentInfo) {
+        let _refresh = self.detection_refresh.lock().await;
+        let mut info = info;
+        self.merge_agent_rate_limits(&mut info);
+        let mut cache = self.detection.write().unwrap();
+        let Some(agents) = cache.agents.as_mut() else {
+            return;
         };
-        let result = self.auth_result(&params.agent_id, result).await?;
-        self.request_history_refresh();
-        if !crate::history::is_codex(&params.agent_id)
-            && result.url.is_none()
-            && result.code.is_none()
-        {
-            self.set_agent_auth(&params.agent_id, AuthState::Ok).await;
+        if let Some(known) = agents.iter_mut().find(|agent| agent.id == info.id) {
+            *known = info;
         }
-        Ok(result)
+        *agents = self.described(std::mem::take(agents));
+        self.publish(ServerEvent::AgentsUpdated {
+            agents: agents.clone(),
+        });
+    }
+
+    /// Shows the names the user gave without looking at any agent again.
+    pub(super) async fn rename_agents(&self) {
+        let _refresh = self.detection_refresh.lock().await;
+        let mut cache = self.detection.write().unwrap();
+        let Some(agents) = cache.agents.as_mut() else {
+            return;
+        };
+        for info in agents.iter_mut() {
+            if let Ok(agent) = self.registry().get(&info.id)
+                && let Some(known) = agent.snapshot()
+            {
+                info.name = known.name;
+            }
+        }
+        *agents = self.described(std::mem::take(agents));
+        self.publish(ServerEvent::AgentsUpdated {
+            agents: agents.clone(),
+        });
+    }
+
+    pub(super) fn agents_known(&self) -> Vec<AgentInfo> {
+        let detection = self.detection.read().unwrap();
+        detection.agents.clone().unwrap_or_default()
+    }
+
+    /// Ends an agent's sign-in, if one runs, and waits until its program is free again.
+    pub(super) async fn end_sign_in(&self, id: &str) {
+        self.cancel_sign_in(id);
+        let registry = self.registry();
+        for _ in 0..50 {
+            if registry.exclusive(id).is_some() || registry.get(id).is_err() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    /// Everything that these agents' programs said about options and models.
+    pub(super) fn forget_agent_options(&self, ids: &[&str]) {
+        for id in ids {
+            self.sessions.forget_cli_options(id);
+            if let Err(error) = self.store.forget_cli_options(id) {
+                self.home
+                    .log(&format!("Could not invalidate agent options: {error}"));
+            }
+        }
+        self.forget_new_options(ids);
+    }
+
+    /// What a new conversation of these agents could choose, which depends on the account too.
+    pub(super) fn forget_new_options(&self, ids: &[&str]) {
+        let forgotten = self.home.change_state(|state| {
+            state.options.retain(|key, _| {
+                serde_json::from_str::<super::option_cache::OptionKey>(key)
+                    .is_ok_and(|(agent, ..)| !ids.contains(&agent.as_str()))
+            });
+        });
+        if let Err(error) = forgotten {
+            self.home
+                .log(&format!("Could not invalidate cached options: {error}"));
+        }
     }
 
     pub(crate) async fn auth_result<T>(&self, id: &str, result: Result<T>) -> Result<T> {

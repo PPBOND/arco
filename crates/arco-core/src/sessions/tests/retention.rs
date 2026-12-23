@@ -13,7 +13,7 @@ async fn mcp_edit_preserves_busy_claude_and_unrelated_codex() {
         "claude":{"enabled":true,"binaryPath":binary,"env":{"CLAUDE_CONFIG_DIR":root.path()}}
     }});
     let (settings, ()) = home.update_settings(config, |_, _| Ok(())).unwrap();
-    let registry = Registry::from_settings(&settings).unwrap();
+    let registry = Registry::from_settings(&settings, std::path::Path::new("")).unwrap();
     let core = Core::new(home, registry);
     let old = core.registry();
     let patch = || SettingsUpdateParams {
@@ -345,4 +345,148 @@ fn quit_ignores_detached_history_but_preserves_unsent_work() {
         &sessions.exit_work()[..],
         [ExitWork::Queued(_, 1), ExitWork::SideQuestions(_, 1)]
     ));
+}
+
+/// A session whose agent left processes running beside its own helper, as Codex does with MCP
+/// servers.
+struct LeftBehind(usize);
+
+#[arco_agent_api::async_trait]
+impl Session for LeftBehind {
+    fn native_id(&self) -> &str {
+        "left"
+    }
+    async fn send(&self, _: Vec<ContentBlock>) -> Result<()> {
+        Ok(())
+    }
+    async fn interrupt(&self) -> Result<()> {
+        Ok(())
+    }
+    async fn set_option(&self, _: &str, _: &str) -> Result<Vec<ConfigOption>> {
+        Ok(Vec::new())
+    }
+    async fn respond(&self, _: &str, _: RequestResolution) -> Result<()> {
+        Ok(())
+    }
+    async fn detach(&self) {}
+    fn background_processes(&self) -> usize {
+        self.0 + 1
+    }
+    fn exit_background_count(&self) -> Option<usize> {
+        Some(self.0)
+    }
+    fn wire_log(&self) -> Arc<arco_agent_api::WireLog> {
+        Arc::new(arco_agent_api::WireLog::default())
+    }
+}
+
+#[tokio::test]
+async fn leftover_processes_stop_a_deletion_or_rollback_until_the_user_goes_on() {
+    let root = tempfile::tempdir().unwrap();
+    let home = crate::home::Home::open(root.path().join(".arco"), root.path().into()).unwrap();
+    let agent: Arc<dyn arco_agent_api::Agent> = Arc::new(QueueAgent);
+    let core = Core::new(home, crate::registry::Registry::new([agent]).unwrap());
+    let open = |id: &str, work| {
+        let mut state = Timeline::new(new_summary("queue-fixture", id, "T".into(), None));
+        state.session = Some(Arc::new(LeftBehind(work)));
+        core.sessions.insert(Arc::new(Thread::new(&core, state)))
+    };
+    let live = |thread: &Thread| thread.state.lock().unwrap().session.is_some();
+
+    let deleted = open("deleted", 2);
+    let refused = deleted.purge(false).await.unwrap_err();
+    assert_eq!(refused.code, ErrorCode::BackgroundWork);
+    assert!(refused.message.starts_with("2 background process(es)"));
+    assert!(live(&deleted), "the session goes on after a refusal");
+    // This agent has no deletion of its own, so its refusal is what follows the release.
+    let unsupported = deleted.purge(true).await.unwrap_err();
+    assert_eq!(unsupported.code, ErrorCode::NotResumable);
+    assert!(!live(&deleted));
+
+    let rewound = open("rewound", 1);
+    let refused = rewound.rollback("turn", "gone", false).await.unwrap_err();
+    assert_eq!(refused.code, ErrorCode::BackgroundWork);
+    assert!(live(&rewound));
+    let changed = rewound.rollback("turn", "gone", true).await.unwrap_err();
+    assert!(changed.message.starts_with("The conversation changed"));
+    assert!(!live(&rewound));
+
+    // The helper that belongs to the CLI is nothing to ask about.
+    let quiet = open("quiet", 0);
+    let unsupported = quiet.purge(false).await.unwrap_err();
+    assert_eq!(unsupported.code, ErrorCode::NotResumable);
+    assert!(!live(&quiet));
+
+    // Another account ends only what has nothing left to do.
+    let [idle, left, running] = [("idle", 0), ("left", 1), ("running", 0)].map(|(id, work)| {
+        let thread = open(id, work);
+        if id == "running" {
+            thread.state.lock().unwrap().status = ThreadStatus::Running;
+        }
+        thread
+    });
+    core.sessions.release_idle("another-agent").await;
+    assert!(live(&idle));
+    core.sessions.release_idle("queue-fixture").await;
+    assert_eq!(
+        [&idle, &left, &running].map(|t| live(t)),
+        [false, true, true]
+    );
+}
+
+#[tokio::test]
+async fn an_image_left_out_of_a_page_reads_on_its_own_in_the_size_shown() {
+    use arco_proto::rpc::{FilePreviewContent, ThreadImageParams};
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let root = tempfile::tempdir().unwrap();
+    let home = crate::home::Home::open(root.path().join(".arco"), root.path().into()).unwrap();
+    let agent: Arc<dyn arco_agent_api::Agent> = Arc::new(QueueAgent);
+    let core = Core::new(home, crate::registry::Registry::new([agent]).unwrap());
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::RgbImage::from_fn(900, 600, |x, y| {
+        image::Rgb([(x ^ y) as u8, x as u8, y as u8])
+    })
+    .write_to(&mut png, image::ImageFormat::Png)
+    .unwrap();
+    let mut state = Timeline::new(new_summary("queue-fixture", "shot", "T".into(), None));
+    let mut message = user("u", None, "look");
+    let ItemKind::UserMessage { content } = &mut message.kind else {
+        unreachable!()
+    };
+    content.push(ContentBlock::Image {
+        mime_type: "image/png".into(),
+        data: Some(STANDARD.encode(png.into_inner())),
+        uri: None,
+    });
+    state.load_items(vec![message]);
+    let ordinal = state.items[0].ordinal;
+    core.sessions.insert(Arc::new(Thread::new(&core, state)));
+    let read = |ordinal, index, edge| {
+        core.read_thread_image(ThreadImageParams {
+            thread_id: "queue-fixture:shot".into(),
+            ordinal,
+            index,
+            edge,
+        })
+    };
+    let FilePreviewContent::Image {
+        mime_type,
+        base64,
+        full_size,
+    } = read(ordinal, 1, Some(300)).await.unwrap()
+    else {
+        panic!("expected an image")
+    };
+    assert_eq!(
+        (mime_type.as_str(), full_size),
+        ("image/jpeg", Some((900, 600)))
+    );
+    let shown = image::load_from_memory(&STANDARD.decode(base64).unwrap()).unwrap();
+    assert_eq!((shown.width(), shown.height()), (300, 200));
+    for (ordinal, index) in [(ordinal, 0), (ordinal, 7), (ordinal + 1, 1)] {
+        assert_eq!(
+            read(ordinal, index, None).await.unwrap_err().code,
+            ErrorCode::NotFound
+        );
+    }
 }

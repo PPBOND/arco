@@ -20,31 +20,18 @@ use arco_proto::{
 
 const WARM_IDLE: Duration = Duration::from_secs(60);
 
+pub(crate) mod accounts;
 #[cfg(feature = "antigravity-store")]
 pub(crate) mod antigravity;
-#[cfg(feature = "codex")]
-mod codex_profiles;
-#[cfg(feature = "codex")]
-pub use codex_profiles::{
-    codex_profile_candidate, codex_profile_candidates, codex_profile_id, codex_profile_name,
-};
-#[cfg(any(feature = "claude", feature = "acp"))]
+#[cfg(any(feature = "claude", feature = "acp", feature = "pi"))]
 mod detection;
-
-/// Extra Codex agents have a stable, path-derived ID even when Codex support is disabled.
-pub fn is_codex_profile(id: &str) -> bool {
-    id.strip_prefix("codex-").is_some_and(|suffix| {
-        suffix.len() == 16
-            && suffix
-                .bytes()
-                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-    })
-}
 
 #[derive(Default)]
 pub struct Registry {
     agents: BTreeMap<String, Arc<Entry>>,
     pub(crate) history_paths: BTreeMap<String, Vec<PathBuf>>,
+    /// Arco's own folder, with what agents get from it.
+    data: PathBuf,
 }
 
 struct Entry {
@@ -243,52 +230,37 @@ pub(crate) const ACP_BUILTINS: &[AcpBuiltin] = &[
         default_env: &[],
         quota: None,
     },
-    AcpBuiltin {
-        id: "pi",
-        name: "Pi",
-        commands: &["pi-acp"],
-        default_args: &[],
-        default_env: &[],
-        quota: None,
-    },
 ];
 
-/// The default Codex agent's home: Arco's own setting, then an inherited `CODEX_HOME`, then
-/// `~/.codex`. An agent session passes its `CODEX_HOME` to the programs it starts. When Arco is
-/// started from one, the variable must not displace an account the user added as a separate
-/// profile. That profile would vanish and its listed sessions would fail to open.
-#[cfg(feature = "codex")]
-pub(crate) fn default_codex_home(settings: &Settings, user_home: &std::path::Path) -> PathBuf {
-    primary_codex_home(
-        settings,
-        std::env::var_os("CODEX_HOME").map(PathBuf::from),
-        user_home.join(".codex"),
-    )
+/// The folder that the harness's own agent uses. Added agents name theirs in the settings.
+#[cfg(any(feature = "codex", feature = "claude"))]
+pub(crate) fn own_folder(settings: &Settings, harness: &str, home: &std::path::Path) -> PathBuf {
+    accounts::harness(harness)
+        .map(|harness| harness.own_folder(settings, home))
+        .unwrap_or_default()
 }
 
-#[cfg(feature = "codex")]
-fn primary_codex_home(
+/// Folders of a harness that no agent uses yet. Arco creates its own ones in `created`.
+pub(crate) fn unused_folders(
     settings: &Settings,
-    inherited: Option<PathBuf>,
-    fallback: PathBuf,
-) -> PathBuf {
-    if let Some(home) = settings
-        .agents
-        .get("codex")
-        .and_then(|config| config.env.get("CODEX_HOME"))
-    {
-        return PathBuf::from(home);
+    home: &std::path::Path,
+    created: &std::path::Path,
+) -> Vec<arco_proto::rpc::AccountFolder> {
+    accounts::folders(settings, home, created, |harness| {
+        own_folders(settings, harness)
+    })
+}
+
+/// Every folder whose conversations belong to the harness's own agent.
+pub(crate) fn own_folders(settings: &Settings, harness: &accounts::Harness) -> Vec<PathBuf> {
+    #[cfg(feature = "codex")]
+    if harness.id == "codex" {
+        return codex_homes(settings);
     }
-    let Some(inherited) = inherited else {
-        return fallback;
-    };
-    // When `~/.codex` is a profile too, one of the two is displaced anyway. Keep the inherited.
-    if codex_profiles::claims_home(settings, &inherited)
-        && !codex_profiles::claims_home(settings, &fallback)
-    {
-        return fallback;
-    }
-    inherited
+    std::env::home_dir()
+        .map(|home| harness.own_folder(settings, &home))
+        .into_iter()
+        .collect()
 }
 
 #[cfg(feature = "codex")]
@@ -296,7 +268,7 @@ fn codex_homes(settings: &Settings) -> Vec<PathBuf> {
     let Some(user_home) = std::env::home_dir() else {
         return Vec::new();
     };
-    let primary = default_codex_home(settings, &user_home);
+    let primary = own_folder(settings, "codex", &user_home);
     if settings.agents.get("codex").is_some_and(|agent| {
         agent
             .env
@@ -405,27 +377,34 @@ fn find_builtin(id: &str) -> &'static AcpBuiltin {
     ACP_BUILTINS.iter().find(|entry| entry.id == id).unwrap()
 }
 
-#[cfg(feature = "claude")]
-fn claude_projects(settings: &Settings) -> PathBuf {
-    agent_path(settings, "claude", "CLAUDE_CONFIG_DIR", ".claude")
-        .unwrap_or_default()
-        .join("projects")
+#[cfg(feature = "acp")]
+fn agent_path(settings: &Settings, id: &str, variable: &str, default: &str) -> Option<PathBuf> {
+    agent_folder(settings, id, variable)
+        .or_else(|| std::env::home_dir().map(|home| home.join(default)))
 }
 
-#[cfg(any(feature = "claude", feature = "acp"))]
-fn agent_path(settings: &Settings, id: &str, variable: &str, default: &str) -> Option<PathBuf> {
+/// A folder that the agent's launch settings or Arco's own environment name.
+#[cfg(any(feature = "acp", feature = "pi"))]
+fn agent_folder(settings: &Settings, id: &str, variable: &str) -> Option<PathBuf> {
     settings
         .agents
         .get(id)
         .and_then(|config| config.env.get(variable))
         .map(PathBuf::from)
         .or_else(|| std::env::var_os(variable).map(PathBuf::from))
-        .or_else(|| std::env::home_dir().map(|home| home.join(default)))
+}
+
+/// Pi's session files. Arco reads them itself, so its conversations open without a process.
+#[cfg(feature = "pi")]
+fn pi_sessions(settings: &Settings) -> PathBuf {
+    arco_agent_pi::sessions_folder(|variable| agent_folder(settings, "pi", variable))
+        .unwrap_or_default()
 }
 
 /// Agent sign-ins that never leave this computer, whatever a paired device may preview:
-/// Codex's `auth.json` in each of its homes, Claude Code's credentials and account file, and
-/// Gemini's OAuth tokens. The caller drops paths that do not exist.
+/// Codex's `auth.json` in each of its homes, Claude Code's credentials and account file, Pi's
+/// `auth.json` and the OAuth tokens of Gemini and Antigravity. The caller drops paths that do not
+/// exist.
 pub(crate) fn sign_in_files(settings: &Settings) -> Vec<PathBuf> {
     let mut files: Vec<PathBuf> = std::env::home_dir()
         .into_iter()
@@ -436,27 +415,34 @@ pub(crate) fn sign_in_files(settings: &Settings) -> Vec<PathBuf> {
             ]
         })
         .collect();
-    #[cfg(feature = "codex")]
-    files.extend(
-        codex_homes(settings)
-            .into_iter()
-            .map(|root| root.join("auth.json")),
-    );
-    #[cfg(feature = "claude")]
-    if let Some(config) = agent_path(settings, "claude", "CLAUDE_CONFIG_DIR", ".claude") {
-        files.extend([
-            config.join(".credentials.json"),
-            config.join(".claude.json"),
-        ]);
+    for harness in accounts::HARNESSES {
+        let own = own_folders(settings, harness);
+        let added = harness.added(settings, &own).into_values();
+        let names: &[&str] = match harness.id {
+            "codex" => &["auth.json"],
+            "antigravity" => &["antigravity-cli/antigravity-oauth-token"],
+            _ => &[".credentials.json", ".claude.json"],
+        };
+        for folder in own.iter().cloned().chain(added) {
+            files.extend(names.iter().map(|name| folder.join(name)));
+        }
     }
-    #[cfg(not(any(feature = "codex", feature = "claude")))]
-    let _ = settings;
+    #[cfg(feature = "pi")]
+    files.extend(
+        arco_agent_pi::agent_folder(|variable| agent_folder(settings, "pi", variable))
+            .map(|agent| agent.join("auth.json")),
+    );
     files
 }
 
-#[cfg(any(feature = "claude", feature = "codex", feature = "acp"))]
-fn binary_override(config: Option<&arco_proto::rpc::AgentSettings>) -> Option<&std::path::Path> {
-    config?.binary_path.as_deref().map(std::path::Path::new)
+/// The program the user chose for an agent. An added agent uses its harness's unless it has one
+/// of its own.
+#[cfg(any(feature = "claude", feature = "codex", feature = "acp", feature = "pi"))]
+fn chosen_program<'a>(settings: &'a Settings, id: &str) -> Option<&'a std::path::Path> {
+    let program = |id: &str| settings.agents.get(id)?.binary_path.as_deref();
+    program(id)
+        .or_else(|| program(arco_proto::harness_of(id)))
+        .map(std::path::Path::new)
 }
 
 #[cfg(feature = "acp")]
@@ -473,7 +459,7 @@ fn resolve_binary(path: &std::path::Path) -> PathBuf {
     }
 }
 
-#[cfg(any(feature = "claude", feature = "codex", feature = "acp"))]
+#[cfg(any(feature = "claude", feature = "codex", feature = "acp", feature = "pi"))]
 fn launch_spec(
     binary: std::path::PathBuf,
     config: Option<&arco_proto::rpc::AgentSettings>,
@@ -483,7 +469,7 @@ fn launch_spec(
     spec
 }
 
-#[cfg(any(feature = "claude", feature = "codex", feature = "acp"))]
+#[cfg(any(feature = "claude", feature = "codex", feature = "acp", feature = "pi"))]
 fn apply_config(
     spec: &mut arco_agent_api::process::SpawnSpec,
     config: Option<&arco_proto::rpc::AgentSettings>,
@@ -527,10 +513,10 @@ fn installed<'a>(agents: impl Iterator<Item = &'a Arc<dyn Agent>>) -> Vec<Option
 }
 
 pub(crate) fn disabled_info(id: &str) -> AgentInfo {
-    let (name, kind) = match id {
+    let (name, kind) = match arco_proto::harness_of(id) {
         "claude" => ("Claude Code", AgentKind::Claude),
         "codex" => ("Codex", AgentKind::Codex),
-        _ if is_codex_profile(id) => ("Codex", AgentKind::Codex),
+        "pi" => ("Pi", AgentKind::Acp),
         _ => {
             #[cfg(feature = "acp")]
             let name = ACP_BUILTINS
@@ -548,14 +534,9 @@ pub(crate) fn disabled_info(id: &str) -> AgentInfo {
         kind,
         installed: false,
         path: None,
+        folder: None,
         version: None,
-        auth: AgentAuth {
-            state: AuthState::Unknown,
-            methods: Vec::new(),
-            account: None,
-            provider: None,
-            endpoint: None,
-        },
+        auth: AgentAuth::default(),
         capabilities: AgentCapabilities::default(),
         error: None,
         rate_limits: Vec::new(),
@@ -567,6 +548,7 @@ pub(crate) fn disabled_info(id: &str) -> AgentInfo {
 
 #[path = "registry/catalogue.rs"]
 mod catalogue;
+pub(crate) use catalogue::launch_of;
 #[path = "registry/configuration.rs"]
 mod configuration;
 pub(crate) use configuration::validate_change;

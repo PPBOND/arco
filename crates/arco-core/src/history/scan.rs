@@ -2,8 +2,8 @@
 use super::CodexRollouts;
 use super::{
     Agent, Arc, Changes, Core, Duration, Entry, ErrorCode, FIRST_MARK_BATCH, HashMap, HashSet,
-    Instant, JoinSet, Listed, MARK_BATCH, NativeMark, Registry, Result, Synced, blocking,
-    combined_mark, insert, internal, is_codex, job, list, native, record_mark, time,
+    Instant, JoinSet, Listed, MARK_BATCH, NativeMark, PastReads, Registry, Result, Synced,
+    blocking, combined_mark, insert, internal, is_codex, job, list, native, record_mark, time,
 };
 
 use arco_agent_api::SessionRecord;
@@ -13,7 +13,7 @@ struct Scan<'a> {
     core: &'a Core,
     id: &'a str,
     known: KnownMarks,
-    failed_before: &'a HashMap<String, String>,
+    past: &'a PastReads,
     synced: Synced,
     entries: HashMap<String, Entry>,
     unindexed: Vec<(String, String)>,
@@ -41,7 +41,7 @@ impl Core {
         let started = Instant::now();
         let installed = agent.snapshot().is_none_or(|info| info.installed);
         let result = match self
-            .scan(registry, agent, installed, true, &HashMap::new())
+            .scan(registry, agent, installed, true, &PastReads::default())
             .await
         {
             Ok(mut synced) => self
@@ -77,7 +77,7 @@ impl Core {
         agent: &Arc<dyn Agent>,
         protocol: bool,
         explicit: bool,
-        failed_before: &HashMap<String, String>,
+        past: &PastReads,
     ) -> Result<Synced> {
         let id = agent.id();
 
@@ -104,7 +104,7 @@ impl Core {
             core: self,
             id,
             known,
-            failed_before,
+            past,
             synced,
             entries: HashMap::new(),
             unindexed: Vec::new(),
@@ -129,8 +129,9 @@ impl Core {
     async fn read_inventory(&self, registry: &Registry, id: &str) -> Result<native::Inventory> {
         let roots = registry.history_paths.get(id).cloned().unwrap_or_default();
         let agent_id = id.to_owned();
+        let cache = self.native_reads.clone();
         let inventory = blocking(job("inventory", id, None), move || {
-            native::inventory(&agent_id, &roots)
+            native::inventory(&agent_id, &roots, &cache)
         })
         .await?;
         for error in &inventory.errors {
@@ -167,7 +168,7 @@ impl Core {
             page.map_or_else(
                 || (Vec::new(), false),
                 |page| {
-                    let complete = id == "antigravity"
+                    let complete = arco_proto::harness_of(id) == "antigravity"
                         && inventory.antigravity_disk_scanned
                         && disk_complete
                         && !page.incomplete
@@ -200,12 +201,14 @@ impl Core {
                 list,
                 complete
                     && disk_complete
-                    && if id == "antigravity" {
+                    && if arco_proto::harness_of(id) == "antigravity" {
                         inventory.antigravity_disk_scanned
                     } else {
                         inventory.files.is_empty()
-                            && !is_codex(id)
-                            && !matches!(id, "claude" | "deepseek")
+                            && !matches!(
+                                arco_proto::harness_of(id),
+                                "codex" | "claude" | "deepseek"
+                            )
                     },
             ),
             Ok(Err(error)) => {
@@ -314,7 +317,7 @@ impl Scan<'_> {
         } else {
             None
         };
-        if id == "antigravity" && !self.entries.contains_key(&thread_id) {
+        if arco_proto::harness_of(id) == "antigravity" && !self.entries.contains_key(&thread_id) {
             self.known.remove(&thread_id);
         }
         if let Some(entry) = self.entries.get_mut(&thread_id) {
@@ -323,13 +326,26 @@ impl Scan<'_> {
             });
             entry.mark = combined_mark(&entry.mark, &file.mark);
             #[cfg(feature = "codex")]
-            if is_codex(id) && entry.hint.is_some() && entry.thread.title == "Codex thread" {
-                if let Some(record) = file.record.filter(|r| r.title != "Codex thread") {
+            if is_codex(id)
+                && entry.hint.is_some()
+                && (entry.thread.title == "Codex thread"
+                    || entry
+                        .thread
+                        .preview
+                        .as_deref()
+                        .and_then(arco_agent_api::child_task_title)
+                        .is_none())
+            {
+                let current = entry.thread.title.clone();
+                if let Some(record) = file
+                    .record
+                    .filter(|r| current == "Codex thread" && r.title != "Codex thread")
+                {
                     entry.thread.title = record.title;
                 } else if let Some(path) = file.paths.into_iter().next()
                     && let Some(task) =
                         blocking(job("task-label", id, Some(&thread_id)), move || {
-                            Ok(native::rollout_task(&path, &native_id))
+                            Ok(native::rollout_task(&path, &native_id, Some(&current)))
                         })
                         .await?
                 {
@@ -345,8 +361,7 @@ impl Scan<'_> {
         }) {
             let (mark, indexed) = self.known.remove(&thread_id).unwrap_or_default();
             let mark = mark.unwrap_or(file.mark);
-            if indexed.as_ref() == Some(&mark) || self.failed_before.get(&thread_id) == Some(&mark)
-            {
+            if indexed.as_ref() == Some(&mark) || self.past.failed.get(&thread_id) == Some(&mark) {
                 self.synced.scanned += 1;
             } else {
                 self.unindexed.push((thread_id, mark));
@@ -465,6 +480,11 @@ impl Scan<'_> {
                 entry.mark.push_str("|arco");
             }
             let (mark, indexed) = self.known.remove(&entry.thread.id).unwrap_or_default();
+            let load = self.past.loads.get(&entry.thread.id);
+            if mark.is_some() && load.is_some_and(|load| load.explains(entry.thread.updated_at)) {
+                self.synced.scanned += 1;
+                continue;
+            }
             listed.push(Listed {
                 changed: mark.as_ref() != Some(&entry.mark),
                 entry,
@@ -475,11 +495,20 @@ impl Scan<'_> {
             .core
             .mark_listed(id, can_purge, &listed, &mut self.changes)
             .await?;
+        let recent = crate::now() - crate::links::LAUNCH_WINDOW;
+        if listed.iter().any(|Listed { entry, changed, .. }| {
+            *changed
+                && entry.thread.created_at.is_some_and(|at| at >= recent)
+                && crate::links::may_be_scripted(&entry.thread)
+        }) && self.core.sessions.observe_launches()
+        {
+            self.core.index_requested.notify_one();
+        }
         for Listed { entry, indexed, .. } in listed {
             if purged.contains(&entry.thread.id)
                 || entry.mark.starts_with("unreadable:")
                 || indexed.as_ref() == Some(&entry.mark)
-                || self.failed_before.get(&entry.thread.id) == Some(&entry.mark)
+                || self.past.failed.get(&entry.thread.id) == Some(&entry.mark)
             {
                 self.synced.scanned += 1;
             } else {
@@ -578,11 +607,16 @@ impl Core {
                             .and_then(|o| o.title.as_ref())
                             .unwrap_or(&thread.title)
                             .clone(),
-                        overlay.and_then(|o| o.delegated_parent.clone()),
+                        overlay.and_then(|o| {
+                            Some((o.delegated_parent.clone()?, o.delegated_call.clone()))
+                        }),
                     )
                 });
-                if let Some(id) = delegated {
-                    thread.parent = Some(arco_proto::ThreadParent::delegated(id));
+                if let Some((id, call_id)) = delegated {
+                    thread.parent = Some(arco_proto::ThreadParent {
+                        call_id,
+                        ..arco_proto::ThreadParent::delegated(id)
+                    });
                     thread.preview = None;
                 }
                 marks.push(NativeMark {

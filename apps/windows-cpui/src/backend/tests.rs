@@ -35,9 +35,7 @@ fn coalesced_deltas_skip_a_snapshot_prefix_and_reopen_only_on_a_real_gap() {
     app.update_model(delta(10));
     assert_eq!(app.seq, 12);
     assert_eq!(app.generation, generation);
-    assert!(
-        matches!(app.timeline.rows.back().unwrap().block.content(),crate::document::Block::Live(text) if text=="先后!")
-    );
+    assert_eq!(app.timeline.last_text(), "先后!");
     app.update_model(delta(14));
     assert!(app.opening);
     assert_ne!(app.generation, generation);

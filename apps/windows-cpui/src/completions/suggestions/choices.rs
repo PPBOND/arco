@@ -121,7 +121,7 @@ impl Conversation {
     fn model_choices_for_query(
         &self,
         choices: &mut Vec<Choice>,
-        models: &[arco_proto::conversation::Target],
+        models: &[arco_proto::conversation::ModelTarget],
         trigger: &Trigger,
     ) {
         let agents: std::collections::HashMap<_, _> = self
@@ -131,12 +131,12 @@ impl Conversation {
             .map(|agent| (agent.id.as_str(), agent.name.as_str()))
             .collect();
         let mut counts = std::collections::HashMap::new();
-        for target in models {
+        for target in models.iter().map(|row| &row.target) {
             *counts
                 .entry((&target.agent_id, &target.account, &target.label))
                 .or_insert(0usize) += 1;
         }
-        for target in models {
+        for target in models.iter().map(|row| &row.target) {
             let name = agents
                 .get(target.agent_id.as_str())
                 .copied()
@@ -170,7 +170,7 @@ impl Conversation {
     fn agent_choices(
         &self,
         choices: &mut Vec<Choice>,
-        models: &[arco_proto::conversation::Target],
+        models: &[arco_proto::conversation::ModelTarget],
         trigger: &Trigger,
         tab: usize,
         zh: bool,
@@ -181,7 +181,7 @@ impl Conversation {
         }
         let listed = models
             .iter()
-            .map(|m| m.agent_id.as_str())
+            .map(|m| m.target.agent_id.as_str())
             .collect::<std::collections::HashSet<_>>();
         for a in self.product.usable_agents().filter(|a| {
             a.auth.state != arco_proto::AuthState::Required && !listed.contains(a.id.as_str())

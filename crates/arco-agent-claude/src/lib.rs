@@ -9,15 +9,13 @@ use std::{
 };
 
 use arco_agent_api::{
-    Agent, AgentError, AgentOptions, EventSink, Result, Session, SessionPage, StartRequest,
+    Agent, AgentError, AgentOptions, EventSink, Result, Session, SessionPage, SignIn, StartRequest,
     Transcript, async_trait, gateway_origin, process::SpawnSpec,
 };
-use arco_proto::{
-    AgentAuth, AgentCapabilities, AgentInfo, AgentKind, AuthState,
-    rpc::{AuthenticateResult, ErrorCode},
-};
+use arco_proto::{AgentAuth, AgentCapabilities, AgentInfo, AgentKind, AuthState, rpc::ErrorCode};
 use serde_json::Value;
 
+mod account;
 mod events;
 mod history;
 mod session;
@@ -47,6 +45,8 @@ impl Prepared {
 }
 
 pub struct ClaudeAgent {
+    id: String,
+    name: String,
     spec: Option<SpawnSpec>,
     projects: PathBuf,
     sessions: Mutex<Vec<Weak<ClaudeSession>>>,
@@ -75,16 +75,10 @@ impl Default for ClaudeAgent {
         let config = env::var_os("CLAUDE_CONFIG_DIR")
             .map(PathBuf::from)
             .or_else(|| home.map(|home| home.join(".claude")));
-        Self {
-            spec: executable.map(SpawnSpec::new),
-            projects: config.map(|dir| dir.join("projects")).unwrap_or_default(),
-            sessions: Mutex::default(),
-            prepared: Mutex::default(),
-            catalogue: Mutex::default(),
-            history: Arc::default(),
-            views: Default::default(),
-            index_reads: Arc::default(),
-        }
+        Self::from_spec(
+            executable.map(SpawnSpec::new),
+            config.map(|dir| dir.join("projects")).unwrap_or_default(),
+        )
     }
 }
 
@@ -100,7 +94,7 @@ impl Agent for ClaudeAgent {
     }
 
     fn id(&self) -> &str {
-        "claude"
+        &self.id
     }
 
     fn snapshot(&self) -> Option<AgentInfo> {
@@ -121,14 +115,15 @@ impl Agent for ClaudeAgent {
             .as_ref()
             .is_some_and(|spec| spec.program.is_file());
         Some(AgentInfo {
-            id: self.id().into(),
-            name: "Claude Code".into(),
+            id: self.id.clone(),
+            name: self.name.clone(),
             kind: AgentKind::Claude,
             installed,
             path: self
                 .spec
                 .as_ref()
                 .map(|spec| spec.program.display().to_string()),
+            folder: self.folder(),
             version: None,
             auth: account_info(None, base_url.as_deref().and_then(OsStr::to_str), false),
             capabilities: AgentCapabilities {
@@ -162,9 +157,24 @@ impl Agent for ClaudeAgent {
         let error = probe.as_ref().err();
         let auth_required = error.is_some_and(|error| error.code == ErrorCode::AuthRequired);
         let base_url = self.configured_endpoint();
+        let mut auth = account_info(
+            account,
+            base_url.as_deref().and_then(OsStr::to_str),
+            auth_required,
+        );
+        if auth.state == AuthState::Unknown {
+            auth.state = match self.signed_in().await {
+                Some(true) => AuthState::Ok,
+                Some(false) => AuthState::Required,
+                None => AuthState::Unknown,
+            };
+        }
+        if self.spec.is_some() {
+            auth.methods = account::methods();
+        }
         AgentInfo {
-            id: self.id().into(),
-            name: "Claude Code".into(),
+            id: self.id.clone(),
+            name: self.name.clone(),
             kind: AgentKind::Claude,
             installed: self
                 .spec
@@ -174,12 +184,9 @@ impl Agent for ClaudeAgent {
                 .spec
                 .as_ref()
                 .map(|spec| spec.program.display().to_string()),
+            folder: self.folder(),
             version: reply_version(reply),
-            auth: account_info(
-                account,
-                base_url.as_deref().and_then(OsStr::to_str),
-                auth_required,
-            ),
+            auth,
             capabilities: AgentCapabilities {
                 image_input: true,
                 mid_turn_input: true,
@@ -251,11 +258,18 @@ impl Agent for ClaudeAgent {
         }
     }
 
-    async fn authenticate(&self, _method_id: &str) -> Result<AuthenticateResult> {
-        Err(AgentError::new(
-            ErrorCode::AuthRequired,
-            "Sign in using Claude Code's native terminal: claude auth login",
-        ))
+    async fn authenticate(&self, method_id: &str) -> Result<SignIn> {
+        self.sign_in(method_id).await
+    }
+
+    async fn sign_out(&self, _method_id: Option<&str>) -> Result<Option<String>> {
+        self.log_out().await.map(|()| None)
+    }
+
+    async fn forget_account(&self) -> bool {
+        self.prepared.lock().unwrap().take();
+        self.catalogue.lock().unwrap().take();
+        true
     }
 
     async fn options(

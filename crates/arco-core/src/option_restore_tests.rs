@@ -259,7 +259,7 @@ impl Agent for OptionAgent {
         info.capabilities.resume = true;
         info
     }
-    async fn authenticate(&self, _: &str) -> Result<AuthenticateResult> {
+    async fn authenticate(&self, _: &str) -> Result<arco_agent_api::SignIn> {
         unreachable!()
     }
     async fn options(
@@ -312,6 +312,154 @@ impl Agent for OptionAgent {
     async fn shutdown(&self) {
         self.0.detach().await;
     }
+}
+
+#[tokio::test]
+async fn codex_to_goose_preserves_only_explicit_full_access_and_never() {
+    for (profile, approval, expected) in [
+        ("", "", "approve"),
+        (":workspace", "never", "approve"),
+        (":danger-full-access", "on-request", "approve"),
+        (":danger-full-access", "never", "auto"),
+    ] {
+        check_codex_switch("goose", profile, approval, None, expected).await;
+    }
+}
+
+#[tokio::test]
+async fn codex_to_dario_checks_native_mode_before_sending_once() {
+    check_codex_switch("dario", "", "", None, "default").await;
+    check_codex_switch("dario", ":read-only", "", None, "plan").await;
+    check_codex_switch("dario", ":danger-full-access", "never", None, "default").await;
+    for mode in [
+        "default",
+        "plan",
+        "acceptEdits",
+        "auto",
+        "bypassPermissions",
+    ] {
+        check_codex_switch("dario", "", "", Some(mode), mode).await;
+    }
+}
+
+async fn check_codex_switch(
+    destination: &'static str,
+    profile: &str,
+    approval: &str,
+    explicit: Option<&str>,
+    expected: &str,
+) {
+    let root = tempfile::tempdir().unwrap();
+    let home = Home::open(root.path().join("arco"), root.path().into()).unwrap();
+    let mode = |key: &str, current: &str, values: &[&str]| -> ConfigOption {
+        serde_json::from_value(serde_json::json!({
+            "id":key,"name":key,"category":"mode","currentValue":current,
+            "choices":values.iter().map(|v|serde_json::json!({"value":v,"name":v})).collect::<Vec<_>>()
+        })).unwrap()
+    };
+    let mut access = if destination == "dario" {
+        vec![mode(
+            "mode",
+            "default",
+            &[
+                "default",
+                "plan",
+                "acceptEdits",
+                "auto",
+                "bypassPermissions",
+            ],
+        )]
+    } else {
+        vec![mode(
+            "mode",
+            if expected == "auto" {
+                "approve"
+            } else {
+                "auto"
+            },
+            &["auto", "approve", "smart_approve"],
+        )]
+    };
+    if destination == "goose" {
+        arco_agent_api::normalize_goose_modes(&mut access);
+    }
+    let session = Arc::new(OptionSession {
+        access,
+        sent: Mutex::new(Some(vec![])),
+        ..Default::default()
+    });
+    let agent = Arc::new(OptionAgent(session.clone(), destination));
+    let core = Core::new(home, Registry::new([agent as Arc<dyn Agent>]).unwrap());
+    let cwd = fixture_cwd(&root);
+    let mut summary = new_summary("codex", "source", "Source".into(), Some(cwd.clone()));
+    summary.live = true;
+    let mut source = Timeline::new(summary);
+    source.set_options(&[
+        mode("mode", "default", &["default", "plan"]),
+        mode(
+            "permissions",
+            profile,
+            &[":workspace", ":danger-full-access"],
+        ),
+        mode("approvalPolicy", approval, &["never", "on-request"]),
+    ]);
+    core.sessions.insert(Arc::new(Thread::new(&core, source)));
+    core.agents(false).await;
+    core.remember_initial_options(
+        destination,
+        root.path(),
+        AgentOptions {
+            options: session.options(),
+            commands: vec![],
+        },
+    )
+    .await
+    .unwrap();
+    let target = core
+        .targets(&cwd)
+        .into_iter()
+        .find(|row| row.target.model == "standard-model")
+        .unwrap()
+        .target;
+    let mut intent: arco_proto::conversation::Intent = serde_json::from_value(serde_json::json!({
+        "threadId":"codex:source","target":target,"clientMessageId":"once","currentSourceOnly":true,
+        "content":[{"type":"text","text":"继续优化"}],"allowAccessChange":true
+    }))
+    .unwrap();
+    if destination == "dario" {
+        intent.target.permission_mode = Some("unknown".into());
+        assert!(core.preview(intent.clone()).await.is_err());
+    }
+    intent.target.permission_mode = explicit.map(str::to_owned);
+    let preview = core.preview(intent.clone()).await.unwrap();
+    assert_eq!(preview.destination, format!("{destination} · ?"));
+    let origin = if explicit.is_some() {
+        "selected"
+    } else {
+        "inherited"
+    };
+    let suffix = if (destination, expected) == ("goose", "auto") || expected == "bypassPermissions"
+    {
+        " (elevated)"
+    } else {
+        ""
+    };
+    assert!(
+        preview
+            .access
+            .contains(&format!("Target {origin} · mode={expected}{suffix}")),
+        "{:?}",
+        preview.access
+    );
+    intent.approval = Some(preview.digest);
+    core.takeover(intent.clone()).await.unwrap();
+    core.takeover(intent.clone()).await.unwrap();
+    assert_eq!(
+        session.sent.lock().unwrap().as_ref().unwrap(),
+        &[intent.content]
+    );
+    assert_eq!(session.selected.lock().unwrap()["mode"], expected);
+    session.detach().await;
 }
 
 #[tokio::test]

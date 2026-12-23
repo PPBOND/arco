@@ -114,7 +114,8 @@ fn marks_rank_input_before_failure_running_and_unread_and_collapsed_projects_car
     let (rows, _) = build(&app, now);
     assert!(rows.iter().any(|row| matches!(
         row,
-        Row::Project(path, _, false, _, Some(Mark::Error),true) if path == "C:/work"
+        Row::Project(path, _, false, _, Some(Mark::Error), running)
+            if path == "C:/work" && running.unlisted == ["running"]
     )));
 }
 #[test]

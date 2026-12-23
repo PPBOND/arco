@@ -1,0 +1,748 @@
+//! The Agents and Harness pages as a user meets them. With `ARCO_SNAPSHOT_DIR` every step is
+//! also saved as a picture for review.
+use super::gallery_tests::{Gallery, app, shoot};
+use crate::{
+    backend::{Backend, Command},
+    test_driver::Driver,
+};
+use arco_proto::{SignIn, rpc::ServerEvent};
+use cpui::accesskit::Role;
+use serde_json::{Value, json};
+use tokio::sync::mpsc::UnboundedReceiver;
+
+const WORK: &str = "claude-0123456789abcdef";
+const CONNECT: &str = "agents.connectService";
+const KEY: Role = Role::PasswordInput;
+
+fn agent(id: &str, name: &str, version: &str, auth: Value, limits: Value) -> Value {
+    json!({
+        "id": id, "name": name, "kind": match arco_proto::harness_of(id) {
+            "claude" => "claude", "codex" => "codex", _ => "acp",
+        },
+        "installed": !version.is_empty(),
+        "path": format!("C:/Users/fixture/.local/bin/{}.exe", arco_proto::harness_of(id)),
+        "folder": if id == WORK {
+            "C:/Users/fixture/.arco/agents/claude-work".to_owned()
+        } else {
+            format!("C:/Users/fixture/.{}", arco_proto::harness_of(id))
+        },
+        "version": if version.is_empty() { Value::Null } else { json!(version) },
+        "auth": auth,
+        "capabilities": {"imageInput": true, "midTurnInput": true, "resume": true, "listSessions": true},
+        "rateLimits": limits,
+    })
+}
+
+fn method(id: &str, name: &str, rest: Value) -> Value {
+    let mut method = json!({"id": id, "name": name, "description": null});
+    for (key, value) in rest.as_object().into_iter().flatten() {
+        method[key] = value.clone();
+    }
+    method
+}
+
+fn service(id: &str, name: &str, address: Option<&str>, models: u32) -> Value {
+    json!({"id": id, "name": name, "baseUrl": address, "models": models,
+        "ready": address.is_some(), "conversations": if address.is_some() { 0 } else { 7 }})
+}
+
+fn agents() -> Value {
+    let codex = [
+        method("chatgpt", "Sign in with ChatGPT", json!({})),
+        method("chatgptDeviceCode", "Sign in with a device code", json!({})),
+    ];
+    let claude = [
+        method("claudeai", "Sign in with a Claude subscription", json!({})),
+        method("console", "Sign in with the Anthropic Console", json!({})),
+    ];
+    let key = json!({"description": "API key", "signedIn": false, "terminal": true});
+    let open = json!({"signedIn": false, "terminal": true});
+    let used = json!({"signedIn": true, "terminal": true});
+    let pi = [
+        method("openai-codex", "ChatGPT (Codex)", used),
+        method("github-copilot", "GitHub Copilot", open.clone()),
+        method("kimi-coding", "Kimi Code", open),
+        method("anthropic", "Anthropic", key.clone()),
+        method("deepseek", "DeepSeek", key),
+    ];
+    let now = crate::wall_time::now_ms();
+    let limits = json!([
+        {"label": "5h", "usedPercent": 23, "resetsAt": now + 9_000_000},
+        {"label": "Weekly", "usedPercent": 84, "resetsAt": now + 260_000_000},
+    ]);
+    json!([
+        agent(
+            "claude",
+            "Claude Code",
+            "2.1.357",
+            json!({"state": "required", "methods": claude}),
+            json!([])
+        ),
+        agent(
+            WORK,
+            "工作号",
+            "2.1.357",
+            json!({"state": "ok", "methods": claude, "email": "work@example.com",
+            "account": "Claude Max", "canSignOut": true}),
+            json!([{"label": "5h", "usedPercent": 61}])
+        ),
+        agent(
+            "codex",
+            "Codex",
+            "0.180.0",
+            json!({"state": "ok", "methods": codex, "email": "me@example.com",
+            "account": "ChatGPT Pro", "canSignOut": true}),
+            limits
+        ),
+        agent(
+            "antigravity",
+            "Antigravity",
+            "1.6.2",
+            json!({"state": "ok", "methods": [method("oauth-personal", "Google account", json!({}))],
+            "email": "me@example.com", "account": "Google AI Pro", "canSignOut": true}),
+            json!([])
+        ),
+        agent(
+            "goose",
+            "Goose",
+            "1.64.0",
+            json!({"state": "unknown", "methods": []}),
+            json!([])
+        ),
+        agent(
+            "kiro",
+            "Kiro",
+            "",
+            json!({"state": "unknown", "methods": []}),
+            json!([])
+        ),
+        agent(
+            "pi",
+            "Pi",
+            "1.11.0",
+            json!({"state": "ok", "methods": pi, "account": "ChatGPT (Codex) · 实验室网关",
+            "services": [
+                service("lab", "实验室网关", Some("http://10.0.0.8:8080"), 12),
+                service("kettu_magpie", "Magpie", None, 0),
+            ]}),
+            json!([])
+        ),
+    ])
+}
+
+fn harnesses() -> Value {
+    let at = crate::wall_time::now_ms() - 7_200_000;
+    let harness = |id: &str, name: &str, vendor: &str, rest: Value| {
+        let mut harness = json!({
+            "id": id, "name": name, "vendor": vendor, "website": "https://example.invalid",
+            "installed": true, "path": format!("C:/Users/fixture/.local/bin/{id}.exe"),
+            "version": "1.0.0", "source": "npm", "latest": "1.0.0", "outdated": false,
+            "checkedAt": at, "command": format!("npm install -g {id}@latest"),
+            "agents": [id], "custom": false, "task": null,
+        });
+        for (key, value) in rest.as_object().into_iter().flatten() {
+            harness[key] = value.clone();
+        }
+        harness
+    };
+    let away = |command: &str| {
+        json!({"installed": false, "path": null, "version": null, "source": null,
+        "latest": null, "checkedAt": null, "command": command})
+    };
+    json!([
+        harness(
+            "claude",
+            "Claude Code",
+            "Anthropic",
+            json!({"version": "2.1.357", "latest": "2.1.360",
+            "outdated": true, "source": "native", "command": "claude update", "agents": ["claude", WORK]})
+        ),
+        harness(
+            "codex",
+            "Codex",
+            "OpenAI",
+            json!({"version": "0.180.0", "latest": "0.180.0"})
+        ),
+        harness(
+            "goose",
+            "Goose",
+            "Agentic AI Foundation",
+            json!({"version": "1.64.0", "latest": "1.65.0",
+            "outdated": true, "source": "native", "command": "goose update",
+            "task": {"action": "update", "output": null, "error": "Could not reach github.com\nCheck the network and try again."}})
+        ),
+        harness(
+            "pi",
+            "Pi",
+            "Earendil Works",
+            json!({"version": "1.11.0", "latest": "1.12.0", "outdated": true,
+            "command": "npm install -g @earendil-works/pi-coding-agent@latest"})
+        ),
+        harness(
+            "gemini",
+            "Gemini CLI",
+            "Google",
+            away("npm install -g @google/gemini-cli")
+        ),
+        harness(
+            "kiro",
+            "Kiro",
+            "Amazon",
+            away("irm https://cli.kiro.dev/install.ps1 | iex")
+        ),
+    ])
+}
+
+struct Scene {
+    driver: Driver<Gallery>,
+    sent: UnboundedReceiver<Command>,
+    name: String,
+}
+
+impl Scene {
+    fn new(page: &str, dark: bool, size: (f32, f32)) -> Self {
+        let mut app = app("zh", dark, 1.);
+        let (backend, sent) = Backend::recording();
+        app.backend = Some(backend);
+        app.product.agents = serde_json::from_value(agents()).unwrap();
+        app.product.settings["agents"] = json!({"goose": {"enabled": false}});
+        let list = serde_json::from_value(harnesses()).unwrap();
+        app.product.harnesses.replace(list);
+        app.product.settings_page = Some(page.into());
+        let gallery = Gallery { app, open: vec![] };
+        let mut scene = Self {
+            driver: Driver::with_size(gallery, size.0, size.1),
+            sent,
+            name: format!(
+                "{}{}",
+                page.replace('/', "-"),
+                if dark { "-dark" } else { "" }
+            ),
+        };
+        scene.settle();
+        scene
+    }
+
+    fn open(page: &str) -> Self {
+        Self::new(page, false, (1080., 860.))
+    }
+
+    fn settle(&mut self) {
+        for _ in 0..5 {
+            self.driver.frame();
+        }
+    }
+
+    fn app(&mut self) -> &mut crate::Conversation {
+        &mut self.driver.app.app
+    }
+
+    fn save(&mut self, step: &str) {
+        self.settle();
+        crate::render_tests::save(&self.driver.r, &format!("accounts-{}-{step}", self.name));
+    }
+
+    fn click(&mut self, role: Role, label: &str) {
+        self.driver.click(role, label);
+        self.settle();
+    }
+
+    fn has(&self, text: &str) -> bool {
+        self.driver
+            .nodes()
+            .iter()
+            .any(|(_, node)| node.label() == Some(text) || node.value() == Some(text))
+    }
+
+    fn page(&mut self) -> String {
+        self.app().product.settings_page.clone().unwrap_or_default()
+    }
+
+    fn escape(&mut self) {
+        let key = cpui::Key::Escape;
+        let shortcut = cpui::Shortcut::new(key);
+        self.driver.ctx.input.shortcuts.push(shortcut);
+        self.driver.key(key);
+        self.settle();
+    }
+
+    /// Requests since the last call, without those that only read.
+    fn requests(&mut self) -> Vec<(&'static str, Value)> {
+        let mut requests = Vec::new();
+        while let Ok(command) = self.sent.try_recv() {
+            if let Command::Rpc(_, method, params) = command
+                && !method.ends_with(".list")
+                && !matches!(
+                    method,
+                    "settings.get" | "prefs.set" | "agents.accountFolders"
+                )
+            {
+                requests.push((method, params));
+            }
+        }
+        requests
+    }
+
+    /// The core's answer to the request under way: a result, or an error's code and message.
+    fn answer(&mut self, method: &str, answer: Result<Value, (&str, &str)>) {
+        let pending = &self.app().product.pending;
+        let asked = pending.iter().find(|(_, pending)| {
+            matches!(pending, crate::application::Pending::Action { method: m, .. } if *m == method)
+        });
+        let id = *asked.expect("a request under way").0;
+        match answer {
+            Ok(value) => self.app().receive_reply(id, value),
+            Err((code, message)) => self.app().reject_reply(id, code.into(), message.into()),
+        }
+        self.settle();
+    }
+
+    /// Pi without a sign-in, whose conversations were held through a gateway.
+    fn without_models(&mut self) {
+        let agents = &mut self.app().product.agents;
+        let pi = agents.iter_mut().find(|agent| agent.id == "pi").unwrap();
+        pi.auth.state = arco_proto::AuthState::Required;
+        pi.auth.account = None;
+        pi.auth
+            .services
+            .retain(|service| service.base_url.is_none());
+        for method in &mut pi.auth.methods {
+            method.signed_in = Some(false);
+        }
+        self.settle();
+    }
+
+    fn fill(&mut self, role: Role, label: &str, text: &str) {
+        self.click(role, label);
+        self.driver.type_text(text);
+        self.settle();
+    }
+
+    fn sign_in(&mut self, agent: &str, sign_in: Option<SignIn>) {
+        self.app().server_event(ServerEvent::SignInChanged {
+            agent_id: agent.into(),
+            sign_in,
+        });
+        self.settle();
+    }
+}
+
+#[test]
+fn the_list_leads_to_each_agent_and_back() {
+    let mut scene = Scene::open("agents");
+    scene.save("list");
+    // A harness that is not here waits on the other page.
+    assert!(!scene.has("Kiro · 未找到"));
+    scene.click(
+        Role::Button,
+        "工作号 · Claude Code · work@example.com · Claude Max",
+    );
+    assert_eq!(scene.page(), format!("agents/{WORK}"));
+    scene.save("added");
+    scene.click(Role::Button, "Harness · Claude Code 2.1.357");
+    assert_eq!(scene.page(), "harnesses/claude");
+    scene.escape();
+    assert_eq!(scene.page(), "harnesses");
+    // The category in the rail leads back to the list as well.
+    scene.click(Role::Link, "智能体");
+    scene.click(Role::Button, "Codex · me@example.com · ChatGPT Pro");
+    assert_eq!(scene.page(), "agents/codex");
+    scene.save("codex");
+    scene.click(Role::Link, "智能体");
+    assert_eq!(scene.page(), "agents");
+    scene.escape();
+    assert_eq!(scene.page(), "");
+}
+
+#[test]
+fn a_sign_in_shows_where_to_go_on_and_takes_the_code() {
+    let mut scene = Scene::open("agents/claude");
+    scene.save("signed-out");
+    scene.click(Role::Button, "使用 Claude 订阅登录");
+    let params = json!({"agentId": "claude", "methodId": "claudeai"});
+    assert_eq!(scene.requests(), [("agents.authenticate", params)]);
+    scene.save("starting");
+    let running = SignIn {
+        agent_id: "claude".into(),
+        method_id: "claudeai".into(),
+        url: Some("https://claude.ai/oauth/authorize?z-1".into()),
+        takes_code: true,
+        ..SignIn::default()
+    };
+    scene.sign_in("claude", Some(running.clone()));
+    scene.save("under-way");
+    assert!(scene.has("请在浏览器中完成登录"));
+    scene.click(Role::TextInput, "如果页面显示了代码，粘贴到这里");
+    scene.driver.type_text(" abc#state ");
+    scene.settle();
+    scene.click(Role::Button, "继续");
+    let params = json!({"agentId": "claude", "code": "abc#state"});
+    assert_eq!(scene.requests(), [("agents.sendSignInCode", params)]);
+
+    let failed = SignIn {
+        error: Some("Couldn't log in: That code wasn't accepted.".into()),
+        url: None,
+        takes_code: false,
+        ..running.clone()
+    };
+    scene.sign_in("claude", Some(failed));
+    scene.save("failed");
+    assert!(scene.has("登录没有完成"));
+    assert!(scene.has("使用 Claude 订阅登录"), "the user can try again");
+    scene.sign_in("claude", Some(running));
+    scene.click(Role::Button, "取消");
+    let params = json!({"agentId": "claude"});
+    assert_eq!(scene.requests(), [("agents.cancelSignIn", params)]);
+    assert!(!scene.has("请在浏览器中完成登录"));
+}
+
+#[test]
+fn a_device_code_is_easy_to_read_and_signing_out_asks_first() {
+    let mut scene = Scene::open("agents/codex");
+    scene.click(Role::Button, "退出登录");
+    let confirm = scene.app().product.dialogs.confirm.clone().unwrap();
+    assert_eq!(confirm.0, "agents.signOut");
+    assert!(confirm.2.contains("终端"), "{}", confirm.2);
+    scene.save("sign-out");
+    scene.app().product.dialogs.confirm = None;
+    scene.settle();
+    scene.sign_in(
+        "codex",
+        Some(SignIn {
+            agent_id: "codex".into(),
+            method_id: "chatgptDeviceCode".into(),
+            url: Some("https://auth.openai.com/codex/device".into()),
+            code: Some("WXYZ-12345".into()),
+            ..SignIn::default()
+        }),
+    );
+    scene.save("device-code");
+    assert!(scene.has("WXYZ-12345"));
+}
+
+#[test]
+fn each_provider_of_pi_signs_in_and_out_on_its_own() {
+    let mut scene = Scene::open("agents/pi");
+    scene.save("providers");
+    // It has models already, so the ways to more of them wait one click away.
+    assert!(!scene.has("登录 GitHub Copilot"));
+    scene.click(Role::Button, "更多厂商（4）");
+    scene.save("more-providers");
+    scene.click(Role::Button, "登录 GitHub Copilot");
+    let params = json!({"agentId": "pi", "methodId": "github-copilot"});
+    assert_eq!(scene.requests(), [("agents.authenticate", params)]);
+    scene.sign_in(
+        "pi",
+        Some(SignIn {
+            agent_id: "pi".into(),
+            method_id: "github-copilot".into(),
+            terminal: true,
+            ..SignIn::default()
+        }),
+    );
+    scene.save("terminal");
+    // The answer to the request has come as well by now.
+    scene.app().product.pending.clear();
+    scene.sign_in("pi", None);
+    scene.click(Role::Button, "退出登录");
+    let confirm = scene.app().product.dialogs.confirm.clone().unwrap();
+    assert_eq!(confirm.1["methodId"], "openai-codex");
+}
+
+#[test]
+fn a_gateway_takes_an_address_and_a_key_instead_of_a_sign_in() {
+    let mut scene = Scene::open("agents/pi");
+    scene.without_models();
+    scene.save("no-models");
+    scene.click(Role::Button, "接入 Magpie");
+    scene.save("connect");
+    // Nothing is sent before there is an address.
+    scene.click(Role::Button, "接入");
+    assert_eq!(scene.requests(), []);
+    scene.fill(Role::TextInput, "地址", "https://gate.example/v1");
+    scene.fill(KEY, "密钥", "fixture");
+    scene.click(Role::Button, "接入");
+    let params = json!({"agentId": "pi", "id": "kettu_magpie", "name": "Magpie",
+        "baseUrl": "https://gate.example/v1", "api": null, "key": "fixture", "models": null});
+    assert_eq!(scene.requests(), [(CONNECT, params.clone())]);
+    scene.save("connecting");
+    // It sends one request at a time.
+    scene.click(Role::Button, "接入");
+    assert_eq!(scene.requests(), []);
+
+    scene.answer(
+        CONNECT,
+        Err(("auth_required", "The service did not accept the key")),
+    );
+    assert!(scene.has("服务没有接受这个密钥"));
+    scene.save("key-refused");
+    scene.click(Role::Button, "接入");
+    let reason = "The service did not answer: connection refused";
+    scene.answer(CONNECT, Err(("agent_unavailable", reason)));
+    assert!(scene.has("服务没有响应") && scene.has(reason));
+    scene.click(Role::Button, "接入");
+    scene.answer(
+        CONNECT,
+        Err(("not_found", "The service does not list its models")),
+    );
+    scene.requests();
+    scene.click(Role::Button, "接入");
+    assert_eq!(scene.requests(), [], "it needs the names of the models");
+    let names = Role::MultilineTextInput;
+    scene.fill(names, "模型名称", "claude-opus-5-6");
+    scene.save("model-names");
+    scene.click(Role::Button, "接入");
+    let mut named = params;
+    named["models"] = json!(["claude-opus-5-6"]);
+    assert_eq!(scene.requests(), [(CONNECT, named)]);
+    scene.answer(CONNECT, Ok(json!({"id": "kettu_magpie", "models": 1})));
+    assert!(!scene.has("地址"));
+    assert!(scene.app().status.is_empty(), "{}", scene.app().status);
+}
+
+#[test]
+fn a_connected_gateway_is_changed_and_disconnected() {
+    let mut scene = Scene::open("agents/pi");
+    scene.click(Role::Button, "编辑");
+    scene.save("edit-service");
+    // The key it has stays unless the user types another.
+    scene.click(Role::Button, "保存");
+    let params = json!({"agentId": "pi", "id": "lab", "name": "实验室网关",
+        "baseUrl": "http://10.0.0.8:8080", "api": null, "key": null, "models": null});
+    assert_eq!(scene.requests(), [(CONNECT, params)]);
+    scene.answer(CONNECT, Ok(json!({"id": "lab", "models": 12})));
+    scene.requests();
+    scene.click(Role::Button, "断开");
+    let confirm = scene.app().product.dialogs.confirm.clone().unwrap();
+    let params = json!({"agentId": "pi", "id": "lab"});
+    assert_eq!((confirm.0, confirm.1), ("agents.disconnectService", params));
+    scene.save("disconnect");
+}
+
+#[test]
+fn a_gateway_that_answers_after_the_dialog_was_closed_is_not_kept() {
+    let mut scene = Scene::open("agents/pi");
+    let connect = |scene: &mut Scene| {
+        scene.click(Role::Button, "接入服务…");
+        scene.fill(Role::TextInput, "名称", "Gate");
+        scene.fill(Role::TextInput, "地址", "gate.example");
+        scene.click(Role::Button, "接入");
+        scene.click(Role::Button, "取消");
+        scene.requests();
+    };
+    connect(&mut scene);
+    scene.answer(CONNECT, Ok(json!({"id": "gate", "models": 3})));
+    let params = json!({"agentId": "pi", "id": "gate"});
+    assert_eq!(scene.requests(), [("agents.disconnectService", params)]);
+    // A failure no longer concerns the user either.
+    connect(&mut scene);
+    scene.answer(CONNECT, Err(("agent_unavailable", "It did not answer")));
+    assert!(scene.app().status.is_empty(), "{}", scene.app().status);
+}
+
+#[test]
+fn a_new_conversation_with_pi_offers_a_gateway_before_a_sign_in() {
+    let mut scene = Scene::open("");
+    scene.without_models();
+    scene.app().product.settings_page = None;
+    scene.app().new_thread(None);
+    scene.app().product.agent = "pi".into();
+    scene.name = "composer-pi".into();
+    scene.save("no-models");
+    assert!(scene.has("还没有可用的模型") && !scene.has("需要登录"));
+    scene.click(Role::Button, "接入服务…");
+    scene.save("connect");
+    // The one that Pi's conversations already use.
+    assert!(scene.has("Magpie"));
+    scene.click(Role::Button, "取消");
+    scene.click(Role::Button, "登录厂商…");
+    assert_eq!(scene.page(), "agents/pi");
+}
+
+#[test]
+fn a_new_conversation_signs_its_agent_in_where_it_starts() {
+    let mut scene = Scene::open("");
+    scene.app().product.settings_page = None;
+    scene.app().new_thread(None);
+    scene.app().product.agent = "claude".into();
+    scene.name = "composer".into();
+    scene.save("signed-out");
+    scene.requests();
+    scene.click(Role::Button, "使用 Claude 订阅登录");
+    let params = json!({"agentId": "claude", "methodId": "claudeai"});
+    assert!(scene.requests().contains(&("agents.authenticate", params)));
+    scene.sign_in(
+        "claude",
+        Some(SignIn {
+            agent_id: "claude".into(),
+            method_id: "claudeai".into(),
+            url: Some("https://claude.ai/oauth/authorize?z-1".into()),
+            takes_code: true,
+            ..SignIn::default()
+        }),
+    );
+    scene.save("under-way");
+    assert!(scene.has("请在浏览器中完成登录"));
+    // The agent menu leads to the page with every account.
+    scene.click(Role::Button, "智能体");
+    scene.save("menu");
+    scene.click(Role::MenuItem, "管理智能体…");
+    assert_eq!(scene.page(), "agents");
+}
+
+#[test]
+fn an_agent_is_added_renamed_and_removed() {
+    let mut scene = Scene::open("agents");
+    scene.click(Role::Button, "添加智能体");
+    scene.app().product.accounts.folders = serde_json::from_value(json!([
+        {"harness": "codex", "folder": "C:/Users/fixture/.kettu/agents/codex~work", "name": "Codex · work"},
+    ]))
+    .unwrap();
+    scene.settle();
+    scene.save("add");
+    scene.driver.node(Role::Button, "添加");
+    scene.click(Role::RadioButton, "Antigravity");
+    scene.save("add-antigravity");
+    scene.fill(Role::TextInput, "名称", "工作号");
+    scene.click(Role::Button, "添加");
+    let params = json!({"harness": "antigravity", "name": "工作号", "folder": null});
+    assert_eq!(scene.requests(), [("agents.add", params)]);
+    scene.click(Role::Button, "添加智能体");
+    scene.app().product.accounts.folders = serde_json::from_value(json!([
+        {"harness": "codex", "folder": "C:/Users/fixture/.kettu/agents/codex~work", "name": "Codex · work"},
+    ]))
+    .unwrap();
+    scene.settle();
+    scene.click(Role::RadioButton, "Codex");
+    let folder = "C:/Users/fixture/.kettu/agents/codex~work";
+    scene.click(Role::Button, &format!("Codex · work · {folder}"));
+    scene.save("add-folder");
+    scene.click(Role::Button, "添加");
+    let params = json!({"harness": "codex", "name": null, "folder": folder});
+    assert_eq!(scene.requests(), [("agents.add", params)]);
+
+    let mut scene = Scene::open(&format!("agents/{WORK}"));
+    scene.click(Role::TextInput, "名称");
+    scene.driver.type_text("2");
+    scene.settle();
+    scene.click(Role::Button, "保存");
+    let (method, params) = scene.requests().remove(0);
+    assert_eq!(method, "settings.update");
+    assert_eq!(params["patch"]["agents"][WORK]["name"], "工作号2");
+    scene.click(Role::Button, "移除");
+    scene.save("remove");
+    scene.click(Role::CheckBox, "同时退出它的登录");
+    let buttons = scene.driver.nodes();
+    let last = buttons
+        .iter()
+        .rfind(|(_, node)| node.role() == Role::Button && node.label() == Some("移除"));
+    let (_, button) = last.unwrap();
+    scene.driver.click_node(button);
+    scene.settle();
+    let params = json!({"agentId": WORK, "signOut": false});
+    assert_eq!(scene.requests(), [("agents.remove", params)]);
+}
+
+#[test]
+fn harnesses_say_what_is_newer_and_run_only_what_the_user_starts() {
+    let mut scene = Scene::open("harnesses");
+    scene.save("list");
+    assert_eq!(scene.requests(), []);
+    scene.click(Role::Button, "更新 Pi");
+    let params = json!({"harness": "pi", "action": "update"});
+    assert_eq!(scene.requests(), [("harnesses.run", params)]);
+    assert!(!scene.driver.nodes().iter().any(|(_, node)| {
+        node.label()
+            .is_some_and(|label| label.starts_with("更新 Codex"))
+    }));
+    let mut list: Vec<arco_proto::rpc::HarnessInfo> = serde_json::from_value(harnesses()).unwrap();
+    let pi = list.iter_mut().find(|harness| harness.id == "pi").unwrap();
+    pi.task = Some(arco_proto::rpc::HarnessTask {
+        action: arco_proto::rpc::HarnessAction::Update,
+        output: Some("added 214 packages in 31s".into()),
+        error: None,
+    });
+    scene
+        .app()
+        .server_event(ServerEvent::HarnessesUpdated { harnesses: list });
+    scene.save("updating");
+    scene.click(Role::Button, "Pi · 正在更新… · added 214 packages in 31s");
+    scene.save("pi");
+    scene.click(Role::Button, "取消");
+    let params = json!({"harness": "pi"});
+    assert_eq!(scene.requests(), [("harnesses.cancel", params)]);
+
+    for page in [
+        "harnesses/claude",
+        "harnesses/goose",
+        "harnesses/kiro",
+        "harnesses/codex",
+    ] {
+        Scene::open(page).save("page");
+    }
+}
+
+#[test]
+fn a_paired_device_reads_the_pages_and_changes_nothing() {
+    for page in [
+        "agents",
+        "agents/codex",
+        "agents/claude",
+        "harnesses",
+        "harnesses/claude",
+    ] {
+        let mut scene = Scene::open(page);
+        scene
+            .app()
+            .product
+            .host
+            .app_info
+            .as_mut()
+            .unwrap()
+            .remote_client = true;
+        scene.save("paired");
+        for label in [
+            "添加智能体",
+            "检查更新",
+            "更新",
+            "安装",
+            "选择程序…",
+            "更新 Pi",
+        ] {
+            assert!(
+                !scene.driver.nodes().iter().any(|(_, node)| {
+                    node.role() == Role::Button
+                        && node.label() == Some(label)
+                        && !node.is_disabled()
+                }),
+                "{page}: {label}"
+            );
+        }
+        assert_eq!(scene.requests(), []);
+    }
+}
+
+#[test]
+#[ignore = "writes review screenshots"]
+fn account_gallery() {
+    for page in [
+        "agents",
+        "agents/codex",
+        "agents/claude",
+        "agents/pi",
+        "harnesses",
+        "harnesses/claude",
+    ] {
+        Scene::new(page, true, (1080., 860.)).save("page");
+        let mut narrow = Scene::new(page, false, (440., 860.));
+        narrow.name.push_str("-narrow");
+        narrow.save("page");
+    }
+    let mut gallery = Gallery {
+        app: app("en", false, 1.),
+        open: vec![],
+    };
+    gallery.app.product.agents = serde_json::from_value(agents()).unwrap();
+    gallery.app.product.settings_page = Some("agents/claude".into());
+    shoot(&mut gallery, 1080., 860., "accounts-english");
+}

@@ -1,5 +1,4 @@
 use super::{Conversation, OptionChange, Pending, Value, json};
-use crate::application::SettingsRequest;
 
 impl Conversation {
     pub(crate) fn restore_new_target(&mut self) {
@@ -43,21 +42,10 @@ impl Conversation {
             self.load_options(false);
         }
     }
-    pub(crate) fn selecting_codex(&self) -> bool {
-        self.product.pending.values().any(|pending| {
-            matches!(
-                pending,
-                Pending::Settings(SettingsRequest::EnableCodex { generation, .. }) | Pending::Settings(SettingsRequest::SelectCodex { generation, .. })
-                    if *generation == self.generation
-            )
-        })
-    }
     pub(crate) fn new_agent_can_send(&self) -> bool {
-        !self.selecting_codex()
-            && self.product.usable_agents().any(|agent| {
-                agent.id == self.product.agent
-                    && agent.auth.state != arco_proto::AuthState::Required
-            })
+        self.product.usable_agents().any(|agent| {
+            agent.id == self.product.agent && agent.auth.state != arco_proto::AuthState::Required
+        })
     }
     pub(super) fn new_permission_cwd(&self) -> String {
         if self.product.cwd.is_empty() {
@@ -92,6 +80,16 @@ impl Conversation {
             value.to_owned(),
         );
         let option = self.product.options[index].clone();
+        if id == "mode" && self.native_dario_selection(self.draft_owner()) {
+            let owner = self.draft_owner().to_owned();
+            if let Some(route) = self.product.continuity.routes.get_mut(&owner)
+                && route.target.permission_mode.is_some()
+            {
+                route.target.permission_mode = Some(value.into());
+                route.send_error = None;
+                self.mark_draft(&owner);
+            }
+        }
         let model = self
             .product
             .options
@@ -231,12 +229,6 @@ impl Conversation {
         );
     }
     pub(crate) fn action(&mut self, method: &'static str, params: Value) {
-        if method == "agents.authenticate" {
-            self.product.authentication.agent = params["agentId"].as_str().map(str::to_owned);
-            self.product.authentication.request = Some(self.product.next + 1);
-            self.product.authentication.result = None;
-            self.product.authentication.shown = false;
-        }
         self.rpc(
             method,
             params.clone(),

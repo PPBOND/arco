@@ -1,7 +1,7 @@
 //! What a workflow writes into step sessions, and how it reads a review's verdict.
 //!
 //! Every message starts with a label naming the workflow and step, so the session shows
-//! where it came from (AGENTS.md, "Label workflow messages").
+//! where it came from (AGENTS.md, "Label the messages that Arco sends").
 
 use std::fmt::Write;
 

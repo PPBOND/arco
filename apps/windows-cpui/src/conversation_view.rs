@@ -90,12 +90,12 @@ impl Conversation {
         if self.history_placeholder(ui, inset) {
             return;
         }
+        // The rows below count what shows now.
+        if self.timeline.reveal(std::time::Instant::now()) {
+            ui.request_repaint_after(crate::timeline::reveal::STEP);
+        }
         self.update_find_reveal();
-        // Timeline rows include 20 px on the left and 24 px on the right
-        // for actions and the scroll rail. Count these inside the gutters.
-        // Never let a selection drag end on the timeline rail or cover the
-        // jump button in a narrow split. The composer has no rail of its own.
-        let viewport = self.timeline_viewport((inset - 22.).max(20.));
+        let viewport = self.timeline_viewport(Self::rows_inset(inset));
         let mut actions = FrameActions::default();
         let response = ui.key(self.generation, |ui| {
             // Wide rows must not increase the pane width used to center the next frame.
@@ -113,10 +113,21 @@ impl Conversation {
         if !self.product.catalogue.latest_child.is_empty() {
             self.child_report(ui, inset);
         }
+        if let Some(thread) = &self.product.thread
+            && crate::child::refused(thread)
+        {
+            ui.column()
+                .w_fill()
+                .px(inset)
+                .pb(6)
+                .children(|ui| crate::child::refused_note(ui, thread));
+        }
         self.composer(ui, inset);
     }
 
     fn child_report(&mut self, ui: &mut Ui<'_>, inset: f32) {
+        // The child is what runs when the conversation itself does not.
+        let still = self.working_since().is_some();
         let cat = &self.product.catalogue;
         let Some(id) = cat.latest_child.get(&self.selected) else {
             return;
@@ -132,13 +143,10 @@ impl Conversation {
         {
             return;
         }
-        let key = match child.status {
-            arco_proto::ThreadStatus::Running => "workflow.status.running",
-            arco_proto::ThreadStatus::AwaitingInput => "workflow.status.awaiting_input",
-            arco_proto::ThreadStatus::Error => "workflow.status.needs_attention",
-            _ if child.preview.is_some() => "workflow.status.done",
-            _ => "drawer.child",
-        };
+        let outcome = crate::child::Outcome::of(child.status).or(child
+            .preview
+            .is_some()
+            .then_some(crate::child::Outcome::Completed));
         let report = child.preview.as_deref().filter(|text| {
             child.status == arco_proto::ThreadStatus::Idle
                 && !text.is_empty()
@@ -147,71 +155,52 @@ impl Conversation {
         let theme = ui.theme();
         let mut clicked = false;
         ui.column().w_fill().px(inset).pb(6).children(|ui| {
-            clicked = ui
-                .action_row(&child.title, None, |ui, row| {
-                    ui.row()
-                        .w_fill()
-                        .items_center()
-                        .rounded(10)
-                        .px(12)
-                        .py(8)
-                        .gap(8)
-                        .bg(if row.hovered() {
-                            theme.muted
-                        } else {
-                            theme.accent.alpha(0.065)
-                        })
-                        .children(|ui| {
-                            let icon = assets::icon_color_at(
-                                ui,
-                                &child.agent_id,
-                                true,
-                                theme.muted_foreground,
-                                16.,
-                            );
-                            ui.image(&icon).size(16, 16);
-                            if matches!(
-                                child.status,
-                                arco_proto::ThreadStatus::Running
-                                    | arco_proto::ThreadStatus::AwaitingInput
-                            ) {
-                                ui.spinner().size(14.).aria_label(assets::t(key));
-                            } else if child.status == arco_proto::ThreadStatus::Error
-                                || child.preview.is_some()
-                            {
-                                let failed = child.status == arco_proto::ThreadStatus::Error;
-                                let icon = assets::icon_color_at(
-                                    ui,
-                                    if failed {
-                                        "circle-alert"
-                                    } else {
-                                        "circle-check"
-                                    },
-                                    false,
-                                    crate::work_header::token(if failed {
-                                        "error"
-                                    } else {
-                                        "success"
-                                    }),
-                                    14.,
-                                );
-                                ui.image(&icon).size(14, 14).aria_label(assets::t(key));
-                            }
-                            ui.column().w_fill().gap(2).children(|ui| {
-                                ui.text(&child.title)
-                                    .text_color(crate::work_header::token("infoForeground"))
-                                    .font_medium()
-                                    .w_fill()
-                                    .truncate()
-                                    .text_size(14.);
-                                if let Some(label) = report {
-                                    ui.text(label).muted().w_fill().truncate().text_size(12.);
-                                }
-                            });
-                            ui.text("↗").muted();
+            let mut state = None;
+            let row = ui.action_row(&child.title, None, |ui, row| {
+                let name = (ui.available_width() * 0.5).max(96.);
+                ui.row()
+                    .w_fill()
+                    .items_center()
+                    .rounded(10)
+                    .px(12)
+                    .min_h(36. * theme.text_scale)
+                    .gap(8)
+                    .bg(if row.hovered() {
+                        theme.muted
+                    } else {
+                        theme.accent.alpha(0.065)
+                    })
+                    .children(|ui| {
+                        let icon = assets::icon_color_at(
+                            ui,
+                            &child.agent_id,
+                            true,
+                            theme.muted_foreground,
+                            16.,
+                        );
+                        ui.image(&icon).size(16, 16);
+                        ui.row().max_w(name).children(|ui| {
+                            ui.text(&child.title)
+                                .text_color(crate::work_header::token("infoForeground"))
+                                .font_medium()
+                                .truncate()
+                                .text_size(13.);
                         });
-                })
-                .clicked();
+                        state = outcome.and_then(|outcome| {
+                            crate::child::draw_outcome(ui, outcome, None, still)
+                        });
+                        ui.text(report.or(state).unwrap_or_default())
+                            .muted()
+                            .w_fill()
+                            .truncate()
+                            .text_size(12.);
+                        ui.text("↗").muted();
+                    });
+            });
+            if let Some(state) = state {
+                ui.aria_description(&row, state);
+            }
+            clicked = row.clicked();
         });
         if clicked {
             self.open(id.clone());
@@ -219,9 +208,10 @@ impl Conversation {
     }
 
     fn update_find_reveal(&mut self) {
-        self.timeline
-            .projection
-            .set_running(work_projection::running(self.product.thread.as_ref()));
+        let working = self.working_since().is_some();
+        let projection = &mut self.timeline.projection;
+        projection.set_running(work_projection::running(self.product.thread.as_ref()));
+        projection.set_aside(working);
         if let Some(ordinal) = self.find_reveal {
             if self.timeline.projection.contains(ordinal) {
                 self.timeline.projection.expand(ordinal);
@@ -230,6 +220,14 @@ impl Conversation {
                 self.cancel_find_reveal();
             }
         }
+    }
+
+    /// Timeline rows include 20 px on the left and 24 px on the right
+    /// for actions and the scroll rail. Count these inside the gutters.
+    /// Never let a selection drag end on the timeline rail or cover the
+    /// jump button in a narrow split. The composer has no rail of its own.
+    pub(super) fn rows_inset(column: f32) -> f32 {
+        (column - 22.).max(20.)
     }
 
     fn timeline_viewport(&mut self, inset: f32) -> Viewport {

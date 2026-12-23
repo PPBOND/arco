@@ -17,8 +17,6 @@ arco-proto = { path = "../arco-proto" }
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
     "Win32_Storage_Packaging_Appx",
-    "Win32_UI_Shell",
-    "Win32_UI_WindowsAndMessaging",
 ] }
 
 [dev-dependencies]

@@ -1,6 +1,6 @@
 use super::*;
 
-pub(crate) fn inventory(root: &Path, profile: bool) -> Result<Inventory> {
+pub(crate) fn inventory(root: &Path, profile: bool, cache: &StoreCache) -> Result<Inventory> {
     arco_agent_api::blocking::check()?;
     let mut inventory = Inventory::default();
     for (folder, archived) in [("sessions", false), ("archived_sessions", true)] {
@@ -30,13 +30,14 @@ pub(crate) fn inventory(root: &Path, profile: bool) -> Result<Inventory> {
             insert_marked_file(&mut inventory.files, id, parts, &first, mark, archived);
         }
     }
-    include_web_sessions(root, inventory, profile)
+    include_web_sessions(root, inventory, profile, cache)
 }
 
 fn include_web_sessions(
     root: &Path,
     mut inventory: crate::history::native::Inventory,
     profile: bool,
+    cache: &StoreCache,
 ) -> Result<Inventory> {
     let mut web_ids = HashSet::new();
     let db = databases(root)?;
@@ -46,6 +47,7 @@ fn include_web_sessions(
             &mut inventory.files,
             &mut web_ids,
             profile.then_some(root),
+            cache,
         ) {
             Ok(()) => inventory.authoritative = true,
             Err(error) => inventory
@@ -72,17 +74,21 @@ fn include_web_sessions(
     }
     inventory.files.retain(|id, _| !web_ids.contains(id));
     for file in inventory.files.values_mut() {
-        if file.record.is_none() {
-            // Rollout-only metadata has no record_mark to invalidate old placeholder titles.
-            file.mark.push_str(":task-name");
-        }
-        if file.record.as_ref().is_none_or(|record| {
-            record.resumable || record.origin.as_deref() == Some("history projection")
-        }) {
-            file.mark.push_str(":spawn-activity");
-        }
+        append_rollout_mark(&mut file.mark, file.record.as_ref());
     }
     Ok(inventory)
+}
+
+pub(super) fn append_rollout_mark(mark: &mut String, record: Option<&SessionRecord>) {
+    if record.is_none() {
+        // Rollout-only metadata has no record_mark to invalidate old placeholder titles.
+        mark.push_str(":task-name-v3");
+    }
+    if record.is_none_or(|record| {
+        record.resumable || record.origin.as_deref() == Some("history projection")
+    }) {
+        mark.push_str(":spawn-activity");
+    }
 }
 
 pub(super) fn read_state(
@@ -90,46 +96,63 @@ pub(super) fn read_state(
     files: &mut HashMap<String, NativeFile>,
     web_ids: &mut HashSet<String>,
     profile_root: Option<&Path>,
+    cache: &StoreCache,
 ) -> Result<()> {
     let conn = open_readonly(path).map_err(internal)?;
-    let mut stmt = conn.prepare("SELECT * FROM threads").map_err(internal)?;
-    let mut rows = stmt.query([]).map_err(internal)?;
+    let mut known = cache.take_rows(path);
+    let mut current = StateRows::with_capacity(known.len());
+    let mut brief = conn
+        .prepare(&brief_rows(&conn).map_err(internal)?)
+        .map_err(internal)?;
+    let mut whole = conn
+        .prepare("SELECT * FROM threads WHERE id=?1")
+        .map_err(internal)?;
+    let columns = brief.column_count();
+    let mut rows = brief.query([]).map_err(internal)?;
     while let Some(row) = rows.next().map_err(internal)? {
         arco_agent_api::blocking::check()?;
         let id: String = row.get("id").map_err(internal)?;
-        let source: String = row.get("source").map_err(internal)?;
-        let src = serde_json::from_str(&source).unwrap_or(Value::String(source));
-        if codex_web_source(&src) {
-            web_ids.insert(id);
-            continue;
-        }
-        let archived = row.get::<_, bool>("archived").unwrap_or_default();
-        let rollout = column(row, "rollout_path").map(PathBuf::from);
-        let file = files.remove(&id);
-        let (mut paths, disk_mark) = file.map(|file| (file.paths, file.mark)).unwrap_or_default();
-        if paths.is_empty() {
-            paths.extend(rollout.filter(|path| valid_state_rollout(path, &id, profile_root)));
-        }
-        let record = summary_record(row, src, &id, paths.first().map(PathBuf::as_path));
-        let stamp = paths
-            .first()
-            .and_then(|path| file_mark(path))
+        let (mut paths, disk_mark, mut stamp) = files
+            .remove(&id)
+            .map(|file| (file.paths, file.mark, file.stamp))
             .unwrap_or_default();
-        let mark = format!(
-            "{}{archived}{}{disk_mark}{stamp}",
-            creation_precision(row),
-            record_mark(&record)
-        );
-        files.insert(
-            id,
-            NativeFile {
-                record: Some(record),
-                paths,
-                mark,
-                archived,
-            },
-        );
+        if paths.is_empty() {
+            let rollout = column(row, "rollout_path").map(PathBuf::from);
+            paths.extend(rollout.filter(|path| valid_state_rollout(path, &id, profile_root)));
+            stamp = paths
+                .first()
+                .and_then(|path| file_mark(path))
+                .unwrap_or_default();
+        }
+        // A worker without a name takes its title from the rollout.
+        let digest = row_digest(row, columns, &stamp).map_err(internal)?;
+        let state = match known.remove(&id).filter(|known| known.digest == digest) {
+            Some(known) => known,
+            None => {
+                let mut found = whole.query([&id]).map_err(internal)?;
+                let Some(row) = found.next().map_err(internal)? else {
+                    continue;
+                };
+                state_row(row, &id, paths.first().map(PathBuf::as_path), digest)?
+            }
+        };
+        if let Some((record, mark)) = &state.listed {
+            files.insert(
+                id.clone(),
+                NativeFile {
+                    record: Some(record.clone()),
+                    paths,
+                    mark: format!("{mark}{disk_mark}{stamp}"),
+                    stamp,
+                    archived: state.archived,
+                },
+            );
+        } else {
+            web_ids.insert(id.clone());
+        }
+        current.insert(id, state);
     }
+    cache.keep_rows(path, current);
     Ok(())
 }
 
@@ -140,40 +163,64 @@ pub(super) fn summary_record(
     rollout: Option<&Path>,
 ) -> arco_agent_api::SessionRecord {
     let origin = column(row, "originator");
-    let parent = column(row, "attached_thread_parent_id").or_else(|| parent(&src));
+    let spawned_by = parent(&src);
+    let native_worker = spawned_by.is_some();
+    let parent = column(row, "attached_thread_parent_id").or(spawned_by);
     let title =
         column(row, "name").or_else(|| column(row, "title").filter(|t| t != "Codex thread"));
-    let preview = column(row, "preview").or_else(|| column(row, "first_user_message"));
-
-    SessionRecord {
-        native_id: id.to_owned(),
-        title: title
+    let preview = column(row, "preview");
+    let first_message = (native_worker || preview.is_none())
+        .then(|| column(row, "first_user_message"))
+        .flatten();
+    let title = if native_worker {
+        let path = column(row, "agent_path");
+        let role = column(row, "agent_role");
+        let nickname = column(row, "agent_nickname");
+        let label = arco_agent_api::codex_child_label(
+            &src,
+            path.as_deref(),
+            role.as_deref(),
+            nickname.as_deref(),
+        );
+        let automatic_names = arco_agent_api::codex_worker_names(
+            &src,
+            path.as_deref(),
+            role.as_deref(),
+            nickname.as_deref(),
+        );
+        arco_agent_api::codex_worker_title(
+            title.as_deref(),
+            &[first_message.as_deref(), preview.as_deref()],
+            automatic_names,
+        )
+        .or_else(|| rollout.and_then(|file| rollout_task(file, id, None)))
+        .or(label)
+    } else {
+        title
             .or_else(|| preview.clone())
+            .or_else(|| first_message.clone())
             .or_else(|| {
                 parent.as_ref()?;
                 let path = column(row, "agent_path");
-                if let Some(task) = arco_agent_api::codex_task_name(&src, path.as_deref()) {
-                    return Some(task.to_owned());
-                }
-                if let Some(task) = rollout.and_then(|file| rollout_task(file, id)) {
-                    return Some(task);
-                }
                 arco_agent_api::codex_child_label(
                     &src,
-                    None,
+                    path.as_deref(),
                     column(row, "agent_role").as_deref(),
                     column(row, "agent_nickname").as_deref(),
                 )
             })
-            .unwrap_or_else(|| "Codex thread".into()),
-        preview,
+    };
+    SessionRecord {
+        native_id: id.to_owned(),
+        title: title.unwrap_or_else(|| "Codex thread".into()),
+        preview: preview.or(first_message),
         cwd: column(row, "cwd").map(PathBuf::from),
         created_at: times(row, "created_at_ms", "created_at"),
         updated_at: times(row, "updated_at_ms", "updated_at").unwrap_or_default(),
         source: source_kind(&src, origin.as_deref()),
         origin: origin.or_else(|| src.as_str().map(str::to_owned)),
         model: column(row, "model"),
-        resumable: true,
+        resumable: !native_worker,
         parent_native_id: parent,
         internal: codex_internal_source(&src),
     }
@@ -228,6 +275,7 @@ pub(super) fn read_projection_inventory(
             NativeFile {
                 record: Some(record.classify("codex")),
                 mark: format!("projection:{}:{ordinal}", path.display()),
+                stamp: String::new(),
                 archived: false,
                 paths: Vec::new(),
             },
@@ -297,6 +345,7 @@ pub(super) fn read_catalog(path: &Path, files: &mut HashMap<String, NativeFile>)
             id,
             NativeFile {
                 mark: record_mark(&record),
+                stamp: String::new(),
                 record: Some(record),
                 paths: Vec::new(),
                 archived: false,

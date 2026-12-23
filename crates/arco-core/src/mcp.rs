@@ -131,7 +131,7 @@ pub(crate) async fn check_native(
     let Some(servers) = next.mcp_servers.as_deref() else {
         return Ok(());
     };
-    let claude = id == "claude";
+    let claude = crate::history::is_claude(id);
     let path = native_path(home, id, current);
     let old = previous
         .agents
@@ -171,7 +171,7 @@ pub fn native_path(
     id: &str,
     settings: &arco_proto::rpc::Settings,
 ) -> std::path::PathBuf {
-    let claude = id == "claude";
+    let claude = crate::history::is_claude(id);
     let key = if claude {
         "CLAUDE_CONFIG_DIR"
     } else {
@@ -183,11 +183,14 @@ pub fn native_path(
         .and_then(|config| config.env.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)))
         .map(|(_, v)| std::path::PathBuf::from(v));
     if claude {
-        let dir = configured.or_else(|| std::env::var_os(key).map(std::path::PathBuf::from));
-        return dir.as_deref().unwrap_or(home).join(".claude.json");
+        // Without a folder of its own Claude Code keeps this file beside `~/.claude`.
+        let own = crate::registry::own_folder(settings, "claude", home);
+        let own = (own != home.join(".claude")).then_some(own);
+        let folder = configured.or(own);
+        return folder.as_deref().unwrap_or(home).join(".claude.json");
     }
     configured
-        .unwrap_or_else(|| crate::registry::default_codex_home(settings, home))
+        .unwrap_or_else(|| crate::registry::own_folder(settings, "codex", home))
         .join("config.toml")
 }
 

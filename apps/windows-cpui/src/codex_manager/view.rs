@@ -15,7 +15,7 @@ pub(super) fn toolbar(
             .text_size(14.)
             .font_medium();
         if busy {
-            ui.spinner().size(13);
+            crate::activity::loading(ui, 13.);
         }
         ui.spacer();
         if ui

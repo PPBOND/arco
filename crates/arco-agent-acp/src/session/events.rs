@@ -151,7 +151,7 @@ impl AcpSession {
         }
         let id = state.id("request");
         let (protocol, request) =
-            Interaction::parse(method, params, id.clone(), &self.connection.agent_id)?;
+            Interaction::parse(method, params, id.clone(), self.connection.dialect)?;
         if matches!(&request.body, arco_proto::RequestBody::Permission { options } if options.is_empty())
         {
             return Ok(Some(cancelled(method)));

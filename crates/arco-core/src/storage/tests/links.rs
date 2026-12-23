@@ -298,6 +298,87 @@ fn launch_fixture(start: i64, window: i64) -> (ThreadSummary, [ThreadSummary; 5]
     (parent, children, projection)
 }
 
+#[test]
+fn an_acp_session_is_linked_by_the_process_that_opened_it() {
+    let start = 1_790_000_000_000_i64;
+    let mut parent = batch_thread(0);
+    parent.cwd = Some("/project".into());
+    let script = |processes: &[(&str, i64)], end: Option<i64>| Projection {
+        calls: serde_json::from_value(serde_json::json!([{
+            "id": "script", "targets": [], "ids": [], "command": "python run_acp.py",
+            "cwd": "/project", "start": start, "end": end, "launch": true, "processes": processes,
+        }]))
+        .unwrap(),
+        ..Projection::default()
+    };
+    let mut session = batch_thread(1);
+    session.id = "antigravity:session".into();
+    session.agent_id = "antigravity".into();
+    session.native_id = "session".into();
+    session.origin = Some("antigravity-cli acp".into());
+    session.cwd = Some("/project".into());
+    session.created_at = Some(start + 3_000);
+    let variant = |edit: fn(&mut ThreadSummary)| {
+        let mut other = session.clone();
+        edit(&mut other);
+        other
+    };
+    let agy = [("antigravity", start + 400)];
+    for (name, child, processes, expected) in [
+        ("script", session.clone(), &agy[..], true),
+        ("someone else's client", session.clone(), &[], false),
+        (
+            "another agent",
+            session.clone(),
+            &[("claude", start + 400)],
+            false,
+        ),
+        // Arco opens an empty session in the same folder to read the models.
+        ("empty", variant(|s| s.internal = true), &agy, false),
+        (
+            "much later",
+            variant(|s| *s.created_at.as_mut().unwrap() += 30_000),
+            &agy,
+            false,
+        ),
+        (
+            "another folder",
+            variant(|s| s.cwd = Some("/other".into())),
+            &agy,
+            false,
+        ),
+        (
+            "terminal session",
+            variant(|s| s.origin = Some("antigravity-cli".into())),
+            &agy,
+            false,
+        ),
+    ] {
+        for parent_first in [true, false] {
+            let index = Index::temporary();
+            let write_parent = |projection: &Projection| {
+                index.index(&parent, None, projection, "parent").unwrap();
+            };
+            if parent_first {
+                write_parent(&script(processes, None));
+            }
+            index
+                .index(&child, None, &Projection::default(), "child")
+                .unwrap();
+            if !parent_first {
+                // The process shows up only after the command was first recorded.
+                write_parent(&script(&[], None));
+                write_parent(&script(processes, None));
+            }
+            let linked = || !index.children(&parent.id).unwrap().is_empty();
+            assert_eq!(linked(), expected, "{name}, parent first: {parent_first}");
+            // The process is gone once the command ends. Its evidence must stay.
+            write_parent(&script(&[], Some(start + 300_000)));
+            assert_eq!(linked(), expected, "{name} after the command ended");
+        }
+    }
+}
+
 fn linked(index: &Index) -> Vec<(String, arco_proto::LinkConfidence)> {
     let mut links: Vec<_> = index
         .links()

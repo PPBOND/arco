@@ -186,10 +186,16 @@ impl arco_agent_api::Agent for QueueAgent {
     fn id(&self) -> &str {
         "queue-fixture"
     }
+    fn history_edit_capabilities(&self) -> arco_proto::HistoryEditCapabilities {
+        arco_proto::HistoryEditCapabilities {
+            rollback_conversation: true,
+            ..Default::default()
+        }
+    }
     async fn info(&self) -> AgentInfo {
         crate::registry::disabled_info(self.id())
     }
-    async fn authenticate(&self, _: &str) -> Result<AuthenticateResult> {
+    async fn authenticate(&self, _: &str) -> Result<arco_agent_api::SignIn> {
         unreachable!()
     }
     async fn options(
@@ -230,4 +236,133 @@ impl arco_agent_api::Agent for QueueAgent {
         Ok(Arc::new(QuietSession))
     }
     async fn shutdown(&self) {}
+}
+
+#[tokio::test]
+async fn child_activity_tracks_exact_parent_without_attaching_or_replaying_a_turn() {
+    use crate::{home::Home, registry::Registry};
+    let root = tempfile::tempdir().unwrap();
+    let core = Core::new(
+        Home::open(root.path().join("arco"), root.path().into()).unwrap(),
+        Registry::default(),
+    );
+    let owner = dormant("owner", 0, Instant::now());
+    owner.state.lock().unwrap().session = Some(Arc::new(QuietSession));
+    core.sessions.insert(owner.clone());
+    let mut summary = new_summary("codex", "child", "Worker".into(), None);
+    summary.parent = Some(ThreadParent {
+        thread_id: "codex:owner".into(),
+        confidence: LinkConfidence::Exact,
+        delegated: false,
+        call_id: None,
+    });
+    let apply = |update| {
+        owner
+            .state
+            .lock()
+            .unwrap()
+            .observe_child("child".into(), update)
+    };
+    assert!(
+        apply(arco_agent_api::ChildThreadState {
+            status: Some(ThreadStatus::Running),
+            direct_input: None,
+            model: Some("chosen".into()),
+            effort: Some(Some("persistent".into()))
+        })
+        .is_some()
+    );
+    assert_eq!(
+        core.overlay_with_live(summary.clone()).status,
+        ThreadStatus::Running
+    );
+    let child = core
+        .sessions
+        .insert(Arc::new(Thread::new(&core, Timeline::new(summary.clone()))));
+    let mut events = core.events.subscribe();
+    for (title, pin) in [(Some("My worker".to_owned()), None), (None, Some(true))] {
+        let reply = core
+            .update_thread(ThreadUpdateParams {
+                thread_id: summary.id.clone(),
+                title,
+                pinned: pin,
+                archived: None,
+            })
+            .unwrap();
+        assert_eq!(reply.status, ThreadStatus::Running);
+        assert_eq!(reply.model.as_deref(), Some("chosen"));
+        assert_eq!(reply.title, "My worker");
+        let mut count = 0;
+        while let Ok(event) = events.try_recv() {
+            match event.as_ref() {
+                ServerEvent::Thread {
+                    event: ThreadEvent::Summary { thread },
+                    ..
+                } => {
+                    assert_eq!(thread, &reply);
+                    count += 1;
+                }
+                ServerEvent::ThreadsUpserted { threads } => {
+                    assert_eq!(threads.as_slice(), std::slice::from_ref(&reply));
+                    count += 1;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(count, 2);
+    }
+    child.state.lock().unwrap().paged_history = true;
+    child.refresh_history(summary.clone(), Transcript::default());
+    assert!(
+        matches!(events.try_recv().unwrap().as_ref(),ServerEvent::Thread{event:ThreadEvent::Summary{thread},..}
+        if thread.status==ThreadStatus::Running && thread.model.as_deref()==Some("chosen") && thread.title=="My worker" && thread.pinned)
+    );
+    let mut options = vec![];
+    core.inspect_child(&summary)
+        .await
+        .unwrap()
+        .apply_options(&mut options);
+    assert_eq!(options[0].current_value, "chosen");
+    assert_eq!(options[1].current_value, "persistent");
+    assert!(!core.overlay_with_live(summary.clone()).resumable);
+    let change = apply(arco_agent_api::ChildThreadState {
+        direct_input: Some(true),
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(
+        !change.1,
+        "changing input eligibility must not replace the option catalogue"
+    );
+    assert!(core.overlay_with_live(summary.clone()).resumable);
+    assert!(
+        core.read_child_activity(&summary, true).await.is_none(),
+        "a previous grant cannot authorize a write when the runtime does not answer"
+    );
+    apply(arco_agent_api::ChildThreadState {
+        model: Some("next".into()),
+        effort: Some(None),
+        ..Default::default()
+    });
+    core.inspect_child(&summary)
+        .await
+        .unwrap()
+        .apply_options(&mut options);
+    assert_eq!(options[0].current_value, "next");
+    assert!(options[1].current_value.is_empty());
+    assert!(options[1].choices.iter().any(|c| c.value == "persistent"));
+    assert!(!core.overlay_with_live(summary.clone()).live);
+    apply(arco_agent_api::ChildThreadState {
+        status: Some(ThreadStatus::Idle),
+        ..Default::default()
+    });
+    assert_eq!(
+        core.overlay_with_live(summary.clone()).status,
+        ThreadStatus::Idle
+    );
+    summary.parent.as_mut().unwrap().delegated = true;
+    assert!(core.child_activity(&summary).is_none());
+    summary.parent.as_mut().unwrap().delegated = false;
+    owner.state.lock().unwrap().generation += 1;
+    assert!(core.child_activity(&summary).is_none());
 }

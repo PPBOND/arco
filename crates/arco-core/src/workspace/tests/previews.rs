@@ -23,25 +23,117 @@ fn large_local_tool_and_markdown_images_have_bounded_previews() {
         read_file(None, raw, false).unwrap().content,
         read_inline_image(&project, raw).unwrap(),
     ] {
-        let FilePreviewContent::Image { mime_type, base64 } = content else {
+        let FilePreviewContent::Image {
+            mime_type, base64, ..
+        } = content
+        else {
             panic!("missing thumbnail")
         };
         assert_eq!(mime_type, "image/png");
         let bytes = STANDARD.decode(base64).unwrap();
         assert!(bytes.len() <= IMAGE_LIMIT);
-        let mut preview = image::load_from_memory(&bytes).unwrap().into_rgba8();
+        let preview = image::load_from_memory(&bytes).unwrap();
         assert_eq!(preview.width(), 2048);
-        let recovered =
-            original_for_preview(&project, raw, preview.dimensions(), &preview).unwrap();
-        assert_eq!(recovered.dimensions(), (2304, 512));
-        preview.get_pixel_mut(0, 0)[0] = 1;
-        assert!(original_for_preview(&project, raw, preview.dimensions(), &preview).is_none());
+    }
+    for named_by_tool in [true, false] {
+        let whole = local_picture(&project, raw, named_by_tool);
+        assert!(matches!(whole, Some(LocalPicture::Still(image)) if image.width() == 2304));
+        assert!(local_picture(&project, "missing.png", named_by_tool).is_none());
     }
     assert_eq!(fs::read(&image).unwrap(), original);
     let private = Private::new(vec![], vec![]);
     assert!(matches!(
         read_shared(None, raw, &private).unwrap().content,
         FilePreviewContent::Unsupported { .. }
+    ));
+}
+
+#[test]
+fn a_thumbnail_carries_only_the_size_that_is_shown() {
+    let root = tempfile::tempdir_in(files::normalize(&std::env::temp_dir())).unwrap();
+    let photo = image::RgbaImage::from_fn(1536, 1024, |x, y| {
+        let noise = (x * 31 + y * 17) as u8;
+        image::Rgba([noise, (x / 6) as u8, (y / 4) as u8, 255])
+    });
+    let mut glass = photo.clone();
+    glass.get_pixel_mut(5, 5)[3] = 0;
+    for (name, picture) in [("photo.png", &photo), ("glass.png", &glass)] {
+        picture.save(root.path().join(name)).unwrap();
+    }
+    let icon = image::RgbaImage::from_pixel(48, 32, image::Rgba([9, 8, 7, 255]));
+    icon.save(root.path().join("icon.png")).unwrap();
+    let private = Private::new(vec![], vec![]);
+    let content = |name: &str, edge: u32, private: Option<&Private>| {
+        let path = root.path().join(name);
+        read_scaled(None, path.to_str().unwrap(), private, edge)
+            .unwrap()
+            .content
+    };
+    for private in [None, Some(&private)] {
+        let FilePreviewContent::Image {
+            mime_type,
+            base64,
+            full_size,
+        } = content("photo.png", 192, private)
+        else {
+            panic!("missing thumbnail")
+        };
+        assert_eq!(
+            (mime_type.as_str(), full_size),
+            ("image/jpeg", Some((1536, 1024)))
+        );
+        let bytes = STANDARD.decode(base64).unwrap();
+        let shown = image::load_from_memory(&bytes).unwrap();
+        assert_eq!((shown.width(), shown.height()), (192, 128));
+        let whole = fs::metadata(root.path().join("photo.png")).unwrap().len();
+        assert!(bytes.len() < 24 * 1024 && bytes.len() as u64 * 20 < whole);
+    }
+    // Transparency survives, and a small picture is sent as it is.
+    let FilePreviewContent::Image { mime_type, .. } = content("glass.png", 192, None) else {
+        panic!("missing thumbnail")
+    };
+    assert_eq!(mime_type, "image/png");
+    let original = fs::read(root.path().join("icon.png")).unwrap();
+    assert_eq!(
+        content("icon.png", 192, None),
+        FilePreviewContent::Image {
+            mime_type: "image/png".into(),
+            base64: STANDARD.encode(original),
+            full_size: None,
+        }
+    );
+    assert_eq!(
+        inline_image(root.path(), "photo.png", Some(192)).unwrap(),
+        content("photo.png", 192, None)
+    );
+    fs::write(root.path().join("broken.png"), b"\x89PNG\r\n\x1a\ndata").unwrap();
+    assert!(matches!(
+        content("broken.png", 192, None),
+        FilePreviewContent::Unsupported { .. }
+    ));
+    // A photo that a phone saved on its side stands upright in the copy.
+    let mut sideways = Vec::new();
+    let lying = image::RgbImage::from_fn(640, 320, |x, _| image::Rgb([(x / 3) as u8, 90, 40]));
+    let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut sideways, 90);
+    lying.write_with_encoder(encoder).unwrap();
+    let exif =
+        b"\xff\xe1\x00\x22Exif\0\0II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0";
+    sideways.splice(2..2, exif.iter().copied());
+    fs::write(root.path().join("phone.jpg"), &sideways).unwrap();
+    let FilePreviewContent::Image {
+        base64, full_size, ..
+    } = content("phone.jpg", 96, None)
+    else {
+        panic!("missing thumbnail")
+    };
+    assert_eq!(full_size, Some((320, 640)));
+    let upright = image::load_from_memory(&STANDARD.decode(base64).unwrap()).unwrap();
+    assert_eq!((upright.width(), upright.height()), (48, 96));
+    // A size changes nothing for a text file.
+    fs::write(root.path().join("notes.md"), "words").unwrap();
+    assert!(matches!(
+        content("notes.md", 192, None),
+        FilePreviewContent::Text { .. }
     ));
 }
 
@@ -122,7 +214,8 @@ fn previews_utf8_source_images_and_unsupported_files() {
         read_file(Some(&cwd), "image.png", true).unwrap().content,
         FilePreviewContent::Image {
             mime_type: "image/png".into(),
-            base64: png.into()
+            base64: png.into(),
+            full_size: None,
         }
     );
     for (name, data) in [

@@ -1,28 +1,22 @@
 use super::{
-    Conversation, Pending, Ui, access_control, assets, composer_style, group_label, json,
-    quota_card, speed_meter, usage_meter,
+    Conversation, Ui, access_control, assets, composer_style, group_label, json, quota_card,
+    speed_meter, usage_meter,
 };
-use crate::application::SettingsRequest;
 
 impl Conversation {
     /// A new conversation's agent in the tray, as its icon and name; the list of agents opens
     /// above it.
     pub(crate) fn agent_picker(&mut self, ui: &mut Ui<'_>) {
-        self.discover_codex_profiles(ui, None);
-        let switching = self.selecting_codex();
         let Some(current) = self.picker_agent() else {
             return;
         };
         let muted = ui.theme().muted_foreground;
-        let trigger = Self::agent_trigger(ui, current, switching, muted);
+        let trigger = Self::agent_trigger(ui, current, muted);
         let Some(trigger) = trigger else {
             return;
         };
-        if switching {
-            return;
-        }
         let mut next = None;
-        let mut enable = None;
+        let mut manage = false;
         let (width, height) = ui.window_size();
         ui.popover(&trigger)
             .side(cpui::Side::Top)
@@ -43,31 +37,29 @@ impl Conversation {
                                 .icon(&icon)
                                 .checked(agent.id == self.product.agent);
                             if agent.auth.state == arco_proto::AuthState::Required {
-                                item = item.description(assets::t("composer.needsSignIn"));
+                                item = item.description(crate::settings::agents::services::lacks(
+                                    &agent.id,
+                                ));
                             }
                             if item.clicked() {
                                 next = Some(agent.id.clone());
                                 ui.close_popover();
                             }
-                            if agent.id == "codex" {
-                                // Offer discovered homes here too, before they have been registered.
-                                for profile in self.available_codex_profiles() {
-                                    if ui
-                                        .menu_item(&profile.name)
-                                        .icon(&icon)
-                                        .description(assets::t("settings.enabled"))
-                                        .tooltip(profile.home.to_string_lossy())
-                                        .clicked()
-                                    {
-                                        enable = Some((profile.id.clone(), profile.home.clone()));
-                                        ui.close_popover();
-                                    }
-                                }
-                            }
                         }
                     });
+                crate::settings::divider(ui);
+                let icon = assets::icon_color_at(ui, "settings", false, muted, 15.);
+                let item = ui.menu_item(assets::t("composer.manageAgents")).icon(&icon);
+                if item.clicked() {
+                    manage = true;
+                    ui.close_popover();
+                }
             });
-        self.apply_agent_choice(enable, next);
+        if manage {
+            self.product.settings_page = Some("agents".into());
+        } else if let Some(next) = next.filter(|next| *next != self.product.agent) {
+            self.select_new_agent(next);
+        }
     }
 
     fn picker_agent(&self) -> Option<&arco_proto::AgentInfo> {
@@ -81,16 +73,11 @@ impl Conversation {
     fn agent_trigger(
         ui: &mut Ui<'_>,
         current: &arco_proto::AgentInfo,
-        switching: bool,
         muted: cpui::Color,
     ) -> Option<cpui::Response> {
         let hover = assets::color(&assets::current_palette()["accent"]);
         let size = ui.theme().text_size(13.);
-        let name = if switching {
-            assets::t("common.loading")
-        } else {
-            current.name.as_str()
-        };
+        let name = current.name.as_str();
         let text = ui.font_system().measure(cpui::Font::ui(size), name).ceil() + 1.;
         // px-2, the 16-pixel icon and a 6-pixel gap.
         let width = (8. + 16. + 6. + text + 8.).min(220.);
@@ -125,24 +112,6 @@ impl Conversation {
         });
         trigger
     }
-    fn apply_agent_choice(
-        &mut self,
-        enable: Option<(String, std::path::PathBuf)>,
-        next: Option<String>,
-    ) {
-        if let Some((profile, home)) = enable {
-            self.rpc(
-                "settings.update",
-                json!({"patch":{"agents":{(&profile):{"enabled":true,"env":{"CODEX_HOME":home}}}}}),
-                Pending::Settings(SettingsRequest::EnableCodex {
-                    profile,
-                    generation: self.generation,
-                }),
-            );
-        } else if let Some(next) = next.filter(|next| *next != self.product.agent) {
-            self.select_new_agent(next);
-        }
-    }
     pub(crate) fn select_new_agent(&mut self, next: String) {
         #[cfg(windows)]
         self.cancel_voice();
@@ -161,6 +130,40 @@ impl Conversation {
         }
         self.load_options(false);
     }
+    // New threads and native model switches submit the composer's options directly.
+    pub(crate) fn native_dario_selection(&self, owner: &str) -> bool {
+        let agent = self
+            .product
+            .thread
+            .as_ref()
+            .map_or(self.product.agent.as_str(), |t| &t.agent_id);
+        agent == "dario"
+            && self
+                .product
+                .continuity
+                .routes
+                .get(owner)
+                .is_some_and(|r| r.target.agent_id == agent)
+    }
+
+    pub(super) fn switch_access_control(&mut self, ui: &mut Ui<'_>, owner: &str, room: f32) {
+        let Some(route) = self.product.continuity.routes.get_mut(owner) else {
+            return;
+        };
+        let Some(mode) = &mut route.access_mode else {
+            return;
+        };
+        let (choice, _) = access_control(ui, std::slice::from_ref(mode), &[0], None, 0, room);
+        if let Some((_, value)) = choice {
+            mode.current_value.clone_from(&value);
+            route.target.permission_mode = Some(value);
+            route.dismiss_review();
+            route.send_error = None;
+            self.mark_draft(owner);
+            self.product.composer.request_focus = true;
+        }
+    }
+
     pub(super) fn option_controls(&mut self, ui: &mut Ui<'_>, budget: f32) {
         let options = &self.product.options;
         let chip = composer_style::chip(options);

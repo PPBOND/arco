@@ -292,7 +292,7 @@ impl Terminals {
             });
         }
         if !self.picker.loaded {
-            ui.spinner().size(14);
+            crate::activity::loading(ui, 14.);
         }
     }
     fn open_config_row(&mut self, ui: &mut Ui<'_>) {

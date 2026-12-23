@@ -1,6 +1,6 @@
 //! The adapter emits synchronously (often under a lock). Its async dispatcher
 //! may pause between notifications, but only after the core is listening.
-use super::{EventSink, ItemKind, SessionEvent};
+use super::{ChildCall, EventSink, ItemKind, SessionEvent};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -23,6 +23,11 @@ pub struct EventConsumer(Arc<EventFlow>);
 // accumulated transcript. Small events also pay for their queue slot.
 fn charge(event: &SessionEvent) -> usize {
     let bytes = match event {
+        SessionEvent::ChildTool { call, .. } => match call {
+            ChildCall::Start { prompt, .. } => prompt.len(),
+            ChildCall::Message { text, .. } => text.len(),
+            ChildCall::Read { id, .. } | ChildCall::Stop { id } => id.len(),
+        },
         SessionEvent::TextDelta { item_id, delta } => item_id.len() + delta.len(),
         SessionEvent::Item(item) | SessionEvent::SuggestedEcho(item) => match &item.kind {
             ItemKind::AgentMessage { text, .. } | ItemKind::Reasoning { text, .. } => text.len(),

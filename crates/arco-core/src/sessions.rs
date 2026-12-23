@@ -83,7 +83,7 @@ pub enum ExitWork {
 }
 
 #[derive(Default)]
-pub(crate) struct Sessions(Mutex<HashMap<String, Arc<Thread>>>);
+pub(crate) struct Sessions(Mutex<HashMap<String, Arc<Thread>>>, child_reports::News);
 
 pub(crate) struct Thread {
     pub(crate) operations: AsyncMutex<()>,
@@ -141,12 +141,20 @@ struct Timeline {
     // Share the whole vector only for that interval; entries remain contiguous.
     items: Arc<Vec<Item>>,
     paged_history: bool,
+    /// `items` come from the copy Arco kept; the agent has not said yet what changed since.
+    unconfirmed: bool,
     history_view: Option<Arc<dyn arco_agent_api::HistoryView>>,
     by_id: HashMap<String, usize>,
     seq: u64,
     history_since: u64,
     events: VecDeque<Arc<ServerEvent>>,
     children: HashMap<String, Vec<String>>,
+    child_activity: HashMap<String, child_activity::Activity>,
+    /// The conversation to tell when this session's turn ends, and the first possible position
+    /// of its message. Its agent asked for the turn and did not wait for the reply.
+    report_to: Option<(String, usize)>,
+    /// How often this conversation was told about its children since the user last wrote.
+    child_wakes: u32,
     native_children: HashMap<String, Vec<String>>,
     native_user_ids: HashMap<String, String>,
     confirmed_turn_ends: HashSet<String>,
@@ -163,6 +171,11 @@ struct Timeline {
     size_cache: Option<((u64, usize), usize)>,
 }
 
+mod child_activity;
+mod child_reports;
+mod hosted_children;
+#[cfg(test)]
+pub(crate) use hosted_children::HostedCall;
 mod relay_actions;
 
 impl Sessions {
@@ -297,7 +310,7 @@ impl Sessions {
             }
             let live = state.session.is_some();
             drop(state);
-            live && thread.switch_background_count() > 0
+            live && thread.background_work() > 0
         })
     }
 
@@ -320,17 +333,40 @@ impl Sessions {
             let Ok(operation) = thread.operations.try_lock() else {
                 return Ok(false);
             };
-            if thread.switch_background_count() > 0 {
+            if thread.background_work() > 0 {
                 return Ok(false);
             }
             idle.push((thread, operation));
         }
         for (thread, _guard) in idle {
             thread
-                .release_inner(false, Some(Duration::ZERO), true)
+                .release_inner(
+                    false,
+                    Some(Duration::ZERO),
+                    lifecycle::Leftover::KeepWork,
+                    "CLI switch",
+                )
                 .await?;
         }
         Ok(!self.has_live(id))
+    }
+
+    /// Ends the conversations of an agent that have nothing left to do. The next message starts
+    /// each of them again.
+    pub(crate) async fn release_idle(&self, id: &str) {
+        for thread in self.snapshot() {
+            if thread.state.lock().unwrap().summary.agent_id != id {
+                continue;
+            }
+            let Ok(_operation) = thread.operations.try_lock() else {
+                continue;
+            };
+            // One with work in the background stays, and says so in its own time.
+            let keep = lifecycle::Leftover::KeepWork;
+            let _ = thread
+                .release_inner(false, Some(Duration::ZERO), keep, "account change")
+                .await;
+        }
     }
 
     pub(crate) fn has_live(&self, agent_id: &str) -> bool {
@@ -498,6 +534,7 @@ pub(crate) fn new_summary(
         origin: None,
         status: ThreadStatus::Idle,
         unseen_failure_id: None,
+        can_accept_direct_input: None,
         live: false,
         resumable: true,
         parent: None,

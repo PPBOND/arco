@@ -1,7 +1,6 @@
 //! The startup view uses the existing catalogue and never opens a provider.
 use crate::{Conversation, assets, sidebar::Row, single_line};
 use cpui::{Color, Ui};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 fn words(lang: &str, returning: bool) -> (&'static str, &'static str, &'static str) {
     let (first, back, recent, restoring) = match lang {
@@ -231,7 +230,7 @@ impl Conversation {
         ui.column().fill().center().px(20).gap(16).children(|ui| {
             assets::arco_mark(ui, 40.);
             ui.row().gap(8).items_center().children(|ui| {
-                ui.spinner().size(14);
+                crate::activity::loading(ui, 14.);
                 ui.text(label).text_size(13.).muted();
             });
             if !self.status.is_empty() {
@@ -370,12 +369,7 @@ impl Conversation {
     ) -> Option<String> {
         let mut chosen = None;
         let t = ui.theme();
-        let now = (!compact).then(|| {
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis() as i64
-        });
+        let now = (!compact).then(crate::wall_time::now_ms);
         let limit = if short { 2 } else { 3 };
         ui.column().w_fill().gap(2).children(|ui| {
             ui.row()

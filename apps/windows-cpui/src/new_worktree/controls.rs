@@ -238,7 +238,7 @@ impl Conversation {
             .items_center()
             .children(|ui| {
                 if busy {
-                    ui.spinner().size(14);
+                    crate::activity::loading(ui, 14.);
                 }
                 ui.text(text)
                     .text_size(look.size * 12. / 14.)

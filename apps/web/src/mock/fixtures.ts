@@ -1,3 +1,4 @@
+import type { HarnessInfo } from "~/api/bindings/HarnessInfo";
 import type {
   AgentInfo,
   ConfigOption,
@@ -22,6 +23,16 @@ const MIN = 60_000;
 const HOUR = 60 * MIN;
 const DAY = 24 * HOUR;
 
+const claudeMethods = [
+  { id: "claudeai", name: "Sign in with a Claude subscription", description: "Pro, Max, Team or Enterprise" },
+  { id: "console", name: "Sign in with the Anthropic Console", description: "Billed by API usage" },
+];
+const codexMethods = [
+  { id: "chatgpt", name: "Sign in with ChatGPT", description: "Continue in your browser" },
+  { id: "chatgptDeviceCode", name: "Sign in with a device code", description: "Continue in a browser on any device" },
+];
+const provider = (id: string, name: string, signedIn = false, key = false) => ({ id, name, description: key ? "API key" : null, signedIn, terminal: true });
+
 export const agents: AgentInfo[] = [
   {
     id: "claude",
@@ -29,8 +40,9 @@ export const agents: AgentInfo[] = [
     kind: "claude",
     installed: true,
     path: `${HOME}\\.local\\bin\\claude.exe`,
+    folder: `${HOME}\\.claude`,
     version: "2.1.31",
-    auth: { state: "ok", methods: [], account: "Claude Pro" },
+    auth: { state: "ok", methods: claudeMethods, account: "Claude Pro", email: "chris@example.com", canSignOut: true },
     capabilities: { imageInput: true, midTurnInput: false, resume: true, listSessions: true, fork: { whole: true, atTurn: false }, historyEdit: { rollbackConversation: true, rewindFiles: true, previewRewindFiles: true }, sideQuestion: true, mentionTargets: false },
     error: null,
     rateLimits: [
@@ -45,8 +57,9 @@ export const agents: AgentInfo[] = [
     kind: "codex",
     installed: true,
     path: `${HOME}\\AppData\\Roaming\\npm\\node_modules\\@openai\\codex\\vendor\\x86_64-pc-windows-msvc\\codex\\codex.exe`,
+    folder: `${HOME}\\.codex`,
     version: "0.173.0",
-    auth: { state: "ok", methods: [], account: "ChatGPT Plus", provider: "litellm", endpoint: "http://127.0.0.1:4000" },
+    auth: { state: "ok", methods: codexMethods, account: "ChatGPT Plus", email: "chris@example.com", canSignOut: true, provider: "litellm", endpoint: "http://127.0.0.1:4000" },
     capabilities: { imageInput: true, midTurnInput: true, resume: true, listSessions: true, fork: { whole: true, atTurn: true }, historyEdit: { rollbackConversation: true, rewindFiles: false, previewRewindFiles: false, deleteConversation: true }, sideQuestion: false, mentionTargets: true },
     error: null,
     rateLimits: [
@@ -63,7 +76,8 @@ export const agents: AgentInfo[] = [
     kind: "acp",
     installed: true,
     path: `${HOME}\\AppData\\Local\\agy\\bin\\agy.exe`,
-    version: "1.4.2",
+    folder: `${HOME}\\.gemini`,
+    version: "1.6.2",
     auth: {
       state: "required",
       methods: [
@@ -82,6 +96,38 @@ export const agents: AgentInfo[] = [
       { label: "Claude and GPT models (5h)", usedPercent: 0, resetsAt: null },
     ],
     rateLimitsUpdatedAt: now - 3 * MIN,
+  },
+  {
+    id: "claude-0123456789abcdef",
+    name: "Work",
+    kind: "claude",
+    installed: true,
+    path: `${HOME}\\.local\\bin\\claude.exe`,
+    folder: `${HOME}\\.arco\\agents\\claude-work`,
+    version: "2.1.31",
+    auth: { state: "required", methods: claudeMethods, account: null },
+    capabilities: { imageInput: true, midTurnInput: false, resume: true, listSessions: true, fork: { whole: true, atTurn: false }, historyEdit: { rollbackConversation: true, rewindFiles: true, previewRewindFiles: true }, sideQuestion: true, mentionTargets: false },
+    error: null,
+  },
+  {
+    id: "pi",
+    name: "Pi",
+    kind: "acp",
+    installed: true,
+    path: `${HOME}\\AppData\\Roaming\\npm\\pi.cmd`,
+    folder: `${HOME}\\.pi\\agent`,
+    version: "1.11.0",
+    auth: {
+      state: "ok",
+      methods: [provider("openai-codex", "ChatGPT (Codex)", true), provider("github-copilot", "GitHub Copilot"), provider("kimi-coding", "Kimi Code"), provider("anthropic", "Anthropic", false, true), provider("deepseek", "DeepSeek", false, true)],
+      account: "ChatGPT (Codex) · Lab gateway",
+      services: [
+        { id: "lab", name: "Lab gateway", baseUrl: "http://10.0.0.8:8080", models: 12, ready: true, conversations: 2 },
+        { id: "kettu_magpie", name: "Magpie", baseUrl: null, models: 0, ready: false, conversations: 7 },
+      ],
+    },
+    capabilities: { imageInput: true, midTurnInput: true, resume: true, listSessions: true, fork: { whole: true, atTurn: false }, historyEdit: { rollbackConversation: false, rewindFiles: false, previewRewindFiles: false }, sideQuestion: false, mentionTargets: false },
+    error: null,
   },
   {
     id: "devin",
@@ -105,6 +151,21 @@ export const agents: AgentInfo[] = [
     capabilities: { imageInput: false, midTurnInput: false, resume: false, listSessions: false, fork: { whole: false, atTurn: false }, historyEdit: { rollbackConversation: false, rewindFiles: false, previewRewindFiles: false }, sideQuestion: false, mentionTargets: false },
     error: "Command not found: goose",
   },
+];
+
+const harness = (id: string, name: string, vendor: string, rest: Partial<HarnessInfo>): HarnessInfo => ({
+  id, name, vendor, website: "https://example.com", installed: true, path: `${HOME}\\AppData\\Roaming\\npm\\${id}.cmd`, version: "1.0.0", source: "npm", latest: "1.0.0", outdated: false,
+  checkedAt: now - 2 * HOUR, command: `npm install -g ${id}@latest`, agents: [id], custom: false, task: null, ...rest,
+});
+const away = (command: string | null): Partial<HarnessInfo> => ({ installed: false, path: null, version: null, source: null, latest: null, checkedAt: null, command });
+
+export const harnesses: HarnessInfo[] = [
+  harness("antigravity", "Antigravity", "Google", { version: "1.6.2", source: "native", latest: null, path: `${HOME}\\AppData\\Local\\agy\\bin\\agy.exe`, command: "agy update" }),
+  harness("claude", "Claude Code", "Anthropic", { version: "2.1.31", latest: "2.1.40", outdated: true, source: "native", path: `${HOME}\\.local\\bin\\claude.exe`, command: "claude update", agents: ["claude", "claude-0123456789abcdef"] }),
+  harness("codex", "Codex", "OpenAI", { version: "0.173.0", latest: "0.173.0", command: "npm install -g @openai/codex@latest" }),
+  harness("pi", "Pi", "Earendil Works", { version: "1.11.0", latest: "1.12.0", outdated: true, command: "npm install -g @earendil-works/pi-coding-agent@latest" }),
+  harness("goose", "Goose", "Agentic AI Foundation", away(null)),
+  harness("gemini", "Gemini CLI", "Google", away("npm install -g @google/gemini-cli")),
 ];
 
 function choice(value: string, name: string, description: string | null = null, group: string | null = null, danger = false) {
@@ -652,9 +713,16 @@ function childThreads(): { parent: MockThread; child: MockThread } {
   const childId = "codex:019a7c21-exec-review";
   const b = new Builder(start, "p");
   if (typeof location !== "undefined" && new URLSearchParams(location.search).has("image-fixture")) {
-    b.user("Show the generated image and the saved file.")
-      .tool({ kind: "other", name: "imageGeneration", title: "Generated image", locations: [{path: "C:/generated/diagram.png", line: null}] })
-      .tool({ kind: "read", name: "imageView", title: "View image", locations: [{path: "C:/generated/second.png", line: null}] });
+    const image = (name: string, path: string) => ({
+      kind: name === "imageView" ? "read" as const : "other" as const, name,
+      title: name === "imageView" ? "View image" : "Generated image", locations: [{ path, line: null }],
+    });
+    b.user("Draw the four seasons, then check each picture.");
+    for (const season of ["spring", "summer", "autumn", "winter"]) {
+      b.tool(image("imageGeneration", `C:/generated/${season}.png`)).tool(image("imageView", `C:/work/${season}-check.png`));
+    }
+    b.tool(image("imageView", "C:/work/wide-overview.png")).tool(image("imageView", "C:/work/missing.png"))
+      .agent("All four are done. This is the one for winter:\n\n![Winter](C:/generated/winter.png)");
   }
   b.user("Review the ACP adapter for anything that could inject text into the prompt. Ask Codex for a second opinion too.")
     .reasoning("I'll read the adapter, then run `codex exec` with a focused review prompt so the second opinion is independent.")

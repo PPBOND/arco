@@ -167,7 +167,7 @@ impl Conversation {
                         tr("正在连接…", "Connecting…")
                     };
                     ui.row().gap(8).items_center().children(|ui| {
-                        ui.spinner().size(14);
+                        crate::activity::loading(ui, 14.);
                         ui.text(label).text_size(13.).muted();
                     });
                 } else {

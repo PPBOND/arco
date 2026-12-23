@@ -4,6 +4,8 @@ impl Session {
     pub(super) fn reset_thread(&mut self) {
         self.reset_connection();
         self.thread_agent.clear();
+        self.thread_accepts_input = false;
+        self.observed_worker_steer = false;
         self.view.thread.clear();
         self.view.title.clear();
         self.view.items.clear();
@@ -117,6 +119,7 @@ impl Session {
             }
             Send { text, steer }
                 if !self.view.thread.is_empty()
+                    && self.thread_accepts_input
                     && (!steer || self.view.steer)
                     && !text.trim().is_empty() =>
             {
@@ -332,6 +335,7 @@ impl Session {
         {
             return Err(Failure::StaleView);
         }
+        self.update_input_capability(&page.thread);
         self.thread_agent = page.thread.agent_id;
         self.actions(actions);
         self.dirty = self.observed > page.seq;
@@ -345,10 +349,20 @@ impl Session {
         Ok(())
     }
 
+    fn update_input_capability(&mut self, summary: &arco_proto::ThreadSummary) {
+        self.thread_accepts_input =
+            summary.resumable && summary.can_accept_direct_input != Some(false);
+        self.observed_worker_steer = summary.can_accept_direct_input == Some(true)
+            && summary.status == arco_proto::ThreadStatus::Running;
+    }
+
     pub(super) fn actions(&mut self, guards: RelayActions) {
         self.incarnation = guards.incarnation.unwrap_or_default();
         self.view.turn = guards.turn_id.unwrap_or_default();
-        self.view.steer = !self.view.turn.is_empty() && self.mid_turn.contains(&self.thread_agent);
+        self.view.steer = self.thread_accepts_input
+            && (self.observed_worker_steer || !self.view.turn.is_empty())
+            && guards.pending_actions.is_empty()
+            && self.mid_turn.contains(&self.thread_agent);
         self.requests.clear();
         self.view.approvals.clear();
         for action in guards.pending_actions {
@@ -448,6 +462,7 @@ impl Session {
                         }
                     }
                     ThreadEvent::Summary { thread } => {
+                        self.update_input_capability(&thread);
                         self.view.title = thread.title;
                         guards = true
                     }

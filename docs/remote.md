@@ -1,8 +1,8 @@
 # Remote access
 
-The computer running Arco hosts every agent session. Open **Settings → Remote access** on the host and pick a connection method. Paired browsers can browse threads, send or steer prompts, answer approval requests, and view read-only diffs and files inside known project folders.
+The computer running Arco hosts every agent session. Open **Settings → Remote access** on the host and pick a connection method. Paired browsers can browse threads, send or steer prompts, answer approval requests, and view read-only diffs and files inside known project folders. They can also add a project: **Add project** shows the folders of the host, where you choose one or create a new one.
 
-Host-only actions (adding or removing projects, changing settings, running agent sign-in, opening external apps, voice model setup, and managing pairings) stay restricted to the computer running Arco. See [SECURITY.md](../SECURITY.md) for the full boundary list.
+Host-only actions (removing projects, changing settings, running agent sign-in, opening external apps, voice model setup, and managing pairings) stay restricted to the computer running Arco. See [SECURITY.md](../SECURITY.md) for the full boundary list.
 
 ## Basics
 

@@ -162,6 +162,8 @@ pub(crate) struct Sidebar {
     pub peers: HashSet<usize>,
     pub expires: Option<i64>,
     pub rows: Vec<crate::sidebar::Row>,
+    pub busy_children: HashMap<String, Vec<String>>,
+    pub marks: crate::sidebar::Marks,
 }
 impl Default for Sidebar {
     fn default() -> Self {
@@ -173,6 +175,8 @@ impl Default for Sidebar {
             peers: HashSet::new(),
             expires: None,
             rows: Vec::new(),
+            busy_children: HashMap::new(),
+            marks: Default::default(),
         }
     }
 }
@@ -211,15 +215,6 @@ impl Default for ThemeEditor {
             preview: None,
         }
     }
-}
-
-#[derive(Default)]
-pub(crate) struct Authentication {
-    pub result: Option<arco_proto::rpc::AuthenticateResult>,
-    pub agent: Option<String>,
-    pub request: Option<u64>,
-    pub shown: bool,
-    pub focused: bool,
 }
 
 #[cfg(test)]

@@ -1,4 +1,6 @@
 import type { ConfigOption } from "~/api/types";
+import type { Translate } from "~/i18n";
+import { CHILD_SESSIONS_OPTION } from "../../lib/childSessions.ts";
 
 const DANGER_TERMS = [
   "bypass",
@@ -17,6 +19,15 @@ const DANGER_TERMS = [
   "allow-all",
   "turbo",
 ];
+
+/** Arco adds this option itself, so its text follows the interface language. */
+export function localizeOption(option: ConfigOption, t: Translate): ConfigOption {
+  if (option.id !== CHILD_SESSIONS_OPTION) return option;
+  const choices = option.choices.map((choice) => choice.value === "enabled"
+    ? { ...choice, name: t("option.childSessionsOn"), description: t("option.childSessionsHint") }
+    : { ...choice, name: t("option.childSessionsOff"), description: null });
+  return { ...option, name: t("option.childSessions"), choices };
+}
 
 /** Mirrors the core's danger rules so a mode that relaxes safeguards is flagged even when an
  * agent (or an older core) did not mark it. */

@@ -29,6 +29,7 @@ use crate::{
 };
 
 mod native;
+pub(crate) use native::ReadCache;
 #[cfg(feature = "codex")]
 pub(crate) mod tail;
 #[cfg(feature = "codex")]
@@ -45,7 +46,11 @@ mod corpus;
 pub(crate) type Mark = (String, Option<String>, Option<String>);
 
 pub(crate) fn is_codex(id: &str) -> bool {
-    id == "codex" || crate::registry::is_codex_profile(id)
+    arco_proto::harness_of(id) == "codex"
+}
+
+pub(crate) fn is_claude(id: &str) -> bool {
+    arco_proto::harness_of(id) == "claude"
 }
 
 #[cfg(feature = "codex")]
@@ -123,7 +128,61 @@ struct Synced {
     explicit: bool,
     protocol_error: Option<arco_agent_api::AgentError>,
     failures: Vec<(String, String)>,
+    loads: Vec<(String, Load)>,
     offline: Option<bool>,
+}
+
+/// A transcript that the agent itself loaded. Some agents then report the session as updated, so
+/// the next listing asks for the same transcript again, and again after that.
+struct Load {
+    digest: u64,
+    began: i64,
+    ended: i64,
+    /// The load before this one returned the same messages.
+    repeated: bool,
+}
+
+impl Load {
+    fn new(transcript: &Transcript, began: i64) -> Self {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut digest = DefaultHasher::new();
+        transcript.items.len().hash(&mut digest);
+        for item in &transcript.items {
+            crate::transcript::message_text(&item.kind).hash(&mut digest);
+        }
+        Self {
+            digest: digest.finish(),
+            began,
+            ended: now(),
+            repeated: false,
+        }
+    }
+
+    /// Whether loading the session is what updated it. Agents can round the time to a second.
+    fn explains(&self, updated_at: i64) -> bool {
+        self.repeated && (self.began - 1000..=self.ended + 1000).contains(&updated_at)
+    }
+}
+
+/// What earlier rounds learned from reading one agent's transcripts.
+#[derive(Default)]
+struct PastReads {
+    /// Transcripts that failed to index at this content mark; retried after it changes.
+    failed: HashMap<String, String>,
+    loads: HashMap<String, Load>,
+}
+
+impl PastReads {
+    fn record(&mut self, synced: &mut Synced) {
+        self.failed.extend(synced.failures.drain(..));
+        for (id, mut load) in synced.loads.drain(..) {
+            load.repeated = self
+                .loads
+                .get(&id)
+                .is_some_and(|previous| previous.digest == load.digest);
+            self.loads.insert(id, load);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -134,8 +193,7 @@ struct WatchState {
     queue_explicit: bool,
     scanned: usize,
     total: usize,
-    /// Transcripts that failed to index at this content mark; retried after it changes.
-    failed: HashMap<String, String>,
+    past: PastReads,
     last_scan: Option<Instant>,
     /// How long the last scan took, including the indexing it drained.
     last_cost: Duration,
@@ -261,6 +319,8 @@ impl WatchState {
 }
 
 mod ingest;
+#[cfg(feature = "acp")]
+mod kept;
 mod publish;
 mod read;
 mod scan;
@@ -419,6 +479,12 @@ impl std::io::Write for Fingerprint {
     }
 }
 
+/// A run without an interface ends at the first tool that needs permission. In a session with
+/// one, the user made that decision and nothing failed.
+pub(crate) fn stopped_by_refusal(thread: &ThreadSummary, transcript: &Transcript) -> bool {
+    transcript.refused && thread.source == arco_proto::ThreadSource::Exec
+}
+
 fn native_mark(raw: &str) -> String {
     let mut value = Fingerprint::new("history.native.v2");
     value.field(raw.as_bytes());
@@ -459,11 +525,11 @@ fn relevant(id: &str, path: &Path) -> bool {
     if name.ends_with("-shm") {
         return false;
     }
-    match id {
+    match arco_proto::harness_of(id) {
         "claude" => {
             name.ends_with(".jsonl") || name.ends_with(".meta.json") || path.extension().is_none()
         }
-        id if is_codex(id) => {
+        "codex" => {
             !name.ends_with("-shm")
                 && (name.starts_with("state_")
                     || name.starts_with("thread_history_")
@@ -471,6 +537,7 @@ fn relevant(id: &str, path: &Path) -> bool {
                     || name.starts_with("codex.db")
                     || name.starts_with("codex-dev.db"))
         }
+        "pi" => name.ends_with(".jsonl") || path.extension().is_none(),
         "deepseek" => {
             name == "workspace.json" || name.ends_with(".jsonl") || name.ends_with(".jsonl.zstd")
         }

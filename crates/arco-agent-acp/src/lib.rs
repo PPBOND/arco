@@ -12,8 +12,7 @@ use arco_agent_api::{
 };
 use arco_proto::{
     AgentAuth, AgentCapabilities, AgentInfo, AgentKind, AuthMethod, AuthState, ConfigCategory,
-    ConfigChoice, ConfigOption,
-    rpc::{AuthenticateResult, ErrorCode},
+    ConfigChoice, ConfigOption, rpc::ErrorCode,
 };
 use serde_json::{Value, json};
 use tokio::sync::{Mutex as AsyncMutex, OnceCell};
@@ -22,7 +21,9 @@ pub use arco_agent_api::process::SpawnSpec;
 pub use mapping::ensure_antigravity_turbo_option;
 pub use quota::QuotaCommand;
 
+mod account;
 mod devin_history;
+mod dialect;
 mod interaction;
 mod kiro_history;
 mod mapping;
@@ -30,27 +31,38 @@ mod quota;
 mod session;
 mod wire;
 
+use dialect::Dialect;
 use mapping::{array, string};
 use session::AcpSession;
-use wire::{Connection, agent_error, session_error};
+use wire::{Connection, agent_error, load_error};
 
 pub struct AcpAgent {
     id: String,
+    dialect: Dialect,
     name: String,
     spec: SpawnSpec,
     steering: bool,
+    handshake_version_only: bool,
+    adapted_cli: Option<&'static str>,
     version: OnceCell<Option<String>>,
     runtime: AsyncMutex<Option<Arc<Runtime>>>,
     directories: Mutex<HashMap<String, PathBuf>>,
     connection: Mutex<Weak<Connection>>,
     previous_method: Option<Arc<Mutex<Option<String>>>>,
     quota: Option<Arc<quota::QuotaReader>>,
+    /// The folder with its sign-in, settings and conversations.
+    folder: Option<PathBuf>,
+    /// An agent that the user added. Nothing it does may reach the harness's own sign-in.
+    added: bool,
+    /// Who was signed in when the agent last said so.
+    email: Mutex<Option<String>>,
 }
 
 struct Runtime {
     connection: Arc<Connection>,
     capabilities: Capabilities,
     methods: Vec<AuthMethod>,
+    terminal_logins: account::TerminalLogins,
     prepared: Mutex<Option<(Instant, Arc<AcpSession>)>>,
     auth_probe: OnceCell<()>,
 }
@@ -65,6 +77,7 @@ const KIRO_LIST_PRESETS: &str = "_kiro/permissions/presets/list";
 
 #[derive(Default)]
 pub(crate) struct Capabilities {
+    options: bool,
     image: bool,
     steering: bool,
     kiro_steering: bool,
@@ -75,6 +88,8 @@ pub(crate) struct Capabilities {
     close: bool,
     delete: bool,
     fork: bool,
+    logout: bool,
+    auth_status: bool,
     quota: Option<(Arc<quota::QuotaReader>, SpawnSpec)>,
 }
 

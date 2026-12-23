@@ -185,7 +185,9 @@ fn desktop_native_step_envelope_keeps_user_and_planner_content() {
     let list = store.list_with_native_activity().unwrap();
     assert_eq!(list[0].0.updated_at, T0 + 2400);
     assert_eq!(list[0].1, Some(T0 + 2400));
-    assert!(super::super::mtime_ms(&path).unwrap() > list[0].0.updated_at);
+    assert!(
+        super::super::modified_ms(&fs::metadata(&path).unwrap()).unwrap() > list[0].0.updated_at
+    );
     let transcript = store.read("adef-10").unwrap();
     let [user, thought, answer, end] = transcript.items.as_slice() else {
         panic!("expected user input, planner thought, answer, and completion");

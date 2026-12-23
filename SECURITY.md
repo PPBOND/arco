@@ -6,7 +6,9 @@ Arco launches installed coding-agent CLIs as child processes with your permissio
 
 Arco keeps its application files under `~/.arco`, configurable with `ARCO_HOME`. It opens agents' session stores read-only. Explicit actions such as creating a folder or Git worktree can change a project. Arco never silently adds project configuration.
 
-Agents handle their own sign-in. Arco does not collect their login credentials. Windows SSH passwords are stored in Windows Credential Manager only when you choose to remember them. They are excluded from preferences.
+Agents handle their own sign-in. When you sign in or out in Arco, the agent's own program does it. Arco passes on the sign-in page, and the code that you paste, and stores neither. It does not collect login credentials.
+
+The key of a model service that you connect to Pi is the one key Arco stores. It goes to the address you entered and to the Pi processes that Arco starts. Windows encrypts it for your user account. On macOS and Linux it is a file in Arco's data directory, which only your user can open. No client can read it back, and disconnecting the service deletes it. Paired devices cannot see, start or finish a sign-in. Windows SSH passwords are stored in Windows Credential Manager only when you choose to remember them. They are excluded from preferences.
 
 Remote access is off by default. Users can enable their own Tailscale network
 (`tailscale serve`), a self-managed reverse proxy or local network access.
@@ -66,18 +68,26 @@ Before a new takeover starts, Core persists a provisional visibility restriction
 - **Allowed**: list/search/open/fork/rollback/rewind threads, send/steer/queue
   or interrupt turns, ask side questions, answer approvals/questions, inspect raw logs, view
   read-only Git status/diff/worktrees **only inside known project roots**, preview files
-  (capped at 256 KiB text / 4 MiB raster image) by relative path inside a known project or
+  (capped at 256 KiB text / 4 MiB raster image, or a copy scaled down on the host from an image
+  of up to 64 MiB) by relative path inside a known project or
   by absolute path anywhere on the host as the desktop does, save that device's own UI
   preferences, and revoke its own pairing. Previews never read Arco's own state
-  (`~/.arco` or `ARCO_HOME`), agent sign-ins (Codex `auth.json`, Claude Code
+  (`~/.arco` or `ARCO_HOME`), agent sign-ins (`auth.json` of Codex and Pi, Claude Code
   `.credentials.json` and `.claude.json`, Gemini `oauth_creds.json`) or `~/.ssh`. The host
   checks the file it actually opened, so links do not reach them. Previewed pages also load
   their assets (`workspace.readAsset`) under these rules, only from inside the page's folder,
   never from hidden files or folders and only as common web file types, and the desktop gets
   the same refusals because the page's scripts receive the bytes.
-- **Desktop-only (blocked remotely)**: browsing outside known
-  project roots, `projects.add` / `projects.remove`, `settings.update`,
-  `agents.authenticate`, `workspace.openExternal`, `voice.install` /
+- **Choosing a project**: a paired device can list the names of folders on the host's drives
+  (`fs.list` with `folders`), add one as a project and create a new folder for it
+  (`projects.add`). Afterwards it can open that project like any other. It sees no files and no
+  hidden folders before that. The host refuses a whole drive, the user's home folder and every
+  folder that contains it, network paths, Arco's own state, `~/.ssh` and folders that hold agent
+  sign-ins.
+- **Desktop-only (blocked remotely)**: browsing files outside known
+  project roots, `projects.remove`, `settings.update`,
+  signing agents in or out, connecting model services, adding or removing agents, installing or updating
+  their programs, `workspace.openExternal`, `voice.install` /
   `voice.uninstall`, `remote.set` / `remote.createPairing`, `app.notify`, and
   `app.setBadge`. `settings.get` masks all agent environment variable values as
   `***`.

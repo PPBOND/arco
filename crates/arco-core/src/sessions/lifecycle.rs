@@ -7,8 +7,19 @@ struct ReleasedSession {
     id: String,
     generation: u64,
 }
+/// What a release makes of processes that the agent left running.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Leftover {
+    /// They keep the session, and a request that needs it closed fails.
+    Keep,
+    /// As above, except for the helpers that belong to the agent's CLI and end with it.
+    KeepWork,
+    /// The user was told and goes on. They can end with the agent's runtime.
+    End,
+}
+
 impl Thread {
-    pub(crate) async fn purge(self: &Arc<Self>) -> Result<()> {
+    pub(crate) async fn purge(self: &Arc<Self>, force: bool) -> Result<()> {
         let _operation = self.operations.lock().await;
         let core = self.core();
         let summary = {
@@ -22,7 +33,7 @@ impl Thread {
             }
             state.summary.clone()
         };
-        self.release(false, Some(Duration::ZERO)).await?;
+        self.release_for_edit(force).await?;
         let _history = core.begin_history_edit().await;
         // A spontaneous Closed event may still have an attached row in SQLite.
         // Retire it before the native deletion becomes irreversible.
@@ -43,6 +54,7 @@ impl Thread {
                 thread_id: id.clone(),
                 deleted: true,
                 purge: Some(true),
+                force: None,
             });
             let raw = {
                 let mut generation = actor.raw_generation.lock().unwrap();
@@ -66,19 +78,42 @@ impl Thread {
         session.map_or(0, |session| session.background_processes())
     }
 
-    pub(super) fn switch_background_count(&self) -> usize {
+    /// Processes other than the helpers of the agent's own CLI.
+    pub(super) fn background_work(&self) -> usize {
         let session = self.state.lock().unwrap().session.clone();
         session.map_or(0, |session| session.exit_background_count().unwrap_or(1))
     }
 
     pub(super) async fn release(&self, force: bool, idle: Option<Duration>) -> Result<()> {
-        self.release_inner(force, idle, false).await
+        let reason = match (force, idle) {
+            (true, _) => "shutdown",
+            (false, Some(idle)) if idle.is_zero() => "restart",
+            (false, Some(_)) => "idle",
+            (false, None) => "user detach",
+        };
+        self.release_inner(force, idle, Leftover::Keep, reason)
+            .await
     }
+
+    /// Closes the session before its history changes. MCP servers keep running beside a
+    /// conversation, and nothing tells them from work that the agent left in the background. So
+    /// this fails with `background_work` until the user, who then knows about them, asks again.
+    pub(super) async fn release_for_edit(&self, force: bool) -> Result<()> {
+        let leftover = if force {
+            Leftover::End
+        } else {
+            Leftover::KeepWork
+        };
+        self.release_inner(false, Some(Duration::ZERO), leftover, "history edit")
+            .await
+    }
+
     pub(super) async fn release_inner(
         &self,
         force: bool,
         idle: Option<Duration>,
-        switching: bool,
+        leftover: Leftover,
+        reason: &str,
     ) -> Result<()> {
         let core = self.core();
         let automatic = idle.is_some_and(|idle| !idle.is_zero());
@@ -98,7 +133,7 @@ impl Thread {
         } else {
             None
         };
-        let Some(background) = self.release_background(switching, idle, automatic)? else {
+        let Some(background) = self.release_background(leftover, idle, automatic)? else {
             return Ok(());
         };
         let Some(ReleasedSession {
@@ -108,13 +143,6 @@ impl Thread {
         }) = self.take_session(&core, force, idle)?
         else {
             return Ok(());
-        };
-        let reason = match (force, idle) {
-            _ if switching => "CLI switch",
-            (true, _) => "shutdown",
-            (false, Some(idle)) if idle.is_zero() => "history edit",
-            (false, Some(_)) => "idle",
-            (false, None) => "user detach",
         };
         core.home.log(&format!(
             "Released {id} ({reason}); {background} background process(es) were running"
@@ -128,22 +156,24 @@ impl Thread {
 
     fn release_background(
         &self,
-        switching: bool,
+        leftover: Leftover,
         idle: Option<Duration>,
         automatic: bool,
     ) -> Result<Option<usize>> {
-        let background = if switching {
-            self.switch_background_count()
+        let background = if leftover == Leftover::KeepWork {
+            self.background_work()
         } else {
             self.background_processes()
         };
-        if idle.is_some() && background > 0 {
+        if leftover != Leftover::End && idle.is_some() && background > 0 {
             if automatic {
                 return Ok(None);
             }
             return Err(AgentError::new(
                 ErrorCode::BackgroundWork,
-                "Wait for the agent's background processes before editing history",
+                format!(
+                    "{background} background process(es) in this agent runtime are still running"
+                ),
             ));
         }
         Ok(Some(background))

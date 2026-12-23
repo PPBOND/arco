@@ -45,7 +45,7 @@ impl App for Activity {
                 ),
             ];
             for (stats, text) in summaries {
-                work_log::group(ui, false, false, stats);
+                work_log::group(ui, false, false, stats, |_| None);
                 ui.text(text).w_fill().text_size(14.).line_height(23.);
             }
             work_log::group(
@@ -56,12 +56,27 @@ impl App for Activity {
                     items: 13,
                     ..Default::default()
                 },
+                |_| None,
             );
             if self.waiting {
-                work_log::working(ui, -20., self.since);
+                let now = work_log::Now {
+                    text: "正在运行 cargo test".into(),
+                    detail: String::new(),
+                    step: Some(1),
+                };
+                work_log::working(ui, -20., self.since, &now);
             } else {
-                self.thought
-                    .show(ui, &mut self.math, &mut self.images, "", "test", 1, true);
+                self.thought.show(
+                    ui,
+                    &mut self.math,
+                    &mut self.images,
+                    "",
+                    ("test", 1),
+                    crate::reasoning::Place {
+                        current: true,
+                        step: false,
+                    },
+                );
             }
         });
     }
@@ -89,7 +104,12 @@ fn running_ring_animates_without_moving_the_label_or_waking_after_completion() {
     impl App for Waiting {
         fn ui(&mut self, ui: &mut Ui<'_>) {
             if let Some(since) = self.0 {
-                work_log::working(ui, 0., since);
+                let now = work_log::Now {
+                    text: "处理中".into(),
+                    detail: String::new(),
+                    step: None,
+                };
+                work_log::working(ui, 0., since, &now);
             }
         }
     }

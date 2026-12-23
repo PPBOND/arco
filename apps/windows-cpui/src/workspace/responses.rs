@@ -112,7 +112,9 @@ impl Conversation {
                         markdown_headings(&self.workspace.lines, &self.workspace.markdown_ranges);
                 }
             }
-            arco_proto::rpc::FilePreviewContent::Image { mime_type, base64 } => {
+            arco_proto::rpc::FilePreviewContent::Image {
+                mime_type, base64, ..
+            } => {
                 self.workspace.image = Some(Rc::new(RefCell::new(Picture::Encoded {
                     mime: mime_type,
                     data: base64,

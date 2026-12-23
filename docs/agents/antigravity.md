@@ -4,6 +4,8 @@
 
 Arco starts the unmodified Antigravity CLI that is installed on the machine as an Agent Client Protocol server: `agy acp`, over stdio, in the project directory. The agent, its tools, its sign-in and its settings are Antigravity's own. Arco forwards what the user typed and renders what comes back. It adds no system prompt, no tools, no MCP servers and no replayed history, and it never reads or stores Antigravity credentials.
 
+Settings → Agents can add further accounts from version 1.5.16. Each has a `.gemini` folder of its own, which `agy acp --gemini-dir` takes, and keeps its sign-in in a file there instead of the system's keychain. Signing out of an added account deletes that file and leaves the first account alone. The policy below applies to every account.
+
 This is the integration Google documents for ACP clients ("Any ACP client can launch Antigravity CLI", <https://antigravity.google/docs/ide/extensions/acp/>) and the same path Zed, JetBrains IDEs and T3 Code use.
 
 ACP carries no account quota. Since Antigravity CLI 1.5.22, Arco reads it with the CLI's own `agy usage --json`, which queries the account without starting a conversation or spending quota. Arco runs it when it detects agents and again at most every 30 seconds after a turn ends. Each model group's 5-hour and weekly buckets appear as limits such as `Gemini Models (5h)`.
@@ -25,4 +27,5 @@ Google's statements, newest first. Forum replies are from Google staff and descr
 - Using Antigravity in Arco with a personal Google sign-in is the supported case: an interactive client, the official binary, the user's own prompts.
 - Antigravity gets the same interactive features as every other agent. Arco's workflows dispatch tasks to agent sessions without a human driving each prompt, so they refuse Antigravity steps: a template with one cannot be saved or started.
 - Arco shows sessions that were started by another agent through a CLI (for example Claude running `agy -p`) like any other linked session; it only reads them. Whether to delegate work to Antigravity from another agent is the user's decision. Google's supported route for that is API-key mode (`"modelProvider": "gemini"` with `GEMINI_API_KEY`, or Google Cloud), which is outside the consumer-plan restriction. In Arco, an API key can be given to the Antigravity agent as an environment variable in Settings, and the agent's `gemini-api-key` sign-in method is offered next to the others.
+- **Start child sessions** lets a Codex conversation give work to Antigravity through `agy acp`. It is off by default and set per conversation. The option names the consumer-plan restriction, because every prompt of such a child comes from another agent. The user can open the child, answer its requests and write to it at any time.
 - Outside first-party IDE integrations, the models Antigravity offers over ACP are decided by Google and may be limited to Gemini models.

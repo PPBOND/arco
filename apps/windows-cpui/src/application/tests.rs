@@ -196,6 +196,153 @@ fn default_selection_skips_an_installed_agent_with_a_detection_error() {
     assert_eq!(app.product.usable_agents().count(), 1);
 }
 #[test]
+fn dario_mention_keeps_access_metadata_and_sends_the_new_composers_mode() {
+    let mut app = Conversation::default();
+    let (backend, _rx) = crate::backend::Backend::recording();
+    app.backend = Some(backend);
+    app.product.ready = true;
+    app.product.connected = true;
+    app.product.new_thread_open = true;
+    app.product.agent = "dario".into();
+    app.product.agents = vec![agent("dario")];
+    app.product.cwd = "C:/fixture".into();
+    let mode = json!({"id":"mode","name":"Mode","category":"mode","currentValue":"default",
+        "choices":[{"name":"Manual","value":"default"},{"name":"Plan","value":"plan"}]});
+    app.load_options(false);
+    app.receive_reply(app.product.next,json!({"options":[
+        {"id":"model","name":"Model","category":"model","currentValue":"opus","choices":[{"name":"Opus","value":"opus"}]},mode
+    ],"commands":[],"needsSession":false}));
+    let epoch = app.product.completions.epoch;
+    app.rpc(
+        "conversations.targets",
+        json!({}),
+        Pending::Suggestions(SuggestionsRequest::Models(epoch)),
+    );
+    app.receive_reply(app.product.next,json!([{"agentId":"dario","optionId":"model","model":"opus","label":"Opus","version":"fixture","accessMode":mode}]));
+    let rows = app.product.completions.models.as_ref().unwrap();
+    assert_eq!(rows[0].access_mode.as_ref().unwrap().id, "mode");
+    let selection = crate::completions::Selection::new(rows[0].target.clone(), 0, "@Opus".into());
+    app.product
+        .continuity
+        .routes
+        .insert(String::new(), selection);
+    assert!(app.native_dario_selection(""));
+    app.drafts.insert(String::new(), "hello".into());
+    app.product
+        .continuity
+        .routes
+        .get_mut("")
+        .unwrap()
+        .target
+        .permission_mode = Some("plan".into());
+    app.send_draft();
+    assert!(app.product.pending_sends.is_empty());
+    assert_eq!(app.drafts[""], "hello");
+    app.change_option("mode", "plan");
+    app.send_draft();
+    let options = app
+        .product
+        .pending
+        .values()
+        .find_map(|p| match p {
+            Pending::Sent {
+                method: "threads.start",
+                params,
+                ..
+            } => Some(&params["options"]),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(options["mode"], "plan");
+    assert_eq!(options["model"], "opus");
+}
+
+#[test]
+fn dario_remembered_model_restores_without_an_empty_session() {
+    let mut app = Conversation::default();
+    app.product.connected = true;
+    app.product.ready = true;
+    app.product.agent = "dario".into();
+    app.product.agents = vec![agent("dario")];
+    app.product.new_thread_open = true;
+    app.product.cwd = "C:/fresh".into();
+    app.product.prefs =
+        json!({"agentOptions":{"dario":{"model":"sonnet","options":{"model":"sonnet"}}}});
+    app.load_options(false);
+    app.receive_reply(app.product.next,json!({"options":[
+        {"id":"model","name":"Model","category":"model","currentValue":"opus","choices":[{"name":"Opus","value":"opus"},{"name":"Sonnet","value":"sonnet"}]}],
+        "commands":[],"needsSession":false}));
+    assert!(app.product.new_options.lookup_model());
+    let lookup = app.product.next;
+    app.receive_reply(
+        lookup,
+        json!({"options":[],"commands":[],"needsSession":true}),
+    );
+    assert!(!app.product.new_options.loading());
+    assert!(!app.product.new_options.unavailable());
+    assert_eq!(app.product.options[0].current_value, "sonnet");
+    assert!(app.product.new_options.load_model_settings);
+    assert!(
+        !app.product
+            .pending
+            .values()
+            .any(|p| matches!(p, Pending::Data("options", ..)))
+    );
+    app.load_options(true);
+    assert!(app.product.new_options.loading_model());
+    app.receive_reply(app.product.next,json!({"options":[
+        {"id":"model","name":"Model","category":"model","currentValue":"sonnet","choices":[{"name":"Sonnet","value":"sonnet"}]},
+        {"id":"effort","name":"Effort","category":"thought_level","currentValue":"high","choices":[{"name":"High","value":"high"}]}],
+        "commands":[],"needsSession":false}));
+    assert_eq!(app.product.options[1].id, "effort");
+    assert!(!app.product.new_options.load_model_settings);
+}
+
+#[test]
+fn dario_sends_the_displayed_mode_unless_it_is_an_unpicked_bypass() {
+    for (shown, sent) in [("default", Some("default")), ("bypassPermissions", None)] {
+        assert_eq!(unpicked_dario_mode(shown).as_deref(), sent);
+    }
+}
+
+fn unpicked_dario_mode(shown: &str) -> Option<String> {
+    let mut app = Conversation::default();
+    let (backend, _rx) = crate::backend::Backend::recording();
+    app.backend = Some(backend);
+    app.product.connected = true;
+    app.product.new_thread_open = true;
+    app.product.agent = "dario".into();
+    app.product.agents = vec![agent("dario")];
+    app.product.cwd = "C:/fixture".into();
+    app.load_options(false);
+    app.receive_reply(app.product.next,json!({"options":[
+        {"id":"model","name":"Model","category":"model","currentValue":"opus","choices":[{"name":"Opus","value":"opus"}]},
+        {"id":"mode","name":"Mode","category":"mode","currentValue":shown,"choices":[
+            {"name":"Manual","value":"default"},{"name":"Bypass","value":"bypassPermissions","danger":true}]}],
+        "commands":[],"needsSession":false}));
+    app.drafts.insert(String::new(), "hello".into());
+    app.send_draft();
+    let options = app
+        .product
+        .pending
+        .values()
+        .find_map(|p| match p {
+            Pending::Sent {
+                method: "threads.start",
+                params,
+                ..
+            } => Some(&params["options"]),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(options["model"], "opus");
+    options
+        .get("mode")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+}
+
+#[test]
 fn initial_option_errors_and_timeouts_block_sends_until_retried_or_defaults_are_chosen() {
     for code in ["invalid_params", "not_installed", "delivery_unknown"] {
         let mut app = Conversation::default();

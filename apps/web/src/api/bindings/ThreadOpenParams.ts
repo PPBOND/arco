@@ -4,4 +4,8 @@ export type ThreadOpenParams = { threadId: string,
 /**
  * How many of the newest items to return. Default 200.
  */
-limit?: number, deferTerminalOutput?: boolean, };
+limit?: number, deferTerminalOutput?: boolean, 
+/**
+ * Leaves the data of larger embedded images empty. `threads.readImage` reads one.
+ */
+deferImages?: boolean, };

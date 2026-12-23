@@ -27,7 +27,7 @@ impl Links<'_> {
                 .map(|a| a.name.as_str())
                 .unwrap_or(agent_id);
             let outcome = crate::child::resolved_outcome(
-                summary.map(|s| s.status),
+                summary.and_then(crate::child::reported_status),
                 Some(&tool.call),
                 running,
                 self.projection.latest_child_outcome(child, self.parent),
@@ -67,97 +67,99 @@ impl Links<'_> {
             };
             let active = self.active_child == Some(child.as_str());
             ui.key(child, |ui| {
-                ui.row()
-                    .w_fill()
-                    .pl(20)
-                    .py(3)
-                    .gap(2)
-                    .items_center()
-                    .children(|ui| {
-                        ui.column().w_fill().children(|ui| {
-                            let mut state = None;
-                            let row = ui.action_row(name, Some(active), |ui, response| {
-                                let (bg, border) = child_colors(ui, active, response.hovered());
-                                ui.row()
-                                    .w_fill()
-                                    .px(10)
-                                    .py(6)
-                                    .gap(8)
-                                    .items_center()
-                                    .border(1, border)
-                                    .rounded(8)
-                                    .bg(bg)
-                                    .children(|ui| {
-                                        if let Some(outcome) = outcome {
-                                            state = crate::child::draw_outcome(
-                                                ui,
-                                                outcome,
-                                                Some(&tool.call),
-                                            );
-                                        }
-                                        child_label(ui, agent_id, agent_name, title, description);
-                                        ui.text("↗").text_size(13.).muted().tooltip(open);
-                                        if let Some(time) = duration.as_deref() {
-                                            ui.text(time).text_size(12.).tabular_nums(true).muted();
-                                        }
-                                    });
-                            });
-                            if let Some(label) = state {
-                                ui.aria_description(&row, label);
-                            }
-                            if row.clicked() {
-                                *self.navigate =
-                                    Some(crate::child::Navigation::Open(child.clone()));
-                            }
+                ui.row().w_fill().gap(4).items_center().children(|ui| {
+                    ui.column().w_fill().children(|ui| {
+                        let mut state = None;
+                        let row = ui.action_row(name, Some(active), |ui, response| {
+                            let line = Line {
+                                agent: (agent_id, agent_name),
+                                title,
+                                description,
+                                duration: duration.as_deref(),
+                                outcome,
+                                lit: active || response.hovered() || response.focused(),
+                            };
+                            state = line.draw(ui, &tool.call);
                         });
-                        if assets::button(ui, "panel-right-open", assets::t("item.inspect")) {
-                            *self.navigate = Some(crate::child::Navigation::Preview(child.clone()));
+                        if let Some(label) = state {
+                            ui.aria_description(&row, label);
                         }
-                    })
+                        if row.clicked() {
+                            *self.navigate = Some(crate::child::Navigation::Open(child.clone()));
+                        }
+                    });
+                    if assets::button(ui, "panel-right-open", assets::t("item.inspect")) {
+                        *self.navigate = Some(crate::child::Navigation::Preview(child.clone()));
+                    }
+                })
             });
         }
     }
 }
-fn child_colors(ui: &mut Ui<'_>, active: bool, hovered: bool) -> (cpui::Color, cpui::Color) {
-    let palette = assets::current_palette();
-    let bg = if active {
-        assets::color(&palette["accent"]).alpha(0.7)
-    } else if hovered {
-        assets::color(&palette["accent"]).alpha(0.6)
-    } else {
-        assets::color(&palette["card"]).alpha(if ui.theme().is_dark() { 0.015 } else { 0.6 })
-    };
-    let border = if active {
-        assets::color(&palette["ring"]).alpha(0.5)
-    } else {
-        ui.theme().border
-    };
-    (bg, border)
+
+/// A session that a step started, as one line of the work log. Its name leads there.
+struct Line<'a> {
+    agent: (&'a str, &'a str),
+    title: &'a str,
+    description: Option<&'a str>,
+    duration: Option<&'a str>,
+    outcome: Option<crate::child::Outcome>,
+    lit: bool,
 }
-fn child_label(
-    ui: &mut Ui<'_>,
-    agent_id: &str,
-    agent: &str,
-    title: &str,
-    description: Option<&str>,
-) {
-    let mark = assets::icon_color_at(ui, agent_id, true, ui.theme().muted_foreground, 16.);
-    ui.image(&mark).size(16, 16).tooltip(agent);
-    ui.column().w_fill().gap(2).children(|ui| {
-        ui.text(title)
-            .text_size(14.)
-            .font_medium()
-            .text_color(crate::work_header::token("infoForeground"))
+
+impl Line<'_> {
+    fn draw(&self, ui: &mut Ui<'_>, call: &arco_proto::ToolCall) -> Option<&'static str> {
+        use crate::work_header::{RAIL, ROW, TEXT, token};
+        let theme = ui.theme();
+        let scale = theme.text_scale;
+        let px = RAIL * scale;
+        let mark = assets::icon_color_at(ui, self.agent.0, true, theme.muted_foreground, px);
+        // The state and the arrow stay beside a long name.
+        let room = (ui.available_width() - (TEXT + 130.) * scale).max(48.);
+        let mut state = None;
+        ui.row()
             .w_fill()
-            .truncate()
-            .tooltip(title);
-        if let Some(text) = description {
-            ui.text(text)
-                .text_size(12.)
-                .muted()
-                .w_fill()
-                .truncate()
-                .tooltip(text);
-        }
-    });
+            .min_h(ROW * scale)
+            .gap((TEXT - RAIL) * scale)
+            .items_center()
+            .children(|ui| {
+                ui.image(&mark).size(px, px).tooltip(self.agent.1);
+                ui.row().max_w(room).children(|ui| {
+                    let ink = token("infoForeground");
+                    ui.text(self.title)
+                        .text_size(13.)
+                        .font_medium()
+                        .text_color(if self.lit {
+                            ink.mix(theme.foreground, 0.35)
+                        } else {
+                            ink
+                        })
+                        .truncate()
+                        .tooltip(self.title);
+                });
+                if let Some(outcome) = self.outcome {
+                    state = crate::child::draw_outcome(ui, outcome, Some(call), true);
+                    if outcome != crate::child::Outcome::Completed
+                        && let Some(label) = state
+                    {
+                        ui.text(label).text_size(12.).muted();
+                    }
+                }
+                if let Some(time) = self.duration {
+                    ui.text(time).text_size(11.5).tabular_nums(true).muted();
+                }
+                if self.lit {
+                    ui.text("↗").text_size(13.).muted();
+                }
+                if let Some(text) = self.description {
+                    ui.text(text)
+                        .text_size(12.)
+                        .muted()
+                        .w_fill()
+                        .truncate()
+                        .tooltip(text);
+                }
+            });
+        state
+    }
 }

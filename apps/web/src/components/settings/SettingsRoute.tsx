@@ -21,7 +21,7 @@ export function preloadSettingsView() {
   void loadSettingsView().catch(() => undefined);
 }
 
-export function SettingsRoute({ section }: { section: SettingsSection }) {
+export function SettingsRoute({ section, item }: { section: SettingsSection; item?: string }) {
   const t = useT();
   const [View, setView] = useState(() => loaded);
   const [failed, setFailed] = useState(false);
@@ -34,7 +34,7 @@ export function SettingsRoute({ section }: { section: SettingsSection }) {
     );
     return () => { active = false; };
   }, [View, failed]);
-  if (View) return <View section={section} />;
+  if (View) return <View section={section} item={item} />;
   if (failed) return <Button className="mx-auto my-8" onClick={() => setFailed(false)}>{t("common.retry")}</Button>;
   return <Spinner className="mx-auto my-8 text-muted-foreground" />;
 }

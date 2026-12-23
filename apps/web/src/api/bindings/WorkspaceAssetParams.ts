@@ -4,15 +4,15 @@
  * `workspace.readAsset`: a file that a previewed HTML page loads, such as the page itself or
  * its styles, scripts, images, fonts and data, read in chunks.
  */
-export type WorkspaceAssetParams = {
+export type WorkspaceAssetParams = { 
 /**
  * Absolute folder of the previewed page.
  */
-root: string,
+root: string, 
 /**
  * Percent-decoded, `/`-separated path relative to `root`.
  */
-path: string,
+path: string, 
 /**
  * First byte to return. Defaults to 0.
  */

@@ -5,7 +5,6 @@ import type { Project } from "~/api/types";
 import { useT } from "~/i18n";
 import { basename, samePath, tildePath } from "~/lib/format";
 import { cn } from "~/lib/utils";
-import { useStore } from "~/state/store";
 import { ProjectMonogram } from "../ProjectMonogram";
 import { composerControlClass } from "./OptionPicker";
 
@@ -48,7 +47,6 @@ export function ProjectPicker({
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
   const [openedAt, setOpenedAt] = useState(() => Date.now());
-  const remoteClient = useStore((s) => s.app?.remoteClient ?? false);
 
   const current = useMemo(() => {
     if (!value) return undefined;
@@ -224,18 +222,14 @@ export function ProjectPicker({
             <div className="shrink-0 border-t border-border/70 p-1">
               <button
                 type="button"
-                disabled={remoteClient}
                 onClick={() => {
                   setOpen(false);
                   onAddFolder();
                 }}
-                className="flex w-full cursor-pointer items-center gap-2 rounded-sm px-2 py-1.5 text-left text-sm outline-none hover:bg-accent focus-visible:bg-accent disabled:cursor-default disabled:opacity-60 disabled:hover:bg-transparent"
+                className="flex w-full cursor-pointer items-center gap-2 rounded-sm px-2 py-1.5 text-left text-sm outline-none hover:bg-accent focus-visible:bg-accent"
               >
                 <FolderPlusIcon className="size-4 shrink-0 text-muted-foreground" />
-                <span className="flex min-w-0 flex-col">
-                  <span>{t("composer.addFolder")}</span>
-                  {remoteClient ? <span className="text-xs text-muted-foreground">{t("remote.addFolderLocal")}</span> : null}
-                </span>
+                <span className="min-w-0 truncate">{t("composer.addFolder")}</span>
               </button>
             </div>
           </Combobox.Popup>

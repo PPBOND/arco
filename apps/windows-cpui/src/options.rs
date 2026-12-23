@@ -1,4 +1,4 @@
-use arco_proto::{ConfigCategory, ConfigOption};
+use arco_proto::{CHILD_SESSIONS_OPTION, ConfigCategory, ConfigOption};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap};
 
@@ -51,6 +51,10 @@ fn saved_for_model(
     };
     let mut out = BTreeMap::new();
     for option in options {
+        // A grant for one conversation. It is never remembered for the next one.
+        if option.id == CHILD_SESSIONS_OPTION {
+            continue;
+        }
         let value = if option.category == ConfigCategory::Model {
             saved_model
         } else {
@@ -101,6 +105,9 @@ pub fn remember(
 ) -> Value {
     let mut all = prefs["agentOptions"].clone();
     object(&mut all);
+    if option.id == CHILD_SESSIONS_OPTION {
+        return all;
+    }
     let Some(selected) = option.choices.iter().find(|choice| choice.value == value) else {
         return all;
     };
@@ -174,6 +181,24 @@ enum Stage {
     DefaultAccepted,
     Ready,
 }
+/// Arco adds this option itself. An agent's own options keep the names the agent gives them.
+pub(crate) fn localize(options: &mut [ConfigOption]) {
+    use crate::assets::t;
+    for option in options.iter_mut().filter(|o| o.id == CHILD_SESSIONS_OPTION) {
+        option.name = t("option.childSessions").into();
+        for choice in &mut option.choices {
+            let enabled = choice.value == "enabled";
+            choice.name = t(if enabled {
+                "option.childSessionsOn"
+            } else {
+                "option.childSessionsOff"
+            })
+            .into();
+            choice.description = enabled.then(|| t("option.childSessionsHint").into());
+        }
+    }
+}
+
 pub enum Accepted {
     Ready,
     LoadModel,
@@ -182,6 +207,7 @@ pub enum Accepted {
 
 #[derive(Default)]
 pub struct Draft {
+    pub(crate) load_model_settings: bool,
     pub(crate) child_model: Option<String>,
     pub(crate) parent_access: BTreeMap<String, String>,
     target: Option<(String, String, Option<String>, bool)>,
@@ -300,6 +326,9 @@ impl Draft {
     }
     pub fn prepare(&mut self) {
         self.error = None;
+        if std::mem::take(&mut self.load_model_settings) {
+            self.stage = Stage::Model;
+        }
         if !self.loading_model() {
             self.models.clear();
         }
@@ -444,7 +473,11 @@ impl Draft {
                     .get(&option.id)
                     .is_some_and(|value| value != &option.current_value)
         }) {
-            self.stage = Stage::Model;
+            self.stage = if agent == "dario" {
+                Stage::LookupModel
+            } else {
+                Stage::Model
+            };
             Accepted::LoadModel
         } else {
             self.stage = Stage::Ready;
@@ -515,6 +548,7 @@ impl Draft {
             return;
         }
         if option.category == ConfigCategory::Model {
+            self.load_model_settings = false;
             for thought in options
                 .iter()
                 .filter(|option| option.category == ConfigCategory::ThoughtLevel)

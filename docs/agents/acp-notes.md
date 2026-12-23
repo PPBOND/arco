@@ -29,6 +29,18 @@ Devin requires native browser authentication for each fresh process.
 `arco probe devin --auth` selects the first advertised method. The wire log
 records environment override names and masks their values.
 
+## Signing in and out
+
+`authenticate` runs in the process that serves the conversations, and they follow the new
+sign-in. A method of type `terminal` runs the agent's own command, with the arguments and
+variables the method names, in a visible window. Methods that would set variables such as
+`PATH`, a proxy or a certificate path are left out, because those decide which code runs and
+whom it trusts. goose offers `goose-provider`, for which Arco opens `goose configure`.
+`logout` and `auth/status` are used where the agent advertises them. The account that
+`auth/status` names is shown and never logged. For Antigravity the account comes from
+`agy login --status`. That command fails now and then, so the last known address stays as long
+as the agent has a sign-in.
+
 ## Contract gaps
 
 - The shared JSON-RPC peer delivers replies and notifications on separate

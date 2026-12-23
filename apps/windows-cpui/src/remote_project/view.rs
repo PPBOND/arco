@@ -1,194 +1,114 @@
-use super::{Action, ID, Page, Picker, Ui};
+use super::{
+    Action, ID, Page, Picker, Ui,
+    browser::{self, Kind, Leave, Opened},
+};
+use crate::settings::divider;
 
 impl Picker {
-    pub(super) fn filter(&mut self) {
-        let names = match &self.page {
-            Page::Directory { names, .. } | Page::Hosts(names) => names,
-            _ => return,
-        };
-        let q = self.search.to_lowercase();
-        self.hits.clear();
-        self.hits.extend(
-            names
-                .iter()
-                .enumerate()
-                .filter_map(|(i, n)| (q.is_empty() || n.to_lowercase().contains(&q)).then_some(i)),
-        );
-    }
-
     pub(super) fn view(&mut self, ui: &mut Ui<'_>, zh: bool) -> Option<Action> {
-        let mut action = None;
-        let (w, h) = ui.window_size();
-        let title = if zh { "打开项目" } else { "Open project" };
-        if matches!(self.page, Page::Location) && self.request.is_none() {
-            return self.location(ui, zh, title);
+        let waiting = self.request.is_some();
+        if matches!(self.page, Page::Location) && !waiting {
+            return self.location(ui, zh, if zh { "打开项目" } else { "Open project" });
         }
-        ui.dialog(ID)
-            .title(title)
-            .w((w - 36.).clamp(260., 510.))
-            .children(|ui| {
-                if self.request.is_some() {
-                    ui.text(if zh {
-                        "正在连接…"
-                    } else {
-                        "Connecting…"
-                    })
-                    .muted();
-
-                } else {
-                    action = self.browse(ui, zh, (h - 390.).clamp(68., 280.));
-                    let hint=if zh {
-                        "将在受信任的 Linux x64 主机缓存并运行 Arco，使用远端账户和工具。"
-                    }else{
-                        "Runs a cached Arco helper on a trusted Linux x64 host using its accounts and tools."
-                    };
-                    ui.text(hint).text_sm().muted().w_fill();
-                }
-                if let Some(e) = self.error {
-                    ui.text(message(e, zh)).w_fill().text_sm();
-                }
-                ui.row().w_fill().gap(8).children(|ui| {
-                    ui.spacer();
-                    if ui
-                        .button(if zh { "取消" } else { "Cancel" })
-                        .ghost()
-                        .clicked()
-                    {
-                        action = Some(Action::Cancel)
-                    }
-                    if let Page::Directory { host, path, .. } = &self.page
-                        && ui
-                            .button(if zh { "打开此目录" } else { "Open folder" })
-                            .primary()
-                            .disabled(self.path != *path || self.request.is_some())
-                            .clicked()
-                    {
-                        action = Some(Action::Open(host.clone(), path.clone()))
-                    }
-                });
-            });
-        action
-    }
-
-    fn browse(&mut self, ui: &mut Ui<'_>, zh: bool, height: f32) -> Option<Action> {
+        let folder = matches!(self.page, Page::Directory { .. });
+        let (title, hint) = match (folder, zh) {
+            (true, true) => ("打开远程目录", "筛选文件夹，或粘贴路径"),
+            (true, false) => ("Open remote folder", "Filter folders or paste a path"),
+            (false, true) => ("选择服务器", "筛选服务器"),
+            (false, false) => ("Choose a server", "Filter servers"),
+        };
+        let height = (ui.window_size().1 - 290.).clamp(110., 264.);
         let mut action = None;
-        if let Page::Directory { host, path, .. } = &self.page {
-            ui.row().gap(6).w_fill().items_center().children(|ui| {
-                if ui.button(host).outline().small().clicked() {
-                    action = Some(Action::Hosts)
-                }
-                if ui
-                    .button(if zh { "上级" } else { "Up" })
-                    .disabled(path == "/")
-                    .small()
-                    .clicked()
-                {
-                    let parent = path.rsplit_once('/').map(|p| p.0).unwrap_or("");
-                    action = Some(Action::List(
-                        host.clone(),
-                        if parent.is_empty() {
-                            "/".into()
-                        } else {
-                            parent.into()
-                        },
-                    ));
-                }
-            });
-            ui.row().w_fill().gap(6).children(|ui| {
-                ui.text_input(&mut self.path)
-                    .w_fill()
-                    .max_length(4096)
-                    .aria_label(if zh { "远程路径" } else { "Remote path" });
-                if ui.button(if zh { "前往" } else { "Go" }).clicked() {
-                    action = Some(Action::List(host.clone(), self.path.clone()));
-                }
-            });
-        } else {
-            ui.text(if zh {
-                "SSH 主机 · ~/.ssh/config"
-            } else {
-                "SSH hosts · ~/.ssh/config"
-            })
-            .muted();
-            if self.error.is_some()
-                && ui
-                    .button(if zh {
-                        "返回主机列表"
-                    } else {
-                        "All hosts"
-                    })
-                    .clicked()
-            {
-                return Some(Action::Hosts);
+        let leave = browser::frame(ui, title, true, zh, |ui, width| {
+            let (changed, entered) = self.finder.field(ui, hint);
+            if changed {
+                self.finder.filter(self.page.names());
             }
-        }
-        self.search_box(ui, zh);
-        action.or_else(|| self.rows(ui, zh, height))
-    }
-    fn search_box(&mut self, ui: &mut Ui<'_>, zh: bool) {
-        if ui
-            .text_input(&mut self.search)
-            .w_fill()
-            .placeholder(if zh { "筛选" } else { "Filter" })
-            .changed()
-        {
-            self.filter()
+            if let Page::Directory { host, path, .. } = &self.page {
+                let opened = browser::trail(ui, ("server", host), path, waiting, width);
+                action = opened.map(|path| Action::List(host.clone(), path));
+            } else {
+                ui.row().h(12).children(|_| {});
+            }
+            divider(ui);
+            ui.column().w_fill().h(height).gap(0).children(|ui| {
+                if waiting && !folder {
+                    browser::loading(ui);
+                } else if let Some(next) = self.entries(ui, zh, entered) {
+                    action = Some(next);
+                }
+                if let Some(code) = self.error {
+                    browser::notice(ui, message(code, zh));
+                }
+            });
+            if !folder {
+                return;
+            }
+            ui.row().w_fill().px(20).pb(12).children(|ui| {
+                ui.text(if zh {
+                    "将在受信任的 Linux x64 主机缓存并运行 Arco，使用远端账户和工具。"
+                } else {
+                    "Runs a cached Arco helper on a trusted Linux x64 host using its accounts and tools."
+                })
+                .text_size(12.)
+                .line_height(18)
+                .muted()
+                .w_fill();
+            });
+            let open = if zh { "打开此目录" } else { "Open folder" };
+            let pressed = browser::footer(ui, zh, None, Some((open, !waiting)));
+            if pressed.cancel {
+                action = Some(Action::Cancel);
+            }
+            if pressed.confirm
+                && let Page::Directory { host, path, .. } = &self.page
+            {
+                action = Some(Action::Open(host.clone(), path.clone()));
+            }
+        });
+        match leave {
+            Some(Leave::Close) => Some(Action::Cancel),
+            Some(Leave::Back) if folder => Some(Action::Hosts),
+            Some(Leave::Back) => {
+                self.page = Page::Location;
+                self.request = None;
+                self.error = None;
+                None
+            }
+            None => action.filter(|action| !waiting || matches!(action, Action::Cancel)),
         }
     }
 
-    fn rows(&self, ui: &mut Ui<'_>, zh: bool, height: f32) -> Option<Action> {
-        let (names, location) = match &self.page {
+    fn entries(&mut self, ui: &mut Ui<'_>, zh: bool, entered: bool) -> Option<Action> {
+        let (names, folder) = match &self.page {
             Page::Hosts(names) => (names, None),
             Page::Directory {
                 names, host, path, ..
             } => (names, Some((host, path))),
-            _ => return None,
+            Page::Location => return None,
         };
-        if self.hits.is_empty() {
-            ui.text(if zh { "没有匹配项" } else { "No matches" })
-                .muted();
-        }
-        let mut next = None;
-        ui.key((location, self.search.as_str()), |ui| {
-            ui.list(self.hits.len())
-                .row_height(34)
-                .h(height)
-                .show(|ui, i| {
-                    let name = &names[self.hits[i]];
-                    let row = ui.action_row(name, None, |ui, response| {
-                        let bg = ui
-                            .theme()
-                            .muted
-                            .alpha(if response.hovered() { 1. } else { 0. });
-                        ui.row()
-                            .h(32)
-                            .px(8)
-                            .gap(9)
-                            .items_center()
-                            .w_fill()
-                            .rounded(7)
-                            .bg(bg)
-                            .children(|ui| {
-                                if location.is_some() {
-                                    crate::assets::project_folder(ui, 16.);
-                                }
-                                ui.text(name).truncate().w_fill();
-                                ui.text("›").muted();
-                            });
-                    });
-                    ui.tooltip(&row, name);
-                    if row.clicked() {
-                        next = Some(match location {
-                            Some((host, path)) => Action::List(
-                                host.clone(),
-                                format!("{}/{name}", path.trim_end_matches('/')),
-                            ),
-                            None => Action::List(name.clone(), "/".into()),
-                        });
-                    }
-                });
-        });
-        next
+        let kind = Kind {
+            icon: if folder.is_some() { "folder" } else { "server" },
+            scope: folder.map_or("", |(_, path)| path),
+            empty: match (folder.is_some(), zh) {
+                (true, true) => ("这里没有子文件夹", "可以直接打开这个目录"),
+                (true, false) => ("No folders here", "You can open this one"),
+                (false, true) => ("没有 SSH 主机", "在 ~/.ssh/config 里添加主机后会显示在这里"),
+                (false, false) => ("No SSH hosts", "Hosts from ~/.ssh/config appear here"),
+            },
+            paths: folder.is_some(),
+        };
+        let name = |at: usize| names[at].as_str();
+        let opened = self.finder.rows(ui, &kind, zh, entered, name)?;
+        Some(match (opened, folder) {
+            (Opened::Row(at), Some((host, path))) => Action::List(
+                host.clone(),
+                format!("{}/{}", path.trim_end_matches('/'), names[at]),
+            ),
+            (Opened::Path(path), Some((host, _))) => Action::List(host.clone(), path),
+            (Opened::Row(at), None) => Action::List(names[at].clone(), "/".into()),
+            (Opened::Path(_), None) => return None,
+        })
     }
 }
 

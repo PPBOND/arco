@@ -99,7 +99,7 @@ impl Live {
         {
             state.turn_inference = Some(state.inference.clone());
         }
-        state.active = Some(id);
+        state.activate_child_policy(id);
         self.emit(SessionEvent::Status(status(state, &Value::Null)));
     }
 
@@ -135,6 +135,23 @@ impl Live {
 
     fn settings_changed(&self, state: &mut State, params: &Value) {
         let settings = &params["threadSettings"];
+        if let Some(policy) = &mut state.child_policy {
+            for (field, source) in [
+                ("sandbox", "sandboxPolicy"),
+                ("approvalPolicy", "approvalPolicy"),
+                ("activePermissionProfile", "activePermissionProfile"),
+                ("approvalsReviewer", "approvalsReviewer"),
+                ("runtimeWorkspaceRoots", "runtimeWorkspaceRoots"),
+                ("modelProvider", "modelProvider"),
+                ("environments", "environments"),
+                ("disabledPluginIds", "disabledPluginIds"),
+                ("cwd", "cwd"),
+            ] {
+                if let Some(value) = settings.get(source) {
+                    policy[field] = value.clone();
+                }
+            }
+        }
         state.settings_revision += 1;
         if settings["model"].is_string() {
             state.model_revision = state.settings_revision;
@@ -153,6 +170,7 @@ impl Live {
             }
         }
         update_access(&mut state.selected, settings, "sandboxPolicy");
+        state.child_edits_at_start &= state.allows_child_edits();
         self.emit(SessionEvent::Model(state.selected.get("model").cloned()));
         self.emit(SessionEvent::Options(
             state.catalog.options(&state.selected),

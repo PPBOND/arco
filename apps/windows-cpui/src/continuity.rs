@@ -130,7 +130,7 @@ impl Past {
     pub fn load_button(&self, ui: &mut cpui::Ui<'_>, zh: bool) -> bool {
         ui.row().w_fill().justify_center().children(|ui| {
             if self.pending {
-                ui.spinner().size(14.);
+                crate::activity::loading(ui, 14.);
                 false
             } else {
                 ui.button(if zh {

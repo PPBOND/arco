@@ -177,6 +177,31 @@ impl Index {
         })
     }
 
+    /// Shortens the summaries that older versions stored with a whole message as the title and the
+    /// preview. The agent's own listing writes a row again only once its session changes. Returns
+    /// whether more of them may remain.
+    pub fn shorten_summaries(&self) -> Result<bool> {
+        const ROWS: usize = 64;
+        self.batch(|tx| {
+            let changed = tx
+                .execute(
+                    "UPDATE threads SET summary=json_set(summary,
+                        '$.title', substr(summary->>'title',1,?1),
+                        '$.preview', substr(summary->>'preview',1,?2))
+                     WHERE rowid IN (SELECT rowid FROM threads WHERE octet_length(summary) > ?1
+                        AND (length(summary->>'title') > ?1 OR length(summary->>'preview') > ?2)
+                        LIMIT ?3)",
+                    params![
+                        arco_agent_api::SessionRecord::TITLE_CHARS,
+                        arco_agent_api::SessionRecord::PREVIEW_CHARS,
+                        ROWS
+                    ],
+                )
+                .map_err(internal)?;
+            Ok(changed == ROWS)
+        })
+    }
+
     /// Lists stored summaries from the foreground reader, so a page never waits for indexing.
     /// The reader cannot see this run's `attached` states; callers overlay live actors instead.
     pub fn list(

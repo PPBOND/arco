@@ -60,15 +60,16 @@ Arco launches each agent's official CLI interface directly with your existing co
 |---|---|---|
 | **Claude Code** | `claude -p` (`stream-json`) | `CLAUDE.md`, hooks, skills, plugins, MCP, sign-in |
 | **Codex** | `codex app-server` | `config.toml`, ChatGPT / API login, custom providers, MCP |
-| **20 built-in ACP agents** | Official ACP (`acp` / `--acp` / `--profile acp`) and community ACP adapters (`amp-acp`, `pi-acp`) | Each agent's native tools, settings, and auth |
-| **Custom ACP** | Any stdio ACP command | Added in **Settings → Agents** |
+| **Pi** | `pi --mode rpc` | Your own model gateway by address and key, provider sign-ins, extensions, slash commands |
+| **19 built-in ACP agents** | Official ACP (`acp` / `--acp` / `--profile acp`) and community ACP adapters (`amp-acp`) | Each agent's native tools, settings, and auth |
+| **Custom ACP** | Any stdio ACP command | Added in **Settings → Harness** |
 
 <details>
-<summary><strong>20 built-in ACP agents</strong></summary>
+<summary><strong>19 built-in ACP agents</strong></summary>
 
 Cursor · Antigravity · Gemini CLI · GitHub Copilot · DeepSeek Harness<br>
 Grok · OpenCode · Cline · CodeBuddy / WorkBuddy · Qwen Code<br>
-Kimi Code · Kiro · Devin · Pi · Goose<br>
+Kimi Code · Kiro · Devin · Goose<br>
 Factory Droid · Amp · Auggie · Mistral Vibe · Kilo
 
 </details>

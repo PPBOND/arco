@@ -10,7 +10,11 @@ Start with the [product rules](../AGENTS.md) and inspect the surrounding surface
 - Keep the header stable when titles are long. Limit the conversation title to two thirds of the space left after breadcrumbs and actions. Truncate on one line and show the full title on hover when clipped. Clip scrolling messages to the viewport between header and composer. Avoid repeating visible text in hover hints.
 - Use a readable text measure and consistent paragraph spacing. Align user bubbles and their actions together. Preserve line breaks, lists, code, tables, formulas and mixed CJK and Latin text. A wide code block must not narrow the next paragraph.
 - Show the newest messages on open. Loading earlier pages must preserve the first visible content and its offset. Follow new output only while the reader is at the end. Place the return-to-latest action near the bottom of the conversation, above the composer.
+- Keep the pictures that an agent makes or looks at in its steps. A step shows its picture as a thumbnail at the end of its row, and a folded group shows the last three beside its summary. Only a picture that the reply itself contains shows large.
 - Keep reasoning, tool output, related sessions and raw logs inspectable on demand. Make pending approvals and recoverable errors visible where the user can act on them.
+- Say what was done and what is happening in two different places. The line of a folded group names the finished steps in plain words. A lone file or command goes by its name and the rest are counted. The line above the composer names the step under way and its time, and opens that step. The timeline does not repeat it.
+- Move one mark per running conversation in the sidebar and one in the conversation. The star says that an agent works. The turning arc says that Arco waits for data. In the sidebar the first visible row of a conversation has the star, and a row that saves a change shows the arc in its place. Use [`activity.rs`](../apps/windows-cpui/src/activity.rs) and [`Activity.tsx`](../apps/web/src/components/ui/Activity.tsx) for both marks. CPUI's own spinner redraws the window on every display frame.
+- Never show the raw marks of unfinished Markdown in a streaming reply. Draw an open code block, table or emphasis as if it were closed. A large piece of text flows in within a moment, and small pieces show as they arrive.
 
 ## Composer and approvals
 
@@ -30,7 +34,7 @@ A settings change should update the relevant control in place. Preserve unsent t
 
 Reuse theme tokens, icon shapes, typography and spacing from adjacent controls. Use clear surface boundaries without backdrop blur. Pair color with text or an icon for destructive choices, warnings and connection state. Keep focus visible on both light and dark surfaces.
 
-Prefer a sensible default. Place a new setting with the feature it affects and keep related settings together. Put installed agents first and make other supported agents discoverable. Use the existing Arco component as the primary reference. T3 Code can inform spacing and interaction patterns when a reference is available. Preserve [third-party notices](../apps/web/THIRD_PARTY_NOTICES.md) and avoid copying branding.
+Prefer a sensible default. Place a new setting with the feature it affects and keep related settings together. List agents under Settings → Agents and the programs behind them under Settings → Harness. A row says what matters most about its item, such as the account, a missing sign-in or a newer version, and opens a page with the rest. The agents list leaves out programs that are not installed. The Harness list has them in a group of their own. Offer a sign-in where it is missing, in the composer as well as in Settings, and show it going on in the same place. Say in plain words that the agent's own program signs in. Use the existing Arco component as the primary reference. T3 Code can inform spacing and interaction patterns when a reference is available. Preserve [third-party notices](../apps/web/THIRD_PARTY_NOTICES.md) and avoid copying branding.
 
 ## Review a rendered change
 

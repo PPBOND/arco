@@ -74,6 +74,15 @@ impl Core {
         let capacity = self
             .transfer_capacity(intent, &mut state, &mut transfer, native, allowance)
             .await?;
+        if let Some(mode) = &intent.target.permission_mode
+            && (!cross
+                || intent.target.agent_id != "dario"
+                || state.route.inherited.get("mode") != Some(mode))
+        {
+            return Err(bad_request(
+                "Destination permission mode is no longer available",
+            ));
+        }
         if cross {
             if command(&intent.content) {
                 transfer

@@ -15,6 +15,7 @@ import { Button } from "~/components/ui/button";
 import { Label, Switch, Textarea } from "~/components/ui/primitives";
 import { Segmented } from "~/components/ui/segmented";
 import { useT } from "~/i18n";
+import { harnessOf } from "~/lib/agents";
 import { cn } from "~/lib/utils";
 import { actions, useStore } from "~/state/store";
 import { toast } from "~/state/toast";
@@ -68,7 +69,7 @@ function ancestors(steps: WorkflowStep[], id: string) {
 
 export function TemplateEditor({ initial }: { initial: WorkflowTemplate }) {
   const t = useT();
-  const agents = useStore((s) => s.agents).filter((a) => a.installed && a.id !== POLICY_AGENT);
+  const agents = useStore((s) => s.agents).filter((a) => a.installed && harnessOf(a.id) !== POLICY_AGENT);
   const [template, setTemplate] = useState(initial);
   const [removed, setRemoved] = useState<{ id: string; template: WorkflowTemplate } | null>(null);
   const [selected, setSelected] = useState<string | null>(initial.steps[0]?.id ?? null);
@@ -308,7 +309,7 @@ function StepInspector({
   const others = steps.filter((s) => s.id !== step.id);
   const earlier = useMemo(() => ancestors(steps, step.id), [steps, step.id]);
   // Antigravity is excluded from the list; explain why only to people who have it installed.
-  const policyAgent = useStore((s) => s.agents.some((a) => a.installed && a.id === POLICY_AGENT));
+  const policyAgent = useStore((s) => s.agents.some((a) => a.installed && harnessOf(a.id) === POLICY_AGENT));
   const titleRef = useRef<HTMLInputElement>(null);
   const [draft, setDraft] = useState<string | null>(panel === "prompt" ? step.prompt : null);
   const dismissPrompt = () => { setDraft(null); if (panel === "prompt") close(); };

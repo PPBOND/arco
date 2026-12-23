@@ -80,16 +80,21 @@ const SUMMARY: &str = "coalesce((SELECT json_set(summary,'$.archived',json(iif(t
 const CATALOG_SUMMARY: &str =
     "t.summary, l.data, (SELECT count(*) FROM links WHERE parent=t.id), t.internal";
 const JOIN: &str = "threads t LEFT JOIN links l ON l.child=t.id";
-// Keep the suffix check in sync with registry::is_codex_profile. Unrelated custom
-// agents can also have a name starting with "codex-".
-macro_rules! codex_profile_sql {
+// Keep both suffix checks in sync with `arco_proto::harness_of`. An unrelated custom agent can
+// also have a name starting with "codex-".
+macro_rules! added_codex_sql {
     () => {
         "(t.agent GLOB 'codex-????????????????' AND substr(t.agent,7) NOT GLOB '*[^0-9a-f]*')"
     };
 }
+macro_rules! added_claude_sql {
+    () => {
+        "(t.agent GLOB 'claude-????????????????' AND substr(t.agent,8) NOT GLOB '*[^0-9a-f]*')"
+    };
+}
 const VISIBLE_HISTORY: &str = concat!(
     "NOT ((t.agent='codex' OR ",
-    codex_profile_sql!(),
+    added_codex_sql!(),
     ") AND (t.source='cloud'
     OR coalesce(t.summary->>'origin','') IN
         ('chatgpt','Codex desktop catalog (cloud)','Codex desktop catalog (remote)')))"
@@ -492,22 +497,23 @@ impl Index {
         ))
     }
 
-    /// Hide the sessions of Codex profiles missing from `registered`. A profile leaves the
-    /// registry when its home is removed, retargeted or becomes the default agent's home, and its
+    /// Hide the sessions of added agents missing from `registered`. One leaves the registry when
+    /// the user removes it or when its folder is gone or becomes the harness's own, and its
     /// sessions can no longer be opened. The rows stay for its return. Returns whether lists
-    /// changed. Every inlined ID passes `is_codex_profile`, so it holds only hex digits.
-    pub(crate) fn list_codex_profiles<'a>(
+    /// changed. Every inlined ID passes `is_added_agent`, so its folder part is hex digits.
+    pub(crate) fn list_added_agents<'a>(
         &self,
         registered: impl IntoIterator<Item = &'a str>,
     ) -> bool {
         let ids: Vec<String> = registered
             .into_iter()
-            .filter(|id| crate::registry::is_codex_profile(id))
+            .filter(|id| arco_proto::is_added_agent(id))
             .map(|id| format!("'{id}'"))
             .collect();
         let visible = format!(
-            "{VISIBLE_HISTORY} AND NOT ({} AND t.agent NOT IN ({}))",
-            codex_profile_sql!(),
+            "{VISIBLE_HISTORY} AND NOT (({} OR {}) AND t.agent NOT IN ({}))",
+            added_codex_sql!(),
+            added_claude_sql!(),
             ids.join(",")
         );
         let mut current = self.3.write().unwrap();
@@ -537,14 +543,9 @@ mod queries;
 use queries::{cancellable_transaction, search_snippets, stored_history_usage};
 
 pub(crate) fn classified(thread: &ThreadSummary) -> bool {
-    let agent = if crate::registry::is_codex_profile(&thread.agent_id) {
-        "codex"
-    } else {
-        &thread.agent_id
-    };
     thread.internal
         || session_is_internal(
-            agent,
+            arco_proto::harness_of(&thread.agent_id),
             thread.source,
             thread.origin.as_deref(),
             &thread.title,
@@ -552,12 +553,26 @@ pub(crate) fn classified(thread: &ThreadSummary) -> bool {
         )
 }
 
-fn save(conn: &Connection, thread: &ThreadSummary, internal_flag: bool) -> Result<()> {
+fn save(
+    conn: &Connection,
+    thread: &ThreadSummary,
+    internal_flag: bool,
+    refused: bool,
+) -> Result<()> {
     let mut summary = thread.clone();
     summary.internal = internal_flag;
     // Live/active/error states are ephemeral to the current run and live in the `attached` table.
     summary.live = false;
-    summary.status = ThreadStatus::Idle;
+    if summary.can_accept_direct_input.take().is_some() {
+        // A runtime grant expires with the observed worker. Rediscover it on the next open.
+        summary.resumable = false;
+    }
+    // The exception is a run that its own history shows as stopped.
+    summary.status = if refused {
+        ThreadStatus::Error
+    } else {
+        ThreadStatus::Idle
+    };
     summary.unseen_failure_id = None;
     summary.parent = summary.parent.filter(|p| p.delegated);
     summary.child_count = 0;

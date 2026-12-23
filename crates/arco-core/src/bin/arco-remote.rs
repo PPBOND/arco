@@ -35,7 +35,7 @@ async fn main() -> Result<()> {
     let user = std::env::home_dir().ok_or("Missing home")?;
     let key = arco_core::sha256_hex(path.as_bytes());
     let home = Home::open(user.join(".arco-ssh").join(key), user)?;
-    let registry = Registry::from_settings(&home.settings())?;
+    let registry = Registry::from_settings(&home.settings(), home.root())?;
     let core = Core::new(home, registry);
     let (mut socket, _stop) = server::ssh_connection(core.clone(), path)?;
     write_frame(socket.session())?;

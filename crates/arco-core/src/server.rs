@@ -185,7 +185,7 @@ pub fn ssh_connection(
     core: Arc<Core>,
     path: String,
 ) -> Result<(DesktopConnection, watch::Sender<bool>)> {
-    core.add_project(arco_proto::rpc::ProjectAddParams { path })?;
+    core.add_project(arco_proto::rpc::ProjectAddParams { path, create: None })?;
     let (stop, stopping) = watch::channel(false);
     let state = Arc::new(HttpState {
         core: core.clone(),

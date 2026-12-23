@@ -2,6 +2,6 @@
 
 export type ContentBlock = { "type": "text", text: string, } | { "type": "image", mimeType: string, 
 /**
- * Base64 payload. Either `data` or `uri` is set.
+ * Base64 payload. Either `data` or `uri` is set. Empty when the page left it out.
  */
 data: string | null, uri: string | null, } | { "type": "file", path: string, name: string | null, };

@@ -9,7 +9,7 @@ import { actions, useIsLocalDesktop, useStore } from "~/state/store";
 import { toast } from "~/state/toast";
 import { ContextMenu, MenuItem, MenuSeparator } from "../ui/overlay";
 import { ZoomableImage } from "../ui/ZoomableImage";
-import { loadInlineImage } from "./inlineImages";
+import { useImage } from "./inlineImages";
 import { splitHighlighted, useHighlighter } from "./highlight";
 import { type FileRefToken, isClosedFence, isMathCodeLang, lexMarkdown, type MathRenderFn, type MathToken, tokensContainMath, useMathRenderer } from "./math";
 import { useThreadCwd } from "./threadContext";
@@ -135,7 +135,7 @@ function codePath(text: string, hasCwd: boolean): FileTarget | null {
 }
 
 /** A Markdown link target that points at a local file: `file://` URLs or scheme-less paths. */
-function linkPath(href: string, hasCwd: boolean): FileTarget | null {
+export function linkPath(href: string, hasCwd: boolean): FileTarget | null {
   const raw = href.trim();
   if (!raw || raw.startsWith("#") || raw.startsWith("//")) return null;
   if (/^file:/i.test(raw)) {
@@ -338,34 +338,18 @@ function LocalLink({ href, text, children }: { href: string; text: string; child
 }
 
 function WorkspaceImage({ cwd, path, alt }: { cwd: string; path: string; alt: string }) {
-  const anchor = useRef<HTMLSpanElement>(null);
-  const [src, setSrc] = useState<string | null>();
-  useEffect(() => {
-    const node = anchor.current;
-    if (!node) return;
-    let cancel: (() => void) | undefined;
-    const observer = new IntersectionObserver(([entry]) => {
-      if (!entry?.isIntersecting) return;
-      observer.disconnect();
-      cancel = loadInlineImage(cwd, path, setSrc);
-    }, { rootMargin: "200px" });
-    observer.observe(node);
-    return () => {
-      cancel?.();
-      observer.disconnect();
-    };
-  }, [cwd, path]);
-  if (src === null) return null;
+  const source = useMemo(() => ({ cwd, path, tool: false }), [cwd, path]);
+  const { anchor, image } = useImage<HTMLSpanElement>(source, "shown");
+  if (image === null) return null;
   return <span ref={anchor} className="block min-h-px">
-    {src ? <ZoomableImage src={src} alt={alt} className="my-2 max-h-72 max-w-full rounded-lg border object-contain" /> : null}
+    {image ? <ZoomableImage src={image.src} fullSize={image.fullSize} whole={source} alt={alt}
+      className="my-2 max-h-72 max-w-full rounded-lg border object-contain" /> : null}
   </span>;
 }
 
 function WorkspaceImagePreviews({ candidates }: { candidates: readonly (Tokens.Link | Tokens.Image)[] }) {
   const cwd = useThreadCwd();
-  const local = useIsLocalDesktop();
   const root = cwd?.replace(/^\\\\\?\\(?=[A-Za-z]:[\\/])/, "") ?? "";
-  if (!local) return null;
   const windows = WINDOWS_ABSOLUTE.test(root);
   const paths = new Map<string, string>();
   for (const { href, text } of candidates) {

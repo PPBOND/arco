@@ -110,6 +110,24 @@ impl Code {
     pub fn lines(&mut self, text: &str) -> Vec<Block> {
         self.lines_as(text)
     }
+    /// The colors of a line that is still arriving. The next line starts as if it had not been read.
+    pub(crate) fn unfinished(&mut self, line: &str) -> Block {
+        let mut copy = Self {
+            highlight: None,
+            ..*self
+        };
+        if let Some(highlight) = self.highlight.take() {
+            let theme = &grammar().1;
+            let (style, parse) = highlight.state();
+            copy.highlight = Some(HighlightLines::from_state(
+                theme,
+                style.clone(),
+                parse.clone(),
+            ));
+            self.highlight = Some(HighlightLines::from_state(theme, style, parse));
+        }
+        copy.lines(&format!("{line}\n")).swap_remove(0)
+    }
     pub(crate) fn lines_as<I>(&mut self, text: &str) -> Vec<Block<I>> {
         self.bytes += text.len();
         if self.bytes > self.limit {

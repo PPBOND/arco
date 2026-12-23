@@ -60,6 +60,16 @@ Permission answers reference the original request ID. Allow-once returns the ori
 
 `result.usage` covers the main agent loop for that turn. The cumulative `result.modelUsage` includes subagents and auxiliary calls. The adapter uses it for the session total when available. The first sample in a process is a baseline because a resume can include historical counters. Managed turns link the local prompt UUID to the terminal turn and schedule validated differences before confirmation without blocking the display of the terminal item. A missing sample or a counter reset breaks the difference chain. The main loop remains explicitly partial in that case. Only the last main-lane request supplies live context occupancy. The sum of all request inputs in a turn is unsuitable for that estimate.
 
+## Signing in and out
+
+`claude auth login --claudeai` and `--console` work over pipes. Claude Code opens the
+browser itself, prints the page's address and waits. If the browser cannot reach it, the
+page shows a code instead, which Arco writes to the command's stdin. The exit code says
+whether the sign-in worked, and the last line gives the reason. The address holds a one-time
+secret, so none of this is logged. `claude auth logout` signs out and
+`claude auth status --json` tells whether there is a sign-in, without a request to a model.
+Each command runs with the agent's own `CLAUDE_CONFIG_DIR`.
+
 ## Native settings in Arco
 
 What a Claude Code user can choose, and where it is in Arco. Arco passes a choice only after

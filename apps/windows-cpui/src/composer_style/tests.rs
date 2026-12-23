@@ -191,6 +191,7 @@ fn composer_fixture(captions: &[&str; 4]) -> (crate::Conversation, cpui::FontSet
     app.product.agents = serde_json::from_value(json!([{"id":"codex","name":"Codex","kind":"codex","installed":true,"auth":{"state":"ok","methods":[]},"capabilities":{"imageInput":true,"midTurnInput":true,"resume":true,"listSessions":true}}])).unwrap();
     if let Some(thread) = app.product.thread.as_mut() {
         thread.status = arco_proto::ThreadStatus::Running;
+        thread.live = true;
     }
     app.drafts.insert(app.selected.clone(), "Next step".into());
     app.product.usage.last_turn = Some(arco_proto::TokenUsage {

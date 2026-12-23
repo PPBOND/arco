@@ -5,7 +5,7 @@ pub(super) fn toggle(
     tool: &Tool,
     projection: &crate::work_projection::Projection,
     ordinal: u64,
-    running: bool,
+    (running, step): (bool, bool),
     state: &mut Disclosure,
 ) -> Option<(&'static str, bool)> {
     let command = tool.call.kind == ToolKind::Execute;
@@ -18,7 +18,7 @@ pub(super) fn toggle(
         tool,
         projection,
         ordinal,
-        running,
+        (running, step),
         expandable.then_some(state.expanded),
     );
     if response.clicked() && expandable {
@@ -46,7 +46,7 @@ fn render(
     tool: &Tool,
     projection: &crate::work_projection::Projection,
     ordinal: u64,
-    running: bool,
+    (running, step): (bool, bool),
     expanded: Option<bool>,
 ) -> (cpui::Response, &'static str) {
     let (icon, kind) = identity(tool.call.kind);
@@ -77,25 +77,30 @@ fn render(
         running,
         exit,
     );
-    let response = crate::work_header::Header {
+    let header = crate::work_header::Header {
         hint: Some(&hint),
         name: &tool.call.title,
-        shown: caption,
-        icon,
-        spinning: running,
-        icon_color: crate::work_header::token(if failed { "error" } else { "iconMuted" }),
+        icon: step.then(|| (icon, icon_ink(ui, tool.call.status, running))),
         expanded,
         clock: tool.clock.as_deref(),
-    }
-    .tool(
+    };
+    let changed = summary.0 + summary.1 > 0;
+    let after = if changed { 86. } else { 0. } + status_room(tool);
+    let response = header.show(
         ui,
-        |ui| {
+        after,
+        |ui, ink| {
             let short = tool.caption();
-            if command && !short.is_empty() {
-                command_label(ui, short, tool.call.status, running);
+            // An icon says what kind of step it is. Without one the words do.
+            let phrase = if running {
+                Some(super::words::now(tool))
             } else {
-                caption_label(ui, caption, failed);
-            }
+                (!step).then(|| super::words::done(tool)).flatten()
+            };
+            let shown = phrase
+                .as_deref()
+                .unwrap_or(if short.is_empty() { caption } else { short });
+            caption_label(ui, shown, failed, ink);
         },
         |ui| {
             change_counts(ui, summary);
@@ -104,30 +109,24 @@ fn render(
     );
     (response, kind)
 }
-fn command_label(ui: &mut Ui<'_>, short: &str, status: ToolStatus, running: bool) {
-    let theme = ui.theme();
-    let label = match (assets::current_language(), status) {
-        ("zh", ToolStatus::Completed | ToolStatus::Failed) => "运行了",
-        ("zh-Hant", ToolStatus::Completed | ToolStatus::Failed) => "執行了",
-        ("en", ToolStatus::Completed | ToolStatus::Failed) => "Ran",
-        _ if running => assets::t("status.running"),
-        _ => assets::t("custom.command"),
-    };
-    ui.row().w_fill().items_center().gap(7).children(|ui| {
-        ui.text(label)
-            .text_size(13.)
-            .text_color(theme.foreground.mix(theme.muted_foreground, 0.12));
-        ui.text(short)
-            .mono()
-            .text_size(12.5)
-            .text_color(theme.muted_foreground.mix(theme.foreground, 0.16))
-            .w_fill()
-            .truncate();
-    });
+/// The icon says how the step went. It only moves beside the composer.
+pub(super) fn icon_ink(ui: &Ui<'_>, status: ToolStatus, running: bool) -> cpui::Color {
+    match status {
+        ToolStatus::Failed => crate::work_header::token("error"),
+        ToolStatus::Pending => crate::work_header::token("warningForeground"),
+        _ if running => crate::activity::ink(ui),
+        _ => ui.theme().muted_foreground,
+    }
 }
-
-fn caption_label(ui: &mut Ui<'_>, caption: &str, failed: bool) {
-    let ink = ui.theme().foreground.mix(ui.theme().background, 0.16);
+/// The room [`status`] needs at the end of a long row.
+pub(super) fn status_room(tool: &Tool) -> f32 {
+    match tool.call.status {
+        ToolStatus::Completed if tool.duration.is_none() => 0.,
+        ToolStatus::InProgress => 0.,
+        _ => 78.,
+    }
+}
+pub(super) fn caption_label(ui: &mut Ui<'_>, caption: &str, failed: bool, ink: cpui::Color) {
     ui.text(caption)
         .text_size(13.)
         .line_height(20.)
@@ -136,7 +135,6 @@ fn caption_label(ui: &mut Ui<'_>, caption: &str, failed: bool) {
         } else {
             ink
         })
-        .w_fill()
         .truncate();
 }
 fn description<'a>(
@@ -198,12 +196,11 @@ fn change_counts(ui: &mut Ui<'_>, summary: (u64, u64)) {
             rich.text(" ");
             rich.text(format!("−{}", summary.1)).text_color(deletion);
         })
-        .text_size(12.)
-        .font(cpui::FontKind::Mono)
+        .text_size(12.5)
         .tabular_nums(true);
     }
 }
-fn status(ui: &mut Ui<'_>, status: ToolStatus, duration: Option<&str>) {
+pub(super) fn status(ui: &mut Ui<'_>, status: ToolStatus, duration: Option<&str>) {
     let theme = ui.theme();
     if status == ToolStatus::Completed {
         if let Some(time) = duration {
@@ -242,11 +239,12 @@ pub(super) fn details(
     options: crate::tool_log::Options<'_>,
     (state, kind, command): (&mut Disclosure, &str, bool),
 ) -> BodyResult {
+    let inset = crate::work_header::TEXT * ui.theme().text_scale;
     ui.column()
         .w_fill()
-        .pl(if command { 0 } else { 28 })
-        .pt(4)
-        .pb(6)
+        .pl(inset)
+        .pt(2)
+        .pb(8)
         .gap(8)
         .children(|ui| {
             command_preview(ui, tool, command);

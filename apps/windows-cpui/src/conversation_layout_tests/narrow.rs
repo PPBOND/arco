@@ -197,7 +197,7 @@ fn make_panel(panel: f32, kind: &'static str, block: Block, long: &str, error: &
         _ => panel,
     };
     if kind == "agents" {
-        app.product.settings_page = Some("agents".into());
+        app.product.settings_page = Some("agents/fixture".into());
         app.product.prefs["sidebarCollapsed"] = json!(true);
         app.product.agents = serde_json::from_value(json!([{
             "id":"fixture","name":long,"version":long,"kind":"codex","installed":true,

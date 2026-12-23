@@ -1,5 +1,6 @@
 #[cfg(windows)]
 mod activation;
+mod activity;
 mod appearance;
 mod application;
 mod assets;
@@ -104,6 +105,7 @@ mod user_message;
 mod voice;
 #[cfg(any(windows, test))]
 mod voice_audio;
+mod wall_time;
 mod welcome;
 #[cfg(all(test, windows))]
 mod wheel_glide_tests;
@@ -254,8 +256,6 @@ pub(crate) enum CodeLine {
     /// The last line so far of a block still streaming, which closes the card until its end
     /// arrives.
     Last,
-    /// A streamed line the text no longer arrives at, which shows no caret.
-    Quiet,
 }
 
 /// Popovers, menus and tooltips fade in and out over this long, on a strong ease-out.
@@ -268,7 +268,7 @@ fn draw_picture(
     actual: bool,
     max_h: f32,
     max_w: Option<f32>,
-) -> bool {
+) -> Option<inline_images::Act> {
     let frame = picture.borrow_mut().frame(Instant::now(), ui.waker());
     draw_picture_frame(ui, picture, frame, actual, max_h, max_w)
 }
@@ -280,7 +280,7 @@ fn draw_picture_frame(
     actual: bool,
     max_h: f32,
     max_w: Option<f32>,
-) -> bool {
+) -> Option<inline_images::Act> {
     let Some((bitmap, delay)) = frame else {
         if picture.borrow().loading() {
             ui.text(assets::t("common.loading"));
@@ -290,7 +290,7 @@ fn draw_picture_frame(
         } else {
             ui.text(assets::t("native.imageUnavailable"));
         }
-        return false;
+        return None;
     };
     if let Some(delay) = delay {
         ui.request_repaint_after(delay);
@@ -322,10 +322,10 @@ fn draw_picture_frame(
         .size(size.0, size.1)
         .button(assets::t("native.previewImage"))
         .response();
-    image_viewer::image_menu(ui, &target, &bitmap, true) || target.clicked()
+    image_viewer::picture_act(ui, &target)
 }
 enum PaintAction {
-    Picture(Rc<RefCell<Picture>>),
+    Picture(inline_images::Opening),
     Link(String),
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -336,6 +336,8 @@ enum BlockStyle {
 }
 
 pub fn run() -> anyhow::Result<()> {
+    #[cfg(windows)]
+    arco_agent_api::process::handle_packaged_launch();
     #[cfg(windows)]
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--browser-mcp")) {
         return browser::mcp::serve();

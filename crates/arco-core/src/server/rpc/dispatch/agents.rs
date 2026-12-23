@@ -5,6 +5,16 @@ impl RpcCall<'_> {
             "agents.list" => self.agents_list().await,
             "agents.refresh" => self.agents_refresh().await,
             "agents.authenticate" => self.agents_authenticate().await,
+            "agents.sendSignInCode" => self.agents_send_sign_in_code().await,
+            "agents.cancelSignIn" => self.agents_cancel_sign_in().await,
+            "agents.signOut" => self.agents_sign_out().await,
+            "agents.accountFolders" => self.agents_account_folders().await,
+            "agents.add" => self.agents_add().await,
+            "agents.remove" => self.agents_remove().await,
+            #[cfg(feature = "pi")]
+            "agents.connectService" => self.agents_connect_service().await,
+            #[cfg(feature = "pi")]
+            "agents.disconnectService" => self.agents_disconnect_service().await,
             "agents.warmCodex" => self.agents_warm_codex().await,
             "agents.options" => self.agents_options().await,
             "agents.mentions" => self.agents_mentions().await,
@@ -17,21 +27,81 @@ impl RpcCall<'_> {
         }
     }
     async fn agents_list(self) -> Result<Output> {
-        let Self { state, .. } = self;
-        let core = &state.core;
-        output(AgentsResult {
-            agents: core.agents(false).await,
-        })
+        let agents = self.state.core.agents(false).await;
+        self.agents_result(agents)
     }
 
     async fn agents_refresh(self) -> Result<Output> {
-        let Self { state, .. } = self;
-        let core = &state.core;
-
+        let core = &self.state.core;
         let agents = core.agents(true).await;
         core.forget_cached_options();
         core.request_history_refresh();
-        output(AgentsResult { agents })
+        #[cfg(feature = "pi")]
+        if !self.client.remote() {
+            let core = core.clone();
+            tokio::spawn(async move { core.refresh_services().await });
+        }
+        self.agents_result(agents)
+    }
+
+    fn agents_result(self, agents: Vec<arco_proto::AgentInfo>) -> Result<Output> {
+        let sign_ins = if self.client.remote() {
+            Vec::new()
+        } else {
+            self.state.core.sign_ins()
+        };
+        output(AgentsResult { agents, sign_ins })
+    }
+
+    async fn agents_send_sign_in_code(self) -> Result<Output> {
+        self.client.desktop()?;
+        let params = parse(self.params)?;
+        self.state.core.send_sign_in_code(&params)?;
+        empty()
+    }
+
+    async fn agents_cancel_sign_in(self) -> Result<Output> {
+        self.client.desktop()?;
+        let params: AgentIdParams = parse(self.params)?;
+        self.state.core.cancel_sign_in(&params.agent_id);
+        empty()
+    }
+
+    async fn agents_sign_out(self) -> Result<Output> {
+        self.client.desktop()?;
+        output(self.state.core.sign_out(parse(self.params)?).await?)
+    }
+
+    async fn agents_account_folders(self) -> Result<Output> {
+        self.client.desktop()?;
+        let _: Empty = parse(self.params)?;
+        let folders = off_runtime(&self.state.core, |core| Ok(core.unused_folders())).await?;
+        output(AccountFoldersResult { folders })
+    }
+
+    async fn agents_add(self) -> Result<Output> {
+        self.client.desktop()?;
+        output(self.state.core.add_agent(parse(self.params)?).await?)
+    }
+
+    async fn agents_remove(self) -> Result<Output> {
+        self.client.desktop()?;
+        self.state.core.remove_agent(parse(self.params)?).await?;
+        empty()
+    }
+
+    #[cfg(feature = "pi")]
+    async fn agents_connect_service(self) -> Result<Output> {
+        self.client.desktop()?;
+        output(self.state.core.connect_service(parse(self.params)?).await?)
+    }
+
+    #[cfg(feature = "pi")]
+    async fn agents_disconnect_service(self) -> Result<Output> {
+        self.client.desktop()?;
+        let params = parse(self.params)?;
+        self.state.core.disconnect_service(params).await?;
+        empty()
     }
 
     async fn agents_authenticate(self) -> Result<Output> {
@@ -119,9 +189,18 @@ impl RpcCall<'_> {
         } = self;
         let core = &state.core;
 
-        client.desktop()?;
+        let remote = client.remote();
         let params = parse(params)?;
-        output(off_runtime(core, move |core| core.add_project(params)).await?)
+        output(
+            off_runtime(core, move |core| {
+                if remote {
+                    core.add_shared_project(params)
+                } else {
+                    core.add_project(params)
+                }
+            })
+            .await?,
+        )
     }
 
     async fn projects_remove(self) -> Result<Output> {

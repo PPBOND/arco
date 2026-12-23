@@ -77,7 +77,7 @@ impl Conversation {
                     return;
                 }
                 if log.error.is_empty() {
-                    ui.spinner().size(14);
+                    crate::activity::loading(ui, 14.);
                     ui.text(assets::t("common.loading")).text_sm().muted();
                 } else {
                     let error = assets::color(&assets::current_palette()["destructiveForeground"]);

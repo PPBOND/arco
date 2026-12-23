@@ -82,6 +82,8 @@ struct RowPainter<'a> {
     changes: &'a mut Option<crate::turn_changes::Dialog>,
     review: &'a mut Option<crate::workspace::turn::Review>,
     local: bool,
+    /// The turn's own line follows the last row.
+    working: bool,
 }
 
 impl Conversation {
@@ -91,6 +93,7 @@ impl Conversation {
         viewport: &Viewport,
         events: &mut FrameActions,
     ) -> (cpui::Response, bool) {
+        let working = self.working_since().is_some();
         let outgoing = if self.outgoing_shown() {
             self.product
                 .composer
@@ -161,6 +164,7 @@ impl Conversation {
             changes: &mut self.product.dialogs.changes,
             review: &mut events.review,
             local,
+            working,
         };
         let zh = assets::language(&self.product.prefs).starts_with("zh");
         painter.show(ui, viewport, &self.product.continuity.past, zh, outgoing)
@@ -393,7 +397,9 @@ impl RowPainter<'_> {
                     *self.message_action = Some(action);
                 }
                 if last {
-                    ui.column().h(32).children(|_| {});
+                    ui.column()
+                        .h(if self.working { 6 } else { 32 })
+                        .children(|_| {});
                 }
                 paint
             })

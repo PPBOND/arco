@@ -4,6 +4,7 @@ import { client } from "~/api/client";
 import type { FsEntry } from "~/api/types";
 import { useT } from "~/i18n";
 import { cn } from "~/lib/utils";
+import { useStore } from "~/state/store";
 import { errorMessage, toast } from "~/state/toast";
 import { Button } from "./ui/button";
 import { Dialog, DialogPopup, DialogTitle } from "./ui/overlay";
@@ -11,6 +12,8 @@ import { Input, Spinner } from "./ui/primitives";
 
 export function FolderBrowser({ open, onOpenChange, onChoose }: { open: boolean; onOpenChange: (open: boolean) => void; onChoose: (path: string) => void }) {
   const t = useT();
+  // The host shows a paired device the folders to choose from, but no files.
+  const paired = useStore((s) => s.app?.remoteClient ?? false);
   const [path, setPath] = useState<string | undefined>(undefined);
   const [listing, setListing] = useState<{ path: string; parent: string | null; entries: FsEntry[] } | null>(null);
   const [loading, setLoading] = useState(false);
@@ -20,7 +23,7 @@ export function FolderBrowser({ open, onOpenChange, onChoose }: { open: boolean;
     let current = true;
     setLoading(true);
     client()
-      .request("fs.list", path === undefined ? {} : { path })
+      .request("fs.list", { ...(path === undefined ? {} : { path }), ...(paired ? { folders: true } : {}) })
       .then((result) => {
         if (!current) return;
         setListing(result);
@@ -35,7 +38,7 @@ export function FolderBrowser({ open, onOpenChange, onChoose }: { open: boolean;
     return () => {
       current = false;
     };
-  }, [open, path]);
+  }, [open, path, paired]);
 
   const atRoots = listing?.path === "";
 

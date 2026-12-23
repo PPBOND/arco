@@ -26,6 +26,7 @@ impl Timeline {
         self.usage = ThreadUsage::default();
         self.status = ThreadStatus::Idle;
         self.session_items = false;
+        self.unconfirmed = false;
     }
 
     /// A store with its own item IDs has not yet recorded every prompt of the session that just
@@ -86,16 +87,57 @@ impl Timeline {
     }
 
     pub(super) fn merge_history(&mut self, mut drafts: Vec<ItemDraft>) -> Vec<ThreadEvent> {
+        self.match_ids(&mut drafts);
+        self.merge_drafts(drafts)
+    }
+
+    /// Gives stored messages the IDs under which the timeline already has them.
+    fn match_ids(&self, drafts: &mut Vec<ItemDraft>) {
         if drafts.iter().any(|draft| {
             draft
                 .turn_id
                 .as_deref()
                 .is_some_and(|id| id.starts_with("replay:"))
         }) {
-            self.align_acp_replay(&mut drafts);
+            self.align_acp_replay(drafts);
         }
-        self.reuse_live_user_ids(&mut drafts);
-        self.merge_drafts(drafts)
+        self.reuse_live_user_ids(drafts);
+    }
+
+    /// Takes the agent's history for a conversation shown from Arco's copy, and returns what
+    /// clients have to be told. `None` when it no longer begins with the copy: the timeline was
+    /// rebuilt, and clients reopen it.
+    pub(super) fn confirm(&mut self, mut transcript: Transcript) -> Option<Vec<ThreadEvent>> {
+        self.unconfirmed = false;
+        self.match_ids(&mut transcript.items);
+        let mut seen = HashSet::new();
+        let mut ids = transcript
+            .items
+            .iter()
+            .map(|draft| draft.id.as_str())
+            .filter(|id| seen.insert(*id));
+        if !self
+            .items
+            .iter()
+            .all(|item| ids.next() == Some(item.id.as_str()))
+        {
+            self.rebuild(transcript);
+            return None;
+        }
+        Some(self.absorb(transcript))
+    }
+
+    /// Merges stored history into the timeline and returns what clients have to be told.
+    pub(super) fn absorb(&mut self, transcript: Transcript) -> Vec<ThreadEvent> {
+        let mut events = self.merge_history(transcript.items);
+        let usage = self.usage.clone();
+        self.merge_history_usage(transcript.usage);
+        if self.usage != usage {
+            let usage = self.usage.clone();
+            events.push(ThreadEvent::Usage { usage });
+        }
+        self.update_status();
+        events
     }
 
     fn merge_drafts(&mut self, drafts: Vec<ItemDraft>) -> Vec<ThreadEvent> {

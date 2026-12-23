@@ -246,3 +246,10 @@ test("project requests deduplicate, drain after failures and drop obsolete filte
   await read("retry");
   assert.equal(calls.at(-1), "retry-merged");
 });
+
+test("an idle child supersedes an earlier running activity", async () => {
+  const {childResult} = await import("../src/components/chat/childActivity.ts");
+  assert.equal(childResult({status:"idle",canAcceptDirectInput:false},undefined,true,"running"),undefined);
+  assert.equal(childResult(undefined,undefined,false,"running"),"running");
+  assert.equal(childResult({status:"idle"},undefined,false,"failed"),"failed");
+});

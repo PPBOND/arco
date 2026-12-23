@@ -42,8 +42,14 @@ impl Conversation {
         }
         // Keep the turn status outside both scroll areas, including while history opens.
         let status_height = if let Some(since) = self.working_since() {
-            crate::work_log::working(ui, inset - 20., since);
-            32. * ui.theme().text_scale
+            let now = self.timeline.now();
+            if crate::work_log::working(ui, Self::rows_inset(inset), since, &now)
+                && let Some(ordinal) = now.step
+            {
+                self.show_step(ordinal);
+                ui.request_repaint_after(std::time::Duration::ZERO);
+            }
+            crate::work_log::WORKING * ui.theme().text_scale
         } else {
             0.
         };
@@ -280,7 +286,7 @@ impl Conversation {
             && !draft.trim().is_empty()
             && !draft.trim_start().starts_with(['/', '@'])
             && !self.product.completions.completing()
-            && (!self.selected.is_empty() || !frame.switching)
+            && (!self.selected.is_empty() || !frame.switching || self.product.agent == "dario")
             && selected == self.draft_owner()
         {
             self.warm_typed_draft();

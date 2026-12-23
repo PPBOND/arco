@@ -97,9 +97,7 @@ impl Conversation {
             (None, _) => assets::color(&palette["warning"]).alpha(0.7),
             (Some(_), None) => theme.muted_foreground.alpha(0.3),
             (Some(_), Some(seconds)) => {
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0, |elapsed| elapsed.as_secs() as i64);
+                let now = crate::wall_time::now_ms() / 1000;
                 let (rgb, alpha) = crate::blame::age_shade(seconds, now);
                 Color::hex(rgb).alpha(alpha)
             }

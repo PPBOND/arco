@@ -5,7 +5,7 @@ mod delivery;
 mod navigation;
 mod options;
 use super::{
-    AgentInfo, ContentBlock, Conversation, FindResults, HashMap, HashSet, OptionChange, Pending,
+    ContentBlock, Conversation, FindResults, HashMap, HashSet, OptionChange, Pending,
     ThreadSummary, ToolLoad, Value, assets, json,
 };
 
@@ -62,13 +62,14 @@ impl Conversation {
             }
             Pending::SideQuestion { chat, entry } => self.side_reply(chat, entry, Ok(value)),
             Pending::History { epoch, dry_run } => self.history_receipt(epoch, dry_run, Ok(value)),
+            Pending::EditedMessage { epoch } => self.edited_message(epoch, Some(value)),
             Pending::Child { epoch, read } => self.child_reply(epoch, read, value),
             Pending::Option(change) => self.reply_confirm_option(change, id, value),
             Pending::Action {
                 method,
                 generation,
                 params,
-            } => self.reply_apply_action(method, generation, params, id, value),
+            } => self.reply_apply_action(method, generation, params, value),
             Pending::Tool {
                 generation,
                 id,
@@ -149,14 +150,6 @@ impl Conversation {
                 }
             }
             SettingsRequest::Preferences(write) => self.preferences_written(write),
-            SettingsRequest::EnableCodex {
-                profile,
-                generation,
-            } => self.reply_enable_profile(profile, generation),
-            SettingsRequest::SelectCodex {
-                profile,
-                generation,
-            } => self.reply_select_profile(profile, generation, value),
             #[cfg(windows)]
             SettingsRequest::Voice {
                 epoch,

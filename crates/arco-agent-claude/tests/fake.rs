@@ -39,6 +39,8 @@ fn main() {
     let args = env::args().skip(1).collect::<Vec<_>>();
     if args.first().is_some_and(|arg| arg == "-p") {
         fake(&args);
+    } else if args.first().is_some_and(|arg| arg == "auth") {
+        account::fake(&args[1..]);
     } else if !args
         .iter()
         .any(|arg| matches!(arg.as_str(), "--ignored" | "--list"))
@@ -52,6 +54,9 @@ fn main() {
             .block_on(test());
     }
 }
+
+#[path = "fake/account.rs"]
+mod account;
 
 const ROLLBACK_ID: &str = "00c02626-cafe-4abc-baba-000010000030";
 const FIRST: &str = "00c02626-cafe-4abc-baba-000010000031";

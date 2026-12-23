@@ -52,6 +52,9 @@ impl Builder {
         let meta = p.msg(5).unwrap_or(Msg(&[]));
         let ts = meta.msg(1).and_then(timestamp_ms);
         let error = error.filter(|e| !e.is_empty()).map(Msg);
+        // Tools requested together are recorded after the refused one. Only a later answer or
+        // message shows that the run went on.
+        self.refused = step_type == STEP_TOOL && (self.refused || error.is_some_and(is_refusal));
         let required_body = match step_type {
             STEP_USER_INPUT => Some((19, "user-input")),
             STEP_PLANNER => Some((20, "planner")),
@@ -554,6 +557,11 @@ impl Builder {
                 tool.content.push(ToolContent::Text { text });
             }
         }
+    }
+
+    /// The conversation stops at a tool that was refused permission.
+    pub fn refused(&self) -> bool {
+        self.refused
     }
 
     pub fn finish(mut self) -> Vec<ItemDraft> {

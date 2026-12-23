@@ -24,6 +24,7 @@ pub(super) fn app_server() {
         first_catalog,
         model_lists: 0,
         cancelled_approvals: 0,
+        logins: Vec::new(),
     };
     for line in io::stdin().lock().lines() {
         let message: Value = serde_json::from_str(&line.unwrap()).unwrap();
@@ -47,6 +48,8 @@ struct Server<F> {
     first_catalog: Option<Vec<Value>>,
     model_lists: usize,
     cancelled_approvals: usize,
+    /// What happened to the sign-ins, in order.
+    logins: Vec<String>,
 }
 
 impl<F: FnMut(Value)> Server<F> {
@@ -75,9 +78,18 @@ impl<F: FnMut(Value)> Server<F> {
         if self.scenario.as_deref() == Some("warm-parallel") {
             assert!(!method.starts_with("thread/") && !method.starts_with("turn/"));
         }
+        if self.scenario.as_deref() == Some("host-child")
+            && self.host_child(message, method, params)
+        {
+            return true;
+        }
         let result = match method {
             "account/rateLimits/read" => {
                 self.rate_limits(message);
+                return true;
+            }
+            method if method.starts_with("account/log") => {
+                self.login(message, method, params);
                 return true;
             }
             "thread/start" => self.start_thread(params),
@@ -96,10 +108,59 @@ impl<F: FnMut(Value)> Server<F> {
                 return true;
             }
             "turn/start" => Self::additional_turn(params),
+            "turn/steer" if self.scenario.as_deref() == Some("child-activity") => {
+                assert_eq!(params["threadId"], "allowed");
+                assert_eq!(params["expectedTurnId"], "native-turn");
+                assert_eq!(params["input"][0]["text"], "direct follow-up");
+                json!({"turnId":"native-turn"})
+            }
             "turn/steer" => Self::steer(params),
             "turn/interrupt" => self.interrupt(params),
             "thread/list" => Self::threads(params),
             "thread/turns/list" | "thread/items/list" => Self::history(method, params),
+            "thread/resume" if self.scenario.as_deref() == Some("child-activity") => {
+                match params["threadId"].as_str().unwrap() {
+                    "parent" => {
+                        json!({"thread":{"id":"parent","status":{"type":"idle"}},"model":"fixture"})
+                    }
+                    id @ ("worker" | "allowed") => {
+                        json!({"thread":{"id":id,"parentThreadId":"parent","canAcceptDirectInput":id=="allowed","name":"reviewer","preview":"Later follow-up",
+                        "source":{"subagent":{"thread_spawn":{"agent_path":"/root/drive_relay","agent_role":"reviewer"}}},
+                        "status":{"type":"active","activeFlags":[]},"turns":[{"id":"native-turn","status":"inProgress"}]},"model":"fixture"})
+                    }
+                    _ => panic!("Wrong thread"),
+                }
+            }
+            "thread/read" if self.scenario.as_deref() == Some("child-activity") => {
+                assert_eq!(params["includeTurns"], false);
+                if params["threadId"] == "allowed" {
+                    json!({"thread":{"id":"allowed","parentThreadId":"parent","canAcceptDirectInput":true,"status":{"type":"active","activeFlags":[]}}})
+                } else if params["threadId"] == "other" {
+                    json!({"thread":{"id":"other","parentThreadId":"another-parent"}})
+                } else {
+                    assert_eq!(params["threadId"], "worker");
+                    (self.send)(event(
+                        "item/completed",
+                        json!({"threadId":"parent","turnId":"turn",
+                        "item":{"id":"spawn","type":"subAgentActivity","kind":"started",
+                                "agentThreadId":"worker","model":"chosen","reasoningEffort":"high"}}),
+                    ));
+                    (self.send)(event(
+                        "thread/status/changed",
+                        json!({"threadId":"worker","status":{"type":"idle"}}),
+                    ));
+                    (self.send)(event(
+                        "thread/settings/updated",
+                        json!({"threadId":"worker","threadSettings":{"model":"next","effort":null}}),
+                    ));
+                    (self.send)(event(
+                        "item/completed",
+                        json!({"threadId":"parent","item":{"id":"wake","type":"subAgentActivity","kind":"interacted","agentThreadId":"worker"}}),
+                    ));
+                    json!({"thread":{"id":"worker","parentThreadId":"parent","canAcceptDirectInput":false,"model":"chosen",
+                                     "reasoningEffort":"persistent","status":{"type":"notLoaded"}}})
+                }
+            }
             "thread/resume" if self.scenario.as_deref() == Some("refresh-live-models") => {
                 assert_eq!(params["threadId"], "live-catalog");
                 json!({"thread": {"id": "live-catalog", "status": {"type": "idle"}},
@@ -128,6 +189,149 @@ impl<F: FnMut(Value)> Server<F> {
             "thread/unsubscribe" if params["threadId"] == "saved" => return false,
             "thread/unsubscribe" => json!({"status": "unsubscribed"}),
             _ => self.catalog(method, params),
+        };
+        self.respond(method, message, result);
+        true
+    }
+
+    fn login(&mut self, message: &Value, method: &str, params: &Value) {
+        let kind = params["type"].as_str().unwrap_or_default();
+        self.logins.push(match method {
+            "account/login/start" => kind.to_owned(),
+            "account/login/cancel" => format!("cancel {}", params["loginId"].as_str().unwrap()),
+            _ => "logout".to_owned(),
+        });
+        let result = match (method, kind) {
+            ("account/login/start", "chatgptDeviceCode") => {
+                json!({"type": kind, "loginId": "fake-login", "userCode": "fake-code",
+                    "verificationUrl": "https://example.test/device"})
+            }
+            ("account/login/start", "chatgpt") => {
+                json!({"type": kind, "loginId": "browser", "authUrl": "https://example.test/auth"})
+            }
+            ("account/logout", _) => {
+                let mut order = self.logins.clone();
+                order.sort_unstable();
+                let expected = [
+                    "cancel fake-login",
+                    "chatgpt",
+                    "chatgpt",
+                    "chatgptDeviceCode",
+                    "logout",
+                ];
+                assert_eq!(order, expected);
+                json!({})
+            }
+            _ => json!({"status": "canceled"}),
+        };
+        (self.send)(json!({"id": message["id"], "result": result}));
+        if kind == "chatgpt" {
+            let first = self.logins.iter().filter(|login| *login == kind).count() == 1;
+            let error = (!first).then_some("This workspace is not allowed");
+            (self.send)(event(
+                "account/login/completed",
+                json!({"loginId": "browser", "success": first, "error": error}),
+            ));
+        }
+    }
+
+    fn host_child(&mut self, message: &Value, method: &str, params: &Value) -> bool {
+        let result = match method {
+            "thread/start" => {
+                let parent = self.started == 0;
+                assert_eq!(params.get("dynamicTools").is_some(), parent);
+                if parent {
+                    let tools = &params["dynamicTools"];
+                    for (at, name) in arco_proto::CHILD_TOOLS.iter().enumerate() {
+                        assert_eq!(tools[at]["name"], *name);
+                    }
+                    // The native thread keeps this definition, so it must not list the agents.
+                    let agent = &tools[0]["inputSchema"]["properties"]["agent"];
+                    assert!(agent["enum"].is_null());
+                    assert!(
+                        agent["description"]
+                            .as_str()
+                            .unwrap()
+                            .contains("antigravity")
+                    );
+                    assert_eq!(
+                        tools[0]["inputSchema"]["required"],
+                        json!(["title", "prompt", "wait"])
+                    );
+                } else {
+                    assert_eq!(params["model"], "alternative");
+                    assert_eq!(params["permissions"], ":read-only");
+                }
+                self.started += 1;
+                let profile = if self.started == 3 {
+                    ":workspace"
+                } else {
+                    ":read-only"
+                };
+                json!({"thread":{"id":format!("host-{}",self.started),"status":{"type":"idle"}},
+                    "model": if parent { "fixture" } else {"alternative"}, "modelProvider":"test",
+                    "cwd":"scratch", "runtimeWorkspaceRoots":["scratch"],"approvalPolicy":"on-request",
+                    "approvalsReviewer":"user","activePermissionProfile":{"id":profile},
+                    "sandbox":{"type":"readOnly"}})
+            }
+            "turn/start" => {
+                assert!(
+                    self.started <= 2,
+                    "changed child permissions must stop before a prompt"
+                );
+                if self.started == 2 {
+                    assert_eq!(params["effort"], "high");
+                    assert_eq!(params["input"][0]["text"], "Child task");
+                }
+                let turn = format!("turn-{}", self.started);
+                self.respond(
+                    method,
+                    message,
+                    json!({"turn":{"id":turn,"status":"inProgress"}}),
+                );
+                if self.started == 1 {
+                    (self.send)(event(
+                        "turn/started",
+                        json!({"threadId":"host-1","turn":{"id":turn}}),
+                    ));
+                    (self.send)(
+                        json!({"id":"tool-request","method":"item/tool/call","params":{
+                        "threadId":"host-1","turnId":"turn-1","callId":"task","tool":"arco_start_child","arguments":{
+                            "title":"Verify worker startup","prompt":"Child task","model":"alternative","effort":"high"}}}),
+                    );
+                }
+                return true;
+            }
+            "turn/steer" => {
+                assert_eq!(params["threadId"], "host-2");
+                assert_eq!(params["expectedTurnId"], "turn-2");
+                assert_eq!(params["input"][0]["text"], "Keep the patch small");
+                json!({"turnId":"turn-2"})
+            }
+            "" if message["id"] == "tool-request" => {
+                assert_eq!(message["result"]["success"], true);
+                for (id, arguments) in [
+                    (
+                        "bad-read",
+                        json!({"id":"codex:host-2","wait":true,"prompt":"No"}),
+                    ),
+                    ("read-request", json!({"id":"codex:host-2","wait":true})),
+                ] {
+                    (self.send)(json!({"id":id,"method":"item/tool/call","params":{
+                        "threadId":"host-1","turnId":"turn-1","callId":id,"tool":"arco_read_child",
+                        "arguments":arguments}}));
+                }
+                return true;
+            }
+            "" if message["id"] == "bad-read" => {
+                assert_eq!(message["result"]["success"], false);
+                return true;
+            }
+            "" if message["id"] == "read-request" => {
+                assert_eq!(message["result"]["contentItems"][0]["text"], "report");
+                return true;
+            }
+            _ => return false,
         };
         self.respond(method, message, result);
         true
@@ -192,12 +396,8 @@ impl<F: FnMut(Value)> Server<F> {
             }
             "account/read" => {
                 assert_eq!(params, &json!({"refreshToken": false}));
-                json!({"account": {"type": "chatgpt", "planType": "pro"}, "requiresOpenaiAuth": true})
-            }
-            "account/login/start" => {
-                assert_eq!(params, &json!({"type": "chatgptDeviceCode"}));
-                json!({"type": "chatgptDeviceCode", "loginId": "fake-login", "userCode": "fake-code",
-                    "verificationUrl": "https://example.test/device"})
+                json!({"account": {"type": "chatgpt", "planType": "pro", "email": "me@example.test"},
+                    "requiresOpenaiAuth": true})
             }
             "configRequirements/read" => {
                 json!({"requirements": {"allowedLoginMethods": ["chatgpt"]}})

@@ -9,6 +9,7 @@ impl RpcCall<'_> {
             "threads.open" => self.thread_open().await,
             "threads.close" => self.thread_close(),
             "threads.items" => self.thread_items().await,
+            "threads.readImage" => self.thread_read_image().await,
             "threads.find" => self.thread_find().await,
             "threads.start" => self.thread_start().await,
             "threads.fork" => self.thread_fork().await,
@@ -99,7 +100,10 @@ impl RpcCall<'_> {
                         "The agent cannot permanently delete conversations",
                     ));
                 }
-                core.thread(&params.thread_id).await?.purge().await
+                core.thread(&params.thread_id)
+                    .await?
+                    .purge(params.force == Some(true))
+                    .await
             })
             .await
             .map_err(internal)??;
@@ -478,6 +482,11 @@ impl RpcCall<'_> {
         let Self { state, params, .. } = self;
         let core = &state.core;
         output(thread_items(core, params).await?)
+    }
+
+    async fn thread_read_image(self) -> Result<Output> {
+        let Self { state, params, .. } = self;
+        output(state.core.read_thread_image(parse(params)?).await?)
     }
 
     async fn thread_rewind_files(self) -> Result<Output> {

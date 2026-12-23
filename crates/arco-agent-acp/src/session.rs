@@ -23,6 +23,7 @@ use serde_json::{Value, json};
 use tokio::sync::Mutex as AsyncMutex;
 
 use crate::{
+    dialect::Dialect,
     interaction::{Interaction, cancelled},
     mapping::{self, array, string},
     wire::{Connection, Reply, agent_error},
@@ -98,6 +99,7 @@ struct State {
     replay_turn: u64,
     config: mapping::Config,
     antigravity: bool,
+    goose: bool,
     turbo: bool,
     permission_preset: Option<ConfigOption>,
     commands: Vec<SlashCommand>,

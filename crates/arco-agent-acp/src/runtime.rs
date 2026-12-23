@@ -1,28 +1,31 @@
 use super::*;
 
-pub(super) fn agy_supports_steering(version: &str) -> bool {
-    let mut parts = version.trim().trim_start_matches('v').split('.');
-    let mut part = || parts.next()?.parse::<u32>().ok();
-    matches!((part(), part(), part()), (Some(a), Some(b), Some(c)) if (a,b,c) >= (1,5,15))
-}
-
-#[test]
-fn agy_steering_needs_a_supported_cli() {
-    for version in ["1.5.15", "1.5.30", "1.6.0", "2.0.0"] {
-        assert!(agy_supports_steering(version));
-    }
-    for version in ["", "unknown", "1.5.14", "1.5.15-beta", "1.5"] {
-        assert!(!agy_supports_steering(version));
-    }
+fn cli_installed(cli: &str) -> bool {
+    let names = if cfg!(windows) {
+        [".exe", ".cmd", ".bat"]
+            .map(|ext| format!("{cli}{ext}"))
+            .to_vec()
+    } else {
+        vec![cli.to_owned()]
+    };
+    arco_agent_api::detection::path_index()
+        .find(&names)
+        .is_some()
 }
 
 impl AcpAgent {
     pub fn new(id: impl Into<String>, name: impl Into<String>, spec: SpawnSpec) -> Self {
         let id = id.into();
+        let dialect = Dialect::of(&id);
         Self {
             steering: false,
-            previous_method: (id == "devin").then(|| Arc::new(Mutex::new(None))),
+            handshake_version_only: false,
+            adapted_cli: None,
+            previous_method: dialect
+                .signs_in_per_process()
+                .then(|| Arc::new(Mutex::new(None))),
             id,
+            dialect,
             name: name.into(),
             spec,
             version: OnceCell::new(),
@@ -30,6 +33,9 @@ impl AcpAgent {
             directories: Mutex::new(HashMap::new()),
             connection: Mutex::new(Weak::new()),
             quota: None,
+            folder: None,
+            added: false,
+            email: Mutex::default(),
         }
     }
 
@@ -47,6 +53,38 @@ impl AcpAgent {
 
     pub fn with_mid_turn_input(mut self, enabled: bool) -> Self {
         self.steering = enabled;
+        self
+    }
+
+    /// A script launcher would report its interpreter's version for `--version`.
+    pub fn with_handshake_version(mut self) -> Self {
+        self.handshake_version_only = true;
+        self
+    }
+
+    /// The configured program is a separate ACP adapter for this CLI, installed from npm.
+    pub fn with_adapted_cli(mut self, cli: &'static str) -> Self {
+        self.adapted_cli = Some(cli);
+        self
+    }
+
+    /// An installed CLI without its adapter would otherwise look like a failed detection.
+    pub(super) fn missing_program(&self) -> String {
+        let program = self.spec.program.display();
+        match self.adapted_cli {
+            Some(cli) if cli_installed(cli) => format!(
+                "{} is installed, but Arco also needs its ACP adapter. Run: npm install -g {program}",
+                self.name
+            ),
+            _ => format!("ACP binary not found: {program}"),
+        }
+    }
+
+    /// The folder of the account that `spec` runs with. `added` is an agent beside the one that
+    /// the harness has by itself.
+    pub fn with_folder(mut self, folder: PathBuf, added: bool) -> Self {
+        self.folder = Some(folder);
+        self.added = added;
         self
     }
 
@@ -75,7 +113,8 @@ impl AcpAgent {
         *current = None;
         let mut spec = self.resolved_spec()?;
         if spec.cwd.is_none() {
-            spec.cwd = cwd.map(Path::to_owned);
+            // A missing folder would fail the start and blame the program.
+            spec.cwd = cwd.filter(|cwd| cwd.is_dir()).map(Path::to_owned);
         }
         let connection =
             Connection::spawn(spec, self.previous_method.clone(), self.id.clone()).await?;
@@ -87,6 +126,7 @@ impl AcpAgent {
                     "clientCapabilities": {
                         "fs": { "readTextFile": false, "writeTextFile": false },
                         "terminal": false,
+                        "auth": { "terminal": true },
                         "elicitation": { "form": {} }
                     },
                     "clientInfo": { "name": "arco", "version": env!("CARGO_PKG_VERSION") }
@@ -103,9 +143,7 @@ impl AcpAgent {
                 "Agent did not negotiate ACP v1",
             ));
         }
-        // Antigravity reports the CLI version in the mandatory ACP handshake.
-        // Keep the same per-agent lifetime as the command fallback.
-        if self.id == "antigravity"
+        if (self.dialect.handshake_version() || self.handshake_version_only)
             && let Some(version) = initial["agentInfo"]["version"]
                 .as_str()
                 .map(str::trim)
@@ -127,23 +165,24 @@ impl AcpAgent {
         let agent = &initial["agentCapabilities"];
         let session = &agent["sessionCapabilities"];
         let supports = |key: &str| session[key].is_object() || session[key].as_bool() == Some(true);
-        let kiro_steering = self.id == "kiro" && agent["_meta"]["kiro"].is_object();
+        let kiro_steering = self.dialect == Dialect::Kiro && agent["_meta"]["kiro"].is_object();
         let kiro_presets = kiro_steering
             && array(&agent["_meta"]["kiro"]["extensionMethods"])
                 .any(|method| method.as_str() == Some(KIRO_LIST_PRESETS));
+        let (methods, terminal_logins) = account::methods(&initial, self.dialect);
         let runtime = Arc::new(Runtime {
             connection,
             prepared: Mutex::new(None),
             auth_probe: OnceCell::new(),
             capabilities: Capabilities {
+                options: supports("options"),
                 image: agent["promptCapabilities"]["image"]
                     .as_bool()
                     .unwrap_or_default(),
                 steering: self.steering
-                    || (self.id == "antigravity"
-                        && initial["agentInfo"]["version"]
-                            .as_str()
-                            .is_some_and(agy_supports_steering))
+                    || self
+                        .dialect
+                        .steers(initial["agentInfo"]["version"].as_str())
                     || agent["promptCapabilities"]["midTurnInput"]
                         .as_bool()
                         .unwrap_or_default()
@@ -156,17 +195,12 @@ impl AcpAgent {
                 close: supports("close"),
                 delete: supports("delete"),
                 fork: supports("fork"),
+                logout: agent["auth"]["logout"].is_object(),
+                auth_status: agent["auth"]["status"].is_object(),
                 quota: self.quota.clone().zip(self.resolved_spec().ok()),
             },
-            methods: array(&initial["authMethods"])
-                .filter_map(|method| {
-                    Some(AuthMethod {
-                        id: string(method, "id")?,
-                        name: string(method, "name")?,
-                        description: string(method, "description"),
-                    })
-                })
-                .collect(),
+            methods,
+            terminal_logins,
         });
         *current = Some(Arc::clone(&runtime));
         *self.connection.lock().unwrap() = Arc::downgrade(&runtime.connection);
@@ -175,12 +209,8 @@ impl AcpAgent {
 
     pub(super) fn resolved_spec(&self) -> Result<SpawnSpec> {
         let mut spec = self.spec.clone();
-        spec.program = resolve(&self.spec.program).ok_or_else(|| {
-            AgentError::new(
-                ErrorCode::AgentUnavailable,
-                format!("ACP binary not found: {}", self.spec.program.display()),
-            )
-        })?;
+        spec.program = resolve(&self.spec.program)
+            .ok_or_else(|| AgentError::new(ErrorCode::AgentUnavailable, self.missing_program()))?;
         Ok(spec)
     }
 
@@ -267,7 +297,7 @@ impl AcpAgent {
                 )
             })
             .collect::<Vec<_>>();
-        if self.id == "kiro" {
+        if self.dialect == Dialect::Kiro {
             kiro_history::enrich_inventory(&self.spec, &mut sessions).await;
         }
         for record in &sessions {
@@ -299,7 +329,7 @@ impl AcpAgent {
             ));
         }
         let cwd = self.stored_cwd(&runtime, native_id, cwd).await?;
-        let agent = self.id.clone();
+        let dialect = self.dialect;
         let native_id = native_id.to_owned();
         // A task owns the load, so a reader that stops waiting still closes what it loaded.
         tokio::spawn(async move {
@@ -333,10 +363,11 @@ impl AcpAgent {
             runtime.connection.observe_auth("session/load", &reply);
             if let Err(error) = reply {
                 runtime.connection.unregister(&native_id);
-                return Err(session_error(error, &agent, &native_id));
+                return Err(load_error(error, dialect, &native_id, &cwd));
             }
             runtime.close_session(&native_id).await;
-            let result = transcript.lock().unwrap().take().unwrap_or_default();
+            let mut result = transcript.lock().unwrap().take().unwrap_or_default();
+            result.replayed = true;
             Ok::<_, AgentError>(result)
         })
         .await
@@ -378,6 +409,16 @@ impl AcpAgent {
 }
 
 impl Runtime {
+    pub(super) async fn catalogue(&self, cwd: &Path) -> Result<AgentOptions> {
+        let result = self.call("session/options", json!({"cwd":cwd})).await?;
+        let mut config = mapping::Config::default();
+        config.update(&result);
+        Ok(AgentOptions {
+            options: config.options(),
+            commands: Vec::new(),
+        })
+    }
+
     pub(super) async fn permission_preset(
         &self,
         cwd: &Path,
@@ -453,6 +494,16 @@ impl Runtime {
             let _ = self
                 .call("session/delete", json!({ "sessionId": session.id }))
                 .await;
+        }
+    }
+
+    /// Ends the session that waits for a first message.
+    pub(super) async fn forget_prepared(&self) {
+        let _lifecycle = self.connection.lifecycle.lock().await;
+        let prepared = self.prepared.lock().unwrap().take();
+        if let Some((_, session)) = prepared {
+            let _ =
+                tokio::time::timeout(Duration::from_secs(2), self.discard_prepared(session)).await;
         }
     }
 

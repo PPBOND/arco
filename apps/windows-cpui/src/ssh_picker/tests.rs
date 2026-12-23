@@ -193,7 +193,7 @@ fn hidden_poll_flushes_preference_updates_without_rendering() {
 }
 #[test]
 fn host_picker_keeps_main_offset_query_navigation_form_back_and_outside_dismissal() {
-    let mut app = Conversation::default();
+    let mut app = crate::render_tests::unscaled(Conversation::default());
     app.product.prefs["sshRecent"] = serde_json::json!(["first", "last"]);
     let title = assets::text(&app.product.prefs, "ssh.title");
     let back = assets::text(&app.product.prefs, "ssh.backToHosts");

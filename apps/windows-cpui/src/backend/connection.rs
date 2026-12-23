@@ -189,7 +189,8 @@ async fn open_computer<'a>(
     let hello = client
         .call(
             "app.hello",
-            json!({"clientName":"Arco","devicePlatform":"windows","protocolVersion":arco_proto::PROTOCOL_VERSION}),
+            json!({"clientName":"Arco","devicePlatform":"windows","deflate":true,
+                "protocolVersion":arco_proto::PROTOCOL_VERSION}),
         )
         .await
         .map_err(|_| Failure::HostUnavailable)?;

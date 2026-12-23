@@ -25,6 +25,8 @@ use crate::{
 pub(super) struct Connection {
     pub(super) hello: bool,
     pub(super) device: auth::DeviceInfo,
+    /// The client behind this relay circuit reads packets in raw deflate.
+    pub(super) deflate: bool,
     pub(super) search_cancel: Option<arco_agent_api::blocking::Cancellation>,
     /// Set on the socket's own connection, so `app.presence` knows which client it describes.
     pub(super) presence: Option<u64>,
@@ -217,6 +219,8 @@ pub(super) fn paired_event(core: &crate::Core, event: &ServerEvent) -> bool {
         }
         // The same folder check as workflows.list and workflows.get.
         ServerEvent::WorkflowUpdated { run } => core.workflow_event_allowed(Path::new(&run.cwd)),
+        // Whoever has the page or code of a sign-in could finish it with another account.
+        ServerEvent::SignInChanged { .. } => false,
         _ => true,
     }
 }
@@ -280,13 +284,16 @@ pub(super) async fn open_thread(
     params: Value,
 ) -> Result<ThreadOpenResult> {
     let params: ThreadOpenParams = parse(params)?;
-    let (snapshot, thread) = core
+    let (mut snapshot, thread) = core
         .open_with_output(
             &params.thread_id,
             params.limit,
             params.defer_terminal_output == Some(true),
         )
         .await?;
+    if params.defer_images == Some(true) {
+        crate::transcript::page::leave_out_images(&mut snapshot.items);
+    }
     connection.subscribe(params.thread_id, thread, snapshot.seq);
     Ok(snapshot)
 }
@@ -297,7 +304,12 @@ pub(super) async fn thread_items(
     params: Value,
 ) -> Result<ThreadItemsResult> {
     let params: ThreadItemsParams = parse(params)?;
-    core.thread_page(params).await
+    let defer_images = params.defer_images == Some(true);
+    let mut page = core.thread_page(params).await?;
+    if defer_images {
+        crate::transcript::page::leave_out_images(&mut page.items);
+    }
+    Ok(page)
 }
 
 /// Runs a synchronous index or state call on the blocking pool. These calls wait for the index

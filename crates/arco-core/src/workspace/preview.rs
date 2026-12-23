@@ -1,4 +1,5 @@
 use super::*;
+use image::ImageDecoder as _;
 
 /// The refusal a paired device gets for what stays on the host. Clients match its start.
 pub(crate) const PRIVATE_FILE: &str = "This file stays private to the host";
@@ -11,7 +12,19 @@ pub(crate) fn read_file(
     if remote && cwd.is_none() {
         return Err(bad_request("File preview requires a workspace directory"));
     }
-    preview(cwd, raw, remote, None)
+    preview(cwd, raw, remote, None, None)
+}
+
+/// An image at no more than `edge` pixels on its longest side, for the desktop or, with `private`,
+/// for a paired device. Other files read as they do without a size.
+pub(crate) fn read_scaled(
+    cwd: Option<&Path>,
+    raw: &str,
+    private: Option<&Private>,
+    edge: u32,
+) -> Result<WorkspaceFileResult> {
+    let relative = private.is_some() && cwd.is_some();
+    preview(cwd, raw, relative, private, Some(edge))
 }
 
 /// A preview for a paired device, which reads like the desktop: a path relative to `cwd`, or
@@ -22,7 +35,7 @@ pub(crate) fn read_shared(
     raw: &str,
     private: &Private,
 ) -> Result<WorkspaceFileResult> {
-    preview(cwd, raw, cwd.is_some(), Some(private))
+    preview(cwd, raw, cwd.is_some(), Some(private), None)
 }
 
 /// What a paired device never reads, although it may preview anything else on the host:
@@ -47,7 +60,15 @@ impl Private {
         }
     }
 
-    pub(super) fn check(&self, resolved: &Path) -> Result<()> {
+    /// Whether a folder lies in a private place or holds one.
+    pub(crate) fn touches(&self, folder: &Path) -> bool {
+        self.dirs
+            .iter()
+            .any(|dir| folder.starts_with(dir) || dir.starts_with(folder))
+            || self.files.iter().any(|file| file.starts_with(folder))
+    }
+
+    pub(crate) fn check(&self, resolved: &Path) -> Result<()> {
         if self.dirs.iter().any(|dir| resolved.starts_with(dir))
             || self.files.iter().any(|file| file == resolved)
         {
@@ -80,6 +101,7 @@ fn preview(
     raw: &str,
     relative: bool,
     private: Option<&Private>,
+    edge: Option<u32>,
 ) -> Result<WorkspaceFileResult> {
     let relative = if relative {
         Some(relative_path(raw)?)
@@ -106,7 +128,7 @@ fn preview(
     let extension = file_extension(&target);
     let image = image_format(&extension);
     let local = private.is_none() && relative.is_none();
-    let limit = if image.is_some() && local {
+    let limit = if image.is_some() && (local || edge.is_some()) {
         LOCAL_IMAGE_LIMIT
     } else if image.is_some() {
         IMAGE_LIMIT
@@ -121,7 +143,9 @@ fn preview(
     }
     let size_bytes = metadata.len().max(data.len() as u64);
     let content = if let Some(format) = image {
-        if local {
+        if let Some(edge) = edge {
+            scaled_image(&data, size_bytes, format, edge)
+        } else if local {
             local_image_content(&data, size_bytes, format)
         } else {
             image_content(&data, size_bytes, format)
@@ -181,6 +205,7 @@ pub(super) fn image_content(
         FilePreviewContent::Image {
             mime_type: mime_type.into(),
             base64: STANDARD.encode(data),
+            full_size: None,
         }
     } else {
         unsupported("Binary file cannot be previewed")
@@ -214,10 +239,103 @@ fn local_image_content(data: &[u8], size: u64, format: ImageFormat) -> FilePrevi
         }
         let bytes = bytes.into_inner();
         if bytes.len() <= IMAGE_LIMIT {
-            return image_content(&bytes, bytes.len() as u64, image_format("png").unwrap());
+            return FilePreviewContent::Image {
+                mime_type: "image/png".into(),
+                base64: STANDARD.encode(bytes),
+                full_size: Some((decoded.width(), decoded.height())),
+            };
         }
     }
     unsupported("Cannot fit the image into a preview")
+}
+
+/// Decoding a photo takes hundreds of megabytes, and a gallery asks for many at once.
+pub(crate) async fn scaling() -> Result<tokio::sync::SemaphorePermit<'static>> {
+    static SCALING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+    SCALING.acquire().await.map_err(internal)
+}
+
+/// A copy at no more than `edge` pixels on its longest side: a JPEG, or a PNG where the image is
+/// transparent. A file that is no larger than its copy stays as it is.
+fn scaled_image(data: &[u8], size: u64, format: ImageFormat, edge: u32) -> FilePreviewContent {
+    /// From here on an animation plays, and a copy would stop it.
+    const PLAYS: u32 = 512;
+    let edge = edge.clamp(16, 4096);
+    if size > LOCAL_IMAGE_LIMIT as u64 {
+        return unsupported("Image exceeds 64 MiB");
+    }
+    let sendable = size <= IMAGE_LIMIT as u64;
+    if format.0 == "image/gif" && edge >= PLAYS && sendable {
+        return image_content(data, size, format);
+    }
+    let decoded = match decode_local(data, format) {
+        Ok(image) => image,
+        Err(reason) => return unsupported(reason),
+    };
+    let smaller = PREVIEW_EDGES.into_iter().filter(|smaller| *smaller < edge);
+    for edge in std::iter::once(edge).chain(smaller) {
+        let Some((mime, bytes)) = small_copy(&decoded, edge) else {
+            return unsupported("Cannot encode the image preview");
+        };
+        if sendable && data.len() <= bytes.len() {
+            return image_content(data, size, format);
+        }
+        if bytes.len() <= IMAGE_LIMIT {
+            return FilePreviewContent::Image {
+                mime_type: mime.into(),
+                base64: STANDARD.encode(bytes),
+                full_size: Some((decoded.width(), decoded.height())),
+            };
+        }
+    }
+    unsupported("Cannot fit the image into a preview")
+}
+
+fn small_copy(decoded: &image::DynamicImage, edge: u32) -> Option<(&'static str, Vec<u8>)> {
+    const QUALITY: u8 = 85;
+    let longest = decoded.width().max(decoded.height());
+    // Averaging whole pixels is fast, but leaves steps in text unless many of them share one.
+    let scaled = if longest <= edge {
+        decoded.to_rgba8()
+    } else if longest / edge >= 3 {
+        reduced_image(decoded, edge)
+    } else {
+        decoded
+            .resize(edge, edge, image::imageops::FilterType::Triangle)
+            .into_rgba8()
+    };
+    let mut bytes = io::Cursor::new(Vec::new());
+    let opaque = scaled.pixels().all(|pixel| pixel[3] == u8::MAX);
+    let scaled = image::DynamicImage::ImageRgba8(scaled);
+    let mime = if opaque {
+        let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, QUALITY);
+        scaled.into_rgb8().write_with_encoder(encoder).ok()?;
+        "image/jpeg"
+    } else {
+        scaled.write_to(&mut bytes, image::ImageFormat::Png).ok()?;
+        "image/png"
+    };
+    Some((mime, bytes.into_inner()))
+}
+
+/// An image that a conversation embeds, with the limits and the size of a file preview.
+pub(crate) fn embedded_image(
+    mime: &str,
+    base64: &str,
+    edge: Option<u32>,
+) -> Result<FilePreviewContent> {
+    let format = mime
+        .strip_prefix("image/")
+        .and_then(image_format)
+        .ok_or_else(|| bad_request("Expected a raster image"))?;
+    let data = STANDARD
+        .decode(base64)
+        .map_err(|_| bad_request("Invalid image data"))?;
+    let size = data.len() as u64;
+    Ok(match edge {
+        Some(edge) => scaled_image(&data, size, format, edge),
+        None => local_image_content(&data, size, format),
+    })
 }
 
 fn reduced_image(decoded: &image::DynamicImage, edge: u32) -> image::RgbaImage {
@@ -238,14 +356,33 @@ fn decode_local(
     if u64::from(width) * u64::from(height) > 64_000_000 || width.max(height) > 32768 {
         return Err("Image dimensions exceed the preview limit");
     }
+    const MEMORY: u64 = 256 * 1024 * 1024;
     let mut limits = image::Limits::default();
-    limits.max_alloc = Some(256 * 1024 * 1024);
-    let mut decoder = reader();
-    decoder.limits(limits);
-    decoder.decode().map_err(|_| "Cannot decode the image")
+    limits.max_alloc = Some(MEMORY);
+    let mut reader = reader();
+    reader.limits(limits);
+    let failed = |_| "Cannot decode the image";
+    let mut decoder = reader.into_decoder().map_err(failed)?;
+    if decoder.total_bytes() > MEMORY {
+        return Err("Image dimensions exceed the preview limit");
+    }
+    // A phone saves a photo as the sensor saw it, with a note on how to turn it. A copy has no
+    // such note.
+    let turn = decoder
+        .orientation()
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut decoded = image::DynamicImage::from_decoder(decoder).map_err(failed)?;
+    decoded.apply_orientation(turn);
+    Ok(decoded)
 }
 
+#[cfg(test)]
 pub(crate) fn read_inline_image(cwd: &Path, raw: &str) -> Result<FilePreviewContent> {
+    inline_image(cwd, raw, None)
+}
+
+/// An inline image at no more than `edge` pixels on its longest side.
+pub(crate) fn inline_image(cwd: &Path, raw: &str, edge: Option<u32>) -> Result<FilePreviewContent> {
     let (file, format, size) = inline_file(cwd, raw)?;
     if size > LOCAL_IMAGE_LIMIT as u64 {
         return Ok(unsupported("Local image exceeds 64 MiB"));
@@ -254,45 +391,46 @@ pub(crate) fn read_inline_image(cwd: &Path, raw: &str) -> Result<FilePreviewCont
     file.take(LOCAL_IMAGE_LIMIT as u64 + 1)
         .read_to_end(&mut data)
         .map_err(internal)?;
-    Ok(local_image_content(&data, data.len() as u64, format))
+    let size = data.len() as u64;
+    Ok(match edge {
+        Some(edge) => scaled_image(&data, size, format, edge),
+        None => local_image_content(&data, size, format),
+    })
 }
 
-/// Only these sizes can be downscaled by the local preview reader.
-pub fn may_be_reduced(size: (u32, u32)) -> bool {
-    PREVIEW_EDGES.contains(&size.0.max(size.1))
+/// A picture on this computer for the native viewer, which shows every pixel of it.
+pub enum LocalPicture {
+    Still(image::RgbaImage),
+    /// The bytes of a GIF, which plays.
+    Animation(Vec<u8>),
 }
 
-/// Native viewer only. Keep the preview if the file changed or became inaccessible.
-pub fn original_for_preview(
-    cwd: &Path,
-    raw: &str,
-    size: (u32, u32),
-    rgba: &[u8],
-) -> Option<image::RgbaImage> {
-    let edge = size.0.max(size.1);
-    if !may_be_reduced(size) {
+/// Opens a picture past the size limits of a preview. `named_by_tool` follows links, as the file
+/// preview does. A reply can name any path, so the links in one of its paths are refused.
+pub fn local_picture(cwd: &Path, raw: &str, named_by_tool: bool) -> Option<LocalPicture> {
+    let (file, format, size) = if named_by_tool {
+        let path = expand_tilde(raw)
+            .ok()
+            .filter(|path| valid_preview_path(path))?;
+        let target = cwd.join(path);
+        let format = image_format(&file_extension(&target))?;
+        let (file, metadata, _) = open_preview_file(&target, None).ok()?;
+        (file, format, metadata.len())
+    } else {
+        inline_file(cwd, raw).ok()?
+    };
+    if size > LOCAL_IMAGE_LIMIT as u64 {
         return None;
     }
-    let (file, format, len) = inline_file(cwd, raw).ok()?;
-    if !(IMAGE_LIMIT as u64 + 1..=LOCAL_IMAGE_LIMIT as u64).contains(&len) {
-        return None;
-    }
-    let mut data = Vec::with_capacity(len as usize);
-    file.take(len + 1).read_to_end(&mut data).ok()?;
-    if data.len() as u64 != len {
-        return None;
+    let mut data = Vec::with_capacity(size as usize);
+    file.take(LOCAL_IMAGE_LIMIT as u64)
+        .read_to_end(&mut data)
+        .ok()?;
+    if format.0 == "image/gif" {
+        return Some(LocalPicture::Animation(data));
     }
     let decoded = decode_local(&data, format).ok()?;
-    drop(data);
-    if decoded.width().max(decoded.height()) <= edge {
-        return None;
-    }
-    let check = reduced_image(&decoded, edge);
-    if check.dimensions() != size || check.as_raw() != rgba {
-        return None;
-    }
-    drop(check);
-    Some(decoded.into_rgba8())
+    Some(LocalPicture::Still(decoded.into_rgba8()))
 }
 
 fn inline_file(cwd: &Path, raw: &str) -> Result<(fs::File, ImageFormat, u64)> {

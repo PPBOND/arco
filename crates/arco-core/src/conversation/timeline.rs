@@ -263,6 +263,7 @@ has_previous:row.get(8)?,
                 limit: Some(48),
                 snapshot_seq: None,
                 defer_terminal_output: Some(true),
+                defer_images: None,
             })
             .await?;
         page.items

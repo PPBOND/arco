@@ -17,7 +17,7 @@ pub enum ContentBlock {
     },
     Image {
         mime_type: String,
-        /// Base64 payload. Either `data` or `uri` is set.
+        /// Base64 payload. Either `data` or `uri` is set. Empty when the page left it out.
         data: Option<String>,
         uri: Option<String>,
     },
@@ -87,6 +87,7 @@ pub enum ToolContent {
     },
     Image {
         mime_type: String,
+        /// Base64 payload. Empty when the page left it out.
         data: String,
     },
 }

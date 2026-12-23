@@ -442,3 +442,25 @@ async fn relay_reads_guards_ahead_only_when_a_turn_starts_or_ends() {
     assert_eq!(driver.request().await["method"], "threads.relayActions");
     driver.finish().await;
 }
+
+#[tokio::test]
+async fn pages_from_another_computer_leave_images_out_and_one_whole_item_does_not() {
+    let mut driver = ChannelDriver::relay();
+    driver.subscriptions(&["A"]);
+    driver.commands.send(Command::Open(1, "A".into())).unwrap();
+    let open = driver.request().await;
+    assert_eq!(open["params"]["limit"], REMOTE_OPEN_PAGE_LIMIT);
+    assert_eq!(open["params"]["deferImages"], true);
+    let older = json!({"threadId": "A", "before": 9, "limit": 200, "deferTerminalOutput": true});
+    let whole = json!({"threadId": "A", "before": 9, "limit": 1});
+    for (id, params, deferred) in [(5, older, json!(true)), (6, whole, Value::Null)] {
+        driver
+            .commands
+            .send(Command::Rpc(id, "threads.items", params))
+            .unwrap();
+        let sent = driver.request().await;
+        assert_eq!(sent["method"], "threads.items");
+        assert_eq!(sent["params"]["deferImages"], deferred);
+    }
+    driver.finish().await;
+}

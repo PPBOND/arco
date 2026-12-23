@@ -67,7 +67,8 @@ pub async fn start() -> anyhow::Result<CoreHandle> {
     let settings = home.settings();
     startup_phase("settings", started);
     let started = Instant::now();
-    let registry = Registry::from_settings(&settings).map_err(|error| anyhow!("{error:?}"))?;
+    let registry =
+        Registry::from_settings(&settings, home.root()).map_err(|error| anyhow!("{error:?}"))?;
     startup_phase("registry", started);
     let started = Instant::now();
     let core = Core::new(home, registry);

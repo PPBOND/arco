@@ -21,7 +21,8 @@ impl Timeline {
         {
             return false;
         }
-        // Only a confirmed child turn can produce a report. Never send it to the parent agent.
+        // Only a confirmed child turn can produce a report. It is for the user: the parent's agent
+        // hears about a child only if it asked for it, see `child_reports`.
         if self.summary.parent.as_ref().is_some_and(|p| p.delegated) {
             self.summary.preview = self.items[..index]
                 .iter()
@@ -106,6 +107,7 @@ impl Timeline {
             usage: ThreadUsage::default(),
             items: Arc::default(),
             paged_history: false,
+            unconfirmed: false,
             history_view: None,
             by_id: HashMap::new(),
             seq: 0,
@@ -113,6 +115,9 @@ impl Timeline {
             events: VecDeque::new(),
             children: HashMap::new(),
             native_children: HashMap::new(),
+            child_activity: HashMap::new(),
+            report_to: None,
+            child_wakes: 0,
             native_user_ids: HashMap::new(),
             confirmed_turn_ends: HashSet::new(),
             workflow_waiter: Default::default(),
@@ -166,6 +171,12 @@ impl Timeline {
             .any(|id| Some(id) != self.suggested_reply.as_ref() && !self.async_question(id))
     }
 
+    /// Whether news about a child may start or join a turn here. Only the user can go on after
+    /// this many of them.
+    pub(super) fn may_wake(&self) -> bool {
+        self.child_wakes < super::child_reports::WAKES
+    }
+
     pub(super) fn active(&self) -> bool {
         matches!(
             self.status,
@@ -217,7 +228,7 @@ impl Timeline {
         if self.session.is_some() {
             if self.has_native_requests() || self.status == ThreadStatus::AwaitingInput {
                 work.push(ExitWork::AwaitingInput(title()));
-            } else if self.status == ThreadStatus::Running {
+            } else if self.status == ThreadStatus::Running || self.has_active_children() {
                 work.push(ExitWork::Running(title()));
             }
         }
@@ -233,6 +244,7 @@ impl Timeline {
         !self.has_work()
             && (idle.is_zero() || self.suggested_reply.is_none() || self.subscribers == 0)
             && self.last_activity.elapsed() >= idle
+            && !self.has_active_children()
     }
 
     /// State that exists only here: queued prompts, an index or options write still to come, or

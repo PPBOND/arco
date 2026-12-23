@@ -24,7 +24,24 @@ impl Thread {
             .route_gate
             .try_read()
             .map_err(|_| crate::conversation::busy())?;
+        self.state.lock().unwrap().child_wakes = 0;
         self.send_inner(content, mode, attempt, false).await
+    }
+
+    /// Sends a message that the user did not write: a parent's to its child, or news about a
+    /// child to its parent. A conversation with a budget needs the key for its receipt.
+    pub(super) async fn send_from_arco(
+        self: &Arc<Self>,
+        text: String,
+        mode: Option<ThreadSendMode>,
+    ) -> Result<bool> {
+        let _gate = self
+            .route_gate
+            .try_read()
+            .map_err(|_| crate::conversation::busy())?;
+        let key = ("arco".to_owned(), crate::home::secret(16)?);
+        self.send_inner(vec![ContentBlock::Text { text }], mode, Some(key), false)
+            .await
     }
 
     pub(crate) async fn send_inner(
@@ -100,6 +117,74 @@ impl Thread {
                 ));
             }
         }
+        // An observed worker is not attached to the core. Only the owning runtime can
+        // authorize input. Recheck before attaching; a stale catalogue row is insufficient.
+        let worker = {
+            let state = self.state.lock().unwrap();
+            (state.session.is_none()
+                && crate::history::is_codex(&state.summary.agent_id)
+                && state.summary.parent.as_ref().is_some_and(|p| {
+                    !p.delegated && p.confidence == arco_proto::LinkConfidence::Exact
+                }))
+            .then(|| state.summary.clone())
+        };
+        let confirmed_worker = if let Some(summary) = worker {
+            match core.read_child_activity(&summary, true).await {
+                Some(activity) => Some((summary, activity)),
+                None if summary.can_accept_direct_input.is_some() => {
+                    return Err(AgentError::new(
+                        ErrorCode::Busy,
+                        "Cannot confirm the worker's direct input capability",
+                    ));
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
+        if let Some((summary, activity)) = confirmed_worker {
+            {
+                let mut state = self.state.lock().unwrap();
+                state.summary.resumable = activity.direct_input;
+                state.summary.can_accept_direct_input = Some(activity.direct_input);
+            }
+            if !activity.direct_input {
+                return Err(AgentError::new(
+                    ErrorCode::NotResumable,
+                    "Codex does not accept direct input for this worker",
+                ));
+            }
+            if matches!(mode, Some(ThreadSendMode::Steer)) {
+                let session = self.attach(None).await?;
+                let turn = session
+                    .steerable_turn()
+                    .ok_or_else(crate::conversation::busy)?;
+                // Managed routing must keep its normal admission and receipt path.
+                if !managed && !bound {
+                    self.steer_current(&core, &summary.agent_id, session, turn, content)
+                        .await?;
+                    self.state.lock().unwrap().record_send(attempt);
+                    return Ok(true);
+                }
+            }
+        }
+        {
+            let state = self.state.lock().unwrap();
+            if !state.summary.resumable {
+                return Err(AgentError::new(
+                    ErrorCode::NotResumable,
+                    "This thread does not accept direct input",
+                ));
+            }
+            if matches!(mode, Some(ThreadSendMode::Steer))
+                && (state.session.is_none() || !state.active())
+            {
+                return Err(AgentError::new(
+                    ErrorCode::Busy,
+                    "No attached running turn to steer",
+                ));
+            }
+        }
         if managed {
             return self.send_managed(&core, content, attempt).await;
         }
@@ -136,7 +221,7 @@ impl Thread {
             return self.dispatch_input(content, mode, attempt).await;
         };
         if matches!(mode, Input::Message(Some(ThreadSendMode::Steer)))
-            && let Some((session, turn)) = self.managed_steer_target(&content)
+            && let Some((session, turn)) = self.steer_target(&content)
         {
             let result = self
                 .steer_once(seq, expected, session, turn, content, false)
@@ -380,6 +465,19 @@ impl Thread {
                 .await?
                 .capabilities
                 .mid_turn_input;
+        if matches!(mode, Some(ThreadSendMode::Steer)) && crate::history::is_codex(&agent_id) {
+            let managed = self.state.lock().unwrap().managed;
+            if !managed {
+                let (session, turn) = self
+                    .steer_target(&content)
+                    .filter(|_| steer)
+                    .ok_or_else(crate::conversation::busy)?;
+                self.steer_current(&core, &agent_id, session, turn, content)
+                    .await?;
+                self.state.lock().unwrap().record_send(attempt);
+                return Ok(true);
+            }
+        }
         let resume_queue = {
             let mut state = self.state.lock().unwrap();
             let awaiting_input = state.blocking_input();
@@ -405,6 +503,16 @@ impl Thread {
             behind_queue
         };
         let session = self.attach(None).await?;
+        let queue_only = matches!(mode, Some(ThreadSendMode::Queue));
+        {
+            let mut state = self.state.lock().unwrap();
+            // The resume response may already contain a running turn before the core listener
+            // consumes its status event, including turns waiting for approval and unable to steer.
+            if queue_only && (state.active() || session.has_active_turn()) {
+                state.enqueue(&core, content, attempt)?;
+                return Ok(true);
+            }
+        }
         if resume_queue {
             self.state
                 .lock()
@@ -415,12 +523,20 @@ impl Thread {
             }
             return Ok(true);
         }
-        self.send_now(&core, session, content, false).await?;
+        if queue_only {
+            self.send_next_turn(&core, session, content).await?;
+        } else {
+            self.send_now(&core, session, content, false).await?;
+        }
         self.state.lock().unwrap().record_send(attempt);
         Ok(true)
     }
 
-    fn managed_steer_target(&self, content: &[ContentBlock]) -> Option<(Arc<dyn Session>, String)> {
+    /// The running turn that can take `content` now.
+    pub(super) fn steer_target(
+        &self,
+        content: &[ContentBlock],
+    ) -> Option<(Arc<dyn Session>, String)> {
         let state = self.state.lock().unwrap();
         let session = state.session.as_ref()?;
         if !state.active()
@@ -471,6 +587,35 @@ impl Thread {
     ) -> Result<()> {
         self.verify_destination(core, session.as_ref())?;
         self.dispatch_turn(takeover, core, session, content).await
+    }
+
+    pub(super) async fn send_next_turn(
+        &self,
+        core: &Core,
+        session: Arc<dyn Session>,
+        content: Vec<ContentBlock>,
+    ) -> Result<()> {
+        let codex = crate::history::is_codex(&self.state.lock().unwrap().summary.agent_id);
+        let send = self.send_now(core, session, content, false);
+        if codex {
+            // Codex rechecks under its own operation lock; never convert a queued send to turn/steer.
+            arco_agent_api::SINGLE_SUBMISSION.scope((), send).await
+        } else {
+            send.await
+        }
+    }
+
+    pub(super) async fn steer_current(
+        &self,
+        core: &Core,
+        agent: &str,
+        session: Arc<dyn Session>,
+        turn: String,
+        content: Vec<ContentBlock>,
+    ) -> Result<()> {
+        self.verify_destination(core, session.as_ref())?;
+        core.submit_once(&core.registry(), agent, || session.steer(&turn, content))
+            .await
     }
 
     fn verify_destination(&self, core: &Core, session: &dyn Session) -> Result<()> {

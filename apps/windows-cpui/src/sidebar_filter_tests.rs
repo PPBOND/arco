@@ -67,6 +67,52 @@ fn sidebar_marks_pending_changes_until_success_or_failure() {
 }
 
 #[test]
+fn a_running_row_that_saves_a_change_still_shows_one_mark() {
+    let mut app = sidebar_fixture("en", false);
+    let (backend, _requests) = crate::backend::Backend::recording();
+    app.backend = Some(backend);
+    let path = "C:/fixture/workspace";
+    let mut thread = app.product.thread.clone().unwrap();
+    thread.status = arco_proto::ThreadStatus::Running;
+    thread.updated_at = crate::wall_time::now_ms();
+    app.upsert(vec![thread.clone()]);
+    let mut d = Driver::with_size(Paging(app, false), 280., 720.);
+    let marks = |d: &Driver<Paging>| {
+        let moving = d.nodes().into_iter();
+        moving
+            .filter(|(_, node)| node.role() == Role::ProgressIndicator)
+            .map(|(_, node)| node.label().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    for _ in 0..4 {
+        d.frame();
+    }
+    assert_eq!(marks(&d), [t("status.running")]);
+    for (method, params) in [
+        (
+            "threads.update",
+            json!({"threadId":thread.id,"pinned":true}),
+        ),
+        ("projects.update", json!({"path":path,"name":"other"})),
+    ] {
+        d.app.0.action(method, params);
+        let id = d.app.0.product.next;
+        d.frame();
+        let shown = marks(&d);
+        let saving = shown.iter().filter(|label| *label == t("common.loading"));
+        assert_eq!(saving.count(), 1, "{method}: {shown:?}");
+        if method == "threads.update" {
+            assert_eq!(shown.len(), 1, "{shown:?}");
+        }
+        d.app
+            .0
+            .reject_reply(id, "rejected".into(), "offline".into());
+        d.frame();
+    }
+    assert_eq!(marks(&d), [t("status.running")]);
+}
+
+#[test]
 fn sidebar_paging_groups_the_project_and_keeps_global_history_separate() {
     for (width, lang, dark) in [(256., "zh", false), (220., "zh", true), (256., "en", false)] {
         let app = sidebar_fixture(lang, dark);

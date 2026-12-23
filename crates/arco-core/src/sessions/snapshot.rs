@@ -114,7 +114,8 @@ impl Thread {
             return (ThreadStatus::Error, None);
         }
         // Claude's end event carries the assistant UUID, while messages use the request ID.
-        let match_turn = state.summary.agent_id != "claude" && end.turn_id.is_some();
+        let match_turn =
+            !crate::history::is_claude(&state.summary.agent_id) && end.turn_id.is_some();
         let answer = items[..at]
             .iter()
             .rev()
@@ -134,6 +135,10 @@ impl Thread {
         let live = &state.summary;
         if state.session.is_some() || live.status != ThreadStatus::Idle {
             summary.live = live.live;
+            if state.session.is_some() {
+                summary.resumable = live.resumable;
+                summary.can_accept_direct_input = live.can_accept_direct_input;
+            }
             summary.status = live.status;
             if live.parent.as_ref().is_some_and(|p| p.delegated) {
                 summary.preview.clone_from(&live.preview);

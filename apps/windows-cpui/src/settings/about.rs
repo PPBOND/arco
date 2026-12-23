@@ -78,7 +78,7 @@ impl Conversation {
                     .items_center()
                     .children(|ui| {
                         if checking {
-                            ui.spinner().size(14);
+                            crate::activity::loading(ui, 14.);
                         }
                         if ui
                             .button(caption(if checking {

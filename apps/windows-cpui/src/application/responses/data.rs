@@ -27,6 +27,17 @@ impl Conversation {
             "settings-custom" => self.custom_agents_saved(value),
             "settings-write" => self.settings_written(),
             "agents" => self.apply_agents(value),
+            "harnesses" | "harness-check" => {
+                let list = serde_json::from_value(take_field(value, "harnesses"));
+                let checked = key == "harness-check";
+                self.product
+                    .harnesses
+                    .answered(list.unwrap_or_default(), checked);
+            }
+            "account-folders" => {
+                self.product.accounts.folders =
+                    serde_json::from_value(take_field(value, "folders")).unwrap_or_default();
+            }
             "projects" => {
                 self.replace_projects(
                     serde_json::from_value(take_field(value, "projects")).unwrap_or_default(),
@@ -59,6 +70,10 @@ impl Conversation {
             "relayAnswer" => self.fetch("remote.status", json!({}), "remote"),
             #[cfg(windows)]
             "computerRevoke" => self.computer_revoked(),
+            #[cfg(windows)]
+            "computerFolders" => self.computer_folders(value),
+            #[cfg(windows)]
+            "computerProject" => self.computer_project_added(value),
             "pairing" => self.pairing_code(value),
             "update" => self.update_available(value),
             "voice" => self.voice_status(value),
@@ -116,7 +131,6 @@ impl Conversation {
             .and_then(|center| center.reconcile(&value));
         if self.product.settings["agents"] != value["agents"] {
             self.product.preload = Default::default();
-            self.product.codex_profiles = Default::default();
         }
         self.product.settings = value;
         if let Some(agent) = changed {
@@ -130,8 +144,10 @@ impl Conversation {
     fn settings_written(&mut self) {
         self.codex_manager.rescan();
         self.fetch("settings.get", json!({}), "settings");
-        if self.product.settings_page.as_deref() == Some("agents") {
+        let page = self.product.settings_page.as_deref().unwrap_or_default();
+        if page.starts_with("agents") || page.starts_with("harnesses") {
             self.fetch("agents.list", json!({}), "agents");
+            self.fetch("harnesses.list", json!({}), "harnesses");
         }
         #[cfg(windows)]
         self.refresh_voice();
@@ -139,11 +155,13 @@ impl Conversation {
 
     fn apply_agents(&mut self, value: Value) {
         self.product.preload = Default::default();
+        let mut value = value;
+        let sign_ins = serde_json::from_value(value["signIns"].take()).unwrap_or_default();
+        self.product.accounts.replace_sign_ins(sign_ins);
         self.product.agents =
             serde_json::from_value(take_field(value, "agents")).unwrap_or_default();
         self.product.sidebar.dirty = true;
         self.restore_new_target();
-        self.finish_auth_if_ready();
     }
 
     fn apply_search_results(&mut self, value: Value) {

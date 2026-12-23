@@ -166,8 +166,10 @@ impl Conversation {
                 ui.dropdown_menu(&add)
                     .side(cpui::Side::Top)
                     .children(|ui| self.attachment_menu(ui, frame));
-                if !frame.switching {
+                if !frame.switching || self.native_dario_selection(&frame.selected) {
                     self.option_controls(ui, (available - 30.).max(28.));
+                } else if frame.can_cancel {
+                    self.switch_access_control(ui, &frame.selected, (available - 30.).max(28.));
                 }
             });
     }

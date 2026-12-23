@@ -169,7 +169,13 @@ impl Conversation {
         self.request_switch_targets(None);
     }
 
-    pub(super) fn switch_menu_ui(&mut self, ui: &mut Ui<'_>, direct: bool, look: &PickerLook) {
+    pub(super) fn switch_menu_ui(
+        &mut self,
+        ui: &mut Ui<'_>,
+        direct: bool,
+        look: &PickerLook,
+        source_options: &[arco_proto::ConfigOption],
+    ) {
         let zh = assets::language(&self.product.prefs).starts_with("zh");
         let agents: Vec<_> = self
             .product
@@ -222,10 +228,14 @@ impl Conversation {
             can_restore,
         };
         let action = view.show(ui, state, busy);
-        self.apply_switch_action(action);
+        self.apply_switch_action(action, source_options);
     }
 
-    fn apply_switch_action(&mut self, action: MenuAction) {
+    fn apply_switch_action(
+        &mut self,
+        action: MenuAction,
+        source_options: &[arco_proto::ConfigOption],
+    ) {
         let MenuAction {
             picked,
             prepare,
@@ -238,10 +248,16 @@ impl Conversation {
             return;
         }
         if let Some(target) = picked {
-            self.product.continuity.routes.insert(
-                self.selected.clone(),
-                crate::completions::Selection::new(target, 0, String::new()),
+            let mut selection = crate::completions::Selection::new(target, 0, String::new());
+            selection.update_access_mode(
+                &self.product.continuity.switch_menu.targets,
+                self.product.thread.as_ref(),
+                source_options,
             );
+            self.product
+                .continuity
+                .routes
+                .insert(self.selected.clone(), selection);
             self.mark_draft(&self.selected.clone());
             self.product.composer.request_focus = true;
         }

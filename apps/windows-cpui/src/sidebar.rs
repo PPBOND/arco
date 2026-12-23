@@ -19,7 +19,14 @@ pub struct PageInfo {
 #[derive(Clone)]
 pub enum Row {
     Heading(String),
-    Project(String, String, bool, usize, Option<model::Mark>, bool),
+    Project(
+        String,
+        String,
+        bool,
+        usize,
+        Option<model::Mark>,
+        model::Running,
+    ),
     Thread(Box<ThreadSummary>, usize, u8, Option<String>, bool),
     More(
         String,
@@ -68,22 +75,31 @@ fn dot(ui: &mut Ui<'_>, token: &str, size: f32) {
         .children(|_| {});
 }
 /// A thread row's state at its end, in a fixed 16 px slot.
-fn thread_mark(ui: &mut Ui<'_>, mark: model::Mark) {
+/// The place at the end of a row for the one thing that says how it stands.
+fn mark_place(ui: &mut Ui<'_>, mark: impl FnOnce(&mut Ui<'_>)) {
     ui.row()
         .w(16)
         .h(16)
         .items_center()
         .justify_center()
-        .children(|ui| match mark {
-            model::Mark::Running => crate::work_header::running_ring(ui, 13.),
-            model::Mark::Error => {
-                let color = crate::work_header::token("errorForeground");
-                let image = assets::icon_color_at(ui, "circle-alert", false, color, 14.);
-                ui.image(&image).size(14., 14.);
-            }
-            model::Mark::Input => dot(ui, "warning", 8.),
-            model::Mark::Unread => dot(ui, "info", 6.),
-        });
+        .children(mark);
+}
+fn thread_mark(ui: &mut Ui<'_>, mark: model::Mark) {
+    mark_place(ui, |ui| match mark {
+        model::Mark::Running => crate::activity::working(ui, 13.),
+        model::Mark::Error => {
+            let color = crate::work_header::token("errorForeground");
+            let image = assets::icon_color_at(ui, "circle-alert", false, color, 14.);
+            ui.image(&image).size(14., 14.);
+        }
+        model::Mark::Input => dot(ui, "warning", 8.),
+        model::Mark::Unread => dot(ui, "info", 6.),
+    });
+}
+/// A change to the row that Arco has not saved yet. It stands in for the row's mark, so that a
+/// row never shows two things turning.
+fn saving_mark(ui: &mut Ui<'_>) {
+    mark_place(ui, |ui| crate::activity::loading(ui, 13.));
 }
 /// Let the name shrink before the status, count and disclosure arrow.
 fn project_button(
@@ -140,7 +156,42 @@ fn project_button(
     response
 }
 
-/// An alert can coexist with the running ring on a busy project.
+/// Which running conversations have their mark in this frame. One conversation can have several
+/// rows: among the active ones, in its project and below its parent. The first in view has it.
+#[derive(Default)]
+pub(crate) struct Marks {
+    seen: std::cell::RefCell<Vec<String>>,
+    /// The top and bottom of the list, as last laid out.
+    view: std::cell::Cell<(f32, f32)>,
+}
+
+impl Marks {
+    fn begin(&self) {
+        self.seen.borrow_mut().clear();
+    }
+    fn end(&self, list: cpui::Rect) {
+        self.view.set((list.y, list.y + list.h));
+    }
+    /// Whether the row at `row` marks any of the conversations it stands for.
+    fn claim<'a>(&self, row: cpui::Rect, ids: impl IntoIterator<Item = &'a String>) -> bool {
+        let (top, bottom) = self.view.get();
+        // The list also builds a screen of rows on each side of the view. A new row has no place yet.
+        let known = row.h > 0. && bottom > top;
+        if known && !(top..bottom).contains(&(row.y + row.h / 2.)) {
+            return false;
+        }
+        let mut seen = self.seen.borrow_mut();
+        let before = seen.len();
+        for id in ids {
+            if !seen.contains(id) {
+                seen.push(id.clone());
+            }
+        }
+        seen.len() > before
+    }
+}
+
+/// An alert can coexist with the running mark on a folded project.
 fn project_mark(ui: &mut Ui<'_>, mark: model::Mark) {
     let token = match mark {
         model::Mark::Input => "warning",
@@ -271,7 +322,7 @@ impl PageAction {
         ink: cpui::Color,
     ) {
         if pending {
-            ui.spinner().size(13.);
+            crate::activity::loading(ui, 13.);
         } else {
             let mark = assets::icon_color_at(ui, icon, false, ink, 14.);
             ui.image(&mark).size(14, 14);

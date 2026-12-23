@@ -53,13 +53,41 @@ pub(crate) fn rollout_record(parts: &[PathBuf], id: String) -> Result<Option<Ses
     Ok(Some(record.classify("codex")))
 }
 
-pub(in crate::history) fn rollout_task(path: &Path, id: &str) -> Option<String> {
-    let row = json_lines::<Value>(path).ok()?.next()?.ok()?;
+pub(in crate::history) fn rollout_task(
+    path: &Path,
+    id: &str,
+    replacing: Option<&str>,
+) -> Option<String> {
+    // Read a bounded prefix even when the first matching message follows a large tool result.
+    let mut rows = json_lines_limited::<Value>(path, 256 * 1024)
+        .ok()?
+        .take(64)
+        .peekable();
+    let row = rows.peek()?.as_ref().ok()?;
     let meta = &row["payload"];
     if row["type"] != "session_meta" || meta["id"] != id || codex_web_source(&meta["source"]) {
         return None;
     }
-    task_label(meta)
+    let fallback = task_label(meta);
+    if replacing.is_some_and(|name| {
+        arco_agent_api::codex_worker_title(
+            Some(name),
+            &[],
+            arco_agent_api::codex_worker_names(
+                &meta["source"],
+                meta["agent_path"].as_str(),
+                meta["agent_role"].as_str(),
+                meta["agent_nickname"].as_str(),
+            ),
+        )
+        .is_some()
+    }) {
+        return None;
+    }
+    let record = header_from_rows(path, id.to_owned(), rows).ok()??;
+    (record.title != "Codex thread")
+        .then_some(record.title)
+        .or(fallback)
 }
 
 fn task_label(meta: &Value) -> Option<String> {
@@ -72,9 +100,17 @@ fn task_label(meta: &Value) -> Option<String> {
 }
 
 pub(super) fn rollout_header(path: &Path, id: String) -> Result<Option<SessionRecord>> {
+    header_from_rows(path, id, json_lines::<Value>(path)?.take(64))
+}
+
+fn header_from_rows(
+    path: &Path,
+    id: String,
+    rows: impl Iterator<Item = Result<Value>>,
+) -> Result<Option<SessionRecord>> {
     let mut record = blank(id, path, "Codex thread");
     record.resumable = true;
-    for row in json_lines::<Value>(path)?.take(64) {
+    for row in rows {
         let row = row?;
         let payload = &row["payload"];
         match row["type"].as_str() {
@@ -86,6 +122,7 @@ pub(super) fn rollout_header(path: &Path, id: String) -> Result<Option<SessionRe
                 record.source = source_kind(&payload["source"], record.origin.as_deref());
                 record.internal = codex_internal_source(&payload["source"]);
                 record.parent_native_id = parent(&payload["source"]);
+                record.resumable = record.parent_native_id.is_none();
                 if record.parent_native_id.is_some()
                     && let Some(task) = task_label(payload)
                 {
@@ -96,7 +133,26 @@ pub(super) fn rollout_header(path: &Path, id: String) -> Result<Option<SessionRe
                 record.cwd = string(payload, "cwd").map(PathBuf::from);
             }
             Some("event_msg") if payload["type"] == "user_message" => {
-                record.preview = first_text(&payload["message"]);
+                let message = &payload["message"];
+                if record.parent_native_id.is_some() {
+                    let texts = message.as_str().into_iter().chain(
+                        message
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|b| b["text"].as_str()),
+                    );
+                    if let Some((text, title)) = texts
+                        .filter_map(|t| arco_agent_api::child_task_title(t).map(|title| (t, title)))
+                        .next()
+                    {
+                        record.preview = Some(text.trim().chars().take(300).collect());
+                        record.title = title;
+                        break;
+                    }
+                    continue;
+                }
+                record.preview = first_text(message);
                 if let Some(preview) = &record.preview {
                     record.title = preview
                         .lines()
@@ -139,23 +195,34 @@ pub(super) fn parent(source: &Value) -> Option<String> {
 pub(super) fn json_lines<Record: serde::de::DeserializeOwned>(
     path: &Path,
 ) -> Result<impl Iterator<Item = Result<Record>>> {
+    json_lines_limited(path, u64::MAX)
+}
+
+fn json_lines_limited<Record: serde::de::DeserializeOwned>(
+    path: &Path,
+    limit: u64,
+) -> Result<impl Iterator<Item = Result<Record>>> {
+    Ok(lines(path, limit)?.filter_map(|line| match line {
+        Ok(line) => serde_json::from_slice::<Record>(&line).ok().map(Ok),
+        Err(error) => Some(Err(error)),
+    }))
+}
+
+pub(super) fn lines(path: &Path, limit: u64) -> Result<impl Iterator<Item = Result<Vec<u8>>>> {
     let file = File::open(path).map_err(internal)?;
     let reader: Box<dyn Read> = if path.extension().is_some_and(|ext| ext == "zst") {
         Box::new(zstd::Decoder::new(file).map_err(internal)?)
     } else {
         Box::new(file)
     };
-    Ok(BufReader::new(arco_agent_api::blocking::Reader(reader))
-        .split(b'\n')
-        .filter_map(|line| {
-            if let Err(error) = arco_agent_api::blocking::check() {
-                return Some(Err(error));
-            }
-            match line {
-                Ok(line) => serde_json::from_slice::<Record>(&line).ok().map(Ok),
-                Err(error) => Some(Err(internal(error))),
-            }
-        }))
+    Ok(
+        BufReader::new(arco_agent_api::blocking::Reader(reader.take(limit)))
+            .split(b'\n')
+            .map(|line| {
+                arco_agent_api::blocking::check()?;
+                line.map_err(internal)
+            }),
+    )
 }
 
 pub(super) fn valid_rollout(path: &Path, id: &str) -> bool {
@@ -205,13 +272,14 @@ pub(in crate::history) fn usage(
     id: &str,
     cached: Option<Vec<PathBuf>>,
     profile: bool,
+    cache: &StoreCache,
 ) -> Result<ThreadUsage> {
     let known_empty = cached.as_ref().is_some_and(Vec::is_empty);
     let mut parts = rollout_parts(root, id, cached)?;
     if parts.is_empty() && !known_empty {
         parts.extend(state_rollout(root, id, profile)?);
     }
-    Ok(read_rollouts(&parts, id, false)?.usage)
+    Ok(cache.usage(&parts, None)?.usage)
 }
 
 pub(in crate::history) fn fallback(
@@ -219,6 +287,7 @@ pub(in crate::history) fn fallback(
     id: &str,
     cached: Option<Vec<PathBuf>>,
     profile: bool,
+    cache: &StoreCache,
 ) -> Result<Option<Transcript>> {
     let known_empty = cached.as_ref().is_some_and(Vec::is_empty);
     let mut parts = rollout_parts(root, id, cached)?;
@@ -226,7 +295,7 @@ pub(in crate::history) fn fallback(
         .iter()
         .any(|path| path.extension().is_some_and(|ext| ext == "zst"));
     let rollout = if compressed {
-        let transcript = read_rollouts(&parts, id, true)?;
+        let transcript = read_rollouts(&parts, id)?;
         if transcript
             .items
             .iter()
@@ -255,11 +324,11 @@ pub(in crate::history) fn fallback(
             if parts.is_empty() && !known_empty {
                 parts.extend(state_rollout(root, id, profile)?);
             }
-            let last_turn = projection
-                .as_ref()
-                .and_then(|p| p.items.last())
-                .and_then(|i| i.turn_id.as_deref());
-            read_rollouts_for_projection(&parts, id, projection.is_none(), last_turn)
+            let Some(projection) = &projection else {
+                return read_rollouts(&parts, id);
+            };
+            let last_turn = projection.items.last().and_then(|i| i.turn_id.as_deref());
+            cache.usage(&parts, last_turn)
         },
         Ok,
     );

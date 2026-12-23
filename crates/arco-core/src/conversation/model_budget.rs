@@ -125,7 +125,7 @@ pub(super) fn target_capacity(dest: &ThreadOpenResult, model: &str) -> (Option<u
 
 pub(super) fn occupancy(s: &ThreadOpenResult) -> Option<u64> {
     let last = s.usage.last_turn.as_ref()?;
-    if s.thread.agent_id == "claude" {
+    if crate::history::is_claude(&s.thread.agent_id) {
         last.context_used
     } else {
         last.context_used.or(last.input)

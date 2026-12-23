@@ -1,7 +1,11 @@
 //! The image viewer: a picture from a conversation in a lightbox fitted to the window. A click on
 //! the image, the toolbar, the keyboard or Ctrl with the wheel zooms it, and dragging pans it.
 
-use crate::{assets, document::Picture};
+use crate::{
+    assets,
+    document::Picture,
+    inline_images::{Act, Images, Key, Opening, Preview},
+};
 use cpui::{Bitmap, CursorIcon, Response, Shortcut, Ui};
 use std::{
     cell::RefCell,
@@ -35,7 +39,13 @@ const DRAG_SLOP: f32 = 3.;
 #[derive(Default)]
 pub(crate) struct Viewer {
     picture: Option<Rc<RefCell<Picture>>>,
-    pending_copy: Option<Picture>,
+    /// The picture itself, while `picture` is a smaller copy of it.
+    whole: Option<Reading>,
+    /// Width and height of the picture itself, so that the frame does not jump once it is read.
+    size: Option<(u32, u32)>,
+    /// The picture itself could not be read.
+    failed: bool,
+    copying: Option<Copying>,
     /// The zoom chosen; `None` fits the image to the window.
     zoom: Option<f32>,
     drag: Option<Drag>,
@@ -44,6 +54,56 @@ pub(crate) struct Viewer {
     /// Focus moved into the dialog once it showed.
     focused: bool,
     scaled: crate::document::Scaled,
+}
+
+enum Copying {
+    Shown(Rc<RefCell<Picture>>),
+    Whole(Reading),
+}
+
+/// A picture that is read because only a smaller copy of it is at hand.
+struct Reading {
+    key: Key,
+    picture: Option<Rc<RefCell<Picture>>>,
+}
+
+enum Progress {
+    Waiting,
+    Ready(Rc<RefCell<Picture>>),
+    Failed,
+}
+
+impl Reading {
+    fn new(key: Key) -> Self {
+        Self { key, picture: None }
+    }
+
+    fn poll(&mut self, ui: &mut Ui<'_>, images: &mut Images) -> Progress {
+        if self.picture.is_none() {
+            match images.whole(&self.key) {
+                Preview::Picture(picture) => self.picture = Some(picture),
+                Preview::Loading(_) => return Progress::Waiting,
+                Preview::Failed(_) | Preview::Link => return Progress::Failed,
+            }
+        }
+        let picture = self.picture.clone().unwrap();
+        decoded(ui, &picture)
+    }
+}
+
+fn decoded(ui: &mut Ui<'_>, picture: &Rc<RefCell<Picture>>) -> Progress {
+    let frame = picture.borrow_mut().frame(Instant::now(), ui.waker());
+    let state = picture.borrow();
+    if frame.is_some() {
+        return Progress::Ready(picture.clone());
+    }
+    if !state.loading() {
+        return Progress::Failed;
+    }
+    if let Some(delay) = state.retry() {
+        ui.request_repaint_after(delay);
+    }
+    Progress::Waiting
 }
 
 #[derive(Clone, Copy)]
@@ -91,69 +151,117 @@ pub(crate) fn copy_label() -> &'static str {
     }
 }
 
-pub(crate) fn image_menu(
-    ui: &mut Ui<'_>,
-    target: &Response,
-    bitmap: &Bitmap,
-    preview: bool,
-) -> bool {
-    let mut open = false;
+fn copy_menu(ui: &mut Ui<'_>, target: &Response, bitmap: &Bitmap) {
     ui.context_menu(target).children(|ui| {
-        if preview {
-            open =
-                assets::context_action(ui, "image", assets::t("native.previewImage"), true, false);
-        }
         if assets::context_action(ui, "copy", copy_label(), true, false) {
             copy_bitmap(ui, bitmap);
         }
     });
-    open
+}
+
+/// What a click on a picture in the conversation asks for, or its menu. The caller does it, since
+/// what shows can be a smaller copy of what is opened or copied.
+pub(crate) fn picture_act(ui: &mut Ui<'_>, target: &Response) -> Option<Act> {
+    let mut act = target.clicked().then_some(Act::Open);
+    ui.context_menu(target).children(|ui| {
+        if assets::context_action(ui, "image", assets::t("native.previewImage"), true, false) {
+            act = Some(Act::Open);
+        }
+        if assets::context_action(ui, "copy", copy_label(), true, false) {
+            act = Some(Act::Copy);
+        }
+    });
+    act
 }
 
 impl Viewer {
     pub(crate) fn copy_attachment(&mut self, ui: &mut Ui<'_>, picture: Picture) {
-        self.pending_copy = Some(picture);
+        self.copying = Some(Copying::Shown(Rc::new(RefCell::new(picture))));
         ui.request_repaint_after(Duration::ZERO);
     }
-    fn poll_copy(&mut self, ui: &mut Ui<'_>) {
-        let Some(picture) = &mut self.pending_copy else {
+
+    fn poll_copy(&mut self, ui: &mut Ui<'_>, images: &mut Images) {
+        let Some(copying) = &mut self.copying else {
             return;
         };
-        if let Some((bitmap, _)) = picture.frame(Instant::now(), ui.waker()) {
-            copy_bitmap(ui, &bitmap);
-            self.pending_copy = None;
-        } else if !picture.loading() {
-            ui.toast(assets::t("native.imageUnavailable")).danger();
-            self.pending_copy = None;
-        } else if let Some(delay) = picture.retry() {
-            ui.request_repaint_after(delay)
+        let progress = match copying {
+            Copying::Shown(picture) => decoded(ui, picture),
+            Copying::Whole(reading) => reading.poll(ui, images),
+        };
+        match progress {
+            Progress::Waiting => return,
+            Progress::Ready(picture) => {
+                let frame = picture.borrow_mut().frame(Instant::now(), ui.waker());
+                if let Some((bitmap, _)) = frame {
+                    copy_bitmap(ui, &bitmap);
+                }
+            }
+            Progress::Failed => {
+                ui.toast(assets::t("native.imageUnavailable")).danger();
+            }
         }
+        self.copying = None;
     }
 
-    /// Shows `picture` fitted to the window.
-    pub(crate) fn open(&mut self, ui: &mut Ui<'_>, picture: Rc<RefCell<Picture>>) {
+    /// Shows a picture fitted to the window, or copies it.
+    pub(crate) fn open(&mut self, ui: &mut Ui<'_>, opening: impl Into<Opening>) {
+        let Opening {
+            picture,
+            whole,
+            copy,
+        } = opening.into();
+        if copy {
+            self.copying = Some(match whole {
+                Some((key, _)) => Copying::Whole(Reading::new(key)),
+                None => Copying::Shown(picture),
+            });
+            ui.request_repaint_after(Duration::ZERO);
+            return;
+        }
+        let (whole, size) = whole.unzip();
         *self = Self {
             picture: Some(picture),
+            whole: whole.map(Reading::new),
+            size,
+            copying: self.copying.take(),
             ..Self::default()
         };
         ui.open_dialog(KEY);
     }
 
-    pub(crate) fn show(&mut self, ui: &mut Ui<'_>, local: Option<&crate::inline_images::Images>) {
-        self.poll_copy(ui);
-        if !self.focused
-            && ui.is_dialog_open(KEY)
-            && let Some(images) = local
-            && let Some(picture) = &self.picture
-            && let Some(original) = images.original(picture)
-        {
-            self.picture = Some(Rc::new(RefCell::new(original)));
+    #[cfg(test)]
+    pub(crate) fn shows_whole(&self) -> bool {
+        self.picture.is_some() && self.whole.is_none() && !self.failed
+    }
+
+    /// Puts the picture itself in place of its smaller copy.
+    fn read_whole(&mut self, ui: &mut Ui<'_>, images: &mut Images) {
+        let Some(reading) = &mut self.whole else {
+            return;
+        };
+        match reading.poll(ui, images) {
+            Progress::Waiting => return,
+            Progress::Ready(picture) => self.picture = Some(picture),
+            Progress::Failed => self.failed = true,
         }
-        let Some(picture) = self.picture.clone().filter(|_| ui.is_dialog_open(KEY)) else {
+        self.whole = None;
+        self.size = None;
+        self.scaled = Default::default();
+    }
+
+    pub(crate) fn show(&mut self, ui: &mut Ui<'_>, images: &mut Images) {
+        self.poll_copy(ui, images);
+        if !ui.is_dialog_open(KEY) {
             if self.picture.is_some() {
-                self.picture = None;
-                self.scaled = Default::default();
+                *self = Self {
+                    copying: self.copying.take(),
+                    ..Self::default()
+                };
             }
+            return;
+        }
+        self.read_whole(ui, images);
+        let Some(picture) = self.picture.clone() else {
             return;
         };
         let frame = picture.borrow_mut().frame(Instant::now(), ui.waker());
@@ -165,7 +273,8 @@ impl Viewer {
                 ui.request_repaint_after(delay);
             }
             // CPUI's renderer scale already includes the application zoom.
-            let geometry = measure(window, bitmap.size(), self.zoom, ui.scale_factor());
+            let size = self.size.unwrap_or(bitmap.size());
+            let geometry = measure(window, size, self.zoom, ui.scale_factor());
             (bitmap, geometry)
         });
         if let Some(retry) = retry {
@@ -189,7 +298,10 @@ impl Viewer {
             ui.close_dialog(KEY);
         }
         if !ui.is_dialog_open(KEY) {
-            *self = Self::default();
+            *self = Self {
+                copying: self.copying.take(),
+                ..Self::default()
+            };
         }
     }
 
@@ -231,10 +343,18 @@ impl Viewer {
             .gap(2)
             .items_center()
             .children(|ui| {
-                let size = shown.map_or_else(String::new, |(_, geometry)| {
-                    format!("{} × {}", geometry.size.0, geometry.size.1)
+                let size = match shown {
+                    _ if self.failed => assets::t("native.imageUnavailable").to_owned(),
+                    Some((_, geometry)) => format!("{} × {}", geometry.size.0, geometry.size.1),
+                    None => String::new(),
+                };
+                let reading = self.whole.is_some();
+                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                    ui.text(size).text_sm().muted().truncate();
+                    if reading {
+                        crate::activity::loading(ui, 13.);
+                    }
                 });
-                ui.text(size).text_sm().muted().truncate().w_fill();
                 if let Some((bitmap, geometry)) = shown {
                     let smallest = geometry.zoom <= smallest_zoom(geometry.fit) * 1.001;
                     if tool(ui, "zoom-out", assets::t("native.zoomOut"), smallest) {
@@ -259,8 +379,8 @@ impl Viewer {
                     if ui.button(label).ghost().small().disabled(same).clicked() {
                         action = Some(Action::Toggle(None));
                     }
-                    if tool(ui, "copy", assets::t("common.copy"), false)
-                        || ui.shortcut_pressed(Shortcut::command('c'))
+                    if tool(ui, "copy", assets::t("common.copy"), reading)
+                        || !reading && ui.shortcut_pressed(Shortcut::command('c'))
                     {
                         copy_bitmap(ui, bitmap);
                     }
@@ -303,7 +423,9 @@ impl Viewer {
                             .response()
                     })
             });
-        image_menu(ui, &image, bitmap, false);
+        if self.whole.is_none() {
+            copy_menu(ui, &image, bitmap);
+        }
         if !std::mem::replace(&mut self.focused, true) {
             ui.focus(&image);
         }
@@ -465,9 +587,7 @@ fn pressed<const N: usize>(ui: &Ui<'_>, keys: [Shortcut; N]) -> bool {
 fn placeholder(ui: &mut Ui<'_>, loading: bool) {
     ui.column().w_fill().h(MIN_VIEW.1).center().children(|ui| {
         if loading {
-            ui.spinner()
-                .size(20)
-                .aria_label(assets::t("common.loading"));
+            crate::activity::loading(ui, 20.);
         } else {
             ui.text(assets::t("native.imageUnavailable"))
                 .text_sm()

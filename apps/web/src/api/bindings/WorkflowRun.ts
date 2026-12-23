@@ -4,19 +4,19 @@ import type { WorkflowRunStatus } from "./WorkflowRunStatus";
 import type { WorkflowStepState } from "./WorkflowStepState";
 import type { WorkflowTemplate } from "./WorkflowTemplate";
 
-export type WorkflowRun = { id: string,
+export type WorkflowRun = { id: string, 
 /**
  * The template as it was when the run started, with limits changed during the run.
  */
-template: WorkflowTemplate, cwd: string,
+template: WorkflowTemplate, cwd: string, 
 /**
  * Optional task text the user gave when starting the run; every agent step receives it.
  */
-task: string | null, status: WorkflowRunStatus, steps: Array<WorkflowStepState>,
+task: string | null, status: WorkflowRunStatus, steps: Array<WorkflowStepState>, 
 /**
  * Send-backs per edge, keyed `from>to`.
  */
-sendBacks: { [key in string]: number },
+sendBacks: { [key in string]: number }, 
 /**
  * Steps waiting for the user, oldest first.
  */

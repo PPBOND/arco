@@ -34,7 +34,7 @@ tempfile = "3"
 unicode-segmentation = "1.13"
 uuid = { version = "1", features = ["v4"] }
 arco-agent-api = { path = "../../crates/arco-agent-api" }
-arco-core = { path = "../../crates/arco-core", features = ["acp", "claude", "codex", "antigravity-store"] }
+arco-core = { path = "../../crates/arco-core", features = ["acp", "claude", "codex", "antigravity-store", "pi"] }
 arco-proto = { path = "../../crates/arco-proto" }
 rtrb = "0.4.1"
 mermaid-svg = "=0.8.0"

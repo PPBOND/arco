@@ -1,5 +1,5 @@
 use super::{
-    AgentError, Arc, Duration, ErrorCode, ItemKind, NoticeLevel, Path, Result, RewindFilesResult,
+    AgentError, Arc, ErrorCode, ItemKind, NoticeLevel, Path, Result, RewindFilesResult,
     ServerEvent, SideQuestion, Thread, ThreadOpenResult, ThreadSummary, bad_request, now,
     rollback_reload_error,
 };
@@ -9,6 +9,7 @@ impl Thread {
         &self,
         before_turn_id: &str,
         last_seen_user_message_id: &str,
+        force: bool,
     ) -> Result<ThreadOpenResult> {
         let _gate = self
             .route_gate
@@ -27,7 +28,7 @@ impl Thread {
             return Err(bad_request("Agent does not support conversation rollback"));
         }
         let _history_guard = core.begin_history_edit().await;
-        self.release(false, Some(Duration::ZERO)).await?;
+        self.release_for_edit(force).await?;
         let last_seen_native_id = self.rollback_target(last_seen_user_message_id)?;
         if managed {
             core.invalidate_coverage(summary.id.clone()).await?;

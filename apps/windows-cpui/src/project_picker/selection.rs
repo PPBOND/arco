@@ -29,10 +29,7 @@ impl Conversation {
     }
 
     pub(super) fn open_project_picker(&mut self) {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|time| time.as_millis() as i64)
-            .unwrap_or_default();
+        let now = crate::wall_time::now_ms();
         let days = model::activity_days(&self.product.prefs);
         let state = &mut self.product.worktrees.project_picker;
         state.candidates = candidates(

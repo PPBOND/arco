@@ -35,6 +35,7 @@ impl RpcCall<'_> {
         let core = &state.core;
 
         let params: FsListParams = parse(params)?;
+        let folders = params.folders == Some(true);
         let path = params
             .path
             .map(PathBuf::from)
@@ -42,8 +43,11 @@ impl RpcCall<'_> {
         let remote = client.remote();
         output(
             off_runtime(core, move |core| {
-                if !remote {
-                    return files::list(&path);
+                match (remote, folders) {
+                    (false, false) => return files::list(&path),
+                    (false, true) => return files::folders(&path),
+                    (true, true) => return core.list_shared_folders(&path),
+                    (true, false) => {}
                 }
                 let (path, roots) = authorized_directory(core, &path)?;
                 let mut result = files::list(&path)?;
@@ -286,9 +290,13 @@ impl RpcCall<'_> {
 
         client.desktop()?;
         let params: WorkspaceFileParams = parse(params)?;
+        let _permit = match params.edge {
+            Some(_) => Some(crate::workspace::scaling().await?),
+            None => None,
+        };
         output(
             tokio::task::spawn_blocking(move || {
-                crate::workspace::read_inline_image(Path::new(&params.cwd), &params.path)
+                crate::workspace::inline_image(Path::new(&params.cwd), &params.path, params.edge)
             })
             .await
             .map_err(internal)??,

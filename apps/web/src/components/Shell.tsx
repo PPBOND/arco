@@ -151,7 +151,7 @@ function MainRoute() {
   switch (route.view) {
     case "thread": return <ThreadView key={route.threadId} threadId={route.threadId} />;
     case "new": return <NewThread key={route.parentId} projectPath={route.projectPath} agentId={route.agentId} parentId={route.parentId} />;
-    case "settings": return <SettingsRoute section={route.section} />;
+    case "settings": return <SettingsRoute section={route.section} item={route.item} />;
     case "workflow": return (
       <>
         <MobileSidebarButton className="ms-2 my-1 shrink-0 self-start" />

@@ -48,26 +48,11 @@ pub(super) fn notice_row(ui: &mut Ui<'_>, level: arco_proto::NoticeLevel, text: 
     work_header::Header {
         hint: None,
         name: &line,
-        shown: &line,
-        icon,
-        spinning: false,
-        icon_color: work_header::token(icon_color),
+        icon: Some((icon, work_header::token(icon_color))),
         expanded: None,
         clock: None,
     }
-    .show(
-        ui,
-        |ui| {
-            ui.text(&line)
-                .text_size(14.)
-                .line_height(22.75)
-                .text_color(work_header::token(text_color))
-                .w_fill()
-                .truncate()
-                .selectable();
-        },
-        |_| {},
-    );
+    .line(ui, work_header::token(text_color));
 }
 
 /// An icon button in the conversation header, at the original's full control size.

@@ -14,6 +14,47 @@ pub mod rpc;
 
 pub const PROTOCOL_VERSION: u32 = 1;
 
+/// Arco's own option of a new conversation: whether its agent may start child sessions.
+pub const CHILD_SESSIONS_OPTION: &str = "arcoChildSessions";
+/// The tools that Arco adds to such a conversation. Its transcript keeps their names.
+pub const START_CHILD_TOOL: &str = "arco_start_child";
+pub const READ_CHILD_TOOL: &str = "arco_read_child";
+pub const MESSAGE_CHILD_TOOL: &str = "arco_message_child";
+pub const STOP_CHILD_TOOL: &str = "arco_stop_child";
+pub const CHILD_TOOLS: [&str; 4] = [
+    START_CHILD_TOOL,
+    READ_CHILD_TOOL,
+    MESSAGE_CHILD_TOOL,
+    STOP_CHILD_TOOL,
+];
+
+/// Harnesses that can run several agents, each with a sign-in and conversations of its own.
+pub const ACCOUNT_HARNESSES: [&str; 3] = ["claude", "codex", "antigravity"];
+
+/// The harness, that is the program, that an agent runs on. An agent the user added has its
+/// harness's name, a dash and 16 hex digits that stand for its folder.
+pub fn harness_of(agent_id: &str) -> &str {
+    let added = |harness: &&str| {
+        let rest = agent_id.strip_prefix(harness);
+        rest.and_then(|rest| rest.strip_prefix('-'))
+            .is_some_and(|folder| {
+                folder.len() == 16
+                    && folder
+                        .bytes()
+                        .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+            })
+    };
+    ACCOUNT_HARNESSES
+        .into_iter()
+        .find(added)
+        .unwrap_or(agent_id)
+}
+
+/// Whether the user added this agent beside the one its harness has by itself.
+pub fn is_added_agent(agent_id: &str) -> bool {
+    harness_of(agent_id) != agent_id
+}
+
 // ---------------------------------------------------------------------------------------------
 // Agents
 // ---------------------------------------------------------------------------------------------
@@ -27,29 +68,39 @@ pub enum AgentKind {
     Claude,
     /// Codex: `codex app-server`.
     Codex,
-    /// Any Agent Client Protocol agent over stdio (Antigravity `agy acp`, `devin acp`, ...).
+    /// Any other agent over stdio: the Agent Client Protocol (`agy acp`, `devin acp`, ...), or
+    /// Pi's own RPC mode. Older clients reject a kind they do not know, so Pi has none.
     Acp,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 #[ts(export)]
 pub enum AuthState {
     Ok,
     Required,
+    #[default]
     Unknown,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct AuthMethod {
     pub id: String,
     pub name: String,
     pub description: Option<String>,
+    /// Signed in this way now. Only an agent that keeps several sign-ins side by side says so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub signed_in: Option<bool>,
+    /// The sign-in takes place in a terminal window that Arco opens on the computer.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(optional = nullable)]
+    pub terminal: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct AgentAuth {
@@ -66,6 +117,100 @@ pub struct AgentAuth {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub endpoint: Option<String>,
+    /// The signed-in account's email, when the agent reports it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub email: Option<String>,
+    /// The agent can remove its sign-in (`agents.signOut`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(optional = nullable)]
+    pub can_sign_out: bool,
+    /// Model services that the user connected, and those that only conversations name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional = nullable)]
+    pub services: Vec<ServiceInfo>,
+}
+
+/// How to talk to a model service.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "kebab-case")]
+#[ts(export)]
+pub enum ModelApi {
+    AnthropicMessages,
+    OpenaiResponses,
+    OpenaiCompletions,
+}
+
+/// A model service that an agent reaches by an address and a key instead of a sign-in, such as
+/// the user's own gateway. The core keeps the key and shows it to nobody.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", default)]
+#[ts(export)]
+pub struct ModelService {
+    /// The agent's name for it. Conversations keep it with every reply, so it never changes.
+    pub id: String,
+    pub name: String,
+    pub base_url: String,
+    /// Without one, each model's name decides.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub api: Option<ModelApi>,
+    /// It takes the key as `Authorization: Bearer` and no other way.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    #[ts(optional = nullable)]
+    pub bearer: bool,
+    pub models: Vec<ServiceModel>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", default)]
+#[ts(export)]
+pub struct ServiceModel {
+    pub id: String,
+    /// In tokens, when the service says it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub context_window: Option<u32>,
+}
+
+/// A model service as clients show it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", default)]
+#[ts(export)]
+pub struct ServiceInfo {
+    pub id: String,
+    pub name: String,
+    /// `None` when only conversations name the service. Another app that runs the agent can have
+    /// connected it there.
+    pub base_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub api: Option<ModelApi>,
+    pub models: u32,
+    /// The agent can use it now.
+    pub ready: bool,
+    /// Conversations whose newest reply came from it.
+    pub conversations: u32,
+}
+
+/// A sign-in that an agent's own program is running. Arco passes on what the program asks for and
+/// never sees the credentials. Paired devices are not told about it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SignIn {
+    pub agent_id: String,
+    pub method_id: String,
+    /// The page to sign in on. It is already open in this computer's browser.
+    pub url: Option<String>,
+    /// To type on that page.
+    pub code: Option<String>,
+    /// The page may show a code to send back (`agents.sendSignInCode`).
+    pub takes_code: bool,
+    /// The program asks in a terminal window of its own.
+    pub terminal: bool,
+    /// Why it ended without a sign-in. A running one has none.
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -123,6 +268,10 @@ pub struct AgentInfo {
     pub installed: bool,
     /// Resolved absolute path of the binary Arco will launch.
     pub path: Option<String>,
+    /// The folder with the agent's sign-in, settings and conversations, when Arco knows it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub folder: Option<String>,
     pub version: Option<String>,
     pub auth: AgentAuth,
     pub capabilities: AgentCapabilities,
@@ -345,6 +494,10 @@ pub struct ThreadSummary {
     pub internal: bool,
     #[serde(default)]
     pub unseen_failure_id: Option<String>,
+    /// Direct input eligibility of a runtime-observed worker. Omitted for catalogue-only rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub can_accept_direct_input: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]

@@ -1,36 +1,6 @@
 use super::*;
 use arco_proto::{ContentBlock, StopReason, ToolCall};
 use std::collections::{BTreeMap, HashSet};
-#[test]
-fn thumbnails_page_by_three_and_split_at_inserted_messages_and_turns() {
-    let mut p = Projection::default();
-    for n in [1, 2, 4, 5, 6, 7] {
-        let mut image = tool(n, Some(if n == 7 { "next" } else { "turn" }));
-        if let ItemKind::ToolCall(call) = &mut image.kind {
-            call.name = Some("imageView".to_owned());
-        }
-        set(&mut p, &image);
-    }
-    assert_eq!(p.len(), 2);
-    assert_eq!(p.at(0).unwrap().anchor(), (4, 0));
-    assert!(!p.visible(2) && p.visible(4));
-    assert_eq!(
-        p.thumbnails(4).unwrap(),
-        ([Some(4), Some(5), Some(6)], Some((1, 2)))
-    );
-    p.toggle(1);
-    assert_eq!(p.len(), 3);
-    assert_eq!(p.position(4, 0), 0);
-    assert_eq!(p.position(5, 0), 1);
-    assert_eq!(p.at(1).unwrap().anchor(), (5, 0));
-    assert_eq!(p.thumbnails(5).unwrap().0, [Some(5), Some(6), None]);
-    p.toggle(1);
-    set(&mut p, &user(3, None));
-    assert_eq!(p.len(), 4);
-    assert_eq!(p.at(1).unwrap().anchor(), (3, 0));
-    assert_eq!(p.thumbnails(1).unwrap().0, [Some(1), Some(2), None]);
-    assert_eq!(p.position(7, 0), 3);
-}
 
 #[test]
 fn visible_rows_follow_insertions_and_height_changes_after_a_jump() {
@@ -74,6 +44,50 @@ fn retained_metadata_visits_each_node_once_and_stops_at_the_budget_boundary() {
     assert_eq!(seen, 32);
     assert_eq!(projection.cache_bytes(1024), None);
 }
+#[test]
+fn pictures_are_steps_of_the_group_that_shows_them() {
+    let image = |n, status| {
+        let mut image = tool(n, Some("turn"));
+        if let ItemKind::ToolCall(call) = &mut image.kind {
+            call.name = Some("imageView".to_owned());
+            call.status = status;
+        }
+        image
+    };
+    let mut p = Projection::default();
+    p.set_running(true);
+    for n in [1, 2, 4, 5] {
+        set(&mut p, &image(n, ToolStatus::Completed));
+    }
+    set(&mut p, &tool(3, Some("turn")));
+    set(&mut p, &image(6, ToolStatus::InProgress));
+    let group = |p: &Projection| match p.at(0).unwrap() {
+        Visible::Group { ordinal, stats, .. } => (ordinal, stats.items, stats.images),
+        row => panic!("expected a group, got {row:?}"),
+    };
+    // One row, and the step that still runs.
+    assert_eq!(p.len(), 2);
+    assert_eq!(group(&p), (1, 5, 4));
+    assert_eq!(p.pictures(1).collect::<Vec<_>>(), [5, 4, 2, 1]);
+    set(&mut p, &image(6, ToolStatus::Completed));
+    assert_eq!(
+        p.pictures(1).next(),
+        Some(5),
+        "the running group's last step"
+    );
+    p.set_running(false);
+    assert_eq!((p.len(), group(&p)), (1, (1, 6, 5)));
+    assert_eq!(p.pictures(1).next(), Some(6));
+
+    // A message splits the group, and each part keeps its own.
+    set(&mut p, &user(3, None));
+    assert_eq!(p.pictures(1).collect::<Vec<_>>(), [2, 1]);
+    assert_eq!(p.pictures(4).collect::<Vec<_>>(), [6, 5, 4]);
+    set(&mut p, &image(5, ToolStatus::Failed));
+    assert_eq!(p.pictures(4).collect::<Vec<_>>(), [6, 4]);
+    assert_eq!(p.pictures(9).count(), 0);
+}
+
 fn item(n: u64, kind: ItemKind, turn: Option<&str>) -> Item {
     Item {
         id: n.to_string(),

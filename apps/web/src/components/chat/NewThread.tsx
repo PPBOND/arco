@@ -3,6 +3,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { client } from "~/api/client";
 import type { AgentInfo, ConfigOption, GitBranchesResult, SlashCommand, WorktreeInfo, WorktreesResult } from "~/api/types";
 import { useT } from "~/i18n";
+import { harnessName, lacks, takesServices } from "~/lib/agents";
 import { basename, samePath, shortVersion, tildePath } from "~/lib/format";
 import { cn } from "~/lib/utils";
 import { getPrefs, rememberAgentOption, resolveSavedAgentOptions, savePrefs, usePrefs } from "~/state/prefs";
@@ -10,7 +11,7 @@ import { actions, useStore } from "~/state/store";
 import { errorMessage, toast } from "~/state/toast";
 import { AgentIcon } from "../AgentIcon";
 import { ProjectMonogram } from "../ProjectMonogram";
-import { SignInMethods } from "../SignIn";
+import { AgentSignIn } from "../AgentAccount";
 import { FolderBrowser } from "../FolderBrowser";
 import { MobileSidebarButton, useSidebarCollapsed } from "../Shell";
 import { isQuickChatFolder, isScratchOrTempPath } from "../sidebar/Sidebar";
@@ -366,7 +367,7 @@ export function NewThread({ projectPath, agentId: routeAgent, parentId }: { proj
   const unknownFolder = remoteClient && !!effectiveCwd && !selectedProject;
   // Creating a worktree is a desktop-only request, like adding a project.
   const worktreeSource = !remoteClient && effectiveCwd && !missingFolder && worktrees?.isRepo ? effectiveCwd : null;
-  const sendBlocked = needsSignIn ? t("composer.needsSignIn")
+  const sendBlocked = needsSignIn ? t(lacks(agent.id))
     : unknownFolder ? t("remote.knownProject")
       : missingFolder ? t("sidebar.missing")
         : loadingOptions || optionsReadyFor !== optionContext ? t("common.loading")
@@ -548,7 +549,7 @@ function AgentPicker({
                     ) : agent.auth.state === "required" ? (
                       <span className="inline-flex items-center gap-1 text-xs text-warning-foreground">
                         <LogInIcon className="size-3" />
-                        {t("composer.needsSignIn")}
+                        {t(lacks(agent.id))}
                       </span>
                     ) : agent.auth.provider ? (
                       <span className="truncate text-xs text-muted-foreground">
@@ -733,10 +734,12 @@ export function SignInCard({ agent, onDone }: { agent: AgentInfo; onDone?: () =>
       <div className="flex items-start gap-3">
         <AgentIcon agentId={agent.id} className="mt-0.5 size-5" />
         <div className="min-w-0 flex-1">
-          <div className="text-sm font-medium">{t("composer.needsSignIn")}</div>
-          <p className="mt-0.5 text-xs text-muted-foreground">{t("composer.signInHint", { agent: agent.name })}</p>
+          <div className="text-sm font-medium">{t(lacks(agent.id))}</div>
+          <p className="mt-0.5 text-xs text-muted-foreground">
+            {takesServices(agent.id) ? t("agents.noModelsHint") : t("agents.signInIntro", { agent: harnessName(agent.id) ?? agent.name })}
+          </p>
           <div className="mt-2.5">
-            <SignInMethods agent={agent} onDone={onDone} />
+            <AgentSignIn agent={agent} onDone={onDone} />
           </div>
         </div>
       </div>

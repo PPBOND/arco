@@ -41,8 +41,10 @@ impl RpcCall<'_> {
             connection.device = auth::DeviceInfo::from_hello(&params);
         }
         connection.hello = true;
+        let relay = matches!(client, Client::Relay(_));
+        connection.deflate = relay && params.deflate == Some(true);
         let mut info = core.app_info(client.remote());
-        info.relay_actions_v1 = matches!(client, Client::Relay(_));
+        info.relay_actions_v1 = relay;
         output(info)
     }
 

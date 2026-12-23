@@ -24,8 +24,10 @@ use crate::{
     transport_error, unavailable,
 };
 
+mod children;
 #[path = "recovery.rs"]
 mod recovery;
+pub(crate) use children::{child_option, child_tools, is_child_tool, launch_policy};
 
 pub(crate) struct Live {
     app: Arc<App>,
@@ -46,6 +48,8 @@ struct State {
     recovery: recovery::Recovery,
     failed: bool,
     reported_error: Option<String>,
+    child_policy: Option<Value>,
+    child_edits_at_start: bool,
     last_completed: Option<String>,
     closed_turns: HashSet<String>,
     revision: u64,

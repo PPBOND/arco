@@ -7,7 +7,7 @@ use super::*;
 async fn opening_an_old_conversation_keeps_its_place_until_it_has_new_activity() {
     let root = tempfile::tempdir().unwrap();
     let home = crate::home::Home::open(root.path().join(".arco"), root.path().into()).unwrap();
-    let agent: Arc<dyn arco_agent_api::Agent> = Arc::new(ResumeAgent);
+    let agent: Arc<dyn arco_agent_api::Agent> = Arc::new(ResumeAgent(None));
     let core = Core::new(home, crate::registry::Registry::new([agent]).unwrap());
     // `QuietSession` resumes the native session "live".
     let mut state = Timeline::new(new_summary("resume-fixture", "live", "Old".into(), None));
@@ -33,17 +33,21 @@ async fn opening_an_old_conversation_keeps_its_place_until_it_has_new_activity()
 }
 
 /// An agent whose sessions resume, for opening an existing conversation.
-struct ResumeAgent;
+struct ResumeAgent(Option<Arc<RunningWorker>>);
 
 #[arco_agent_api::async_trait]
 impl arco_agent_api::Agent for ResumeAgent {
     fn id(&self) -> &str {
-        "resume-fixture"
+        if self.0.is_some() {
+            "codex"
+        } else {
+            "resume-fixture"
+        }
     }
     async fn info(&self) -> AgentInfo {
         crate::registry::disabled_info(self.id())
     }
-    async fn authenticate(&self, _: &str) -> Result<AuthenticateResult> {
+    async fn authenticate(&self, _: &str) -> Result<arco_agent_api::SignIn> {
         unreachable!()
     }
     async fn options(
@@ -70,9 +74,14 @@ impl arco_agent_api::Agent for ResumeAgent {
         &self,
         _: &str,
         _: Option<&Path>,
-        _: arco_agent_api::EventSink,
+        sink: arco_agent_api::EventSink,
     ) -> Result<Arc<dyn Session>> {
-        Ok(Arc::new(QuietSession))
+        if let Some(worker) = &self.0 {
+            *worker.sink.lock().unwrap() = Some(sink);
+            Ok(worker.clone())
+        } else {
+            Ok(Arc::new(QuietSession))
+        }
     }
     async fn fork(
         &self,
@@ -84,4 +93,103 @@ impl arco_agent_api::Agent for ResumeAgent {
         unreachable!()
     }
     async fn shutdown(&self) {}
+}
+
+struct RunningWorker {
+    active: std::sync::atomic::AtomicBool,
+    sink: Mutex<Option<arco_agent_api::EventSink>>,
+    sent: Mutex<Vec<Vec<ContentBlock>>>,
+}
+
+#[arco_agent_api::async_trait]
+impl Session for RunningWorker {
+    fn native_id(&self) -> &str {
+        "worker"
+    }
+    fn has_active_turn(&self) -> bool {
+        self.active.load(Ordering::Acquire)
+    }
+    async fn inspect_child(&self, id: &str) -> Option<arco_agent_api::ChildThreadState> {
+        assert_eq!(id, "worker");
+        Some(arco_agent_api::ChildThreadState {
+            status: Some(ThreadStatus::Running),
+            direct_input: Some(true),
+            ..Default::default()
+        })
+    }
+    async fn send(&self, content: Vec<ContentBlock>) -> Result<()> {
+        assert!(
+            !self.has_active_turn(),
+            "Queue delivered input into the current turn"
+        );
+        assert!(arco_agent_api::SINGLE_SUBMISSION.try_with(|_| ()).is_ok());
+        self.sent.lock().unwrap().push(content);
+        Ok(())
+    }
+    async fn interrupt(&self) -> Result<()> {
+        unreachable!()
+    }
+    async fn set_option(&self, _: &str, _: &str) -> Result<Vec<ConfigOption>> {
+        unreachable!()
+    }
+    async fn respond(&self, _: &str, _: RequestResolution) -> Result<()> {
+        unreachable!()
+    }
+    async fn detach(&self) {}
+    fn wire_log(&self) -> Arc<arco_agent_api::WireLog> {
+        Arc::default()
+    }
+}
+
+#[tokio::test]
+async fn queue_on_detached_running_worker_waits_for_its_next_turn() {
+    let root = tempfile::tempdir().unwrap();
+    let worker = Arc::new(RunningWorker {
+        active: true.into(),
+        sink: Mutex::default(),
+        sent: Mutex::default(),
+    });
+    let agent: Arc<dyn arco_agent_api::Agent> = Arc::new(ResumeAgent(Some(worker.clone())));
+    let home = crate::home::Home::open(root.path().join("arco"), root.path().into()).unwrap();
+    let core = Core::new(home, crate::registry::Registry::new([agent]).unwrap());
+    let mut parent = Timeline::new(new_summary("codex", "parent", "Parent".into(), None));
+    parent.session = Some(worker.clone());
+    core.sessions.insert(Arc::new(Thread::new(&core, parent)));
+    let mut summary = new_summary("codex", "worker", "Worker".into(), None);
+    summary.parent = Some(ThreadParent {
+        thread_id: "codex:parent".into(),
+        delegated: false,
+        call_id: None,
+        confidence: LinkConfidence::Exact,
+    });
+    let child = core
+        .sessions
+        .insert(Arc::new(Thread::new(&core, Timeline::new(summary))));
+    let content = vec![ContentBlock::Text {
+        text: "Next turn only".into(),
+    }];
+    child
+        .send(content.clone(), Some(ThreadSendMode::Queue), None)
+        .await
+        .unwrap();
+    assert!(worker.sent.lock().unwrap().is_empty());
+    assert_eq!(child.snapshot(Some(1)).queue[0].content, content);
+    worker.active.store(false, Ordering::Release);
+    worker
+        .sink
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .send(SessionEvent::Status(ThreadStatus::Idle))
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while worker.sent.lock().unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(*worker.sent.lock().unwrap(), [content]);
+    assert!(child.snapshot(Some(1)).queue.is_empty());
 }

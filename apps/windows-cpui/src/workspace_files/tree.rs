@@ -150,7 +150,7 @@ impl Conversation {
         // Web: a centered 16px spinner (`mx-auto my-4`), and `px-2 py-4 text-xs` messages.
         if !browser.search_ready {
             ui.row().w_fill().py(16).justify_center().children(|ui| {
-                ui.spinner().size(16);
+                crate::activity::loading(ui, 16.);
             });
         }
         if !browser.search_error.is_empty() {

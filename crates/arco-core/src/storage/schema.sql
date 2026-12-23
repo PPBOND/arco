@@ -45,3 +45,5 @@ CREATE INDEX IF NOT EXISTS live_message_item ON live_messages(thread,item);
 CREATE TABLE IF NOT EXISTS thread_options (thread TEXT PRIMARY KEY, options TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS rollout_cursors (thread TEXT PRIMARY KEY, mark TEXT NOT NULL, cursor TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS thread_usage (thread TEXT PRIMARY KEY, usage TEXT NOT NULL);
+-- What an agent's own process last returned for a conversation that no file holds.
+CREATE TABLE IF NOT EXISTS histories (thread TEXT PRIMARY KEY, data BLOB NOT NULL);

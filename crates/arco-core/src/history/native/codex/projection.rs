@@ -86,28 +86,11 @@ impl RolloutMeter {
     }
 }
 
-pub(super) fn read_rollouts(
-    parts: &[PathBuf],
-    id: &str,
-    include_items: bool,
-) -> Result<Transcript> {
-    read_rollouts_for_projection(parts, id, include_items, None)
-}
-
-pub(super) fn read_rollouts_for_projection(
-    parts: &[PathBuf],
-    id: &str,
-    include_items: bool,
-    projected_turn: Option<&str>,
-) -> Result<Transcript> {
+pub(super) fn read_rollouts(parts: &[PathBuf], id: &str) -> Result<Transcript> {
     let mut projection = RolloutProjection::default();
     for path in parts {
         arco_agent_api::blocking::check()?;
-        if include_items {
-            projection.read_part(path, id)?;
-        } else {
-            projection.read_usage(path, projected_turn)?;
-        }
+        projection.read_part(path, id)?;
     }
     arco_agent_api::blocking::check()?;
     Ok(Transcript {
@@ -127,42 +110,6 @@ struct RolloutProjection {
 }
 
 impl RolloutProjection {
-    fn read_usage(&mut self, path: &Path, projected_turn: Option<&str>) -> Result<()> {
-        for event in json_lines::<UsageEvent>(path)? {
-            let event = event?;
-            if event.r#type == "event_msg" {
-                let payload = event.payload;
-                self.meter.observe(
-                    &payload.r#type,
-                    payload.turn_id.as_deref(),
-                    payload.duration_ms,
-                    &payload.info,
-                );
-                // Reuse the existing usage scan. Only the last projected turn may
-                // receive a marker, and only with an exact, explicit native ID.
-                if let Some(turn) = projected_turn
-                    && payload.turn_id.as_deref() == Some(turn)
-                {
-                    let reason = match payload.r#type.as_str() {
-                        "task_complete" | "turn_complete" => StopReason::EndTurn,
-                        "turn_aborted" => StopReason::Cancelled,
-                        "turn_failed" => StopReason::Error,
-                        _ => continue,
-                    };
-                    self.items.clear();
-                    self.items.push(ItemDraft::turn_end(
-                        turn,
-                        reason,
-                        None,
-                        payload.duration_ms,
-                        None,
-                    ));
-                }
-            }
-        }
-        Ok(())
-    }
-
     fn read_part(&mut self, path: &Path, id: &str) -> Result<()> {
         let part = path
             .file_name()

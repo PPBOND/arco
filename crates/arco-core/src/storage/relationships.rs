@@ -20,15 +20,15 @@ pub(super) fn call_rows(
     };
     for call in calls {
         arco_agent_api::blocking::check()?;
-        // A timestamp-free replay can recover the original observation only
-        // for the same provider call, command and workspace.
+        // A replay without timestamps, or one after the processes exited, can recover the
+        // original observation only for the same provider call, command and workspace.
         let mut restored;
         let previous_row = || {
             let target = call.targets.first().map_or("", String::as_str);
             let key = format!("{target}:{}", call.id);
             old.binary_search_by(|row| row.0.cmp(&key))
         };
-        let call = if (call.start.is_none() || call.processes.is_empty() && call.awaiting_process())
+        let call = if (call.start.is_none() || (call.launch && call.processes.is_empty()))
             && let Ok(at) = previous_row()
             && let Ok(previous) = serde_json::from_str::<Call>(&old[at].2)
         {
@@ -101,7 +101,10 @@ pub(super) const CALL_DEPENDENTS: &str = "
     UNION SELECT id FROM threads WHERE ?3 IS NULL AND ?2->>'launch'
         AND source IN ('exec','unknown')
         AND summary->>'createdAt' BETWEEN (?2->>'start') - 999 AND (?2->>'start') + ?4
-        AND (mark GLOB 'seconds:*' OR summary->>'createdAt' >= ?2->>'start')";
+        AND (mark GLOB 'seconds:*' OR summary->>'createdAt' >= ?2->>'start')
+    UNION SELECT t.id FROM json_each(?2,'$.processes') p CROSS JOIN threads t
+        WHERE ?3 IS NULL AND t.agent=p.value->>0 AND t.source='cli'
+        AND t.summary->>'createdAt' BETWEEN ?2->>'start' AND (?2->>'start') + ?4";
 
 pub(super) fn patch_calls(
     conn: &Connection,
@@ -192,7 +195,8 @@ fn patch_call_rows(
 /// Threads whose link may change when the calls of thread `?1` change. A call never links a
 /// child created before the call started, so a target's children start at its earliest call
 /// (a call without a start counts as 0). The launch window is walked from the parent's calls,
-/// so each call is one `threads_created` range lookup.
+/// so each call is one `threads_created` range lookup. Calls that kept processes also reach the
+/// interactive sessions of those agents.
 pub(super) const DEPENDENTS: &str = "SELECT child FROM links WHERE parent=?1 UNION
     SELECT id FROM threads WHERE hint=?1 UNION
     SELECT child FROM call_sessions WHERE parent=?1 UNION
@@ -208,7 +212,10 @@ pub(super) const DEPENDENTS: &str = "SELECT child FROM links WHERE parent=?1 UNI
       AND t.source IN ('exec','unknown')
       AND t.summary->>'createdAt' BETWEEN (c.evidence->>'start') - 999
       AND c.evidence->>'start' + ?2
-      AND (t.mark GLOB 'seconds:*' OR t.summary->>'createdAt' >= c.evidence->>'start')";
+      AND (t.mark GLOB 'seconds:*' OR t.summary->>'createdAt' >= c.evidence->>'start') UNION
+    SELECT t.id FROM calls c CROSS JOIN json_each(c.evidence,'$.processes') p CROSS JOIN threads t
+      WHERE c.parent=?1 AND c.target IS NULL AND t.agent=p.value->>0 AND t.source='cli'
+      AND t.summary->>'createdAt' BETWEEN c.evidence->>'start' AND c.evidence->>'start' + ?2";
 
 /// Calls that may have launched thread `?1`: aimed at its agent (`?2`), at its hinted parent
 /// (`?3`), naming its untyped id (`?4`), or starting at most `?6` ms before it was created
@@ -315,7 +322,11 @@ fn find_parent(
         params![id, untyped],
         |row| row.get(0),
     )?;
-    let matching = if known_exact || hint.is_some() || links::eligible(summary) {
+    let matching = if known_exact
+        || hint.is_some()
+        || links::eligible(summary)
+        || links::may_be_scripted(summary)
+    {
         let mut stmt = tx.prepare_cached(LINK_CANDIDATES)?;
         let calls = stmt.query_map(
             params![

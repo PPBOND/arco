@@ -6,8 +6,8 @@ use std::{
 };
 
 use arco_agent_api::{
-    Agent, AgentOptions, EventSink, ItemDraft, Result, Session, SessionEvent, SessionPage,
-    StartRequest, Transcript, WireLog, async_trait,
+    Agent, AgentOptions, ChildCall, EventSink, ItemDraft, Result, Session, SessionEvent,
+    SessionPage, StartRequest, Transcript, WireLog, async_trait,
 };
 use arco_proto::{
     AgentInfo, ConfigOption, ContentBlock, ItemKind, RequestResolution, StopReason, ThreadStatus,
@@ -30,14 +30,28 @@ struct Script {
     replies: HashMap<String, VecDeque<Option<String>>>,
     /// Every message the workflow wrote, by step title.
     received: HashMap<String, Vec<String>>,
+    /// Every message in any session, in order.
+    sent: Vec<String>,
     sessions: usize,
     interrupts: usize,
+    child_results: Vec<Result<String>>,
+    child_caller: Option<EventSink>,
+    /// What a "Create a hosted worker" session asks for instead of the default child.
+    child_request: Option<SessionEvent>,
+    /// The parent turn that asked for a child is over.
+    parent_done: bool,
+    sinks: HashMap<String, EventSink>,
+    /// Report each message as an item, as real agents do.
+    echo: bool,
+    /// The mode that Antigravity sessions report.
+    agy_mode: Option<&'static str>,
     start_gate: Option<Arc<tokio::sync::Notify>>,
 }
 
 impl Script {
     fn reply(&mut self, text: &str) -> Option<String> {
         let step = step_title(text);
+        self.sent.push(text.into());
         self.received
             .entry(step.clone())
             .or_default()
@@ -55,19 +69,41 @@ fn step_title(text: &str) -> String {
     text[start..end].to_owned()
 }
 
-struct ScriptAgent(Arc<Mutex<Script>>);
+fn child_request(wait: Option<bool>, options: &[(&str, &str)]) -> SessionEvent {
+    child_call(ChildCall::Start {
+        title: Some("Check worker startup".into()),
+        call_id: "spawn-worker".into(),
+        prompt: "Work on the child".into(),
+        options: options
+            .iter()
+            .map(|(key, value)| ((*key).into(), (*value).into()))
+            .collect(),
+        wait,
+    })
+}
+
+/// One of the parent's tool calls, made in its first turn.
+fn child_call(call: ChildCall) -> SessionEvent {
+    SessionEvent::ChildTool {
+        request: arco_agent_api::jsonrpc::Id::String("call".into()),
+        turn: "t1".into(),
+        call,
+    }
+}
+
+struct ScriptAgent(Arc<Mutex<Script>>, &'static str);
 
 #[async_trait]
 impl Agent for ScriptAgent {
     fn id(&self) -> &str {
-        AGENT
+        self.1
     }
     async fn info(&self) -> AgentInfo {
-        let mut info = crate::registry::disabled_info(AGENT);
+        let mut info = crate::registry::disabled_info(self.id());
         info.installed = true;
         info
     }
-    async fn authenticate(&self, _: &str) -> Result<AuthenticateResult> {
+    async fn authenticate(&self, _: &str) -> Result<arco_agent_api::SignIn> {
         unreachable!()
     }
     async fn options(
@@ -84,6 +120,16 @@ impl Agent for ScriptAgent {
         Ok(Transcript::default())
     }
     async fn start(&self, request: StartRequest, sink: EventSink) -> Result<Arc<dyn Session>> {
+        if self.id() == "antigravity" {
+            assert_eq!(
+                request.options,
+                BTreeMap::from([
+                    ("model".into(), "gemini-4-neon".into()),
+                    ("thought_level".into(), "xhigh".into()),
+                    ("mode".into(), "plan".into()),
+                ])
+            );
+        }
         let native = {
             let mut script = self.0.lock().unwrap();
             script.sessions += 1;
@@ -91,11 +137,27 @@ impl Agent for ScriptAgent {
         };
         let session = Arc::new(ScriptSession {
             native,
+            agent: self.1,
             script: self.0.clone(),
             sink,
             turns: Mutex::new(0),
         });
+        self.0
+            .lock()
+            .unwrap()
+            .sinks
+            .insert(session.native.clone(), session.sink.clone());
         session.turn(&request.content);
+        if matches!(request.content.as_slice(), [ContentBlock::Text{text}] if text == "Create a hosted worker")
+        {
+            let mut script = self.0.lock().unwrap();
+            script.child_caller = Some(session.sink.clone());
+            let request = script
+                .child_request
+                .take()
+                .unwrap_or_else(|| child_request(None, &[("model", "chosen")]));
+            session.sink.send(request).unwrap();
+        }
         let gate = self.0.lock().unwrap().start_gate.take();
         if let Some(gate) = gate {
             gate.notified().await;
@@ -119,13 +181,42 @@ impl Agent for ScriptAgent {
 
 struct ScriptSession {
     native: String,
+    agent: &'static str,
     script: Arc<Mutex<Script>>,
     sink: EventSink,
     turns: Mutex<u32>,
 }
 
+/// Ends a turn the way a native runtime confirms one.
+fn end_turn(sink: &EventSink, turn: &str, reply: &str) {
+    let end = format!("{turn}-end");
+    for event in [
+        SessionEvent::Item(draft(
+            &format!("{turn}-a"),
+            turn,
+            ItemKind::AgentMessage {
+                text: reply.into(),
+                streaming: false,
+            },
+        )),
+        SessionEvent::Item(draft(
+            &end,
+            turn,
+            ItemKind::TurnEnd {
+                stop_reason: StopReason::EndTurn,
+                usage: None,
+                duration_ms: None,
+            },
+        )),
+        SessionEvent::TurnConfirmed { end_item_id: end },
+        SessionEvent::Status(ThreadStatus::Idle),
+    ] {
+        let _ = sink.send(event);
+    }
+}
+
 impl ScriptSession {
-    /// Emits a whole turn the way a native runtime confirms one.
+    /// Emits a whole turn, or leaves it running without a reply.
     fn turn(&self, content: &[ContentBlock]) {
         let text: String = content
             .iter()
@@ -134,37 +225,27 @@ impl ScriptSession {
                 _ => None,
             })
             .collect();
-        let reply = self.script.lock().unwrap().reply(&text);
+        let (reply, echo) = {
+            let mut script = self.script.lock().unwrap();
+            (script.reply(&text), script.echo)
+        };
         let turn = {
             let mut turns = self.turns.lock().unwrap();
             *turns += 1;
             format!("{}-{}", self.native, turns)
         };
-        let send = |event| {
-            let _ = self.sink.send(event);
-        };
-        send(SessionEvent::Status(ThreadStatus::Running));
-        let Some(reply) = reply else { return };
-        send(SessionEvent::Item(draft(
-            &format!("{turn}-a"),
-            &turn,
-            ItemKind::AgentMessage {
-                text: reply,
-                streaming: false,
-            },
-        )));
-        let end = format!("{turn}-end");
-        send(SessionEvent::Item(draft(
-            &end,
-            &turn,
-            ItemKind::TurnEnd {
-                stop_reason: StopReason::EndTurn,
-                usage: None,
-                duration_ms: None,
-            },
-        )));
-        send(SessionEvent::TurnConfirmed { end_item_id: end });
-        send(SessionEvent::Status(ThreadStatus::Idle));
+        if echo {
+            let content = content.to_vec();
+            let _ = self.sink.send(SessionEvent::Item(draft(
+                &format!("{turn}-u"),
+                &turn,
+                ItemKind::UserMessage { content },
+            )));
+        }
+        let _ = self.sink.send(SessionEvent::Status(ThreadStatus::Running));
+        if let Some(reply) = reply {
+            end_turn(&self.sink, &turn, &reply);
+        }
     }
 }
 
@@ -181,6 +262,37 @@ fn draft(id: &str, turn: &str, kind: ItemKind) -> ItemDraft {
 impl Session for ScriptSession {
     fn native_id(&self) -> &str {
         &self.native
+    }
+    fn current_options(&self) -> Option<Vec<ConfigOption>> {
+        let mode = self.script.lock().unwrap().agy_mode?;
+        (self.agent == "antigravity").then(|| {
+            vec![
+                serde_json::from_value(serde_json::json!({"id":"mode","name":"Mode",
+                    "category":"mode","currentValue":mode,"choices":[]}))
+                .unwrap(),
+            ]
+        })
+    }
+    fn child_request_current(&self, turn: &str) -> bool {
+        turn == "t1" && !self.script.lock().unwrap().parent_done
+    }
+    async fn start_child(
+        &self,
+        turn: &str,
+        request: StartRequest,
+        sink: EventSink,
+    ) -> Result<Arc<dyn Session>> {
+        assert_eq!(turn, "t1");
+        assert_eq!(
+            request.options.get("model").map(String::as_str),
+            Some("chosen")
+        );
+        ScriptAgent(self.script.clone(), AGENT)
+            .start(request, sink)
+            .await
+    }
+    async fn finish_child_request(&self, _: arco_agent_api::jsonrpc::Id, result: Result<String>) {
+        self.script.lock().unwrap().child_results.push(result);
     }
     async fn send(&self, content: Vec<ContentBlock>) -> Result<()> {
         self.turn(&content);
@@ -210,6 +322,9 @@ struct Fixture {
     _home: tempfile::TempDir,
 }
 
+#[path = "tests/children.rs"]
+mod children;
+
 fn fixture(replies: &[(&str, &[Option<&str>])]) -> Fixture {
     let script = Arc::new(Mutex::new(Script::default()));
     for (step, answers) in replies {
@@ -223,7 +338,7 @@ fn fixture(replies: &[(&str, &[Option<&str>])]) -> Fixture {
     let home = tempfile::tempdir().unwrap();
     let core = Core::new(
         Home::open(home.path().join("arco"), home.path().into()).unwrap(),
-        Registry::new([Arc::new(ScriptAgent(script.clone())) as Arc<dyn Agent>]).unwrap(),
+        Registry::new([Arc::new(ScriptAgent(script.clone(), AGENT)) as Arc<dyn Agent>]).unwrap(),
     );
     Fixture {
         core,
@@ -828,7 +943,10 @@ async fn outdated_confirmation_and_removed_projects_cannot_launch_or_receive_upd
         .await;
     assert!(result.is_err());
     assert_eq!(f.script.lock().unwrap().sessions, 0);
-    let p = ProjectAddParams { path: cwd };
+    let p = ProjectAddParams {
+        path: cwd,
+        create: None,
+    };
     assert!(!f.core.workflow_event_allowed(f.project.path()));
     f.core.add_project(p.clone()).unwrap();
     assert!(f.core.workflow_event_allowed(f.project.path()));

@@ -7,6 +7,8 @@ impl ClaudeAgent {
 
     pub fn from_spec(spec: Option<SpawnSpec>, projects: impl Into<PathBuf>) -> Self {
         Self {
+            id: "claude".into(),
+            name: "Claude Code".into(),
             spec,
             projects: projects.into(),
             sessions: Mutex::default(),
@@ -16,6 +18,26 @@ impl ClaudeAgent {
             views: Default::default(),
             index_reads: Arc::default(),
         }
+    }
+
+    /// Another agent beside the default one, with a sign-in and conversations in `folder`.
+    pub fn with_account(mut self, id: String, name: String, folder: &Path) -> Self {
+        self.id = id;
+        self.name = name;
+        self.projects = folder.join("projects");
+        if let Some(spec) = &mut self.spec {
+            // Windows ignores case in environment keys. Never let an alias select another folder.
+            let variable = "CLAUDE_CONFIG_DIR";
+            spec.env
+                .retain(|key, _| !key.eq_ignore_ascii_case(variable));
+            spec.env.insert(variable.into(), folder.into());
+        }
+        self
+    }
+
+    pub(super) fn folder(&self) -> Option<String> {
+        let folder = self.projects.parent().filter(|path| path.is_absolute())?;
+        Some(folder.display().to_string())
     }
 
     pub(super) fn spawn_spec(&self) -> Result<&SpawnSpec> {

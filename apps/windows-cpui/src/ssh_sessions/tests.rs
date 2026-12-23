@@ -7,7 +7,7 @@ impl App for Page {
     }
 }
 fn fixture() -> Conversation {
-    let mut app = Conversation::default();
+    let mut app = crate::render_tests::unscaled(Conversation::default());
     app.ssh.open = true;
     app.ssh.tabs = vec![
         Tab {

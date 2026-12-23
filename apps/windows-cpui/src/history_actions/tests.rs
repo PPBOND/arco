@@ -219,6 +219,8 @@ fn rewind_target(cwd: &str) -> Target {
         rewind: true,
         preview: true,
         pending: true,
+        loading: false,
+        leftover: false,
         result: None,
         error: String::new(),
     }
@@ -473,9 +475,7 @@ fn timeline_index_matches_rendered_initial_stream_appends_and_ignored_late_delta
         "initial 中文 plus"
     );
     assert_eq!(timeline.actions.answer_revision(2), revision);
-    assert!(
-        matches!(&timeline.rows.back().unwrap().block,crate::document::Block::Live(text) if text=="initial 中文 plus")
-    );
+    assert_eq!(timeline.last_text(), "initial 中文 plus");
     timeline.set(item(
         2,
         "turn",
@@ -624,4 +624,96 @@ fn prepared_markdown_transfers_the_source_but_live_answers_keep_it() {
             assert_eq!(saved.as_ptr(), ptr);
         }
     }
+}
+
+#[cfg(windows)]
+#[test]
+fn an_edit_reads_its_images_first_and_asks_before_ending_what_the_agent_left_running() {
+    use crate::backend::{Command, Update};
+    use cpui::accesskit::Role;
+    struct Page(Conversation);
+    impl cpui::App for Page {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            self.0.render(ui);
+        }
+    }
+    let mut app = crate::render_tests::conversation_fixture();
+    let (backend, mut commands) = crate::backend::Backend::recording();
+    app.backend = Some(backend);
+    app.product.connected = true;
+    app.opening = false;
+    let thread = app.product.thread.as_mut().unwrap();
+    thread.resumable = true;
+    thread.status = arco_proto::ThreadStatus::Idle;
+    let mut agent: arco_proto::AgentInfo = serde_json::from_value(json!({
+        "id": thread.agent_id, "name": "Agent", "kind": "codex", "installed": true,
+        "auth": {"state": "ok", "methods": []},
+        "capabilities": {"imageInput": true, "midTurnInput": true, "resume": true,
+            "listSessions": true},
+    }))
+    .unwrap();
+    agent.capabilities.history_edit.rollback_conversation = true;
+    app.product.agents = vec![agent];
+    let message = |data: &str| {
+        let mut item = user(900, "turn");
+        let ItemKind::UserMessage { content } = &mut item.kind else {
+            unreachable!()
+        };
+        content.push(ContentBlock::Image {
+            mime_type: "image/png".into(),
+            data: Some(data.into()),
+            uri: None,
+        });
+        item
+    };
+    app.history_action(Action::Edit(message("")));
+    let mut sent = |method: &str| loop {
+        let Ok(command) = commands.try_recv() else {
+            return None;
+        };
+        if let Command::Rpc(id, name, params) = command
+            && name == method
+        {
+            return Some((id, params));
+        }
+    };
+    let (read, params) = sent("threads.items").expect("the whole message is read");
+    assert_eq!(
+        (&params["before"], &params["limit"]),
+        (&json!(901), &json!(1))
+    );
+    // The agent forgets the images with the message, so nothing is removed before they are here.
+    app.history_submit(false);
+    assert!(sent("threads.rollback").is_none());
+    let page = arco_proto::rpc::ThreadItemsResult {
+        items: vec![message("AA==")],
+        has_more: true,
+    };
+    app.receive_reply(read, serde_json::to_value(page).unwrap());
+
+    let mut d = crate::test_driver::Driver::with_size(Page(app), 1100., 760.);
+    d.click(Role::Button, assets::t("history.rollbackConfirm"));
+    let (edit, params) = sent("threads.rollback").expect("the message is removed");
+    assert_eq!(params["force"], false);
+    let refused = "1 background process(es) are still running";
+    d.app.0.update_model(Update::Rejected(
+        edit,
+        "background_work".into(),
+        refused.into(),
+    ));
+    d.frame();
+    d.frame();
+    let shows = |d: &crate::test_driver::Driver<Page>, text: &str| {
+        d.nodes()
+            .iter()
+            .any(|(_, node)| node.value() == Some(text) || node.label() == Some(text))
+    };
+    assert!(shows(&d, assets::t("history.leftoverBody")));
+    assert!(!shows(&d, refused), "the reader gets it in their language");
+    crate::render_tests::save(&d.r, "edit-leftover");
+    d.click(Role::Button, assets::t("history.leftoverConfirm"));
+    let (_, params) = sent("threads.rollback").expect("the reader goes on");
+    assert_eq!(params["force"], true);
+    let target = d.app.0.product.history_edit.target.as_ref().unwrap();
+    assert!(!super::actions::left_out_images(&target.item));
 }

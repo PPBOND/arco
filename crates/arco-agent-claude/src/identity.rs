@@ -30,9 +30,13 @@ pub(super) fn account_info(
             .to_owned()
         })
         .or_else(|| endpoint.as_ref().map(|_| "custom".into()));
+    let email = string(account, "email")
+        .filter(|email| !email.is_empty())
+        .map(str::to_owned);
+    let signed_in = label.is_some() || email.is_some();
     let state = if auth_required {
         AuthState::Required
-    } else if label.is_some() || provider.is_some() {
+    } else if signed_in || provider.is_some() {
         AuthState::Ok
     } else {
         AuthState::Unknown
@@ -43,6 +47,9 @@ pub(super) fn account_info(
         account: label,
         provider,
         endpoint,
+        email,
+        can_sign_out: signed_in,
+        services: Vec::new(),
     }
 }
 

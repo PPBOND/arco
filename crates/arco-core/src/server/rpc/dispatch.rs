@@ -25,6 +25,7 @@ pub(super) async fn call(
     match method.split_once('.').map_or("", |(group, _)| group) {
         "app" | "prefs" | "settings" => rpc.application().await,
         "agents" | "projects" => rpc.agents().await,
+        "harnesses" => rpc.harnesses().await,
         "threads" => rpc.threads().await,
         "conversations" => rpc.conversations().await,
         "remote" | "voice" | "search" => rpc.services().await,
@@ -54,6 +55,8 @@ mod agents;
 mod application;
 #[path = "dispatch/conversations.rs"]
 mod conversations;
+#[path = "dispatch/harnesses.rs"]
+mod harnesses;
 #[path = "dispatch/services.rs"]
 mod services;
 #[path = "dispatch/threads.rs"]

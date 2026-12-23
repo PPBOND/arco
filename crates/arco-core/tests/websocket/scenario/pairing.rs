@@ -16,6 +16,8 @@ pub(super) async fn exercise(
     let mut remote = Client::connect(addr, &paired_session, REMOTE_ORIGIN).await;
     let devices = verify_preferences(first, second, &mut remote).await;
     access::restricted_methods(&settings, path, cwd, &mut remote).await;
+    access::sign_ins_stay_on_the_computer(first, &mut remote).await;
+    access::chosen_projects(path, first, &mut remote).await;
     verify_workspace(cwd, &mut remote, first).await;
     access::revoke_device(
         first,

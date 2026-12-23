@@ -2,11 +2,36 @@ use super::*;
 
 impl Conversation {
     pub(super) fn settings_category(&self) -> &'static str {
+        let page = self.product.settings_page.as_deref().unwrap_or_default();
+        let category = page.split('/').next().unwrap_or_default();
         CATEGORIES
             .iter()
-            .find(|item| Some(item.0) == self.product.settings_page.as_deref())
+            .find(|item| item.0 == category)
             .unwrap_or(&CATEGORIES[0])
             .0
+    }
+
+    /// The agent or harness whose page is open within its category.
+    pub(super) fn settings_item(&self) -> Option<String> {
+        let (_, item) = self.product.settings_page.as_deref()?.split_once('/')?;
+        Some(item.to_owned())
+    }
+
+    /// Leaves an item's page for its list, and a category for the conversation.
+    pub(crate) fn settings_back(&mut self) {
+        self.product.settings_page = self
+            .settings_item()
+            .map(|_| self.settings_category().to_owned());
+    }
+
+    /// Reads what the page that was just opened shows.
+    pub(super) fn settings_opened(&mut self) {
+        match self.settings_category() {
+            "harnesses" => self.load_harnesses(),
+            "remote" => self.fetch("remote.status", json!({}), "remote"),
+            "voice" => self.fetch("voice.status", json!({}), "voice"),
+            _ => {}
+        }
     }
 
     pub(crate) fn settings_ui(&mut self, ui: &mut Ui<'_>) {
@@ -127,7 +152,8 @@ impl Conversation {
             // Navigation can change during this pass. Build the destination
             // immediately, so the input settle pass also settles its layout.
             let current = self.settings_category();
-            ui.key(current, |ui| {
+            // Every page keeps its own place while another one is open.
+            ui.key(self.product.settings_page.clone(), |ui| {
                 ui.scroll().fill().children(|ui| {
                     ui.column()
                         .w_fill()
@@ -193,13 +219,10 @@ impl Conversation {
                 let room = response.rect().w - item.spacing * 4. - item.font_size - 2.;
                 assets::tooltip_if_clipped(ui, &response, label, font, room);
             }
-            if response.changed() {
-                self.product.settings_page = Some(page.into());
-                match page {
-                    "remote" => self.fetch("remote.status", json!({}), "remote"),
-                    "voice" => self.fetch("voice.status", json!({}), "voice"),
-                    _ => {}
-                }
+            // The category itself leads from an item's page back to the list.
+            let back = active && response.clicked() && self.settings_item().is_some();
+            if response.changed() || back {
+                self.open_settings(page.into());
             }
         }
         ui.set_hover_motion(crate::HOVER_SECONDS);
@@ -230,32 +253,39 @@ impl Conversation {
             .iter()
             .find(|item| item.0 == current)
             .unwrap_or(&CATEGORIES[0]);
+        if let Some(item) = self.settings_item() {
+            match current {
+                "agents" => return self.agent_page(ui, &item),
+                "harnesses" => return self.harness_page(ui, &item),
+                _ => {}
+            }
+        }
         let title = assets::t(key);
         let mut test = false;
         let mut refresh = false;
-        let read_only = self
-            .product
-            .host
-            .app_info
-            .as_ref()
-            .is_some_and(|info| info.remote_client);
+        let mut add = false;
+        let read_only = self.settings_read_only();
         section_title(ui, title, icon, tint, |ui| match current {
             "notifications" => {
                 test = Self::settings_action(ui, "bell", "settings.notificationsTest", true)
             }
             "agents" => {
-                refresh =
-                    Self::settings_action(ui, "refresh-cw", "settings.refreshAgents", !read_only)
+                refresh = !read_only
+                    && assets::button(ui, "refresh-cw", assets::t("settings.refreshAgents"));
+                add = Self::settings_action(ui, "plus", "agents.add", self.can_add_agent());
             }
+            "harnesses" if !read_only => self.harness_check_button(ui),
             _ => {}
         });
         if test {
             self.test_alert(ui);
         }
         if refresh {
-            self.product.codex_profiles = Default::default();
             self.codex_manager.rescan();
             self.fetch("agents.refresh", json!({}), "agents");
+        }
+        if add {
+            self.begin_adding_agent(ui, None);
         }
         match current {
             "general" => self.general_settings(ui),
@@ -266,7 +296,8 @@ impl Conversation {
             }
             "appearance" => self.appearance_settings(ui),
             "notifications" => self.notification_settings(ui),
-            "agents" => self.agent_settings(ui),
+            "agents" => self.agents_page(ui),
+            "harnesses" => self.harnesses_page(ui),
             "mcp" => self.mcp_settings(ui),
             "voice" => self.voice_settings(ui),
             "remote" => self.remote_settings(ui),

@@ -26,6 +26,14 @@ impl<'a> CallLog<'a> {
         if !matches!(tool.kind, ToolKind::Execute | ToolKind::Agent) {
             return;
         }
+        // Arco records these links when it creates the child. A reply can quote other sessions.
+        if tool
+            .name
+            .as_deref()
+            .is_some_and(|name| arco_proto::CHILD_TOOLS.contains(&name))
+        {
+            return;
+        }
         let (_, _, timestamp, turn, next, receipts) = entry;
         let (command, working_dir) = Self::command(tool);
         let (mut targets, activity) = Self::targets(summary, tool, command);
@@ -58,9 +66,9 @@ impl<'a> CallLog<'a> {
         for child in children {
             if let Some((agent, id)) = child.split_once(':') {
                 if valid_thread_part(agent) && valid_thread_part(id) {
-                    let agent = if agent == "codex"
-                        && tool.kind == ToolKind::Agent
-                        && crate::registry::is_codex_profile(&summary.agent_id)
+                    // An agent names its children by its harness, whichever folder it uses.
+                    let agent = if tool.kind == ToolKind::Agent
+                        && agent == arco_proto::harness_of(&summary.agent_id)
                     {
                         summary.agent_id.as_str()
                     } else {

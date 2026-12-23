@@ -5,269 +5,190 @@ pub(crate) fn token(role: &str) -> Color {
     let palette = assets::current_palette();
     assets::color(palette.get(role).unwrap_or(&palette["mutedForeground"]))
 }
-pub(crate) const TOOL_HEIGHT: f32 = 32.;
+/// One line of the work log. Between messages it is plain text, as they are. The steps of an open
+/// group have icons, in the column of the mark beside the composer.
+pub(crate) const ROW: f32 = 28.;
+/// The icons' column, and where the text beside it starts.
+pub(crate) const RAIL: f32 = 16.;
+pub(crate) const TEXT: f32 = 23.;
+
 pub(crate) struct Header<'a> {
     pub hint: Option<&'a str>,
     pub name: &'a str,
-    /// The text the label shows at 14 px, to tell whether it fits.
-    pub shown: &'a str,
-    pub icon: &'a str,
-    pub spinning: bool,
-    pub icon_color: Color,
+    pub icon: Option<(&'a str, Color)>,
     pub expanded: Option<bool>,
     pub clock: Option<&'a str>,
 }
-#[derive(Clone, Copy, PartialEq)]
-enum Style {
-    Plain,
-    Tool,
-}
 
 impl Header<'_> {
+    /// A step, a thought or a group of steps: its label, the arrow right behind it, then what came
+    /// of it. The entire row is one keyboard and pointer target. `after` is the room the last part
+    /// needs, which a long label leaves free.
     pub fn show(
         self,
         ui: &mut Ui<'_>,
-        label: impl FnOnce(&mut Ui<'_>),
-        trailing: impl FnOnce(&mut Ui<'_>),
+        after: f32,
+        label: impl FnOnce(&mut Ui<'_>, Color),
+        detail: impl FnOnce(&mut Ui<'_>),
     ) -> Response {
-        self.render(ui, label, trailing, Style::Plain)
-    }
-    pub fn tool(
-        self,
-        ui: &mut Ui<'_>,
-        label: impl FnOnce(&mut Ui<'_>),
-        trailing: impl FnOnce(&mut Ui<'_>),
-    ) -> Response {
-        self.render(ui, label, trailing, Style::Tool)
-    }
-    /// Keep the toggle beside its title, even on a wide timeline. The entire
-    /// row remains a single keyboard and pointer target.
-    pub fn activity(self, ui: &mut Ui<'_>, detail: impl FnOnce(&mut Ui<'_>)) -> Response {
-        let theme = ui.theme();
-        let scale = theme.text_scale;
         let response = ui.disclosure_row(self.name, self.expanded, |ui, response| {
             let hot = self.expanded.is_some() && (response.hovered() || response.focused());
-            let ink = self.icon_color;
-            ui.row()
-                .w_fill()
-                .min_h(30. * scale)
-                .gap(7. * scale)
-                .items_center()
-                .children(|ui| {
-                    let size = 16. * scale;
-                    let icon = assets::icon_color_at(ui, self.icon, false, ink, size);
-                    ui.image(&icon).size(size, size);
-                    ui.text(self.shown)
-                        .text_size(13.)
-                        .font_medium()
-                        .text_color(if hot {
-                            theme.foreground
-                        } else {
-                            theme.foreground.mix(theme.muted_foreground, 0.34)
-                        })
-                        .truncate();
-                    if let Some(open) = self.expanded {
-                        let glyph = if open {
-                            "chevron-down"
-                        } else {
-                            "chevron-right"
-                        };
-                        let color = if hot {
-                            theme.foreground
-                        } else {
-                            theme.muted_foreground.alpha(0.84)
-                        };
-                        let arrow = assets::icon_color_at(ui, glyph, false, color, 12. * scale);
-                        ui.image(&arrow).size(12. * scale, 12. * scale);
-                    }
-                    detail(ui);
-                });
+            self.draw(ui, hot, after, label, detail);
         });
-        // Activity details are available on expansion, never on hover.
-        if let Some(hint) = self.hint {
-            ui.aria_description(&response, hint);
-        }
+        self.describe(ui, &response);
         response
     }
-    fn render(
+
+    /// A step whose whole row does something other than unfold.
+    pub fn action(
         self,
         ui: &mut Ui<'_>,
-        label: impl FnOnce(&mut Ui<'_>),
-        trailing: impl FnOnce(&mut Ui<'_>),
-        style: Style,
+        after: f32,
+        label: impl FnOnce(&mut Ui<'_>, Color),
+        detail: impl FnOnce(&mut Ui<'_>),
     ) -> Response {
-        let tool = style == Style::Tool;
-        let theme = ui.theme();
-        let scale = theme.text_scale;
-        let wide = ui.window_size().0 >= 640.;
-        let mut label_width = None;
-        let response = ui.disclosure_row(self.name, self.expanded, |ui, response| {
-            ui.row()
-                .w_fill()
-                .min_h(if tool { TOOL_HEIGHT } else { 24. } * scale)
-                .when(tool, |row| {
-                    let hot = response.hovered() || response.focused();
-                    row.px(6)
-                        .py(3)
-                        .rounded(7)
-                        .when(hot || self.expanded == Some(true), |row| {
-                            row.bg(theme
-                                .background
-                                .mix(theme.foreground, if hot { 0.055 } else { 0.034 }))
-                        })
-                })
-                .gap(if tool { 7 } else { 6 })
-                .items_center()
-                .children(|ui| {
-                    self.header_icon(ui, scale, tool);
-                    ui.column().w_fill().children(|ui| {
-                        label(ui);
-                        if tool {
-                            return;
-                        }
-                        // A hit-testable column would capture presses intended for the disclosure.
-                        let strip = ui.canvas(cpui::Sizing::FILL, 0).pointer_events_none();
-                        label_width = Some(strip.paint(|_| {}).rect().w);
-                    });
-                    trailing(ui);
-                    if !tool {
-                        self.show_clock(ui, wide, response.hovered() || response.focused());
-                    }
-                    self.disclosure(ui, scale);
-                });
+        let response = ui.action_row(self.name, None, |ui, response| {
+            let hot = response.hovered() || response.focused();
+            self.draw(ui, hot, after, label, detail);
         });
-        self.describe(ui, response, style, wide, label_width)
+        self.describe(ui, &response);
+        response
     }
 
-    fn disclosure(&self, ui: &mut Ui<'_>, scale: f32) {
-        if let Some(expanded) = self.expanded {
-            let color = token("iconMuted").alpha(0.7);
-            let arrow = assets::icon_color_at(
-                ui,
-                if expanded {
-                    "chevron-down"
-                } else {
-                    "chevron-right"
-                },
-                false,
-                color,
-                12. * scale,
-            );
-            ui.column()
-                .size(16. * scale, 16. * scale)
-                .center()
-                .children(|ui| {
-                    ui.image(&arrow).size(12. * scale, 12. * scale);
-                });
-        }
-    }
-
-    fn header_icon(&self, ui: &mut Ui<'_>, scale: f32, tool: bool) {
-        let edge = if tool { 20. } else { 24. } * scale;
-        let theme = ui.theme();
-        ui.column()
-            .size(edge, edge)
-            .when(tool, |tile| {
-                tile.rounded(6. * scale)
-                    .border(1, theme.border)
-                    .bg(theme.background)
-            })
-            .center()
+    /// A notice: one line of text to the end of the row, whole in a tooltip when cut off.
+    pub fn line(self, ui: &mut Ui<'_>, ink: Color) {
+        let scale = ui.theme().text_scale;
+        let font = cpui::Font::ui(ui.theme().text_size(13.));
+        let room = ui.available_width() - TEXT * scale;
+        let cut = ui.font_system().measure(font, self.name) > room + 0.5;
+        ui.row()
+            .w_fill()
+            .min_h(ROW * scale)
+            .gap((TEXT - RAIL) * scale)
+            .items_center()
             .children(|ui| {
-                if self.spinning {
-                    running_ring(ui, 14. * scale);
-                } else {
-                    let px = if tool { 13. } else { 16. } * scale;
-                    let icon = assets::icon_color_at(ui, self.icon, false, self.icon_color, px);
-                    ui.image(&icon).size(px, px);
+                self.icon(ui, scale);
+                let text = ui
+                    .text(self.name)
+                    .text_size(13.)
+                    .line_height(20.)
+                    .text_color(ink)
+                    .w_fill()
+                    .truncate()
+                    .selectable();
+                if cut {
+                    text.tooltip(self.name);
                 }
             });
     }
 
-    fn show_clock(&self, ui: &mut Ui<'_>, wide: bool, active: bool) {
-        if let Some(clock) = self.clock.filter(|_| wide) {
-            let alpha = if active { 0.7 } else { 0. };
-            let color = ui.theme().muted_foreground.alpha(alpha);
-            ui.text(clock)
-                .text_size(10.)
-                .tabular_nums(true)
-                .text_color(color);
-        }
+    fn icon(&self, ui: &mut Ui<'_>, scale: f32) {
+        let Some((name, ink)) = self.icon else {
+            return;
+        };
+        let px = 15. * scale;
+        let icon = assets::icon_color_at(ui, name, false, ink, px);
+        ui.column()
+            .size(RAIL * scale, RAIL * scale)
+            .center()
+            .children(|ui| {
+                ui.image(&icon).size(px, px);
+            });
     }
 
-    fn describe(
+    fn draw(
         &self,
         ui: &mut Ui<'_>,
-        response: Response,
-        style: Style,
-        wide: bool,
-        label_width: Option<f32>,
-    ) -> Response {
-        let hint = self.hint.unwrap_or(self.name);
-        let tip = match self.clock {
-            Some(clock) => std::borrow::Cow::Owned(format!("{hint} · {clock}")),
-            None => std::borrow::Cow::Borrowed(hint),
-        };
-        // Command titles can contain entire scripts. Keep them accessible without
-        // reintroducing the preview as a tooltip or measuring the script on hover.
-        if style != Style::Plain {
-            ui.aria_description(&response, tip);
-            return response;
-        }
-        let font = cpui::Font::ui(ui.theme().text_size(14.));
-        let abbreviated = self.shown != self.name && !self.shown.contains(self.name);
-        if abbreviated
-            || (self.clock.is_some() && !wide)
-            || label_width.is_none_or(|w| ui.font_system().measure(font, self.shown) > w + 0.5)
-        {
-            ui.tooltip(&response, tip);
+        hot: bool,
+        after: f32,
+        label: impl FnOnce(&mut Ui<'_>, Color),
+        detail: impl FnOnce(&mut Ui<'_>),
+    ) {
+        let theme = ui.theme();
+        let scale = theme.text_scale;
+        let gap = (TEXT - RAIL) * scale;
+        let ink = if hot {
+            theme.foreground
         } else {
-            ui.aria_description(&response, tip);
+            // Without an icon the line stays apart from the replies around it by its ink.
+            let quiet = if self.icon.is_some() { 0.34 } else { 0.72 };
+            theme.foreground.mix(theme.muted_foreground, quiet)
+        };
+        let arrow = self.expanded.map_or(0., |_| 12. * scale + gap);
+        let start = self.icon.map_or(0., |_| TEXT * scale);
+        let room = ui.available_width() - start - arrow - after * scale;
+        ui.row()
+            .w_fill()
+            .min_h(ROW * scale)
+            .gap(gap)
+            .items_center()
+            .children(|ui| {
+                self.icon(ui, scale);
+                ui.row()
+                    .max_w(room.max(24.))
+                    .gap(6. * scale)
+                    .items_center()
+                    .children(|ui| label(ui, ink));
+                if let Some(open) = self.expanded {
+                    let glyph = if open {
+                        "chevron-down"
+                    } else {
+                        "chevron-right"
+                    };
+                    let ink = if hot {
+                        theme.foreground
+                    } else {
+                        theme.muted_foreground.alpha(0.7)
+                    };
+                    let glyph = assets::icon_color_at(ui, glyph, false, ink, 12. * scale);
+                    ui.image(&glyph).size(12. * scale, 12. * scale);
+                }
+                detail(ui);
+            });
+    }
+
+    // Titles can hold entire scripts. A screen reader gets them. No tooltip repeats them, as the
+    // details open below the row.
+    fn describe(&self, ui: &mut Ui<'_>, response: &Response) {
+        match (self.hint, self.clock) {
+            (Some(hint), Some(clock)) => ui.aria_description(response, format!("{hint} · {clock}")),
+            (Some(hint), None) => ui.aria_description(response, hint),
+            (None, Some(clock)) => ui.aria_description(response, clock),
+            (None, None) => {}
         }
-        response
     }
 }
 
-/// The conversation, tool rows, projects and sessions share a phase.
-/// Schedule the next step only while a running indicator is being painted.
-pub(crate) fn running_ring(ui: &mut Ui<'_>, size: f32) {
-    const STEP: u64 = 100;
-    const POINTS: usize = 24;
-    static UNIT: std::sync::OnceLock<[(f32, f32); POINTS]> = std::sync::OnceLock::new();
-    let unit = UNIT.get_or_init(|| {
-        std::array::from_fn(|n| {
-            let a = std::f32::consts::TAU * n as f32 / POINTS as f32;
-            let (sin, cos) = a.sin_cos();
-            (sin, -cos)
-        })
-    });
-    let ms = ui.elapsed().as_millis() as u64;
-    let phase = ((ms / STEP) % (POINTS as u64 / 2)) as usize * 2;
-    let center = size * 0.5;
-    let width = (size * 0.125).max(1.5);
-    let radius = center - width * 0.5 - 0.7;
-    let ink = activity_color(ui);
-    let point = |i: usize| {
-        let (x, y) = unit[i % POINTS];
-        (center + x * radius, center + y * radius)
-    };
-    ui.canvas(size, size).pointer_events_none().paint(|p| {
-        p.circle((center, center), radius, width, ink.alpha(0.21));
-        let mut from = point(phase);
-        for i in 1..=9 {
-            let to = point(phase + i);
-            p.line(from, to, width, ink);
-            from = to;
-        }
-    });
-    ui.request_repaint_after(std::time::Duration::from_millis(STEP - ms % STEP));
+/// The line that joins the icons of an open group. A row that has its own icon leaves room for it.
+pub(crate) fn rail(ui: &mut Ui<'_>, icon: bool, above: bool, below: bool) {
+    let scale = ui.theme().text_scale;
+    let (center, clear) = (ROW * scale / 2., 10. * scale);
+    if !icon {
+        segment(ui, 0., None);
+        return;
+    }
+    if above {
+        segment(ui, 0., Some(center - clear));
+    }
+    if below {
+        segment(ui, center + clear, None);
+    }
 }
 
-pub(crate) fn activity_color(ui: &Ui<'_>) -> Color {
+fn segment(ui: &mut Ui<'_>, top: f32, height: Option<f32>) {
     let theme = ui.theme();
-    theme
-        .accent
-        .mix(theme.foreground, if theme.is_dark() { 0.36 } else { 0.08 })
+    let line = ui
+        .column()
+        .absolute()
+        .left(RAIL * theme.text_scale / 2. - 0.5)
+        .top(top)
+        .w(1)
+        .bg(theme.foreground.mix(theme.background, 0.86));
+    match height {
+        Some(height) => line.h(height),
+        None => line.bottom(0),
+    }
+    .children(|_| {});
 }
 
 #[cfg(all(test, windows))]
@@ -287,17 +208,15 @@ mod tests {
                 if (Header {
                     hint: None,
                     name: "Details",
-                    shown: "Caption 中文🙂",
-                    icon: "brain",
-                    spinning: false,
-                    icon_color: token("iconMuted"),
+                    icon: Some(("brain", token("iconMuted"))),
                     expanded: (!self.static_row).then_some(self.open),
                     clock: Some("12:34:56"),
                 })
                 .show(
                     ui,
-                    |ui| {
-                        ui.text("Caption 中文🙂").text_size(14.).w_fill().truncate();
+                    0.,
+                    |ui, _| {
+                        ui.text("Caption 中文🙂").text_size(14.).truncate();
                     },
                     |_| {},
                 )
@@ -369,46 +288,30 @@ mod tests {
         d.key(Key::Tab);
         assert_eq!(d.ctx.accessibility().focus, d.id(Role::Button, "Next"));
     }
-    struct Row {
-        width: f32,
-        name: &'static str,
-    }
+    const NOTICE: &str = "Worked 7 steps · Read 1 file · Ran 5 commands";
+    struct Row(f32);
     impl App for Row {
         fn ui(&mut self, ui: &mut Ui<'_>) {
             assets::set_current(&serde_json::json!({"language":"en"}), false);
-            let label = "Worked 7 steps · Read 1 file · Ran 5 commands";
-            ui.column().w(self.width).p(8).children(|ui| {
+            ui.column().w(self.0).p(8).children(|ui| {
                 Header {
                     hint: None,
-                    name: self.name,
-                    shown: label,
-                    icon: "layers",
-                    spinning: false,
-                    icon_color: token("iconMuted"),
-                    expanded: Some(false),
+                    name: NOTICE,
+                    icon: Some(("info", token("info"))),
+                    expanded: None,
                     clock: None,
                 }
-                .show(
-                    ui,
-                    |ui| {
-                        ui.text(label).text_size(14.).w_fill().truncate();
-                    },
-                    |_| {},
-                );
+                .line(ui, token("secondaryLabel"));
             });
         }
     }
     #[test]
-    fn a_row_shows_a_tooltip_only_when_its_label_is_cut_off_or_abbreviated() {
-        let label = "Worked 7 steps · Read 1 file · Ran 5 commands";
-        let longer = "Worked 7 steps · Read 1 file · Ran 5 commands\nthen 2 more";
-        for (width, name, cut) in [
-            (700., label, false),
-            (160., label, true),
-            (700., longer, true),
-        ] {
-            let mut d = crate::test_driver::Driver::with_size(Row { width, name }, 720., 120.);
-            let row = d.first(Role::Button).bounds().unwrap();
+    fn a_notice_shows_a_tooltip_only_when_it_is_cut_off() {
+        for (width, cut) in [(700., false), (160., true)] {
+            let mut d = crate::test_driver::Driver::with_size(Row(width), 720., 120.);
+            let nodes = d.nodes();
+            let text = nodes.iter().find(|(_, n)| n.value() == Some(NOTICE));
+            let row = text.unwrap().1.bounds().unwrap();
             let start = std::time::Instant::now();
             d.ctx.input.pointer = Some(((row.x0 + 12.) as f32, ((row.y0 + row.y1) / 2.) as f32));
             d.ctx.input.time = Some(start);
@@ -417,7 +320,7 @@ mod tests {
             d.frame();
             d.frame();
             let tooltip = d.nodes().iter().any(|(_, n)| n.role() == Role::Tooltip);
-            assert_eq!(tooltip, cut, "{width} {name}");
+            assert_eq!(tooltip, cut, "{width}");
         }
     }
     #[test]

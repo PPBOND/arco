@@ -4,6 +4,7 @@ mod catalog;
 mod interaction;
 #[cfg(test)]
 mod live;
+mod login;
 mod mapping;
 mod session;
 mod side_chat;
@@ -20,21 +21,22 @@ use std::{
 
 use arco_agent_api::{
     Agent, AgentError, AgentOptions, EventSink, Result, Session, SessionPage, SideChat,
-    SideChatSource, StartRequest, Transcript, WireLog, async_trait, gateway_origin,
+    SideChatSource, SignIn, StartRequest, Transcript, WireLog, async_trait, gateway_origin,
     jsonrpc::{self, Incoming, Peer, RemoteError, Version},
     process::{Process, SpawnSpec},
 };
 use arco_proto::{
     AgentAuth, AgentCapabilities, AgentInfo, AgentKind, AuthMethod, AuthState,
-    HistoryEditCapabilities, ItemKind, MentionTarget, RateLimit,
-    rpc::{AuthenticateResult, ErrorCode},
+    HistoryEditCapabilities, ItemKind, MentionTarget, RateLimit, rpc::ErrorCode,
 };
 use serde_json::{Value, json};
 use session::Live;
 use tokio::sync::Mutex as AsyncMutex;
 
 pub use binary::{installed_binaries, resolve_binary};
-pub use mapping::{image_content, recorded_file_change, recorded_image, user_content};
+pub use mapping::{
+    image_content, recorded_child_call, recorded_file_change, recorded_image, user_content,
+};
 pub use side_chat::supports_side_chat;
 
 const SOURCE_KINDS: &[&str] = &[
@@ -65,6 +67,7 @@ type HomeLookup = Arc<dyn Fn(&str) -> Result<Option<PathBuf>> + Send + Sync>;
 pub struct CodexAgent {
     id: String,
     name: String,
+    folder: Option<PathBuf>,
     spec: Option<SpawnSpec>,
     missing_binary_message: &'static str,
     apps: AsyncMutex<HashMap<Option<PathBuf>, Arc<App>>>,
@@ -89,6 +92,7 @@ impl CodexAgent {
         Self {
             id: "codex".into(),
             name: "Codex".into(),
+            folder: None,
             spec,
             missing_binary_message: "Codex executable not found",
             apps: AsyncMutex::new(HashMap::new()),
@@ -110,7 +114,18 @@ impl CodexAgent {
             spec.env
                 .insert("CODEX_HOME".into(), home.as_os_str().to_owned());
         }
+        self.in_folder(home.to_owned())
+    }
+
+    /// The folder that Codex uses unless its launch settings name another.
+    pub fn in_folder(mut self, folder: PathBuf) -> Self {
+        self.folder = Some(folder);
         self
+    }
+
+    fn folder(&self) -> Option<String> {
+        let folder = self.folder.as_ref()?;
+        Some(mapping::display_path(&folder.to_string_lossy()))
     }
 
     /// Shared history is readable across homes, but launch permissions are not shared.
@@ -222,11 +237,13 @@ fn cold_thread_uses_the_disk_capable_rpc_only_for_the_requested_thread() {
 struct AppState {
     closed: bool,
     threads: HashMap<String, Weak<Live>>,
+    child_parents: HashMap<String, Weak<Live>>,
     side_threads: HashMap<String, Weak<side_chat::Side>>,
     side_closures: HashMap<String, side_chat::Release>,
     account_revision: u64,
     limits: BTreeMap<String, Value>,
     limits_revision: u64,
+    logins: login::Logins,
 }
 
 const MODEL_TTL: Duration = Duration::from_secs(30);

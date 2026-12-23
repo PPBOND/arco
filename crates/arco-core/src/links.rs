@@ -14,6 +14,9 @@ use crate::{
 };
 
 const LAUNCH_MIN_RUN: i64 = 10_000;
+/// A script opens its session right after it starts the agent. Arco can open an empty one in the
+/// same folder later, to read the models.
+const SCRIPT_START: i64 = 10_000;
 pub(crate) const LAUNCH_WINDOW: i64 = 60_000;
 
 #[derive(Default)]
@@ -21,6 +24,8 @@ pub(crate) struct Projection {
     pub messages: Vec<IndexedMessage>,
     pub prompt: Option<String>,
     pub calls: Vec<Call>,
+    /// The run ended at a refused permission, see [`crate::history::stopped_by_refusal`].
+    pub refused: bool,
 }
 
 pub(crate) struct IndexedMessage {
@@ -40,7 +45,7 @@ pub(crate) struct Call {
     #[serde(default)]
     activity: bool,
     #[serde(default)]
-    launch: bool,
+    pub(crate) launch: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) retained_only: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -70,13 +75,22 @@ impl Call {
         }
     }
 
+    /// A running command can be a script that starts an agent. Its processes are the evidence.
     pub(crate) fn awaiting_process(&self) -> bool {
         self.launch
             && !self.retained_only
             && self.end.is_none()
             && self.ids.is_empty()
             && self.start.is_some()
-            && task_file(&self.command).is_some()
+    }
+
+    /// The process that this command left running and that can own `child`.
+    fn launched_agent(&self, child: &ThreadSummary, within: i64) -> bool {
+        child.created_at.is_some_and(|created| {
+            self.processes.iter().any(|(agent, birth)| {
+                agent == &child.agent_id && (0..=within).contains(&created.saturating_sub(*birth))
+            })
+        })
     }
 
     pub(crate) fn observe_processes(&mut self, processes: &[(String, i64)]) {
@@ -201,6 +215,17 @@ pub(crate) fn eligible(summary: &ThreadSummary) -> bool {
     matches!(summary.source, ThreadSource::Exec | ThreadSource::Unknown)
 }
 
+/// An ACP session belongs to a person's client or to a script. Nothing in it says which, so
+/// only a process of the parent links it.
+pub(crate) fn may_be_scripted(summary: &ThreadSummary) -> bool {
+    summary.source == ThreadSource::Cli
+        && !summary.internal
+        && summary
+            .origin
+            .as_deref()
+            .is_some_and(|origin| origin.ends_with(" acp"))
+}
+
 pub(crate) struct Matcher<'a> {
     child: &'a ThreadSummary,
     hint: Option<&'a str>,
@@ -259,13 +284,7 @@ impl<'a> Matcher<'a> {
             } else if call.targets.is_empty() {
                 // A runtime may serve multiple sessions. Descendants can corroborate
                 // a unique launch, but can never break a tie between commands.
-                sufficient = prompt.is_none()
-                    && self.child.created_at.is_some_and(|created| {
-                        call.processes.iter().any(|(agent, birth)| {
-                            agent == &self.child.agent_id
-                                && (0..=4000).contains(&created.saturating_sub(*birth))
-                        })
-                    });
+                sufficient = prompt.is_none() && call.launched_agent(self.child, 4000);
             }
         }
         let candidate = ThreadParent {
@@ -338,7 +357,12 @@ fn score(
         let launched = in_launch_window(call, cwd_matches, child);
         return match (launched, explicit) {
             (true, true) => Some((3, LinkConfidence::Exact)),
-            (true, false) if eligible(child) => Some((1, LinkConfidence::Heuristic)),
+            (true, false)
+                if eligible(child)
+                    || (may_be_scripted(child) && call.launched_agent(child, SCRIPT_START)) =>
+            {
+                Some((1, LinkConfidence::Heuristic))
+            }
             _ => None,
         };
     }

@@ -285,7 +285,7 @@ fn prepared_stream_and_interleaved_tail_keep_projection_in_sync_after_reparse() 
             assert_eq!(t.projection.position(row.ordinal, row.part), at);
         }
     }
-    assert!(matches!(t.rows.back().unwrap().block.content(), Block::Live(text) if text == "tail"));
+    assert_eq!(t.last_text(), "tail");
 }
 
 #[test]
@@ -303,7 +303,7 @@ fn long_streams_parse_a_linear_byte_budget_and_preserve_other_item_keys() {
     assert!(parsed <= line.len() * 3000 * 5, "parsed {parsed} bytes");
     t.delta("3", "other");
     assert!(matches!(&t.rows[0].block, Block::Paragraph(..)));
-    assert!(matches!(&t.rows.back().unwrap().block,Block::Live(text) if text=="other"));
+    assert_eq!(t.last_text(), "other");
     assert!(t.rows.iter().map(|r| (r.ordinal, r.part)).is_sorted());
 }
 

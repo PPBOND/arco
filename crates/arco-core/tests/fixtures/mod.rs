@@ -7,11 +7,8 @@ use std::{
     },
 };
 
-use arco_agent_api::*;
-use arco_proto::{
-    rpc::{AuthenticateResult, ErrorCode},
-    *,
-};
+use arco_agent_api::{SignIn, *};
+use arco_proto::{rpc::ErrorCode, *};
 
 pub(crate) struct Fake {
     pub starts: AtomicUsize,
@@ -44,6 +41,7 @@ impl Agent for Fake {
             kind: AgentKind::Acp,
             installed: true,
             path: None,
+            folder: None,
             version: Some("test".into()),
             auth: AgentAuth {
                 state: if self.authenticated.load(Ordering::Relaxed) {
@@ -55,17 +53,15 @@ impl Agent for Fake {
                     AuthMethod {
                         id: "fake-login".into(),
                         name: "Fake login".into(),
-                        description: None,
+                        ..AuthMethod::default()
                     },
                     AuthMethod {
                         id: "fake-device-code".into(),
                         name: "Fake device code".into(),
-                        description: None,
+                        ..AuthMethod::default()
                     },
                 ],
-                account: None,
-                provider: None,
-                endpoint: None,
+                ..AgentAuth::default()
             },
             capabilities: AgentCapabilities {
                 resume: true,
@@ -98,18 +94,19 @@ impl Agent for Fake {
         }
     }
 
-    async fn authenticate(&self, method_id: &str) -> Result<AuthenticateResult> {
+    async fn authenticate(&self, method_id: &str) -> Result<SignIn> {
         if method_id == "fake-device-code" {
-            return Ok(AuthenticateResult {
+            let prompt = SignInPrompt {
                 url: Some("https://example.test/device".into()),
                 code: Some("TEST-CODE".into()),
-                message: None,
-            });
+                ..SignInPrompt::default()
+            };
+            return Ok(SignIn::waiting(prompt, std::future::pending()));
         }
         assert_eq!(method_id, "fake-login");
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         self.authenticated.store(true, Ordering::Relaxed);
-        Ok(AuthenticateResult::default())
+        Ok(SignIn::finished())
     }
 
     fn process_auth(&self) -> Option<AuthState> {

@@ -40,10 +40,6 @@ impl HistoryImage {
             .is_some_and(Picture::is_still)
     }
 
-    pub(super) fn signature(&self) -> Option<Arc<crate::work_projection::images::Signature>> {
-        self.decoded.borrow().as_ref()?.signature()
-    }
-
     pub(super) fn new(item: Arc<arco_proto::Item>, index: usize) -> Self {
         Self {
             source: Source::User { item, index },
@@ -52,12 +48,21 @@ impl HistoryImage {
         }
     }
 
-    pub(crate) fn generated(mime: String, data: String) -> Block {
-        Block::Image(Rc::new(RefCell::new(Picture::History(Self {
+    pub(crate) fn generated(mime: String, data: String) -> Rc<RefCell<Picture>> {
+        Rc::new(RefCell::new(Picture::History(Self {
             source: Source::Generated(Arc::new((mime, data))),
             decoded: Rc::default(),
             size: None,
-        }))))
+        })))
+    }
+
+    /// Where to read an attachment whose data the page left out: its item and place in it.
+    pub(super) fn left_out(&self) -> Option<(u64, u32)> {
+        let Source::User { item, index } = &self.source else {
+            return None;
+        };
+        let (_, data) = self.source.payload()?;
+        data.is_empty().then_some((item.ordinal, *index as u32))
     }
 
     pub(super) fn memory_usage(&self) -> usize {

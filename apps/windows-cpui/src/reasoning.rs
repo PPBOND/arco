@@ -5,6 +5,13 @@ use cpui::{SelectionPoint, SelectionRange, Ui};
 const TAIL_UNITS: usize = 4096;
 const BODY_ID: &str = "reasoning-body";
 
+/// Where a thought shows: as what the agent does now, or as a step of an open group.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Place {
+    pub current: bool,
+    pub step: bool,
+}
+
 pub(crate) struct Thought {
     pub content: Option<Box<Timeline>>,
     source: String,
@@ -252,14 +259,13 @@ impl Thought {
         math: &mut Math,
         images: &mut Images,
         cwd: &str,
-        group: &str,
-        ordinal: u64,
-        current: bool,
+        (group, ordinal): (&str, u64),
+        place: Place,
     ) -> Option<PaintAction> {
         let scale = ui.theme().text_scale;
         let can_expand = self.first_text.is_some();
-        let streaming = self.streaming && current;
-        self.show_header(ui, can_expand, streaming);
+        let streaming = self.streaming && place.current;
+        self.show_header(ui, can_expand, streaming, place.step);
         if !self.expanded || !can_expand {
             return None;
         }
@@ -274,26 +280,13 @@ impl Thought {
         let mut action = None;
         ui.column()
             .w_fill()
-            .pl(23. * scale)
+            .pl(crate::work_header::TEXT * scale)
             .pr(6. * scale)
-            .pt(6)
-            .pb(12)
+            .pt(2)
+            .pb(8)
             .children(|ui| {
+                crate::work_header::rail(ui, false, false, false);
                 let mut theme = ui.theme();
-                let rail = if streaming {
-                    crate::work_header::activity_color(ui).alpha(0.32)
-                } else {
-                    theme.muted_foreground.alpha(0.3)
-                };
-                ui.column()
-                    .absolute()
-                    .left(7. * scale)
-                    .top(5)
-                    .bottom(11)
-                    .w(2)
-                    .rounded(1)
-                    .bg(rail)
-                    .children(|_| {});
                 theme.foreground = theme.foreground.mix(theme.muted_foreground, 0.65);
                 ui.with_theme(theme, |ui| {
                     let rows = &content.rows;
@@ -318,7 +311,15 @@ impl Thought {
         action
     }
 
-    fn show_header(&mut self, ui: &mut Ui<'_>, can_expand: bool, streaming: bool) {
+    /// Shows its text, as a click on its row does.
+    pub(crate) fn open(&mut self) {
+        if !self.expanded {
+            self.expanded = true;
+            self.disclosure_epoch = self.disclosure_epoch.wrapping_add(1);
+        }
+    }
+
+    fn show_header(&mut self, ui: &mut Ui<'_>, can_expand: bool, streaming: bool, step: bool) {
         let caption = assets::t(if streaming {
             "item.thinking"
         } else {
@@ -330,21 +331,23 @@ impl Thought {
             std::borrow::Cow::Owned(format!("{caption} {}", self.preview))
         };
         let expanded = self.expanded;
+        let ink = if streaming {
+            crate::activity::ink(ui)
+        } else {
+            ui.theme().muted_foreground
+        };
+        let icon = step.then_some(("sparkles", ink));
         let r = crate::work_header::Header {
             hint: Some(&self.preview),
             name: &label,
-            shown: caption,
-            icon: "sparkles",
-            spinning: false,
-            icon_color: if streaming {
-                crate::work_header::activity_color(ui)
-            } else {
-                ui.theme().muted_foreground
-            },
+            icon,
             expanded: can_expand.then_some(expanded),
             clock: self.clock.as_deref(),
-        }
-        .activity(ui, |ui| {
+        };
+        let title = |ui: &mut Ui<'_>, ink| {
+            ui.text(caption).text_size(13.).text_color(ink).truncate();
+        };
+        let r = r.show(ui, 0., title, |ui| {
             if !expanded && can_expand {
                 ui.text(&self.preview)
                     .text_size(12.5)
@@ -379,18 +382,7 @@ impl Thought {
         let list = if streaming { list.stick_to_end() } else { list };
         let list = list.row_key(|i| rows[i].part).show(|ui, i| {
             let row = &rows[i];
-            let near = |at: Option<usize>| at.and_then(|at| rows.get(at)).map(|near| &near.block);
-            let line =
-                if !streaming && matches!(row.block.content(), crate::document::Block::Live(_)) {
-                    crate::CodeLine::Quiet
-                } else {
-                    crate::CodeLine::of(
-                        near(i.checked_sub(1)),
-                        &row.block,
-                        near(Some(i + 1)),
-                        near(Some(i + 2)),
-                    )
-                };
+            let line = crate::CodeLine::before(rows.get(i + 1).map(|next| &next.block));
             let next = Self::paint_thought(ui, row, math, images, cwd, (group, ordinal), line);
             if next.is_some() {
                 *action = next;

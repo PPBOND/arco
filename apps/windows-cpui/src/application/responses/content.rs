@@ -56,7 +56,6 @@ impl Conversation {
         method: &'static str,
         generation: u64,
         params: Value,
-        id: u64,
         value: Value,
     ) {
         match method {
@@ -86,19 +85,35 @@ impl Conversation {
                 }
             }
             "agents.authenticate" => {
-                if self.product.authentication.request != Some(id) {
-                    return;
+                // The core tells about the sign-in itself. Its page is still to be opened when
+                // the agent's program did not do that.
+                if let Some(url) = value["url"].as_str() {
+                    self.open_link(url);
                 }
-                match serde_json::from_value::<arco_proto::rpc::AuthenticateResult>(value) {
-                    Ok(auth) => {
-                        if let Some(url) = &auth.url {
-                            self.open_link(url);
-                        }
-                        self.product.authentication.result = Some(auth);
-                        self.fetch("agents.refresh", json!({}), "agents");
-                    }
-                    Err(error) => self.status = error.to_string(),
+            }
+            "agents.signOut" => {
+                if let Some(message) = value["message"].as_str() {
+                    self.report(message.to_owned());
                 }
+            }
+            "agents.connectService" => {
+                self.fetch("settings.get", json!({}), "settings");
+                if self.product.accounts.service_connected(&params) {
+                    let params = json!({"agentId": params["agentId"], "id": value["id"]});
+                    self.action("agents.disconnectService", params);
+                }
+            }
+            "agents.add" => {
+                self.fetch("settings.get", json!({}), "settings");
+                self.fetch("agents.list", json!({}), "agents");
+                if let Some(agent) = value["agentId"].as_str() {
+                    self.product.settings_page = Some(format!("agents/{agent}"));
+                }
+            }
+            "agents.remove" => {
+                self.fetch("settings.get", json!({}), "settings");
+                self.fetch("agents.list", json!({}), "agents");
+                self.product.settings_page = Some("agents".into());
             }
             "remote.revokeDevice" => self.fetch("remote.status", json!({}), "remote"),
             "threads.update" | "threads.acknowledgeFailure" => {
@@ -171,13 +186,13 @@ impl Conversation {
             }
         };
         let part = match preview.content {
-            arco_proto::rpc::FilePreviewContent::Image { mime_type, base64 } if inline_images => {
-                ContentBlock::Image {
-                    mime_type,
-                    data: Some(base64),
-                    uri: None,
-                }
-            }
+            arco_proto::rpc::FilePreviewContent::Image {
+                mime_type, base64, ..
+            } if inline_images => ContentBlock::Image {
+                mime_type,
+                data: Some(base64),
+                uri: None,
+            },
             _ => {
                 self.attach_path_hint(&thread, &path);
                 return;
