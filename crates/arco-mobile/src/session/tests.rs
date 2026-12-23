@@ -87,6 +87,7 @@ async fn fixture() -> (Session, Connection, mpsc::Receiver<Batch>) {
     s.socket = Some(socket);
     s.card = Some(card());
     s.view.thread = "thread".into();
+    s.thread_accepts_input = true;
     s.view.online = true;
     (s, peer, rx)
 }
