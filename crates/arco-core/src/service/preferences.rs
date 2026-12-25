@@ -253,7 +253,10 @@ fn only_server_changes_skip_discovery() {
     let ids = |ids: &[&str]| Some(ids.iter().map(|id| (*id).to_owned()).collect::<Vec<_>>());
     assert_eq!(mcp_targets(&patch, &s), ids(&["codex"]));
     let both = json!({"agents":{"codex":{"mcpServers":[]},"claude":{"mcpServers":[]}}});
-    assert_eq!(mcp_targets(&both, &s), ids(&["claude", "codex"]));
+    // The desktop keeps the order of a patch.
+    let mut found = mcp_targets(&both, &s);
+    found.iter_mut().for_each(|ids| ids.sort());
+    assert_eq!(found, ids(&["claude", "codex"]));
     s.agents.insert("codex".into(), Default::default());
     assert!(mcp_targets(&patch, &s).is_none());
     assert!(

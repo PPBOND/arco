@@ -202,6 +202,11 @@ fn added_agents_have_their_own_history_and_share_the_program() {
     let temp = tempfile::tempdir().unwrap();
     let program = temp.path().join("program.exe");
     fs::write(&program, "").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    }
     let (mut settings, mut added) = (Settings::default(), Vec::new());
     for harness in HARNESSES {
         let folders = ["own", "work"]

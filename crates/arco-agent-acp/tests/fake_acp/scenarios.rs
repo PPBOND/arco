@@ -242,6 +242,7 @@ async fn handshake_versions() {
         let (one, two) = tokio::join!(agy.info(), agy.info());
         assert_eq!(one.version.as_deref(), Some(expected));
         assert_eq!(two.version, one.version);
+        assert_eq!(one.auth.email.as_deref(), Some("me@example.test"));
         agy.shutdown().await;
     }
 }

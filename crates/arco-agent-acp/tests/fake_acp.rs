@@ -53,6 +53,10 @@ fn main() {
                 println!("Not logged in");
             }
         }
+        // Any other word would run the suites again.
+        Some("login") if env::args().nth(2).as_deref() == Some("--status") => {
+            println!("Signed in as me@example.test.")
+        }
         Some("--ignored") => {}
         _ => tokio::runtime::Builder::new_current_thread()
             .enable_all()

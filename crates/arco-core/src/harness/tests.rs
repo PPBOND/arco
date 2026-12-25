@@ -50,6 +50,9 @@ fn a_global_npm_package_is_updated_where_it_is() {
     let npm = if cfg!(windows) { "npm.cmd" } else { "bin/npm" };
     fs::create_dir_all(prefix.join("bin")).unwrap();
     fs::write(prefix.join(npm), "").unwrap();
+    if !cfg!(windows) {
+        fs::write(prefix.join("bin/pi-coding-agent"), "").unwrap();
+    }
 
     let pi = maker("pi").unwrap();
     let found = source(Some(pi), &program);
