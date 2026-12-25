@@ -401,7 +401,7 @@ fn pi_sessions(settings: &Settings) -> PathBuf {
         .unwrap_or_default()
 }
 
-/// Agent sign-ins that never leave this computer, whatever a paired device may preview:
+/// Agent sign-ins, which the scripts of a previewed page never get, whoever looks at it:
 /// Codex's `auth.json` in each of its homes, Claude Code's credentials and account file, Pi's
 /// `auth.json` and the OAuth tokens of Gemini and Antigravity. The caller drops paths that do not
 /// exist.

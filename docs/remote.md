@@ -1,6 +1,6 @@
 # Remote access
 
-The computer running Arco hosts every agent session. Open **Settings → Remote access** on the host and pick a connection method. A paired computer, phone or browser can then do what the host's own window can: work in its conversations and projects, change its settings, sign agents in and out, install and update their programs, undo and commit changes, and manage other devices. Pair only devices that you would let sit at the computer. See [SECURITY.md](../SECURITY.md).
+The computer running Arco hosts every agent session. Open **Settings → Remote access** on the host and pick a connection method. A paired computer, phone or browser can then do what the host's own window can: work in its conversations and projects, open any file that your account can read, change its settings, sign agents in and out, install and update their programs, undo and commit changes, and manage other devices. Pair only devices that you would let sit at the computer. See [SECURITY.md](../SECURITY.md).
 
 Some of it happens on the host's screen, and Arco says so: **Open folder**, **Open in editor** and **Open terminal** open there, and so do the terminal windows of some sign-ins and installations. A host with an older Arco still keeps its settings and programs to itself. Update it to manage it from another device.
 
@@ -86,5 +86,5 @@ To keep the desktop app on a fixed loopback port across restarts, set `"port": 4
 ## Disconnecting devices
 
 - **Stop remote access** closes active remote sessions, also that of a device you stop it from, and invalidates the current pairing code, while keeping paired devices registered.
-- **Revoke** deletes a device's session token so it must pair again. Every paired device can revoke itself and others.
+- **Revoke** deletes a device's session token so it must pair again. Every paired device can revoke itself and others. After losing a device, also renew the agent sign-ins and keys on the host, because it could open them.
 - Arco binds `127.0.0.1`, plus the private LAN address only while local network access is on; reachability otherwise stays bounded by your tailnet or private proxy ACLs.

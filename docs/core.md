@@ -34,6 +34,6 @@ Both `show` and `probe` support `--auth [METHOD]`. For `probe`, `--yes` selects 
 
 ## Configuration and preferences
 
-Adapter launch settings and custom ACP registrations take effect when saved. All adapters accept explicit extra arguments and environment overrides. Environment values are stored in plain text in `config.json`, masked in the raw launch log, and masked in settings returned to paired devices. On Unix the Arco data directory is owner-only (`0700`), with owner-only core data files (`0600`).
+Adapter launch settings and custom ACP registrations take effect when saved. All adapters accept explicit extra arguments and environment overrides. Environment values are stored in plain text in `config.json`, and masked in the raw launch log. `settings.get` returns them to every client, which needs them to edit them. On Unix the Arco data directory is owner-only (`0700`), with owner-only core data files (`0600`).
 
 The core persists UI preferences in `state.json`. Local desktop sessions share a preferences record. Paired devices have separate records. See [client transports](API.md#transport) for authentication and [desktop startup](desktop.md#run-in-development) for connection options.
